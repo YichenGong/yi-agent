@@ -65,34 +65,47 @@ describe("DynamicIsland", () => {
     expect(container.firstChild).toBeNull();
   });
 
-  it.each([
-    {
-      name: "the running marquee when only running exists",
-      model: runningOnly,
-      expected: [/2 个运行中/],
-    },
-    {
-      name: "the finished list with titles and overflow hint",
-      model: finishedOnly,
-      expected: ["迁移数据库", "补测试", /还有 1 个/],
-    },
-    {
-      name: "both sections when finished and running coexist",
-      model: mixed,
-      expected: ["迁移数据库", /1 个运行中/],
-    },
-  ])("renders $name", ({ model, expected }) => {
-    render(<DynamicIsland model={model} now={NOW} onOpen={() => {}} />);
-    for (const matcher of expected) expect(screen.getByText(matcher)).toBeTruthy();
+  it("renders the expected sections for each model shape", () => {
+    const cases = [
+      {
+        name: "the running marquee when only running exists",
+        model: runningOnly,
+        expected: [/2 个运行中/],
+      },
+      {
+        name: "the finished list with titles and overflow hint",
+        model: finishedOnly,
+        expected: ["迁移数据库", "补测试", /还有 1 个/],
+      },
+      {
+        name: "both sections when finished and running coexist",
+        model: mixed,
+        expected: ["迁移数据库", /1 个运行中/],
+      },
+    ];
+    for (const c of cases) {
+      const view = render(<DynamicIsland model={c.model} now={NOW} onOpen={() => {}} />);
+      for (const matcher of c.expected) {
+        expect(screen.getByText(matcher), `${c.name}: expected ${String(matcher)}`).toBeTruthy();
+      }
+      view.unmount();
+    }
   });
 
-  it("reports the clicked finished thread id", () => {
-    const onOpen = vi.fn();
-    render(<DynamicIsland model={finishedOnly} now={NOW} onOpen={onOpen} />);
-    // 项目统一用 `fireEvent` 而不是 `user-event`（后者没有安装）。
-    fireEvent.click(screen.getByText("迁移数据库"));
-    // 第二个参数是槽位：远端行必须带着它跳转，否则主窗口会按 local 去解析。
-    expect(onOpen).toHaveBeenCalledWith("f1", "local");
+  it("reports the clicked thread id", () => {
+    const cases = [
+      { name: "finished", model: finishedOnly, text: "迁移数据库", id: "f1" },
+      { name: "awaiting", model: awaitingOnly, text: "重构登录模块", id: "p1" },
+    ];
+    for (const c of cases) {
+      const onOpen = vi.fn();
+      const view = render(<DynamicIsland model={c.model} now={NOW} onOpen={onOpen} />);
+      // 项目统一用 `fireEvent` 而不是 `user-event`（后者没有安装）。
+      fireEvent.click(screen.getByText(c.text));
+      // 第二个参数是槽位：远端行必须带着它跳转，否则主窗口会按 local 去解析。
+      expect(onOpen, `${c.name}: clicked id with local slot`).toHaveBeenCalledWith(c.id, "local");
+      view.unmount();
+    }
   });
 
   it("shows 刚才 for a just-finished item", () => {
@@ -194,12 +207,7 @@ describe("DynamicIsland", () => {
   });
 
   // 决策 6：点等审批行与点完成项同一条路径——打开该会话并前置主窗口。
-  it("reports the clicked awaiting thread id", () => {
-    const onOpen = vi.fn();
-    render(<DynamicIsland model={awaitingOnly} now={NOW} onOpen={onOpen} />);
-    fireEvent.click(screen.getByText("重构登录模块"));
-    expect(onOpen).toHaveBeenCalledWith("p1", "local");
-  });
+  // 已在 "reports the clicked thread id" 中与完成项合并覆盖。
 
   // 形态由阶段决定（spec §3.1）：顶部永远平贴 y=0、无上圆角；
   // 具体圆角/底色类名属于纯视觉细节，由 `ui-screenshot` 视觉门禁覆盖。

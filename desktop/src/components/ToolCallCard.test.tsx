@@ -31,13 +31,17 @@ const bash = (input: unknown, over: Partial<ToolCallItem> = {}): ToolCallItem =>
 });
 
 describe("ToolCallCard", () => {
-  it.each([
+  const summaryCases = [
     { name: "command in the collapsed header", input: { command: "git status --short" }, tool: "bash", text: "git status --short" },
     { name: "path for a read", input: { path: "src/App.tsx" }, tool: "read", text: "src/App.tsx" },
     { name: "bare tool name for an unknown tool", input: 42, tool: "mystery", text: "mystery" },
-  ])("shows the $name", ({ input, tool, text }) => {
-    render(<ToolCallCard item={bash(input, { name: tool })} />);
-    expect(screen.getByText(text)).toBeTruthy();
+  ];
+  it("shows the summarized header for each tool shape", () => {
+    for (const c of summaryCases) {
+      const view = render(<ToolCallCard item={bash(c.input, { name: c.tool })} />);
+      expect(screen.getByText(c.text), `${c.name}: expected header text`).toBeTruthy();
+      view.unmount();
+    }
   });
 
   it("still renders the full input JSON when expanded", () => {
@@ -170,16 +174,16 @@ describe("ToolCallCard", () => {
     expect(readMarkup).not.toBe(bashMarkup);
   });
 
-  it.each(["read", "write", "edit"])(
-    "abbreviates long file paths in summary for %s while preserving full path in title",
-    (name) => {
-      const full =
-        "/Users/gongyichen/Documents/TechnicalStuff/projects/personalProjects/scratch-proj/qa.mjs";
-      render(<ToolCallCard item={bash({ path: full }, { name })} />);
+  it("abbreviates long file paths in summary while preserving full path in title", () => {
+    const full =
+      "/Users/gongyichen/Documents/TechnicalStuff/projects/personalProjects/scratch-proj/qa.mjs";
+    for (const name of ["read", "write", "edit"]) {
+      const view = render(<ToolCallCard item={bash({ path: full }, { name })} />);
       const el = screen.getByText("~/Documents/…/qa.mjs");
-      expect(el.getAttribute("title")).toBe(full);
-    },
-  );
+      expect(el.getAttribute("title"), `${name}: title keeps full path`).toBe(full);
+      view.unmount();
+    }
+  });
 });
 
 /**
