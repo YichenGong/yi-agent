@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
-import { renderHook, act } from "@testing-library/react";
+import { renderHook, act, waitFor } from "@testing-library/react";
 import { useSessionState } from "./useSessionState";
 import { ThreadStore } from "../lib/threadStore";
 import { SubagentRailStore } from "../lib/subagents";
@@ -166,7 +166,11 @@ describe("useSessionState listAll ETag", () => {
     });
     expect(request).toHaveBeenNthCalledWith(1, "thread/listAll", {});
     expect(result.current.listEtagRef.current).toBe("v1:aaaaaaaaaaaaaaaa");
-    expect(readListCache()?.etag).toBe("v1:aaaaaaaaaaaaaaaa");
+    // 落盘改为 150ms 合并窗口的异步写：等到它落定再断言，并顺带钉住「只写一次」。
+    await waitFor(() => expect(readListCache()?.etag).toBe("v1:aaaaaaaaaaaaaaaa"));
+    expect(JSON.parse(localStorage.getItem(THREAD_LIST_CACHE_KEY) ?? "{}").etag).toBe(
+      "v1:aaaaaaaaaaaaaaaa",
+    );
     expect(seedSpy).toHaveBeenCalledTimes(1);
 
     let second: unknown;
@@ -250,5 +254,96 @@ describe("useSessionState listAll ETag", () => {
       await result.current.refreshThreads();
     });
     expect(request).toHaveBeenCalledWith("thread/listAll", {});
+  });
+});
+
+describe("useSessionState list cache write scheduling", () => {
+  beforeEach(stubTauriHost);
+  afterEach(() => {
+    restoreTauriHost();
+    localStorage.removeItem(REMOTE_STORAGE_KEY);
+    localStorage.removeItem(THREAD_LIST_CACHE_KEY);
+    localStorage.removeItem("yi-agent.desktop.threadListCache");
+  });
+
+  it("does not rewrite the desktop list cache when only currentId changes", async () => {
+    const request = vi.fn().mockResolvedValueOnce({
+      groups: [
+        {
+          workspace: "/a",
+          exists: true,
+          threads: [{ thread_id: "t1", cwd: "/a", model: "m", created_at: 1, updated_at: 1 }],
+        },
+      ],
+      pinned: [],
+    });
+    const client = { request } as unknown as RpcClient;
+    const store = new ThreadStore();
+    const { result } = renderHook(() =>
+      useSessionState({
+        rpc: () => client,
+        store,
+        setCurrentError: vi.fn(),
+        railStore: new SubagentRailStore(),
+        initialListCache: null,
+        pairingVersion: 0,
+        cacheLocal: () => true,
+      }),
+    );
+
+    await act(async () => {
+      await result.current.refreshThreads();
+    });
+    // 等这次刷新触发的唯一一次异步落盘完成。
+    await waitFor(() =>
+      expect(localStorage.getItem("yi-agent.desktop.threadListCache")).not.toBeNull(),
+    );
+    const writes = vi.spyOn(Storage.prototype, "setItem");
+    act(() => result.current.setCurrentId("t1"));
+    act(() => result.current.setCurrentId("t2"));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 200));
+    });
+    expect(writes.mock.calls.filter(([k]) => k === "yi-agent.desktop.threadListCache")).toHaveLength(0);
+    writes.mockRestore();
+  });
+
+  it("writes the remote list cache once after a refresh (no double write from the effect)", async () => {
+    localStorage.setItem(
+      REMOTE_STORAGE_KEY,
+      JSON.stringify({ url: "wss://relay.example.com/ws", token: "tok" }),
+    );
+    const request = vi.fn().mockResolvedValueOnce({
+      groups: [
+        {
+          workspace: "/a",
+          exists: true,
+          threads: [{ thread_id: "t1", cwd: "/a", model: "m", created_at: 1, updated_at: 1 }],
+        },
+      ],
+      pinned: [],
+      etag: "v1:once",
+    });
+    const client = { request } as unknown as RpcClient;
+    const { result } = renderHook(() =>
+      useSessionState({
+        rpc: () => client,
+        store: new ThreadStore(),
+        setCurrentError: vi.fn(),
+        railStore: new SubagentRailStore(),
+        initialListCache: null,
+        pairingVersion: 0,
+      }),
+    );
+    const writes = vi.spyOn(Storage.prototype, "setItem");
+    await act(async () => {
+      await result.current.refreshThreads();
+    });
+    await waitFor(() => expect(readListCache()?.etag).toBe("v1:once"));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 220));
+    });
+    expect(writes.mock.calls.filter(([k]) => k === THREAD_LIST_CACHE_KEY)).toHaveLength(1);
+    writes.mockRestore();
   });
 });

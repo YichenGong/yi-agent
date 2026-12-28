@@ -7,6 +7,7 @@ import { DRAFT_ATTACHMENT_KEY, type DraftThread } from "../lib/draftThread";
 import type { RpcClient } from "../lib/rpc";
 import { LOCAL_SLOT, type Slot } from "../lib/slots";
 import { ThreadStore, type ThreadView } from "../lib/threadStore";
+import { resetNewThreadDefaultsCache } from "../lib/newThreadDefaults";
 import type { ThreadMode } from "../lib/threadPermissionMode";
 import type { Workspace } from "../lib/protocol";
 import {
@@ -141,11 +142,13 @@ function writeDraftThread(store: ThreadStore, id = "t1", cwd = "/w"): ThreadView
 
 beforeEach(() => {
   localStorage.clear();
+  resetNewThreadDefaultsCache();
 });
 
 afterEach(() => {
   cleanup();
   localStorage.clear();
+  resetNewThreadDefaultsCache();
 });
 
 describe("useDraftThreadLifecycle", () => {

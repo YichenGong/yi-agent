@@ -5,6 +5,7 @@ import { StrictMode } from "react";
 import type { ReactElement } from "react";
 import { CONNECTION_DISCONNECTED_TEXT, ConnectionError } from "./lib/connectionError";
 import { notifyRuntimeSettingsInvalidated } from "./lib/runtimeSettingsBus";
+import { resetNewThreadDefaultsCache } from "./lib/newThreadDefaults";
 
 type Mode = "normal" | "yolo";
 type ThreadSeed = {
@@ -720,6 +721,7 @@ beforeEach(() => {
   // 主题是全局 DOM 状态，用例间必须清掉，否则首例会污染后续。
   delete document.documentElement.dataset.theme;
   localStorage.clear();
+  resetNewThreadDefaultsCache();
   // 侧栏工作区自 2026-12-09 起**默认收起**，展开态持久化在
   // `EXPANDED_WORKSPACES_STORAGE_KEY`。本文件绝大多数用例断言的是「侧栏里能看到
   // 某条会话行」这类与折叠无关的事，故统一预置为「全部展开」，保持改动前的语义；

@@ -12,6 +12,7 @@ import { SubscriptionWindow } from "../lib/subscriptionWindow";
 import { useThreadMutations, type ThreadMutationsDeps } from "./useThreadMutations";
 import { restoreTauriHost, stubTauriHost } from "../test/tauriHost";
 import { REMOTE_STORAGE_KEY } from "../lib/remoteConfig";
+import { resetNewThreadDefaultsCache } from "../lib/newThreadDefaults";
 import { open as pluginDialogOpen } from "@tauri-apps/plugin-dialog";
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
@@ -103,6 +104,7 @@ beforeEach(() => {
 
 afterEach(() => {
   localStorage.clear();
+  resetNewThreadDefaultsCache();
   restoreTauriHost();
 });
 
@@ -145,6 +147,40 @@ describe("useThreadMutations", () => {
     // 新建也是导航：看板让位、侧栏揭示新行。
     expect(deps.setKanbanProject).toHaveBeenCalledWith(null);
     expect(deps.setRevealRequest).toHaveBeenCalled();
+  });
+
+  it("newThread resolves before refreshThreads settles (no blocking on listAll)", async () => {
+    const store = new ThreadStore();
+    const deps = makeDeps({ store });
+    let releaseRefresh!: (value: unknown) => void;
+    (deps.sess.refreshThreads as ReturnType<typeof vi.fn>).mockImplementation(
+      () => new Promise((resolve) => { releaseRefresh = resolve; }),
+    );
+    requestSpy(deps).mockResolvedValueOnce({
+      thread_id: "t-new",
+      cwd: "/tmp/p",
+      model: "gpt-5",
+    });
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    let id: string | null = null;
+    await act(async () => {
+      id = await result.current.newThread("/tmp/p");
+    });
+    // 列表刷新还挂着，newThread 已返回新会话 id，用户可立刻发首条消息。
+    expect(id).toBe("t-new");
+    expect(store.currentId).toBe("t-new");
+    // 揭示要等列表刷新落定之后再触发（否则侧栏拿不到新分组）。
+    expect(deps.setRevealRequest).not.toHaveBeenCalled();
+
+    await act(async () => {
+      releaseRefresh([]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(deps.setRevealRequest).toHaveBeenCalledWith(
+      expect.objectContaining({ threadId: "t-new" }),
+    );
   });
 
   it("newThread 请求失败时写错误位并返回 null", async () => {

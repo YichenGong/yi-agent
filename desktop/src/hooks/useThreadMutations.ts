@@ -290,16 +290,24 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
       // 新会话里派出的子 agent 要等到下一次列表变化才会由推送带出来（服务端在
       // `thread/start` 里已建好守望者，推送只在变化时发）。
       void sess.refreshSubagents(t.thread_id);
-      const gs = await sess.refreshThreads();
-      if (gs !== null) {
-        const v = store.view(t.thread_id);
-        store.setMode(t.thread_id, modeForThread(gs, sess.pinned, t.thread_id) ?? v.mode);
-      }
-      // 新建会话后揭示该行：若所属工作区处于收起态，自动展开并计入持久化状态，
-      // 避免用户新建后在侧栏看不到刚创建的会话。必须在 refreshThreads 之后发出，
-      // 这样侧栏才能在最新 groups 里定位到新会话的所属工作区。
-      revealNonce.current += 1;
-      setRevealRequest({ threadId: t.thread_id, nonce: revealNonce.current });
+      void sess
+        .refreshThreads()
+        .then((gs) => {
+          if (gs !== null) {
+            const v = store.view(t.thread_id);
+            store.setMode(t.thread_id, modeForThread(gs, sess.pinned, t.thread_id) ?? v.mode);
+          }
+        })
+        .catch(() => {
+          // 列表刷新是后台兜底：失败不影响新会话已就绪，也不阻塞后续发送。
+        })
+        .then(() => {
+          // 新建会话后揭示该行：若所属工作区处于收起态，自动展开并计入持久化状态，
+          // 避免用户新建后在侧栏看不到刚创建的会话。必须在 refreshThreads 之后发出，
+          // 这样侧栏才能在最新 groups 里定位到新会话的所属工作区。
+          revealNonce.current += 1;
+          setRevealRequest({ threadId: t.thread_id, nonce: revealNonce.current });
+        });
       return t.thread_id;
     } catch (e) {
       setCurrentError(formatError(e));

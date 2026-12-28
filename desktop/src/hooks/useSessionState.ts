@@ -19,6 +19,9 @@ import type { ViewAnchor } from "../lib/viewAnchor";
  * 构造 `thread/listAll` 请求参数：仅远端客户端在内存已有非空列表且持有有效
  * ETag 时才附带 `ifNoneMatch`，避免空列表命中 304 或影响桌面端本地路径。
  */
+/** 列表缓存延迟落盘的等待窗口（空闲/防抖合并窗口）。 */
+const LIST_CACHE_WRITE_DELAY_MS = 150;
+
 export function buildListAllParams(
   remote: boolean,
   groups: WorkspaceGroup[],
@@ -177,13 +180,98 @@ export function useSessionState({
     viewAnchors.current.clear();
     // ETag 属于上一台服务端，带到新连接上只会误命中或误用。
     listEtagRef.current = null;
+    // 上一台服务端的挂起落盘也必须作废：写下去会把旧列表塞给新主机。
+    pendingListCacheRef.current = null;
+    clearListCacheTimer();
   }, [pairingVersion]);
 
-  // Keep the last actual selection, not just the selection at list refresh time.
+  // 列表快照落盘：唯一出口 + 延迟合并。
+  //
+  // 过去这里有两条同步写路径：`currentId` 变化触发全量 `writeListCache`（1000 条
+  // 约 248–352 KB JSON），以及 `refreshThreads` 回包后立即再写一遍。现在：
+  // 1. 依赖里**没有** `currentId`：切会话只写轻量的 `selectedThread` 键
+  //    （`useThreadSelection` 已独立完成），不再把整份列表重新序列化。
+  // 2. `groups`/`pinned` 变更与 `refreshThreads` 全量回包都汇入同一个
+  //    `scheduleListCache`，在 150 ms 空闲窗口里合并写出一次；同一批变更只会
+  //    落盘一次（重复调用复用同一个 timer，payload 取最新值）。
+  // 3. 页面隐藏/卸载时同步 flush，不丢最后一次列表快照。
+  const pendingListCacheRef = useRef<{
+    groups: WorkspaceGroup[];
+    pinned: ThreadSummary[];
+    etag: string | null;
+  } | null>(null);
+  const listCacheTimerRef = useRef<number | null>(null);
+  const clearListCacheTimer = () => {
+    if (listCacheTimerRef.current !== null) {
+      window.clearTimeout(listCacheTimerRef.current);
+      listCacheTimerRef.current = null;
+    }
+  };
+  // 用 ref 读最新的 `cacheLocal`：调用方传内联箭头（单测常见）时，函数身份每
+  // 次渲染都变；若直接写进 effect 依赖，任何重渲染（包括切会话）都会重跑
+  // 调度，等于把删掉的「切会话就重写缓存」偷偷加回来。
+  const cacheLocalRef = useRef(cacheLocal);
+  cacheLocalRef.current = cacheLocal;
+  const flushListCache = () => {
+    clearListCacheTimer();
+    const pending = pendingListCacheRef.current;
+    pendingListCacheRef.current = null;
+    if (!pending) return;
+    if (isRemoteClient()) {
+      writeListCache(
+        localStorage,
+        pending.groups,
+        pending.pinned,
+        store.currentId,
+        undefined,
+        pending.etag,
+      );
+    } else if (cacheLocalRef.current?.()) {
+      writeListCache(
+        localStorage,
+        pending.groups,
+        pending.pinned,
+        store.currentId,
+        DESKTOP_THREAD_LIST_CACHE_KEY,
+      );
+    }
+  };
+  const flushListCacheRef = useRef(flushListCache);
+  flushListCacheRef.current = flushListCache;
+  const scheduleListCache = (
+    nextGroups: WorkspaceGroup[],
+    nextPinned: ThreadSummary[],
+    etag: string | null,
+  ) => {
+    pendingListCacheRef.current = { groups: nextGroups, pinned: nextPinned, etag };
+    if (listCacheTimerRef.current !== null) return;
+    listCacheTimerRef.current = window.setTimeout(() => {
+      listCacheTimerRef.current = null;
+      flushListCacheRef.current();
+    }, LIST_CACHE_WRITE_DELAY_MS);
+  };
+  // 桌面本地列表变更：只随 `groups`/`pinned` 变化调度，不依赖 `currentId`，
+  // 也不依赖 `cacheLocal` 的函数身份（见上面的 ref 说明）。
   useEffect(() => {
-    if (isRemoteClient() || !cacheLocal?.() || (!groups.length && !pinned.length)) return;
-    writeListCache(localStorage, groups, pinned, currentId, DESKTOP_THREAD_LIST_CACHE_KEY);
-  }, [groups, pinned, currentId, cacheLocal]);
+    if (isRemoteClient() || !cacheLocalRef.current?.() || (!groups.length && !pinned.length)) return;
+    scheduleListCache(groups, pinned, null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [groups, pinned]);
+  // 切后台 / 关页：同步 flush 挂起的快照（等定时器会丢最后一次列表）。
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") flushListCacheRef.current();
+    };
+    const onBeforeUnload = () => flushListCacheRef.current();
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      clearListCacheTimer();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // 同一个客户端上正在飞的 `thread/listAll` 请求（只合并并发中的请求，不跨
   // 客户端复用）。发起端在写 RPC 返回后自己会调一次 `refreshThreads()`，紧接着
@@ -232,23 +320,12 @@ export function useSessionState({
         // seed 喂全集：置顶项仍在分组里，所以不会漏；store 的视图与侧栏的分区
         // 划分无关（状态徽章、未读点都按 thread_id 查 store）。
         store.seed(r.groups.flatMap((g) => g.threads));
+        // 统一走异步合并落盘：与上面 `groups`/`pinned` 变化 effect 共用同一个
+        // pending/timer，不会双写。
         if (isRemoteClient()) {
-          writeListCache(
-            localStorage,
-            r.groups,
-            r.pinned ?? [],
-            store.currentId,
-            undefined,
-            nextEtag,
-          );
+          scheduleListCache(r.groups, r.pinned ?? [], nextEtag);
         } else if (cacheLocal?.()) {
-          writeListCache(
-            localStorage,
-            r.groups,
-            r.pinned ?? [],
-            store.currentId,
-            DESKTOP_THREAD_LIST_CACHE_KEY,
-          );
+          scheduleListCache(r.groups, r.pinned ?? [], null);
         }
         return r.groups;
       } catch {

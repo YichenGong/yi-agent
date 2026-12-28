@@ -567,6 +567,20 @@ export class ThreadStore {
   }
 
   /**
+   * 正文已装进内存（`items.length > 0`）的会话数。
+   *
+   * 供 `evictIdleTranscripts` 的快速门槛使用：未超过驻留预算时整段扫描与淘汰
+   * 选择都可以跳过，避免每次切会话都遍历全部线程（热路径）。
+   */
+  hydratedCount(): number {
+    let n = 0;
+    for (const v of this.views.values()) {
+      if (v.session.items.length > 0) n += 1;
+    }
+    return n;
+  }
+
+  /**
    * Seeds status, cwd/model and the permission mode from a `thread/listAll`
    * snapshot. **Does not touch session content** — sessions are accumulated from
    * notifications only.

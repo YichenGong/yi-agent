@@ -17,8 +17,38 @@ export interface NewThreadDefaults {
   reasoningEffort?: string | null;
 }
 
+const STORAGE_KEY_PREFIX = "yi-agent.newThreadDefaults:";
+
 function storageKey(slot: Slot): string {
-  return `yi-agent.newThreadDefaults:${slot}`;
+  return `${STORAGE_KEY_PREFIX}${slot}`;
+}
+
+/**
+ * 进程内解析缓存：每个 storage 实例一份（WeakMap），按槽位存已清洗的值。
+ *
+ * 动机：每次点「新建会话」都会同步读一次 `localStorage.getItem` + `JSON.parse`，
+ * 这在 WKWebView 里是主线程同步开销；记忆值只在 `patchNewThreadDefaults` 写入时
+ * 变化，读路径完全可以命中内存。
+ *
+ * 按 storage 实例隔离是为了兼容注入的 `StorageLike`（单测里每个用例一个
+ * `memoryStorage()`），避免跨实例污染。测试里绕过 `patchNewThreadDefaults` 直接
+ * `localStorage.setItem` 的用例需要调用 `resetNewThreadDefaultsCache()`（见
+ * `useDraftThreadLifecycle.test.tsx` / `App.test.tsx` 的 beforeEach）。
+ */
+let cacheByStorage = new WeakMap<StorageLike, Map<Slot, NewThreadDefaults>>();
+
+/** 清空内存缓存。测试专用：模拟存储被外部改写/清空后的冷读。 */
+export function resetNewThreadDefaultsCache(): void {
+  cacheByStorage = new WeakMap();
+}
+
+// 其它标签页改了记忆值时失效，避免本页一直读到旧缓存（仅浏览器环境有事件）。
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("storage", (event) => {
+    if (event.key === null || event.key.startsWith(STORAGE_KEY_PREFIX)) {
+      resetNewThreadDefaultsCache();
+    }
+  });
 }
 
 function defaultStorage(): StorageLike | undefined {
@@ -64,17 +94,37 @@ function parseDefaults(raw: string | null): NewThreadDefaults {
   return out;
 }
 
-/** 读当前槽位的记忆；任何读取/解析失败都退化为空对象。 */
+/** 读当前槽位的记忆；任何读取/解析失败都退化为空对象。命中内存缓存时不碰存储。 */
 export function readNewThreadDefaults(
   slot: Slot,
   storage: StorageLike | undefined = defaultStorage(),
 ): NewThreadDefaults {
   if (!storage) return {};
+  let bySlot = cacheByStorage.get(storage);
+  const cached = bySlot?.get(slot);
+  if (cached !== undefined) return cached;
+  let value: NewThreadDefaults;
   try {
-    return parseDefaults(storage.getItem(storageKey(slot)));
+    value = parseDefaults(storage.getItem(storageKey(slot)));
   } catch {
-    return {};
+    value = {};
   }
+  if (bySlot === undefined) {
+    bySlot = new Map();
+    cacheByStorage.set(storage, bySlot);
+  }
+  bySlot.set(slot, value);
+  return value;
+}
+
+/** 写成功后同步缓存（缓存与存储保持同一份值）。 */
+function cacheDefaults(slot: Slot, storage: StorageLike, value: NewThreadDefaults): void {
+  let bySlot = cacheByStorage.get(storage);
+  if (bySlot === undefined) {
+    bySlot = new Map();
+    cacheByStorage.set(storage, bySlot);
+  }
+  bySlot.set(slot, value);
 }
 
 /**
@@ -102,8 +152,10 @@ export function patchNewThreadDefaults(
   if (!storage) return next;
   try {
     storage.setItem(storageKey(slot), JSON.stringify(next));
+    cacheDefaults(slot, storage, next);
   } catch {
-    // 配额 / 隐私模式：记不住默认值不该打断用户。
+    // 配额 / 隐私模式：记不住默认值不该打断用户。写失败不更新缓存：
+    // 让下一次读仍如实反映存储里的旧值。
   }
   return next;
 }

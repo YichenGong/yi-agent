@@ -225,56 +225,71 @@ export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
     // 只有**换了会话**才清附属视图：清空是为了「别把 A 的数据画在 B 上」，
     // 会话没变时（重连重放、点已选中的那一行）不存在错配，清掉纯属打断用户。
     const changed = prevId !== null && prevId !== id;
-    store.select(id);
-    // 记为最近使用：LRU 淘汰据此决定谁先被回收。
-    residencyRef.current.touch(id);
-    // 把「已读」上报给服务端：`store.select` 只清了本地蓝点，服务端水位不知道。
-    // 不上报的话，下一次 `thread/listAll`（或重连后的 `seed`）会按旧水位把蓝点
-    // 重新算回来；另一端也永远收不到 `thread/readStateChanged`，会一直亮着——
-    // 那正是用户报的「手机读过、电脑仍亮」。不 await、失败即忽略：已读是一次
-    // 幂等收敛，掉一次只会让蓝点多留一会儿，不该阻塞切会话。
-    markThreadRead(id);
-    sess.setCurrentId(id);
-    // 只有调用点声明「这次是用户从侧栏外部导航过来」时才揭示：见函数上方注释。
-    if (opts?.reveal === true) {
-      revealNonce.current += 1;
-      setRevealRequest({ threadId: id, nonce: revealNonce.current });
-    }
-    // 记到最后看的那条：下次冷启动据此复位（服务端列表仍是否存在的裁决者）。
-    writeSelectedThread(localStorage, id);
-    // 冷会话先拿缓存内容垫上（有则显示、无则空），随后 resume/readItems 覆盖。
-    // 判据是 warm 与在途 resume，与「是否有缓存」无关：预填**不**置 warm，所以
-    // 这里不会因为命中缓存而跳过 resume。这里刻意放在下方的早退分支（running
-    // 会话走 readItems 而非 resume）之前——那条路径同样要先垫上缓存。
-    if (!warm.current.has(id) && !inFlightResume.current.has(id))
-      prefillFromCache(id);
-    // 切走即把上一条会话的在途内容落盘（切回时预填的就是它）。
-    if (prevId && prevId !== id) void flushContent(prevId);
-    // 摘要：当前会话与刚切走的那条都豁免（后者可能还有落盘在途）。
-    evictIdleTranscripts(prevId ? [id, prevId] : [id]);
-    // 用户显式换会话 = 一次真实导航：退出并销毁当前旁问，递增导航代数，迟到的
-    // `side/open` 回包不得再把用户拽回已离开的旁问（spec §6.1）。
-    sideSessionRef.current.closeSide("session-switch");
-    bumpNavRev();
-    // 手机端选中会话即收起抽屉，把宽度让回聊天区。
-    if (isMobile) sess.setSidebarOpen(false);
-    if (changed) {
-      // 换会话 = 换视图：轨迹的选中、watch 与草稿之外的一切都随之作废。
-      // 先失效再收栏，任何在途回包都不会落进新会话的视图。
-      trace.controller.close();
-      sess.setPanelOpen(false);
-    }
-    // 换会话的落盘（`store.select` 与各 `setX`）已各自通知订阅者；
-    // `sess.setPanelOpen` 是 `useState` setter。故无需全局 `force`。
-    // 该对话的子 agent 列表:重进对话时重新拉取,免得依赖"通知一定到过"。
-    void sess.refreshSubagents(id);
-    // 该对话的后台进程:重进对话时重新拉取。
-    void proc.refreshProcesses(id);
-    if (changed) {
-      // 切对话即关闭详情:详情属于特定进程,留着会指向别的对话的运行结果。
-      proc.setOpenProcessId(null);
-      proc.setProcessOutput(null);
-    }
+    // 切会话的同步收尾全部合入一次 `store.batch`：`select` 清未读/改选中、
+    // `evictIdleTranscripts` 里的 `resetPagination` 等写入合并成一次通知，配合
+    // React 自动批处理把单次切换的渲染压到 1-2 次（这段话以上没有 `return`/
+    // 顶层 `await`，同步执行段可以整体包住）。
+    store.batch(() => {
+      store.select(id);
+      // 记为最近使用：LRU 淘汰据此决定谁先被回收。
+      residencyRef.current.touch(id);
+      // 把「已读」上报给服务端：`store.select` 只清了本地蓝点，服务端水位不知道。
+      // 不上报的话，下一次 `thread/listAll`（或重连后的 `seed`）会按旧水位把蓝点
+      // 重新算回来；另一端也永远收不到 `thread/readStateChanged`，会一直亮着——
+      // 那正是用户报的「手机读过、电脑仍亮」。不 await、失败即忽略：已读是一次
+      // 幂等收敛，掉一次只会让蓝点多留一会儿，不该阻塞切会话。
+      markThreadRead(id);
+      sess.setCurrentId(id);
+      // 只有调用点声明「这次是用户从侧栏外部导航过来」时才揭示：见函数上方注释。
+      if (opts?.reveal === true) {
+        revealNonce.current += 1;
+        setRevealRequest({ threadId: id, nonce: revealNonce.current });
+      }
+      // 记到最后看的那条：下次冷启动据此复位（服务端列表仍是否存在的裁决者）。
+      writeSelectedThread(localStorage, id);
+      // 冷会话先拿缓存内容垫上（有则显示、无则空），随后 resume/readItems 覆盖。
+      // 判据是 warm 与在途 resume，与「是否有缓存」无关：预填**不**置 warm，所以
+      // 这里不会因为命中缓存而跳过 resume。这里刻意放在下方的早退分支（running
+      // 会话走 readItems 而非 resume）之前——那条路径同样要先垫上缓存。
+      if (!warm.current.has(id) && !inFlightResume.current.has(id))
+        prefillFromCache(id);
+      // 切走即把上一条会话的在途内容落盘（切回时预填的就是它）。
+      if (prevId && prevId !== id) void flushContent(prevId);
+      // 摘要：当前会话与刚切走的那条都豁免（后者可能还有落盘在途）。
+      evictIdleTranscripts(prevId ? [id, prevId] : [id]);
+      // 用户显式换会话 = 一次真实导航：退出并销毁当前旁问，递增导航代数，迟到的
+      // `side/open` 回包不得再把用户拽回已离开的旁问（spec §6.1）。
+      sideSessionRef.current.closeSide("session-switch");
+      bumpNavRev();
+      // 手机端选中会话即收起抽屉，把宽度让回聊天区。
+      if (isMobile) sess.setSidebarOpen(false);
+      if (changed) {
+        // 换会话 = 换视图：轨迹的选中、watch 与草稿之外的一切都随之作废。
+        // 先失效再收栏，任何在途回包都不会落进新会话的视图。
+        trace.controller.close();
+        sess.setPanelOpen(false);
+      }
+      // 换会话的落盘（`store.select` 与各 `setX`）已由本 batch 合并通知；
+      // `sess.setPanelOpen` 是 `useState` setter。故无需全局 `force`。
+      // 该对话的子 agent 列表:重进对话时重新拉取,免得依赖"通知一定到过"。
+      // 冷会话（尚未 warm、也无在途 resume）在 `thread/resume` 之前服务端并不认识
+      // 这条线程，此刻必被 `-32011` 拒；跳过这次无效请求，resume 成功后由下方再发
+      // 一次（line ~811）。热会话、正在 resume、或非远端只读尾部/运行中会话仍
+      // 立即刷新。
+      const coldResume =
+        !isRemoteClient() &&
+        !warm.current.has(id) &&
+        !inFlightResume.current.has(id) &&
+        !(store.peek(id)?.status === "running" || store.peek(id)?.status === "awaiting_approval");
+      if (!coldResume) void sess.refreshSubagents(id);
+      // 该对话的后台进程:重进对话时重新拉取。
+      void proc.refreshProcesses(id);
+      if (changed) {
+        // 切对话即关闭详情:详情属于特定进程,留着会指向别的对话的运行结果。
+        proc.setOpenProcessId(null);
+        proc.setProcessOutput(null);
+      }
+    });
     // 服务端对本次会话的裁决（spec §4.2）。注意 plan 以 threadId 为键直接查：
     // 被删除的会话不会出现在 listAll 里，靠 summary 反查必然查不到它的 `drop`。
     // `noneNeedsCatchUp`：裁决为 none 的缓存会话仍**可能落后于服务端尾部**——
