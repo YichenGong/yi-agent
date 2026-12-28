@@ -2969,7 +2969,8 @@ describe("ChatView transcript window flicker & echo guard", () => {
       const scroller = container.querySelector<HTMLElement>("[data-transcript-scroller]")!;
       expect(scroller).toBeTruthy();
 
-      // 模拟短视口内折叠后内容顶边落在视口内，且贴底产生回声 scroll
+      // 仅渲染层演练（未安装 `installScrollGeometry`）：连发几次 scroll，走真实
+      // 的回声过滤与尾部锚定路径；带布局度量的回归覆盖由后面两个用例承担。
       for (let i = 0; i < 4; i += 1) {
         fireEvent.scroll(scroller);
         await act(async () => {
@@ -2977,7 +2978,7 @@ describe("ChatView transcript window flicker & echo guard", () => {
         });
       }
 
-      // 尾部最新消息始终可见，且未跳回 Turn 0 用户消息
+      // 渲染层断言：尾部最新消息仍在 DOM 中，且未回退到 Turn 0 用户消息
       expect(screen.getByText("latest tail message")).toBeTruthy();
       expect(screen.queryByText("turn 0")).toBeNull();
     } finally {

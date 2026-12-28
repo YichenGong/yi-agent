@@ -1194,9 +1194,10 @@ export function ChatView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [win.start, win.end, items, requestRestore, planLayout, manualOverrides]);
 
-  // **向上翻页的触发点**（stage 2）。与上面那个 `nudge` 监听职责不同（那个只把
-  // 滚动交给窗口收敛器），这里是「已到达内存数据的最头部且用户滚近顶部」→ 向
-  // 宿主补拉更早一屏。
+  // **向上翻页的触发点**（stage 2）。与窗口翻页那条路径职责不同：nudge 现走
+  // `useTranscriptScroll` 过滤回声后的 `onUserScroll`（只把滚动交给窗口收敛器），
+  // 而这里是唯一触发补拉更早历史的地方——「已到达内存数据的最头部且用户滚近顶
+  // 部」→ 向宿主补拉更早一屏。两者刻意分开，不共用同一监听。
   //
   // 判据里的 `win.start === 0` 必须是**当前的**窗口起点，但监听器不该因窗口每
   // 次变动就重挂；故经由 ref 读取最新值，见下。
