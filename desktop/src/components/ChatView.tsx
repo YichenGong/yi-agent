@@ -1795,16 +1795,13 @@ export function ChatView({
   scrollToQuoteItemRef.current = (itemId: string) => {
     const idx = items.findIndex((it) => it.id === itemId);
     if (idx === -1) return;
-    if (findMountedItem(elRef.current, itemId) !== null) {
-      requestRestore({ itemId, offset: FOCUS_JUMP_OFFSET_PX });
-      planLayout();
-    } else {
-      hostApi.requestFocus({
-        index: idx,
-        before: DEFAULT_LIMITS.buffer,
-        after: 3 * DEFAULT_LIMITS.buffer,
-      });
-    }
+    // 统一走 hostApi.requestFocus：它先 releaseFollow（否则流式 delta 会把视口
+    // 拽回底部），已在窗口内则 requestRestore + planLayout，否则开窗后对位。
+    hostApi.requestFocus({
+      index: idx,
+      before: DEFAULT_LIMITS.buffer,
+      after: 3 * DEFAULT_LIMITS.buffer,
+    });
   };
   const handleQuoteSelect = useCallback((q: TextQuote) => {
     setTransientHighlight({
@@ -1844,6 +1841,20 @@ export function ChatView({
     }
     scrollToQuoteItemRef.current(itemId);
   }, [quoteFocusRequest]);
+
+  // 切换会话时清掉上一个会话的编辑/强调态（否则浮层与高亮会残留到新会话）。
+  useEffect(() => {
+    setEditFocus(null);
+    setTransientHighlight(null);
+  }, [threadId]);
+
+  // 被编辑的引用已从 pendingQuotes 消失（芯片 `×` 移除或已发送）时，收起编辑态；
+  // 否则 editFocus 分支会继续为一条不存在的引用渲染高亮与评论浮层。
+  useEffect(() => {
+    if (editFocus === null || editFocus.quoteId === undefined) return;
+    if (pendingQuotes.some((q) => q.id === editFocus.quoteId)) return;
+    setEditFocus(null);
+  }, [pendingQuotes, editFocus]);
 
   // 撤销 `edit` 模式的临时浮层：关闭时清掉。
   const closeEditFocus = useCallback(() => {
@@ -2059,7 +2070,7 @@ export function ChatView({
     });
   }, [enableTextSelection]);
 
-  // 滚动超过 24px / Esc / 点击外部时关闭选区气泡。
+  // 滚动超过 24px 时关闭选区气泡；Esc 与点击外部由 SelectionPopover 自己监听。
   useEffect(() => {
     if (selectionPopover === null) return;
     const scrollerEl = elRef.current;
@@ -2069,23 +2080,9 @@ export function ChatView({
         setSelectionPopover(null);
       }
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setSelectionPopover(null);
-    };
-    const onMouseDown = (e: MouseEvent) => {
-      const target = e.target as Element | null;
-      if (target && target.closest?.( '[data-testid="selection-popover"]')) return;
-      // 在转录区内的鼠标按下是用户开始新的划选，保留原有处理。
-      if (scrollerEl && target && scrollerEl.contains(target)) return;
-      setSelectionPopover(null);
-    };
     scrollerEl?.addEventListener("scroll", onScroll, { passive: true });
-    document.addEventListener("keydown", onKeyDown);
-    document.addEventListener("mousedown", onMouseDown);
     return () => {
       scrollerEl?.removeEventListener("scroll", onScroll);
-      document.removeEventListener("keydown", onKeyDown);
-      document.removeEventListener("mousedown", onMouseDown);
     };
   }, [selectionPopover]);
 
@@ -2275,8 +2272,8 @@ export function ChatView({
                   data-active={group.active ? "true" : undefined}
                   className={
                     group.active
-                      ? "pointer-events-none absolute rounded-sm border border-quote-highlight-active-border bg-quote-highlight-active-bg"
-                      : "pointer-events-none absolute rounded-sm bg-quote-highlight-bg"
+                      ? "pointer-events-none absolute rounded-sm border-b-2 border-quote-highlight-active-border bg-quote-highlight-active-bg/60"
+                      : "pointer-events-none absolute rounded-sm bg-quote-highlight-bg/45"
                   }
                   style={{
                     left: rect.left,

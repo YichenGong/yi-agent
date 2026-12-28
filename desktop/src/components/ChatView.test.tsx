@@ -3395,6 +3395,16 @@ describe("ChatView text selection quotes", () => {
       result: "ok",
     },
     { type: "reasoning", id: "r1", text: "let me think" },
+    {
+      type: "notice",
+      id: "n1",
+      text: "",
+      body: {
+        kind: "config",
+        data: { model: "claude-sonnet-4", sandbox: "WorkspaceWrite" },
+        error: null,
+      },
+    },
     { type: "agentMessage", id: "a1", text: "hello world" },
   ];
 
@@ -3404,6 +3414,7 @@ describe("ChatView text selection quotes", () => {
     expect(container.querySelector('[data-item-id="u1"] [data-quotable="true"]')).not.toBeNull();
     expect(container.querySelector('[data-item-id="tc1"] [data-quotable="true"]')).toBeNull();
     expect(container.querySelector('[data-item-id="r1"] [data-quotable="true"]')).toBeNull();
+    expect(container.querySelector('[data-item-id="n1"] [data-quotable="true"]')).toBeNull();
   });
 
   it("renders UserMessageQuotes above the user message text", () => {
@@ -3550,14 +3561,20 @@ describe("ChatView text selection quotes", () => {
   it("does not show selection popover when text selection is disabled", () => {
     const { container } = render(<ChatView items={quoteItems()} />);
     const scroller = container.querySelector('[data-transcript-scroller]') as HTMLElement;
+    const quotable = container.querySelector(
+      '[data-item-id="a1"] [data-quotable="true"]',
+    ) as HTMLElement;
+    const textNode = quotable.querySelector("div")?.firstChild ?? quotable.firstChild;
+    // 用一个合法的非折叠选区：若没有 `enableTextSelection` 守卫，它本会弹出气泡。
+    const range = document.createRange();
+    range.setStart(textNode as Node, 0);
+    range.setEnd(textNode as Node, 5);
     const origGetSelection = window.getSelection;
     window.getSelection = (() =>
       ({
-        rangeCount: 0,
-        isCollapsed: true,
-        getRangeAt: () => {
-          throw new Error("no range");
-        },
+        rangeCount: 1,
+        isCollapsed: false,
+        getRangeAt: () => range,
         removeAllRanges: () => {},
       }) as unknown as Selection) as typeof window.getSelection;
     try {
