@@ -175,6 +175,13 @@ pub async fn serve_single_project_driver(
     // 单项目宿主没有长驻主循环，但根会话仍需要挂关闭态 controller：
     // persistent_mode 开关正常门控（关时不可开启）。
     let persistent_gate = crate::persistent_gate::from_process_environment();
+    // 实时运行态账本：单项目宿主（看板无头驱动）起/续的卡片会话同样记录。
+    // 不在此做启动自动续跑（那是 `serve()` 的职责）。
+    let auto_resume_gate = crate::auto_resume_gate::from_process_environment();
+    let active_ledger = Arc::new(crate::active_session_ledger::ActiveSessionLedger::new(
+        &config.instance_home,
+        auto_resume_gate,
+    ));
 
     // 两个 `Arc` 必须绑到本地再借用:循环里要以 `Some(&arc)` 的形式反复传下去,
     // 若用 `Some(&Arc::new(..))` 临时值,它在语句结束就 drop 了。
@@ -335,6 +342,7 @@ pub async fn serve_single_project_driver(
                         &peer_inbox,
                         &peer_gate,
                         &persistent_gate,
+                        Some(&active_ledger),
                     )
                     .await;
                 }
@@ -393,6 +401,7 @@ pub async fn serve_single_project_driver(
                             peer_inbox: &peer_inbox,
                             peer_gate: &peer_gate,
                             persistent_gate: &persistent_gate,
+                            active_ledger: Some(&active_ledger),
                             // 这是「补开一轮」而非组长唤醒:目标由事件给定。
                             lead_target: None,
                             #[cfg(test)]

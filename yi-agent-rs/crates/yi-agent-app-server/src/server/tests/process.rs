@@ -1330,6 +1330,11 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
         let peer_gate: crate::peer_gate::PeerMessagingGate = crate::peer_gate::constant(false);
         let persistent_gate: crate::persistent_gate::PersistentGate =
             crate::persistent_gate::constant(false);
+        let active_ledger =
+            std::sync::Arc::new(crate::active_session_ledger::ActiveSessionLedger::new(
+                std::path::Path::new(""),
+                crate::auto_resume_gate::constant(false),
+            ));
         let flow = {
             let mut state = crate::rpc::AppState {
                 hub: &hub,
@@ -1372,6 +1377,7 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
                 peer_inbox: &peer_inbox,
                 peer_gate: &peer_gate,
                 persistent_gate: &persistent_gate,
+                active_ledger: &active_ledger,
                 side_gate: &side_gate,
                 kanban_gate: &kanban_gate,
                 side_bridge: &side_bridge,

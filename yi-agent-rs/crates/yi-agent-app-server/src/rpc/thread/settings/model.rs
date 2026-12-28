@@ -228,6 +228,12 @@ pub(crate) async fn handle(
             };
             // `set_enabled` 返回是否翻转；请求值仍一致回复并广播（幂等）。
             let _flipped = session.persistent_mode.set_enabled(enabled);
+            // 账本同步（重启自动续跑）：写盘受开关门控，开关关闭时 no-op。
+            state.active_ledger.update_persistent_mode(
+                &thread_id,
+                enabled,
+                crate::thread_store::now_millis() / 1000,
+            );
             let _ = write_notification(
                 state.hub,
                 &Notification::ThreadPersistentModeChanged {

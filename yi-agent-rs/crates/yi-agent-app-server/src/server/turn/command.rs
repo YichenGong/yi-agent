@@ -282,6 +282,8 @@ pub(crate) async fn apply_session_command(
                 turn_tx,
                 status,
                 pending,
+                // 会话命令不收尾任何 turn（`turn_id = None`），不触账本。
+                None,
             )
             .await;
             // `truncate` 返回 io::Result<bool>，而 reply 通道是 Result<(), String>。
@@ -367,6 +369,8 @@ pub(crate) async fn apply_session_command(
                 turn_tx,
                 status,
                 pending,
+                // 会话命令不收尾任何 turn（`turn_id = None`），不触账本。
+                None,
             )
             .await;
             let _ = reply.send(match &persisted {
@@ -547,6 +551,8 @@ pub(crate) async fn apply_session_command(
                 turn_tx,
                 status,
                 pending,
+                // 会话命令不收尾任何 turn（`turn_id = None`），不触账本。
+                None,
             )
             .await;
             let _ = reply.send(persisted.clone());

@@ -647,6 +647,11 @@ pub(crate) struct Harness {
     /// （stable 行为）。用例可直接 `store(true, ...)`，或经 `with_persistent_flag` 打开。
     #[allow(dead_code)]
     pub(crate) persistent_switch: Arc<std::sync::atomic::AtomicBool>,
+    /// 重启自动续跑实验开关的可翻转句柄：默认 `false`。运行期拨动立即对
+    /// `initialize` 能力位与账本写盘生效。启动期自动恢复需要构造时即为真，
+    /// 走 `with_auto_resume_flag(true)`。
+    #[allow(dead_code)]
+    pub(crate) auto_resume_switch: Arc<std::sync::atomic::AtomicBool>,
     /// 宿主消费的互聊信箱，与主循环共享同一实例（clone 共用同一个 `mpsc`）。
     /// 测试经 `h.peer_inbox.send_and_wait(...)` 直接投递，走的是真实主循环
     /// `peer_rx` 分支 → `PeerActionCtx::handle_peer_message`。
@@ -796,6 +801,7 @@ impl Harness {
             Arc::new(|| true),
             Some(gate),
             None,
+            None,
         );
         harness.kanban_switch = switch;
         harness
@@ -842,6 +848,47 @@ impl Harness {
             .persistent_switch
             .store(enabled, std::sync::atomic::Ordering::SeqCst);
         harness
+    }
+
+    /// 重启自动续跑开关按值注入（scope 固定 `Admin`）。启动恢复在 serve 启动期
+    /// 就跑，因此开关必须在构造时即为真；直接传 `constant(enabled)` 而不是
+    /// 事后拨 `auto_resume_switch`。
+    #[allow(dead_code)]
+    pub(crate) async fn with_auto_resume_flag(enabled: bool) -> Self {
+        Self::with_config_and_scope_and_watchman_and_kanban_in(
+            test_config(),
+            build_test_agent,
+            PERMISSION_TIMEOUT,
+            Scope::Admin,
+            crate::lead_gate::constant(false),
+            None,
+            None,
+            Arc::new(|| true),
+            None,
+            None,
+            Some(crate::auto_resume_gate::constant(enabled)),
+        )
+    }
+
+    /// 重启自动续跑开关的自定义判定函数（scope 固定 `Admin`）。给闭包而不是
+    /// `bool`：用例要能证明「运行期拨动对 `initialize` 能力位立即生效」。
+    #[allow(dead_code)]
+    pub(crate) async fn with_auto_resume_gate(
+        gate: crate::auto_resume_gate::AutoResumeGate,
+    ) -> Self {
+        Self::with_config_and_scope_and_watchman_and_kanban_in(
+            test_config(),
+            build_test_agent,
+            PERMISSION_TIMEOUT,
+            Scope::Admin,
+            crate::lead_gate::constant(false),
+            None,
+            None,
+            Arc::new(|| true),
+            None,
+            None,
+            Some(gate),
+        )
     }
 
     /// 旁问开关按值注入。scope 固定 `Admin`。
@@ -1133,6 +1180,8 @@ impl Harness {
             None,
             // 默认自建活父表；只有垂直集成才注入宿主那一份。
             None,
+            // 默认关；启动前要开的用例走 `with_auto_resume_flag`。
+            None,
         )
     }
     /// 指定注入句柄的构造器（scope / 值守句柄 / 开关 / 活跃父表）。
@@ -1176,6 +1225,7 @@ impl Harness {
             // 默认生产判定：看板转正后恒为开，写操作臂开箱可达。
             None,
             live_side_parents,
+            None,
         )
     }
 
@@ -1197,6 +1247,9 @@ impl Harness {
         // 活跃父来源表:注入优先。垂直集成必须让 side 的 resolver 查**宿主自己**
         // 发布的那一份;自造第二份,测到的只是替身。
         live_side_parents: Option<Arc<crate::side_conversation::LiveSideParents>>,
+        // 重启自动续跑开关。`None` 时接到 `auto_resume_switch`（默认关）；
+        // `Some(gate)` 供 `with_auto_resume_flag(true)` 在启动前就打开门。
+        auto_resume_gate: Option<crate::auto_resume_gate::AutoResumeGate>,
     ) -> Self
     where
         F: Fn(
@@ -1234,6 +1287,14 @@ impl Harness {
             let switch = Arc::clone(&persistent_switch);
             Arc::new(move || switch.load(std::sync::atomic::Ordering::SeqCst))
         };
+        // 重启自动续跑开关：默认接到可翻转的 `auto_resume_switch`（假），
+        // 需要启动前就打开的用例传 `Some(constant(true))`。
+        let auto_resume_switch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let auto_resume_gate: crate::auto_resume_gate::AutoResumeGate = auto_resume_gate
+            .unwrap_or_else(|| {
+                let switch = Arc::clone(&auto_resume_switch);
+                Arc::new(move || switch.load(std::sync::atomic::Ordering::SeqCst))
+            });
         let (client_w, server_r) = tokio::io::duplex(64 * 1024);
         let (server_w, client_r) = tokio::io::duplex(64 * 1024);
         let index_dir = tempfile::TempDir::new().unwrap();
@@ -1346,6 +1407,7 @@ impl Harness {
                 peer_inbox: peer_inbox.clone(),
                 peer_gate,
                 persistent_gate,
+                auto_resume_gate,
             },
             build,
             scope,
@@ -1371,6 +1433,7 @@ impl Harness {
             kanban_switch,
             peer_switch,
             persistent_switch,
+            auto_resume_switch,
             peer_inbox,
             side_bridge_slot,
         }
@@ -2931,6 +2994,7 @@ impl MergedHarness {
                 peer_inbox: crate::peer_messaging::PeerInbox::new(),
                 peer_gate: crate::peer_gate::constant(false),
                 persistent_gate: crate::persistent_gate::constant(false),
+                auto_resume_gate: crate::auto_resume_gate::constant(false),
                 onboarding_preferences_path: PathBuf::new(),
                 resident_dir: PathBuf::new(),
                 // 空路径 = 不读真实 home；这些用例不查 skill。
@@ -3330,3 +3394,51 @@ mod title;
 mod transport;
 #[cfg(test)]
 mod turn;
+
+// ---------------------------------------------------------------------------
+// 重启自动续跑能力位（Task 4）
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod auto_resume_capability {
+    use super::*;
+
+    async fn initialize_capability(h: &mut Harness) -> serde_json::Value {
+        h.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+            .await;
+        let resp = h
+            .read_matching(64, |v| v.get("id") == Some(&json!(1)))
+            .await;
+        resp["result"]["capabilities"]["auto_resume_on_restart"].clone()
+    }
+
+    #[tokio::test]
+    async fn initialize_capability_reflects_gate_and_live_flip() {
+        let mut off = Harness::new();
+        assert_eq!(
+            initialize_capability(&mut off).await,
+            json!(false),
+            "auto_resume_on_restart must be false by default"
+        );
+        off.shutdown().await;
+
+        let mut on = Harness::with_auto_resume_flag(true).await;
+        assert_eq!(
+            initialize_capability(&mut on).await,
+            json!(true),
+            "auto_resume_on_restart must reflect the gate passed at construction"
+        );
+        on.shutdown().await;
+
+        let switch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate: crate::auto_resume_gate::AutoResumeGate = {
+            let switch = Arc::clone(&switch);
+            Arc::new(move || switch.load(std::sync::atomic::Ordering::SeqCst))
+        };
+        let mut live = Harness::with_auto_resume_gate(gate).await;
+        assert_eq!(initialize_capability(&mut live).await, json!(false));
+        switch.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(initialize_capability(&mut live).await, json!(true));
+        live.shutdown().await;
+    }
+}

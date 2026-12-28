@@ -302,6 +302,8 @@ where
         // 不挂。冷恢复每个会话都拿到全新的关闭态 controller，不继承。
         let (built, persistent_mode) =
             crate::server::attach_persistent_mode(activation.built, self.persistent_gate);
+        // `persistent_mode` 随后被移进 `ThreadSession`；driver 也要一份同源句柄。
+        let driver_persistent_mode = persistent_mode.clone();
         let BuiltAgent {
             agent,
             provider,
@@ -461,6 +463,9 @@ where
                     sandbox_baseline,
                 )),
                 context_inspector,
+                active_ledger: self.active_ledger.cloned(),
+                extra_session_env: env.clone(),
+                persistent_mode: driver_persistent_mode,
             },
             runtime: DriverRuntime {
                 agent,

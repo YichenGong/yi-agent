@@ -100,6 +100,7 @@ impl Host {
             peer_inbox: &self.peer_inbox,
             peer_gate: &self.peer_gate,
             persistent_gate: &self.persistent_gate,
+            active_ledger: None,
             lead_gate: &self.lead_gate,
             lead_target: None,
             threads: &mut self.threads,
@@ -2017,6 +2018,8 @@ async fn deliver_to_lead_does_not_block_when_queue_is_full() {
                 links: Vec::new(),
                 started_at: None,
                 started_instant: None,
+
+                recovery: None,
             })
             .await
             .expect("the queue has room for exactly eight");

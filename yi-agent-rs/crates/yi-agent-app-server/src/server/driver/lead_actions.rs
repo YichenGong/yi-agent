@@ -93,6 +93,9 @@ pub(crate) struct LeadActionCtx<'a> {
     pub(crate) peer_gate: &'a crate::peer_gate::PeerMessagingGate,
     /// 主会话持久模式总开关：每请求现读（与其余实验功能开关同形）。
     pub(crate) persistent_gate: &'a crate::persistent_gate::PersistentGate,
+    /// 实时运行态账本：转交 `start_thread_core` / `ServeLauncher`，使本动作
+    /// 起/续的会话同样进入 driver 生命周期钩子。
+    pub(crate) active_ledger: Option<&'a Arc<crate::active_session_ledger::ActiveSessionLedger>>,
     pub(crate) peer_exchange_guard: &'a mut crate::peer_messaging::PeerExchangeGuard,
     pub(crate) live_settings:
         Option<&'a yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
@@ -206,6 +209,7 @@ impl LeadActionCtx<'_> {
             self.peer_inbox,
             self.peer_gate,
             self.persistent_gate,
+            self.active_ledger.cloned(),
         )
         .await
         .map_err(|error| format!("创建会话失败：{error}"))?;
@@ -368,6 +372,8 @@ impl LeadActionCtx<'_> {
             links: prepared.links,
             started_at: Some(prepared.started_at),
             started_instant: Some(prepared.started_instant),
+
+            recovery: None,
         }) {
             Ok(()) => {}
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
@@ -541,6 +547,7 @@ impl LeadActionCtx<'_> {
             peer_inbox: self.peer_inbox,
             peer_gate: self.peer_gate,
             persistent_gate: self.persistent_gate,
+            active_ledger: self.active_ledger,
             lead_target: None,
             lead_gate: self.lead_gate,
             #[cfg(test)]

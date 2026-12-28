@@ -3410,6 +3410,9 @@ where
             side_source: None,
             reattacher: None,
             context_inspector: crate::session::empty_context_inspector(),
+            active_ledger: None,
+            extra_session_env: Vec::new(),
+            persistent_mode: crate::session::empty_persistent_mode_controller(),
         },
         runtime: DriverRuntime {
             agent: built.agent,
@@ -3442,6 +3445,7 @@ fn race_turn_prompt(turn_id: &str) -> TurnPrompt {
         links: Vec::new(),
         started_at: None,
         started_instant: None,
+        recovery: None,
     }
 }
 

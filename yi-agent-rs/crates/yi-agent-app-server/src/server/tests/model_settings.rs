@@ -649,6 +649,9 @@ async fn idle_driver_serves_a_set_model_command_without_a_new_turn() {
             side_source: None,
             reattacher: None,
             context_inspector: crate::session::empty_context_inspector(),
+            active_ledger: None,
+            extra_session_env: Vec::new(),
+            persistent_mode: crate::session::empty_persistent_mode_controller(),
         },
         runtime: DriverRuntime {
             agent: built.agent,
@@ -3074,6 +3077,9 @@ pub(crate) fn spawn_driver_with_images(
             side_source: None,
             reattacher: None,
             context_inspector: crate::session::empty_context_inspector(),
+            active_ledger: None,
+            extra_session_env: Vec::new(),
+            persistent_mode: crate::session::empty_persistent_mode_controller(),
         },
         runtime: DriverRuntime {
             agent,
@@ -3098,6 +3104,7 @@ pub(crate) fn plain_prompt(turn_id: &str) -> crate::session::TurnPrompt {
         links: Vec::new(),
         started_at: None,
         started_instant: None,
+        recovery: None,
     }
 }
 
@@ -3304,6 +3311,9 @@ async fn a_hot_image_limit_sent_mid_turn_lands_after_the_turn_ends() {
             side_source: None,
             reattacher: None,
             context_inspector: crate::session::empty_context_inspector(),
+            active_ledger: None,
+            extra_session_env: Vec::new(),
+            persistent_mode: crate::session::empty_persistent_mode_controller(),
         },
         runtime: DriverRuntime {
             agent,

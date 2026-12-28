@@ -337,6 +337,8 @@ pub(crate) async fn handle(
             // side 不挂。resume 每个会话都拿到全新的关闭态 controller，不继承。
             let (built, persistent_mode) =
                 crate::server::attach_persistent_mode(activation.built, state.persistent_gate);
+            // `persistent_mode` 随后被移进 `ThreadSession`；driver 也要一份同源句柄。
+            let driver_persistent_mode = persistent_mode.clone();
             let BuiltAgent {
                 agent,
                 provider,
@@ -551,6 +553,9 @@ pub(crate) async fn handle(
                         Some(resolved_baseline.baseline),
                     )),
                     context_inspector,
+                    active_ledger: Some(Arc::clone(state.active_ledger)),
+                    extra_session_env: Vec::new(),
+                    persistent_mode: driver_persistent_mode,
                 },
                 runtime: DriverRuntime {
                     agent,

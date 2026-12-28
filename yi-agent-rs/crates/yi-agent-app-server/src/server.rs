@@ -331,6 +331,11 @@ pub(crate) struct RuntimeAttachments {
     /// `initialize` 能力位与 `thread/setPersistentMode` 门控、以及每次 `sleep`
     /// 前的自动退场检查都现读它。
     pub(crate) persistent_gate: crate::persistent_gate::PersistentGate,
+    /// 重启自动续跑实验开关。**判定函数**而不是 `bool`，理由同 `persistent_gate`：
+    /// 运行期账本写盘与 `initialize` 能力位都每请求现读它。生产构造点统一调
+    /// [`crate::auto_resume_gate::from_process_environment`]，测试注入
+    /// [`crate::auto_resume_gate::constant`]。
+    pub(crate) auto_resume_gate: crate::auto_resume_gate::AutoResumeGate,
     /// Where `preferences.json` lives, for the `onboarding_dismissed` marker.
     /// Injectable for the same reason `models_path` is: dismissing the first-run
     /// guide must never touch the developer's real preferences file.

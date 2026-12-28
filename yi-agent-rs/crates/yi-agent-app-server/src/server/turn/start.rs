@@ -99,6 +99,9 @@ pub(crate) async fn start_thread_core(
     // 主会话持久模式总开关：交给 attach_persistent_mode，使新会话拿到独立的
     // 关闭态 controller，并在关闭总开关时自动退场。
     persistent_gate: &crate::persistent_gate::PersistentGate,
+    // 实时运行态账本：交给 driver，turn 生命周期钩子据此记 Running / 移除。
+    // `None` = 该宿主不接账本。
+    active_ledger: Option<Arc<crate::active_session_ledger::ActiveSessionLedger>>,
 ) -> anyhow::Result<Option<String>> {
     let thread_store = Arc::new(crate::thread_store::ThreadStore::new(Path::new(cwd)));
 
@@ -111,6 +114,8 @@ pub(crate) async fn start_thread_core(
     // 委派是可选能力:项目 runtime 起不来就保留原 agent,只记 trace。
     // 接线刻意放在这里(而非 `threads` 守卫之内),避免与其可变借用冲突。
     let runtime_dir = yi_agent_subagent::attach::project_runtime_directory(Path::new(cwd));
+    // `attach_delegation` 按值消费 `extra_session_env`；先留存一份给 driver 写账本。
+    let driver_extra_session_env = extra_session_env.clone();
     let activation = attach_delegation(
         runtimes,
         thread_roots,
@@ -142,6 +147,7 @@ pub(crate) async fn start_thread_core(
     // 根会话专属：挂 persistent_mode controller + SleepTool；subagent 与 side 不挂。
     let (built, persistent_mode) =
         crate::server::attach_persistent_mode(activation.built, persistent_gate);
+    let driver_persistent_mode = persistent_mode.clone();
     let BuiltAgent {
         agent,
         provider,
@@ -395,6 +401,9 @@ pub(crate) async fn start_thread_core(
                 Some(sandbox_baseline),
             )),
             context_inspector,
+            active_ledger,
+            extra_session_env: driver_extra_session_env,
+            persistent_mode: driver_persistent_mode,
         },
         runtime: DriverRuntime {
             agent,
