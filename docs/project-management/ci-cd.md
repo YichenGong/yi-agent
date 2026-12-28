@@ -171,7 +171,7 @@ yi-agent 的自动化构建、测试、发布流水线。基于 justfile 作为�
   **七个投影点**：本次 `git diff --stat` 恰好 7 个文件 27 行，`Cargo.lock` 的改动只落在 `yi-agent*` 包（两个 lock 分别为 18 + 2 处）。
   **顺带记下两个已知限制**：`api.github.com` 在本机匿名查询会很快触发限流（本次靠 mini 的 `Worker_*.log` 判定结论）；`raw.githubusercontent.com` 在本机代理下常 `curl (35)`，查 Homebrew 一律用 `git clone --depth 1`。
 
-- [x] v0.1.28 发版：先合拢分叉的 main（本地 304 vs 远端 5）再发 — v0.1.27 之后 `v0.1.27`→tag commit 共 **312 个提交**（255 个非 merge，含 40 个 feat / 72 个 fix），bump 到 0.1.28 再发。
+- [x] v0.1.28 发版：先合拢分叉的 main（本地 304 vs 远端 5）再发 — v0.1.27 之后 `v0.1.27`→tag commit 共 **315 个提交**（257 个非 merge，含 40 个 feat / 73 个 fix），bump 到 0.1.28 再发。
   **发版前先合并分叉**：本地 main（`bd506a28e`）与 origin/main（`2fd37d4ae`）共同祖先为 `fa186893e`（v0.1.27 tag），本地领先 304 个其他会话未推提交、远端领先 5 个（v0.1.27 文档记录 + magpie 插件 0.3.1）。合并两处冲突：`docs/project-management/README.md`（取本地较新计数，只把 `ci-cd` 行从 67/70 改为 68/71）与 `integrations/magpie-agent-yi-agent/tests/agent.test.mjs`（保留远端新增的 metadata/homepage/LICENSE/v0.3.1 测试块）；合并后 `node --test tests/agent.test.mjs` 18 passed、`npm pack --dry-run` 产出 `@yi-agent/magpie-agent-yi-agent@0.3.1`（4 files 含 LICENSE）。
   **bump**：`yi-agent-rs/Cargo.toml` 0.1.27→0.1.28，`bash desktop/scripts/sync-ios-version.sh` 同步 4 个 iOS/tauri 投影 + `--check`，`cargo update --workspace --offline` 两个 lock（19 + 3 个 yi-agent* 版本行），共 8 文件 30 行（8 个投影点）。`just ios-version-check` 32 checks PASS、`just npm-version-check` 22 passed、`just tag-gate-check` 全过。
   **本地全量 CI 负载抖动**：主仓 `just ci` 首轮 6276 tests / 9 failed，全是耗时敏感类（`Timeout { stage: Read }`、BrokenPipe、180s 超时）；9 个失败用例逐个独占复跑全部通过（如 `read_items_returns_persisted_items_and_slices_after_id` 0.7s vs 并发 4.8s）。补跑 `just desktop-rust-check`（EXIT=0，7 passed）确认 build.rs version drift 断言通过。
