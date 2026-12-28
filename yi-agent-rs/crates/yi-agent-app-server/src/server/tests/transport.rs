@@ -217,33 +217,39 @@ async fn driver_reports_finished_when_writer_fails() {
         &crate::server::SessionAssembleContext::default(),
     )
     .unwrap();
-    let handle = tokio::spawn(run_thread_driver(
-        "thread-1".into(),
-        built.agent,
-        prompt_rx,
-        interrupt_rx,
-        interject_rx,
-        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        session_rx,
-        hub,
-        client,
-        turn_tx,
-        None,
-        Arc::new(Mutex::new(HashMap::new())),
-        Duration::from_secs(60),
-        Arc::new(AtomicU64::new(1)),
-        None,
-        store,
-        ThreadSession::new_status(),
-        built.provider,
-        built.config,
-        tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
-        None,
-        std::env::temp_dir(),
-        None,
-        None,
-        crate::session::empty_context_inspector(),
-    ));
+    let handle = tokio::spawn(run_thread_driver(SessionDriverCtx {
+        thread_id: "thread-1".into(),
+        channels: DriverChannels {
+            prompt_rx,
+            interrupt_rx,
+            interject_rx,
+            in_flight_interjections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            session_rx,
+            turn_tx,
+            decision_tx: None,
+            subagent_rx: tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
+        },
+        services: DriverServices {
+            hub,
+            client,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            permission_timeout: Duration::from_secs(60),
+            perm_seq: Arc::new(AtomicU64::new(1)),
+            catalog: None,
+            store,
+            status: ThreadSession::new_status(),
+            mcp: None,
+            mcp_workdir: std::env::temp_dir(),
+            side_source: None,
+            reattacher: None,
+            context_inspector: crate::session::empty_context_inspector(),
+        },
+        runtime: DriverRuntime {
+            agent: built.agent,
+            provider: built.provider,
+            config: built.config,
+        },
+    }));
 
     prompt_tx
         .send(TurnPrompt {
@@ -302,33 +308,39 @@ async fn idle_driver_serves_a_session_command_without_a_new_turn() {
     )
     .unwrap();
 
-    let handle = tokio::spawn(run_thread_driver(
-        "thread-idle-1".into(),
-        built.agent,
-        prompt_rx,
-        interrupt_rx,
-        interject_rx,
-        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        session_rx,
-        hub,
-        client,
-        turn_tx,
-        None,
-        Arc::new(Mutex::new(HashMap::new())),
-        Duration::from_secs(5),
-        Arc::new(AtomicU64::new(0)),
-        None,
-        store,
-        ThreadSession::new_status(),
-        built.provider,
-        built.config,
-        tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
-        None,
-        std::env::temp_dir(),
-        None,
-        None,
-        crate::session::empty_context_inspector(),
-    ));
+    let handle = tokio::spawn(run_thread_driver(SessionDriverCtx {
+        thread_id: "thread-idle-1".into(),
+        channels: DriverChannels {
+            prompt_rx,
+            interrupt_rx,
+            interject_rx,
+            in_flight_interjections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            session_rx,
+            turn_tx,
+            decision_tx: None,
+            subagent_rx: tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
+        },
+        services: DriverServices {
+            hub,
+            client,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            permission_timeout: Duration::from_secs(5),
+            perm_seq: Arc::new(AtomicU64::new(0)),
+            catalog: None,
+            store,
+            status: ThreadSession::new_status(),
+            mcp: None,
+            mcp_workdir: std::env::temp_dir(),
+            side_source: None,
+            reattacher: None,
+            context_inspector: crate::session::empty_context_inspector(),
+        },
+        runtime: DriverRuntime {
+            agent: built.agent,
+            provider: built.provider,
+            config: built.config,
+        },
+    }));
 
     // 没有任何 turn/start:直接投一条 compact,必须在有限时间内拿到回复。
     let (reply, answer) = oneshot::channel();

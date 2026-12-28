@@ -426,46 +426,52 @@ where
         let driver_client = crate::broadcast::ClientId::local();
         let driver_turn_tx = self.turn_tx.clone();
         let driver_thread_id = thread_id.to_string();
-        tokio::spawn(run_thread_driver(
-            driver_thread_id,
-            agent,
-            prompt_rx,
-            interrupt_rx,
-            interject_rx,
-            Arc::clone(&in_flight_interjections),
-            session_rx,
-            driver_hub,
-            driver_client,
-            driver_turn_tx,
-            decision_tx,
-            Arc::clone(self.pending),
-            self.permission_timeout,
-            Arc::clone(self.perm_seq),
-            catalog,
-            Arc::clone(&store),
-            Arc::clone(&store_status),
-            provider,
-            config,
-            subagent_rx,
-            mcp,
-            mcp_workdir,
-            side_source,
-            // The cold restore already tolerates a degraded attach; this lets a
-            // later turn retry it under this conversation's own sandbox baseline
-            // rather than the process default.
-            Some(crate::server::thread_index::DelegationReattacher::new(
-                self.runtimes,
-                self.thread_roots,
-                self.models_path,
-                self.cfg,
-                &cwd,
-                thread_id,
-                &extra_roots,
-                self.live_settings,
-                sandbox_baseline,
-            )),
-            context_inspector,
-        ));
+        tokio::spawn(run_thread_driver(SessionDriverCtx {
+            thread_id: driver_thread_id,
+            channels: DriverChannels {
+                prompt_rx,
+                interrupt_rx,
+                interject_rx,
+                in_flight_interjections: Arc::clone(&in_flight_interjections),
+                session_rx,
+                turn_tx: driver_turn_tx,
+                decision_tx,
+                subagent_rx,
+            },
+            services: DriverServices {
+                hub: driver_hub,
+                client: driver_client,
+                pending: Arc::clone(self.pending),
+                permission_timeout: self.permission_timeout,
+                perm_seq: Arc::clone(self.perm_seq),
+                catalog,
+                store: Arc::clone(&store),
+                status: Arc::clone(&store_status),
+                mcp,
+                mcp_workdir,
+                side_source,
+                // The cold restore already tolerates a degraded attach; this lets a
+                // later turn retry it under this conversation's own sandbox baseline
+                // rather than the process default.
+                reattacher: Some(crate::server::thread_index::DelegationReattacher::new(
+                    self.runtimes,
+                    self.thread_roots,
+                    self.models_path,
+                    self.cfg,
+                    &cwd,
+                    thread_id,
+                    &extra_roots,
+                    self.live_settings,
+                    sandbox_baseline,
+                )),
+                context_inspector,
+            },
+            runtime: DriverRuntime {
+                agent,
+                provider,
+                config,
+            },
+        }));
 
         // Best-effort: the session is already registered and the driver is
         // running, so a failed announcement must not undo a restore that

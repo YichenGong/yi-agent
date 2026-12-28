@@ -33,7 +33,9 @@ pub use single_project::{
     SingleProjectDriverConfig, SingleProjectExitReason, serve_single_project_driver,
 };
 pub(crate) use tick::driver_tick;
-pub(crate) use turn_driver::run_thread_driver;
+pub(crate) use turn_driver::{
+    DriverChannels, DriverRuntime, DriverServices, SessionDriverCtx, run_thread_driver,
+};
 
 /// 权限审批等待客户端响应的默认超时;超时按 Deny 处理。
 pub(crate) const PERMISSION_TIMEOUT: Duration = Duration::from_secs(300);

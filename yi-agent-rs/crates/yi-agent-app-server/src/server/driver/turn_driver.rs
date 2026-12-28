@@ -24,6 +24,95 @@ use crate::server::{
     update_status, write_notification,
 };
 
+/// 单个 thread driver 的会话上下文：把原 25 个位置参数按「通道 / 协作服务 /
+/// 可变运行态」三层收敛成一个具名结构体。
+pub(crate) struct SessionDriverCtx {
+    /// 本 driver 服务的 thread id。
+    pub(crate) thread_id: String,
+    /// 与本 thread 主循环相连的收发通道。
+    pub(crate) channels: DriverChannels,
+    /// 与其他子系统协作的服务句柄。
+    pub(crate) services: DriverServices,
+    /// 随运行演进的 agent 运行态（重建后由 driver 写回最新值）。
+    pub(crate) runtime: DriverRuntime,
+}
+
+/// driver 的收发通道与在途计数。
+pub(crate) struct DriverChannels {
+    pub(crate) prompt_rx: mpsc::Receiver<TurnPrompt>,
+    pub(crate) interrupt_rx: mpsc::Receiver<String>,
+    pub(crate) interject_rx: mpsc::Receiver<InterjectionRequest>,
+    /// 与 `ThreadSession.in_flight_interjections` 是同一个 `Arc`：`lead_send_message`
+    /// 的热运行路径在投递前 `+1`，这里在每条受计数请求的任何终结路径上 `-1`。
+    pub(crate) in_flight_interjections: Arc<AtomicUsize>,
+    pub(crate) session_rx: mpsc::Receiver<SessionCommand>,
+    pub(crate) turn_tx: mpsc::Sender<TurnEvent>,
+    pub(crate) decision_tx: Option<mpsc::Sender<(u64, Decision)>>,
+    /// subagent 用量汇总。由 `watch_children` 写入，本 driver 读出来推给客户端。
+    pub(crate) subagent_rx: tokio::sync::watch::Receiver<SubagentTotals>,
+}
+
+/// driver 依赖的协作服务句柄。
+pub(crate) struct DriverServices {
+    pub(crate) hub: Arc<crate::broadcast::Broadcaster>,
+    /// 发起本 thread 的客户端(取自某次 thread/start)。反向审批请求**广播**给
+    /// 所有客户端(决策 5:谁先答谁生效),故这里不再需要它来寻址;保留它是为了
+    /// 复刻「发起方断开即收尾本轮」的原判据(见下方 `is_connected` 守卫)。
+    pub(crate) client: crate::broadcast::ClientId,
+    pub(crate) pending: Arc<Mutex<HashMap<String, oneshot::Sender<Decision>>>>,
+    pub(crate) permission_timeout: Duration,
+    pub(crate) perm_seq: Arc<AtomicU64>,
+    pub(crate) catalog: Option<yi_agent_runtime::bootstrap::SkillsCatalogHandle>,
+    pub(crate) store: Arc<crate::thread_store::ThreadStore>,
+    /// 该 thread 的共享状态句柄;driver 在各转换点更新并推送
+    /// `thread/status/updated`(与写进 `ThreadSession.status` 的是同一 `Arc`)。
+    pub(crate) status: Arc<std::sync::Mutex<ThreadStatus>>,
+    /// MCP 管理器。driver 每轮开跑前用它检查 `.yi-agent/mcp.json` 是否被改过，
+    /// `SessionCommand::ReloadMcp` 也靠它重新读盘。**非 naked 路径恒为 `Some`**：
+    /// 配置缺失时是一份空快照的 manager，`mcp_reload` 与它是同一个 `Arc`，用户
+    /// 在对话里第一次加 MCP 也能生效。
+    pub(crate) mcp: Option<Arc<yi_agent_mcp::McpManager>>,
+    /// 该 thread 的 cwd：`config.workdir` 在 driver 里被 clone 过多次，但
+    /// MCP 配置固定在 thread cwd 下的 `.yi-agent/mcp.json`，故显式传入更清楚。
+    pub(crate) mcp_workdir: std::path::PathBuf,
+    /// This conversation as a *parent*: the source a `/side` inherits, when the
+    /// host has the side capability. `None` for a host without it, and for a
+    /// conversation that had nothing forkable when its driver started.
+    ///
+    /// Owned by the driver for its whole life: dropping it removes the entry, so
+    /// every exit path (return, panic, task abort) unpublishes without a cleanup
+    /// call we could forget.
+    pub(crate) side_source: Option<Arc<crate::side_conversation::LiveParentSource>>,
+    /// How to retry this conversation's delegation attach on a later turn.
+    ///
+    /// `None` means "this driver must never try": a `--naked` host, a bare test
+    /// driver, and any conversation that was never meant to delegate. Those keep
+    /// byte-identical behaviour and still report `this conversation has no
+    /// delegation root`, which is the truth for them.
+    ///
+    /// `Some` is captured once when the driver is spawned, from the same inputs the
+    /// initial attach was given: a conversation that opened degraded because the
+    /// shell had not yet registered its lease must be able to heal on a later turn,
+    /// under the identity it would have had, instead of staying rootless until the
+    /// process restarts.
+    pub(crate) reattacher: Option<crate::server::thread_index::DelegationReattacher>,
+    /// 本会话的 `/context` 共享快照句柄。与 `ThreadSession` 上那份是同一个 `Arc`：
+    /// driver 在切模型 / 重载 MCP / 改策略后同步元数据，RPC 读它出快照。
+    pub(crate) context_inspector: Arc<yi_agent_core::ContextInspector>,
+}
+
+/// driver 随运行演进的 agent 运行态。
+pub(crate) struct DriverRuntime {
+    pub(crate) agent: yi_agent_core::Agent,
+    /// clear / compact 需要它们：compact 要调 provider 生成摘要，两者都要重建 agent。
+    /// 二者是 driver 的「权威句柄」：`apply_session_command` 成功后会把新 provider /
+    /// config 写回，后续重建必须从最新值出发，不能回退到启动时的那份。
+    pub(crate) provider: Arc<dyn yi_agent_core::Provider>,
+    /// 权威 config 句柄，与 `provider` 一起由 `apply_session_command` 写回，
+    /// 语义见 `provider` 字段上的说明。
+    pub(crate) config: yi_agent_core::AgentConfig,
+}
+
 /// 单个 thread 的 driver task:串行消费 turn,驱动 `agent.run()` 的 stream,
 /// 经 `Translator` 写成协议通知。
 ///
@@ -33,72 +122,43 @@ use crate::server::{
 /// **权限审批闭环**:遇到 `AgentEvent::PermissionRequest` 时,driver 发出反向
 /// 请求 `item/toolCall/requestApproval`(id 取自进程级 `perm_seq`)并等待客户端
 /// 经 `pending` 登记表回传的决定;超时或中断按 `Deny` 处理。
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_thread_driver(
-    thread_id: String,
-    mut agent: yi_agent_core::Agent,
-    mut prompt_rx: mpsc::Receiver<TurnPrompt>,
-    mut interrupt_rx: mpsc::Receiver<String>,
-    mut interject_rx: mpsc::Receiver<InterjectionRequest>,
-    // 与 `ThreadSession.in_flight_interjections` 是同一个 `Arc`：`lead_send_message`
-    // 的热运行路径在投递前 `+1`，这里在每条受计数请求的任何终结路径上 `-1`。
-    in_flight_interjections: Arc<AtomicUsize>,
-    mut session_rx: mpsc::Receiver<SessionCommand>,
-    hub: Arc<crate::broadcast::Broadcaster>,
-    // 发起本 thread 的客户端(取自某次 thread/start)。反向审批请求**广播**给
-    // 所有客户端(决策 5:谁先答谁生效),故这里不再需要它来寻址;保留它是为了
-    // 复刻「发起方断开即收尾本轮」的原判据(见下方 `is_connected` 守卫)。
-    client: crate::broadcast::ClientId,
-    turn_tx: mpsc::Sender<TurnEvent>,
-    decision_tx: Option<mpsc::Sender<(u64, Decision)>>,
-    pending: Arc<Mutex<HashMap<String, oneshot::Sender<Decision>>>>,
-    permission_timeout: Duration,
-    perm_seq: Arc<AtomicU64>,
-    catalog: Option<yi_agent_runtime::bootstrap::SkillsCatalogHandle>,
-    store: Arc<crate::thread_store::ThreadStore>,
-    // 该 thread 的共享状态句柄;driver 在各转换点更新并推送
-    // `thread/status/updated`(与写进 `ThreadSession.status` 的是同一 `Arc`)。
-    status: Arc<std::sync::Mutex<ThreadStatus>>,
-    // clear / compact 需要它们：compact 要调 provider 生成摘要，两者都要重建 agent。
-    // 二者是 driver 的「权威句柄」：`apply_session_command` 成功后会把新 provider /
-    // config 写回，后续重建必须从最新值出发，不能回退到启动时的那份。
-    mut provider: Arc<dyn yi_agent_core::Provider>,
-    mut config: yi_agent_core::AgentConfig,
-    // subagent 用量汇总。由 `watch_children` 写入，本 driver 读出来推给客户端。
-    mut subagent_rx: tokio::sync::watch::Receiver<SubagentTotals>,
-    // MCP 管理器。driver 每轮开跑前用它检查 `.yi-agent/mcp.json` 是否被改过，
-    // `SessionCommand::ReloadMcp` 也靠它重新读盘。**非 naked 路径恒为 `Some`**：
-    // 配置缺失时是一份空快照的 manager，`mcp_reload` 与它是同一个 `Arc`，用户
-    // 在对话里第一次加 MCP 也能生效。
-    mcp: Option<Arc<yi_agent_mcp::McpManager>>,
-    // 该 thread 的 cwd：`config.workdir` 在 driver 里被 clone 过多次，但
-    // MCP 配置固定在 thread cwd 下的 `.yi-agent/mcp.json`，故显式传入更清楚。
-    mcp_workdir: std::path::PathBuf,
-    // This conversation as a *parent*: the source a `/side` inherits, when the
-    // host has the side capability. `None` for a host without it, and for a
-    // conversation that had nothing forkable when its driver started.
-    //
-    // Owned by the driver for its whole life: dropping it removes the entry, so
-    // every exit path (return, panic, task abort) unpublishes without a cleanup
-    // call we could forget.
-    side_source: Option<Arc<crate::side_conversation::LiveParentSource>>,
-    // How to retry this conversation's delegation attach on a later turn.
-    //
-    // `None` means "this driver must never try": a `--naked` host, a bare test
-    // driver, and any conversation that was never meant to delegate. Those keep
-    // byte-identical behaviour and still report `this conversation has no
-    // delegation root`, which is the truth for them.
-    //
-    // `Some` is captured once when the driver is spawned, from the same inputs the
-    // initial attach was given: a conversation that opened degraded because the
-    // shell had not yet registered its lease must be able to heal on a later turn,
-    // under the identity it would have had, instead of staying rootless until the
-    // process restarts.
-    reattacher: Option<crate::server::thread_index::DelegationReattacher>,
-    // 本会话的 `/context` 共享快照句柄。与 `ThreadSession` 上那份是同一个 `Arc`：
-    // driver 在切模型 / 重载 MCP / 改策略后同步元数据，RPC 读它出快照。
-    context_inspector: Arc<yi_agent_core::ContextInspector>,
-) {
+pub(crate) async fn run_thread_driver(ctx: SessionDriverCtx) {
+    let SessionDriverCtx {
+        thread_id,
+        channels,
+        services,
+        runtime,
+    } = ctx;
+    let DriverChannels {
+        mut prompt_rx,
+        mut interrupt_rx,
+        mut interject_rx,
+        in_flight_interjections,
+        mut session_rx,
+        turn_tx,
+        decision_tx,
+        mut subagent_rx,
+    } = channels;
+    let DriverServices {
+        hub,
+        client,
+        pending,
+        permission_timeout,
+        perm_seq,
+        catalog,
+        store,
+        status,
+        mcp,
+        mcp_workdir,
+        side_source,
+        reattacher,
+        context_inspector,
+    } = services;
+    let DriverRuntime {
+        mut agent,
+        mut provider,
+        mut config,
+    } = runtime;
     // The root this thread drives its activity through, captured on the turn that
     // activated it. Later turns carry `activate: None` (activation is once per thread),
     // so the driver has to remember instead of asking the prompt again.

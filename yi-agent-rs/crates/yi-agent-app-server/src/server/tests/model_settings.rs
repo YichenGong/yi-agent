@@ -623,33 +623,39 @@ async fn idle_driver_serves_a_set_model_command_without_a_new_turn() {
     )
     .unwrap();
 
-    let handle = tokio::spawn(run_thread_driver(
-        "thread-idle-setmodel".into(),
-        built.agent,
-        prompt_rx,
-        interrupt_rx,
-        interject_rx,
-        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        session_rx,
-        hub,
-        client,
-        turn_tx,
-        None,
-        Arc::new(Mutex::new(HashMap::new())),
-        Duration::from_secs(5),
-        Arc::new(AtomicU64::new(0)),
-        None,
-        store,
-        ThreadSession::new_status(),
-        built.provider,
-        built.config,
-        tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
-        None,
-        std::env::temp_dir(),
-        None,
-        None,
-        crate::session::empty_context_inspector(),
-    ));
+    let handle = tokio::spawn(run_thread_driver(SessionDriverCtx {
+        thread_id: "thread-idle-setmodel".into(),
+        channels: DriverChannels {
+            prompt_rx,
+            interrupt_rx,
+            interject_rx,
+            in_flight_interjections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            session_rx,
+            turn_tx,
+            decision_tx: None,
+            subagent_rx: tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
+        },
+        services: DriverServices {
+            hub,
+            client,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            permission_timeout: Duration::from_secs(5),
+            perm_seq: Arc::new(AtomicU64::new(0)),
+            catalog: None,
+            store,
+            status: ThreadSession::new_status(),
+            mcp: None,
+            mcp_workdir: std::env::temp_dir(),
+            side_source: None,
+            reattacher: None,
+            context_inspector: crate::session::empty_context_inspector(),
+        },
+        runtime: DriverRuntime {
+            agent: built.agent,
+            provider: built.provider,
+            config: built.config,
+        },
+    }));
 
     let mut effective = crate::test_support::test_config();
     effective.model = "switched-model".into();
@@ -3042,33 +3048,39 @@ pub(crate) fn spawn_driver_with_images(
         "the built agent must carry the requested baseline cap, not a default"
     );
 
-    let handle: tokio::task::JoinHandle<()> = tokio::spawn(run_thread_driver(
-        "thread-hot-image-limit".into(),
-        agent,
-        prompt_rx,
-        interrupt_rx,
-        interject_rx,
-        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        session_rx,
-        hub,
-        client,
-        turn_tx,
-        None,
-        Arc::new(Mutex::new(HashMap::new())),
-        Duration::from_secs(5),
-        Arc::new(AtomicU64::new(0)),
-        None,
-        store,
-        ThreadSession::new_status(),
-        provider,
-        agent_config,
-        tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
-        None,
-        std::env::temp_dir(),
-        None,
-        None,
-        crate::session::empty_context_inspector(),
-    ));
+    let handle: tokio::task::JoinHandle<()> = tokio::spawn(run_thread_driver(SessionDriverCtx {
+        thread_id: "thread-hot-image-limit".into(),
+        channels: DriverChannels {
+            prompt_rx,
+            interrupt_rx,
+            interject_rx,
+            in_flight_interjections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            session_rx,
+            turn_tx,
+            decision_tx: None,
+            subagent_rx: tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
+        },
+        services: DriverServices {
+            hub,
+            client,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            permission_timeout: Duration::from_secs(5),
+            perm_seq: Arc::new(AtomicU64::new(0)),
+            catalog: None,
+            store,
+            status: ThreadSession::new_status(),
+            mcp: None,
+            mcp_workdir: std::env::temp_dir(),
+            side_source: None,
+            reattacher: None,
+            context_inspector: crate::session::empty_context_inspector(),
+        },
+        runtime: DriverRuntime {
+            agent,
+            provider,
+            config: agent_config,
+        },
+    }));
 
     (handle, session_tx, prompt_tx, turn_rx, counts)
 }
@@ -3266,33 +3278,39 @@ async fn a_hot_image_limit_sent_mid_turn_lands_after_the_turn_ends() {
     )
     .with_session(session);
 
-    let handle: tokio::task::JoinHandle<()> = tokio::spawn(run_thread_driver(
-        "thread-hot-image-limit-busy".into(),
-        agent,
-        prompt_rx,
-        interrupt_rx,
-        interject_rx,
-        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        session_rx,
-        hub,
-        client,
-        turn_tx,
-        None,
-        Arc::new(Mutex::new(HashMap::new())),
-        Duration::from_secs(5),
-        Arc::new(AtomicU64::new(0)),
-        None,
-        store,
-        ThreadSession::new_status(),
-        Arc::clone(&provider) as Arc<dyn yi_agent_core::Provider>,
-        agent_config,
-        tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
-        None,
-        std::env::temp_dir(),
-        None,
-        None,
-        crate::session::empty_context_inspector(),
-    ));
+    let handle: tokio::task::JoinHandle<()> = tokio::spawn(run_thread_driver(SessionDriverCtx {
+        thread_id: "thread-hot-image-limit-busy".into(),
+        channels: DriverChannels {
+            prompt_rx,
+            interrupt_rx,
+            interject_rx,
+            in_flight_interjections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            session_rx,
+            turn_tx,
+            decision_tx: None,
+            subagent_rx: tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
+        },
+        services: DriverServices {
+            hub,
+            client,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            permission_timeout: Duration::from_secs(5),
+            perm_seq: Arc::new(AtomicU64::new(0)),
+            catalog: None,
+            store,
+            status: ThreadSession::new_status(),
+            mcp: None,
+            mcp_workdir: std::env::temp_dir(),
+            side_source: None,
+            reattacher: None,
+            context_inspector: crate::session::empty_context_inspector(),
+        },
+        runtime: DriverRuntime {
+            agent,
+            provider: Arc::clone(&provider) as Arc<dyn yi_agent_core::Provider>,
+            config: agent_config,
+        },
+    }));
 
     // 第一轮起来并卡在 provider 里。
     prompt_tx.send(plain_prompt("turn-busy")).await.unwrap();

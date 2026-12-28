@@ -5,7 +5,8 @@
 use crate::protocol::{Notification, RequestEnvelope, RequestId, RpcError, TurnStatus};
 use crate::rpc::{AppState, Flow};
 use crate::server::{
-    BuiltAgent, ProcessWatch, SessionAssembleContext, attach_delegation, chunk_items_for_replay,
+    BuiltAgent, DriverChannels, DriverRuntime, DriverServices, ProcessWatch,
+    SessionAssembleContext, SessionDriverCtx, attach_delegation, chunk_items_for_replay,
     interrupt_and_wait_for_persist, notify_delegation_unavailable, replace_children_watch,
     require_thread_id, run_thread_driver, store_lookup, watch_processes, write_notification,
     write_notification_await,
@@ -511,45 +512,51 @@ pub(crate) async fn handle(
             let driver_client = state.client.clone();
             let driver_turn_tx = state.turn_tx.clone();
             let driver_thread_id = thread_id.clone();
-            tokio::spawn(run_thread_driver(
-                driver_thread_id,
-                agent,
-                prompt_rx,
-                interrupt_rx,
-                interject_rx,
-                Arc::clone(&in_flight_interjections),
-                session_rx,
-                driver_hub,
-                driver_client,
-                driver_turn_tx,
-                decision_tx,
-                Arc::clone(state.pending),
-                state.permission_timeout,
-                Arc::clone(state.perm_seq),
-                catalog,
-                Arc::clone(&thread_store),
-                Arc::clone(&store_status),
-                provider,
-                config,
-                subagent_rx,
-                mcp,
-                mcp_workdir,
-                side_source,
-                // A degraded re-open is still a re-open; this is how a later turn
-                // retries the attach with this conversation's resolved baseline.
-                Some(crate::server::thread_index::DelegationReattacher::new(
-                    state.runtimes,
-                    state.thread_roots,
-                    state.models_path,
-                    state.cfg,
-                    &cwd,
-                    &thread_id,
-                    &extra_roots,
-                    state.live_settings,
-                    Some(resolved_baseline.baseline),
-                )),
-                context_inspector,
-            ));
+            tokio::spawn(run_thread_driver(SessionDriverCtx {
+                thread_id: driver_thread_id,
+                channels: DriverChannels {
+                    prompt_rx,
+                    interrupt_rx,
+                    interject_rx,
+                    in_flight_interjections: Arc::clone(&in_flight_interjections),
+                    session_rx,
+                    turn_tx: driver_turn_tx,
+                    decision_tx,
+                    subagent_rx,
+                },
+                services: DriverServices {
+                    hub: driver_hub,
+                    client: driver_client,
+                    pending: Arc::clone(state.pending),
+                    permission_timeout: state.permission_timeout,
+                    perm_seq: Arc::clone(state.perm_seq),
+                    catalog,
+                    store: Arc::clone(&thread_store),
+                    status: Arc::clone(&store_status),
+                    mcp,
+                    mcp_workdir,
+                    side_source,
+                    // A degraded re-open is still a re-open; this is how a later turn
+                    // retries the attach with this conversation's resolved baseline.
+                    reattacher: Some(crate::server::thread_index::DelegationReattacher::new(
+                        state.runtimes,
+                        state.thread_roots,
+                        state.models_path,
+                        state.cfg,
+                        &cwd,
+                        &thread_id,
+                        &extra_roots,
+                        state.live_settings,
+                        Some(resolved_baseline.baseline),
+                    )),
+                    context_inspector,
+                },
+                runtime: DriverRuntime {
+                    agent,
+                    provider,
+                    config,
+                },
+            }));
 
             // 回放:thread/started → 若干批量 items/completed → 最近用量 → 响应。
             write_notification(

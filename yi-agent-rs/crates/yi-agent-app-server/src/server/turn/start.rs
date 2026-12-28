@@ -12,8 +12,9 @@ use std::time::Duration;
 // 这些项仍由 `server.rs`（或其子模块经其 re-export）提供。
 use crate::protocol::SubagentTotals;
 use crate::server::{
-    BuiltAgent, ProcessWatch, ProjectRuntimes, ThreadRoots, TurnEvent, attach_delegation,
-    ensure_children_watch, run_thread_driver, watch_processes,
+    BuiltAgent, DriverChannels, DriverRuntime, DriverServices, ProcessWatch, ProjectRuntimes,
+    SessionDriverCtx, ThreadRoots, TurnEvent, attach_delegation, ensure_children_watch,
+    run_thread_driver, watch_processes,
 };
 use crate::session::{InterjectionRequest, SessionCommand, ThreadSession, TurnPrompt};
 use crate::workspace_index::WorkspaceIndex;
@@ -369,46 +370,52 @@ pub(crate) async fn start_thread_core(
     let driver_client = client.clone();
     let driver_turn_tx = turn_tx.clone();
     let driver_thread_id = thread_id.clone();
-    tokio::spawn(run_thread_driver(
-        driver_thread_id,
-        agent,
-        prompt_rx,
-        interrupt_rx,
-        interject_rx,
-        Arc::clone(&in_flight_interjections),
-        session_rx,
-        driver_hub,
-        driver_client,
-        driver_turn_tx,
-        decision_tx,
-        Arc::clone(pending),
-        permission_timeout,
-        Arc::clone(perm_seq),
-        catalog,
-        Arc::clone(&thread_store),
-        Arc::clone(&store_status),
-        provider,
-        config,
-        subagent_rx,
-        mcp,
-        mcp_workdir,
-        side_source,
-        // A degraded attach opens the conversation anyway; this is how a later turn
-        // retries it once the cause (a startup lease race, a daemon still coming up)
-        // is gone, instead of staying rootless until the process restarts.
-        Some(crate::server::thread_index::DelegationReattacher::new(
-            runtimes,
-            thread_roots,
-            models_path,
-            cfg,
-            cwd,
-            &thread_id,
-            &extra_roots,
-            live_settings,
-            Some(sandbox_baseline),
-        )),
-        context_inspector,
-    ));
+    tokio::spawn(run_thread_driver(SessionDriverCtx {
+        thread_id: driver_thread_id,
+        channels: DriverChannels {
+            prompt_rx,
+            interrupt_rx,
+            interject_rx,
+            in_flight_interjections: Arc::clone(&in_flight_interjections),
+            session_rx,
+            turn_tx: driver_turn_tx,
+            decision_tx,
+            subagent_rx,
+        },
+        services: DriverServices {
+            hub: driver_hub,
+            client: driver_client,
+            pending: Arc::clone(pending),
+            permission_timeout,
+            perm_seq: Arc::clone(perm_seq),
+            catalog,
+            store: Arc::clone(&thread_store),
+            status: Arc::clone(&store_status),
+            mcp,
+            mcp_workdir,
+            side_source,
+            // A degraded attach opens the conversation anyway; this is how a later turn
+            // retries it once the cause (a startup lease race, a daemon still coming up)
+            // is gone, instead of staying rootless until the process restarts.
+            reattacher: Some(crate::server::thread_index::DelegationReattacher::new(
+                runtimes,
+                thread_roots,
+                models_path,
+                cfg,
+                cwd,
+                &thread_id,
+                &extra_roots,
+                live_settings,
+                Some(sandbox_baseline),
+            )),
+            context_inspector,
+        },
+        runtime: DriverRuntime {
+            agent,
+            provider,
+            config,
+        },
+    }));
 
     Ok(delegation_error)
 }
