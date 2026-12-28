@@ -59,13 +59,6 @@ impl RuntimeRepository {
             .collect()
     }
 
-    pub fn delete_schedule(&mut self, schedule_id: &str) -> Result<bool, RepositoryError> {
-        let changed = self
-            .connection
-            .execute("DELETE FROM schedules WHERE id = ?1", [schedule_id])?;
-        Ok(changed == 1)
-    }
-
     /// Claims a due occurrence exactly once. A duplicate tick returns false.
     pub fn claim_schedule_occurrence(
         &mut self,

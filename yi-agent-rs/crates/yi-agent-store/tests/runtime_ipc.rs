@@ -14,7 +14,7 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use yi_agent_core::subagent::supervisor::MAX_DIRECT_CHILDREN;
-use yi_agent_core::subagent::task::{MessageId, PermissionRequestId, WorkspaceLeaseId};
+use yi_agent_core::subagent::task::{MessageId, WorkspaceLeaseId};
 use yi_agent_core::subagent::worker::{
     AgentWorkerFactory, WorkerError, WorkerHandle, WorkerRecoveryContext, WorkerStart,
     WorkerWorkspace, WorkerWorkspaceService,
@@ -2179,7 +2179,7 @@ fn attached_application_root_can_be_reused_after_daemon_restart() {
 }
 
 #[test]
-fn schedule_ipc_validates_creates_lists_and_deletes() {
+fn schedule_ipc_validates_and_creates() {
     let directory = TempDir::new().unwrap();
     let database = directory.path().join("runtime.sqlite");
     let daemon = Daemon::start(directory.path().join("runtime"), &database).unwrap();
@@ -2208,21 +2208,13 @@ fn schedule_ipc_validates_creates_lists_and_deletes() {
     .unwrap() else {
         panic!("expected schedule creation");
     };
-    let IpcResponse::Schedules { schedules } =
-        send_request(daemon.socket_path(), IpcRequest::ListSchedules).unwrap()
-    else {
-        panic!("expected schedule listing");
-    };
+    let schedules = RuntimeRepository::open(&database)
+        .unwrap()
+        .schedules()
+        .unwrap();
     assert_eq!(schedules.len(), 1);
-    assert_eq!(schedules[0].objective, "Write the weekly report");
-    assert!(matches!(
-        send_request(
-            daemon.socket_path(),
-            IpcRequest::DeleteSchedule { schedule_id },
-        )
-        .unwrap(),
-        IpcResponse::ScheduleDeleted
-    ));
+    assert_eq!(schedules[0].id, schedule_id);
+    assert_eq!(schedules[0].definition.objective, "Write the weekly report");
 }
 
 #[test]
@@ -4225,9 +4217,7 @@ fn worker_lifecycle_is_reconciled_without_another_client_request() {
     else {
         panic!("expected an attached root");
     };
-    let IpcResponse::TaskSpawned {
-        task_id: child_task_id,
-    } = send_request(
+    let IpcResponse::TaskSpawned { .. } = send_request(
         daemon.socket_path(),
         IpcRequest::SpawnApplicationChild {
             workdir: None,
@@ -4243,18 +4233,9 @@ fn worker_lifecycle_is_reconciled_without_another_client_request() {
             subagent_role: None,
         },
     )
-    .unwrap()
-    else {
+    .unwrap() else {
         panic!("expected a spawned child task");
     };
-    send_request(
-        daemon.socket_path(),
-        IpcRequest::StartWorker {
-            session_id: session_id.clone(),
-            task_id: child_task_id,
-        },
-    )
-    .unwrap();
 
     let socket = daemon.socket_path().to_path_buf();
     let (done_tx, done_rx) = mpsc::channel();
@@ -4306,18 +4287,9 @@ fn daemon_starts_and_admits_workers_through_its_injected_factory() {
         panic!("expected a created session");
     };
 
-    let response = send_request(
-        daemon.socket_path(),
-        IpcRequest::StartWorker {
-            session_id: session_id.clone(),
-            task_id: root_task_id.clone(),
-        },
-    )
-    .unwrap();
-    assert!(matches!(response, IpcResponse::TaskStarted));
-
     // Spawning a child with an available application factory admits it
-    // immediately, so the child is already running in the durable snapshot.
+    // immediately, starting its worker, so the child is already running in the
+    // durable snapshot.
     let IpcResponse::TaskSpawned { task_id } = send_request(
         daemon.socket_path(),
         IpcRequest::SpawnChild {
@@ -4371,14 +4343,23 @@ fn local_daemon_stop_announces_draining_before_requesting_worker_checkpoints() {
     else {
         panic!("expected a created session");
     };
-    send_request(
+    let IpcResponse::TaskSpawned { .. } = send_request(
         daemon.socket_path(),
-        IpcRequest::StartWorker {
+        IpcRequest::SpawnChild {
+            workdir: None,
             session_id,
-            task_id: root_task_id.clone(),
+            parent_task_id: root_task_id,
+            objective: "Inspect child behavior".into(),
+            mode: None,
+            model: None,
+            sandbox: None,
+            fork_token: None,
+            subagent_role: None,
         },
     )
-    .unwrap();
+    .unwrap() else {
+        panic!("expected a spawned child task");
+    };
 
     let reporter = factory.handle.clone();
     std::thread::spawn(move || {
@@ -4822,61 +4803,6 @@ fn cancel_confirmation_rejects_a_preview_when_its_active_lease_scope_changes() {
 }
 
 #[test]
-fn resolve_permission_ipc_uses_only_the_daemon_owned_request_identity() {
-    let directory = TempDir::new().unwrap();
-    let database = directory.path().join("runtime.sqlite");
-    let daemon = Daemon::start(directory.path().join("runtime"), &database).unwrap();
-
-    let response = send_request(
-        daemon.socket_path(),
-        IpcRequest::ResolvePermission {
-            request_id: PermissionRequestId::new().to_string(),
-            decision: yi_agent_store::ipc::IpcPermissionDecision::Allow,
-        },
-    )
-    .unwrap();
-    assert!(matches!(
-        response,
-        IpcResponse::Error {
-            code: yi_agent_store::ipc::IpcErrorCode::NotFound,
-            message: None,
-        }
-    ));
-}
-
-#[test]
-fn raw_cancel_request_cannot_bypass_confirmation() {
-    let directory = TempDir::new().unwrap();
-    let database = directory.path().join("runtime.sqlite");
-    let daemon = Daemon::start(directory.path().join("runtime"), &database).unwrap();
-    let IpcResponse::SessionCreated {
-        session_id,
-        root_task_id,
-    } = send_request(daemon.socket_path(), IpcRequest::CreateSession).unwrap()
-    else {
-        panic!("expected a created session");
-    };
-
-    let response = send_request(
-        daemon.socket_path(),
-        IpcRequest::CancelTask {
-            session_id,
-            task_id: root_task_id,
-            recursive: false,
-        },
-    )
-    .unwrap();
-
-    assert!(matches!(
-        response,
-        IpcResponse::Error {
-            code: yi_agent_store::ipc::IpcErrorCode::ConfirmationRequired,
-            message: None,
-        }
-    ));
-}
-
-#[test]
 fn daemon_retries_a_terminal_task_through_its_control_api() {
     let directory = TempDir::new().unwrap();
     let database = directory.path().join("runtime.sqlite");
@@ -4893,34 +4819,37 @@ fn daemon_retries_a_terminal_task_through_its_control_api() {
     else {
         panic!("expected a created session");
     };
-    send_request(
+    let IpcResponse::TaskSpawned { task_id } = send_request(
         daemon.socket_path(),
-        IpcRequest::StartWorker {
+        IpcRequest::SpawnChild {
+            workdir: None,
             session_id: session_id.clone(),
-            task_id: root_task_id.clone(),
+            parent_task_id: root_task_id,
+            objective: "Inspect child behavior".into(),
+            mode: None,
+            model: None,
+            sandbox: None,
+            fork_token: None,
+            subagent_role: None,
         },
     )
-    .unwrap();
-    let response = confirm_cancel(daemon.socket_path(), root_task_id.clone(), false);
+    .unwrap() else {
+        panic!("expected a spawned child task");
+    };
+    let response = confirm_cancel(daemon.socket_path(), task_id.clone(), false);
     assert!(matches!(response, IpcResponse::TaskCancelled));
 
     let response = send_request(
         daemon.socket_path(),
         IpcRequest::RetryTask {
             session_id,
-            task_id: root_task_id.clone(),
+            task_id: task_id.clone(),
         },
     )
     .unwrap();
 
     assert!(matches!(response, IpcResponse::TaskRetried));
-    let detail = send_request(
-        daemon.socket_path(),
-        IpcRequest::InspectTask {
-            task_id: root_task_id,
-        },
-    )
-    .unwrap();
+    let detail = send_request(daemon.socket_path(), IpcRequest::InspectTask { task_id }).unwrap();
     assert!(matches!(
         detail,
         IpcResponse::TaskDetail(detail) if detail.state == "running"
@@ -5405,90 +5334,6 @@ fn daemon_keeps_a_budget_exhausted_child_report_after_restart() {
         reports[0].report.as_deref(),
         Some("I got as far as rewriting the lexer"),
         "the partial transcript must survive the restart"
-    );
-}
-
-#[test]
-fn daemon_refuses_an_autonomous_session_in_a_missing_directory() {
-    let directory = TempDir::new().unwrap();
-    let database = directory.path().join("runtime.sqlite");
-    let factory = Arc::new(RecordingWorkerFactory);
-    let daemon =
-        Daemon::start_with_factory(directory.path().join("runtime"), &database, factory).unwrap();
-    let socket = daemon.socket_path().to_path_buf();
-
-    let response = send_request(
-        &socket,
-        IpcRequest::CreateAutonomousSession {
-            objective: "implement the plan".into(),
-            workdir: directory.path().join("nope").to_string_lossy().to_string(),
-        },
-    )
-    .unwrap();
-
-    assert!(
-        matches!(response, IpcResponse::Error { .. }),
-        "a missing workdir must be refused, got {response:?}"
-    );
-}
-
-#[test]
-fn an_autonomous_session_is_listed_after_a_daemon_restart() {
-    let directory = TempDir::new().unwrap();
-    let database = directory.path().join("runtime.sqlite");
-    let runtime_dir = directory.path().join("runtime");
-    let worktree = directory.path().join("worktree");
-    std::fs::create_dir(&worktree).unwrap();
-
-    let session_id = {
-        let factory = Arc::new(RecordingWorkerFactory);
-        let daemon = Daemon::start_with_factory(runtime_dir.clone(), &database, factory).unwrap();
-        let socket = daemon.socket_path().to_path_buf();
-        let response = send_request(
-            &socket,
-            IpcRequest::CreateAutonomousSession {
-                objective: "implement the plan".into(),
-                workdir: worktree.to_string_lossy().to_string(),
-            },
-        )
-        .unwrap();
-        let IpcResponse::AutonomousSessionCreated {
-            session_id,
-            root_task_id,
-        } = response
-        else {
-            panic!("expected a session, got {response:?}");
-        };
-        assert!(!session_id.is_empty());
-        assert!(!root_task_id.is_empty());
-        session_id
-    };
-
-    // Restart against the same database and socket directory.
-    let factory = Arc::new(RecordingWorkerFactory);
-    let daemon = Daemon::start_with_factory(runtime_dir, &database, factory).unwrap();
-    let socket = daemon.socket_path().to_path_buf();
-    let response = send_request(
-        &socket,
-        IpcRequest::ListTaskSummaries {
-            session_id: None,
-            active_only: false,
-            thread_id: None,
-        },
-    )
-    .unwrap();
-    let IpcResponse::TaskSummaries { tasks } = response else {
-        panic!("expected task summaries, got {response:?}");
-    };
-    // `IpcTaskSummary` carries only task_id/state/is_root, so the durable
-    // survival check is that the session's root task is still listed.
-    assert!(
-        tasks.iter().any(|task| task.is_root),
-        "the autonomous session's root task must survive a restart"
-    );
-    assert!(
-        !session_id.is_empty(),
-        "session id must round-trip out of the first daemon"
     );
 }
 

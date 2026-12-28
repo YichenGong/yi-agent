@@ -27,9 +27,9 @@ use yi_agent_core::subagent::supervisor::{
 use yi_agent_core::subagent::supervisor::{TerminalKind, classify_terminal};
 use yi_agent_core::subagent::task::{
     AgentTask, AttemptId, BlockReason, BudgetKind, CancelReason, ChildWriteMode, DeliveryReport,
-    MessageId, PauseReason, PermissionDecision, PermissionRequestId, RecoveryEvidence,
-    RootSessionId, TaskFailure, TaskId, TaskRole, TaskState, TimeoutKind,
-    WatchdogEvidence as CoreWatchdogEvidence, WorkspaceLeaseId,
+    MessageId, PauseReason, PermissionRequestId, RecoveryEvidence, RootSessionId, TaskFailure,
+    TaskId, TaskRole, TaskState, TimeoutKind, WatchdogEvidence as CoreWatchdogEvidence,
+    WorkspaceLeaseId,
 };
 use yi_agent_core::subagent::trace::TraceFact;
 use yi_agent_core::subagent::worker::{
@@ -77,14 +77,6 @@ const FORK_MAX_BYTES_ENV: &str = "YI_AGENT_FORK_MAX_BYTES";
 /// A minute is far longer than the seconds a real upload takes, yet short
 /// enough that an abandoned one is not a leak.
 pub const FORK_UPLOAD_TTL: Duration = Duration::from_secs(60);
-
-/// A root session created to run a single objective autonomously in its own
-/// worktree. Generic on purpose: nothing here knows what the objective is for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AutonomousSession {
-    pub session_id: RootSessionId,
-    pub root_task_id: TaskId,
-}
 
 #[derive(Debug, Error)]
 pub enum RuntimeCoordinatorError {
