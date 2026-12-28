@@ -51,7 +51,14 @@ vi.mock("../lib/useImageData", () => ({
   useImageData: () => ({ url: "blob:test-image", error: null }),
 }));
 
+// `measureTranscript` 是「视口测量」的唯一入口，窗口重算一帧就会调用它。
+// 等同于把真实实现包一层 spy（仅计数，行为不变）：用来区分「程序化 scrollTop
+// 写入的回声」有没有错误地触发一次窗口重算。
+vi.mock("../lib/transcriptGeometry", { spy: true });
+
 import { ChatView } from "./ChatView";
+import { measureTranscript } from "../lib/transcriptGeometry";
+import type { TranscriptWindowApi } from "../hooks/useTranscriptWindow";
 
 afterEach(() => {
   cleanup();
@@ -2833,5 +2840,216 @@ describe("ChatView incoming session messages", () => {
     );
     fireEvent.click(screen.getByTestId("incoming-session-jump"));
     expect(onOpenThread).toHaveBeenCalledWith("t-9");
+  });
+});
+
+describe("ChatView transcript window flicker & echo guard", () => {
+  // 本地别名：本 describe 位于文件顶层（不在 `collapsibleTurnProcess` 块内），
+  // 不复用那里的 `AnyItem`，也不从实现模块导入内部类型。
+  type TranscriptItem = Item | NoticeItem | ReasoningItem;
+
+  const ROW = 100;
+
+  const tailItems = (n: number): TranscriptItem[] =>
+    Array.from({ length: n }, (_, i) => ({
+      type: "agentMessage" as const,
+      id: `m${i}`,
+      text: `row ${i}`,
+    }));
+
+  /** 等一拍：让 rAF 桩 / jsdom 的 rAF（setTimeout）回调跑完。 */
+  const settle = async (ms = 60) => {
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, ms));
+    });
+  };
+
+  /**
+   * jsdom 没有布局引擎：给滚动容器与每条已挂载行装上可读写的度量。
+   *
+   * 装到 **原型** 上而不是单个节点：窗口翻页会重挂载行节点，按节点安装的话
+   * 翻页之后新挂载的行一律 0 高度，`measureTranscript` 会把它们全过滤掉。
+   */
+  function installScrollGeometry(init: {
+    scrollHeight: number;
+    clientHeight: number;
+    scrollTop: number;
+  }) {
+    const state = { ...init };
+    const rect = (top: number, height: number) =>
+      ({
+        top,
+        left: 0,
+        bottom: top + height,
+        right: 0,
+        width: 0,
+        height,
+        x: 0,
+        y: top,
+        toJSON() {},
+      }) as DOMRect;
+    const isScroller = (el: HTMLElement) => el.hasAttribute("data-transcript-scroller");
+    const proto = HTMLElement.prototype as unknown as Record<string, unknown>;
+    const saved = {
+      rect: proto.getBoundingClientRect,
+      sh: Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight"),
+      ch: Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight"),
+      st: Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollTop"),
+    };
+    proto.getBoundingClientRect = function (this: HTMLElement) {
+      if (isScroller(this)) return rect(0, state.clientHeight);
+      const raw = this.dataset.itemIndex;
+      if (raw !== undefined) {
+        // 行在视口坐标系里的位置 = 内容坐标 - scrollTop；行的内容坐标按其绝对序号。
+        return rect(Number(raw) * ROW - state.scrollTop, ROW);
+      }
+      return rect(0, 0);
+    };
+    Object.defineProperty(HTMLElement.prototype, "scrollHeight", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return isScroller(this) ? state.scrollHeight : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return isScroller(this) ? state.clientHeight : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "scrollTop", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return isScroller(this) ? state.scrollTop : 0;
+      },
+      set(this: HTMLElement, v: number) {
+        if (!isScroller(this)) return;
+        state.scrollTop = Math.max(0, Math.min(v, state.scrollHeight - state.clientHeight));
+      },
+    });
+    const restore = () => {
+      proto.getBoundingClientRect = saved.rect;
+      for (const [name, desc] of [
+        ["scrollHeight", saved.sh],
+        ["clientHeight", saved.ch],
+        ["scrollTop", saved.st],
+      ] as const) {
+        if (desc) Object.defineProperty(HTMLElement.prototype, name, desc);
+        else delete proto[name];
+      }
+    };
+    return { state, restore };
+  }
+
+  it("stays anchored at tail without ping-pong when collapsibleTurnProcess collapses older turns", async () => {
+    // 构造 232 条消息：3 个回合，前 2 个回合已完结（共 176 条），第 3 个回合在尾部。
+    const items: TranscriptItem[] = [];
+    items.push({ type: "userMessage", id: "u0", text: "turn 0" });
+    for (let i = 1; i <= 153; i += 1) {
+      items.push({ type: "reasoning", id: `r0-${i}`, text: `step ${i}` });
+    }
+    items.push({ type: "agentMessage", id: "a0", text: "turn 0 done" });
+    items.push({ type: "userMessage", id: "u1", text: "turn 1" });
+    for (let i = 1; i <= 18; i += 1) {
+      items.push({ type: "reasoning", id: `r1-${i}`, text: `step1 ${i}` });
+    }
+    items.push({ type: "agentMessage", id: "a1", text: "turn 1 done" });
+    items.push({ type: "userMessage", id: "u2", text: "turn 2" });
+    for (let i = 1; i <= 54; i += 1) {
+      items.push({ type: "reasoning", id: `r2-${i}`, text: `step2 ${i}` });
+    }
+    items.push({ type: "agentMessage", id: "a2", text: "latest tail message" });
+
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => setTimeout(() => cb(0), 0));
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => clearTimeout(id));
+    try {
+      const { container } = render(
+        <ChatView items={items} threadId="t-flicker" turnActive collapsibleTurnProcess />,
+      );
+      const scroller = container.querySelector<HTMLElement>("[data-transcript-scroller]")!;
+      expect(scroller).toBeTruthy();
+
+      // 模拟短视口内折叠后内容顶边落在视口内，且贴底产生回声 scroll
+      for (let i = 0; i < 4; i += 1) {
+        fireEvent.scroll(scroller);
+        await act(async () => {
+          await new Promise((r) => setTimeout(r, 15));
+        });
+      }
+
+      // 尾部最新消息始终可见，且未跳回 Turn 0 用户消息
+      expect(screen.getByText("latest tail message")).toBeTruthy();
+      expect(screen.queryByText("turn 0")).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("does not nudge the window on the echo of a programmatic scrollTop write", async () => {
+    // 程序化贴底写入 `el.scrollTop` 之后，浏览器会异步派发一条 `scroll` 回声。
+    // 这条回声**不得**调用 `nudge()` 触发 `recompute("user")`：那会清空窗口收敛
+    // 预算并与窗口裁剪互相驱动，形成 60fps 乒乓。`measureTranscript` 是每次窗口
+    // 重算的唯一测量入口，用它判断有没有发生过一次重算。
+    const api = { current: null as TranscriptWindowApi | null };
+    const list = tailItems(300);
+    const { container, rerender } = render(
+      <ChatView items={list} threadId="t-echo" windowApiRef={api} structuralVersion={1} />,
+    );
+    const scroller = container.querySelector<HTMLElement>("[data-transcript-scroller]")!;
+    const geo = installScrollGeometry({ scrollHeight: 300 * ROW, clientHeight: 800, scrollTop: 0 });
+    try {
+      // 在真实度量下重新布局：跟随态把 scrollTop 程序化写到 300*ROW - 800。
+      rerender(<ChatView items={list} threadId="t-echo" windowApiRef={api} structuralVersion={2} />);
+      await settle();
+      expect(geo.state.scrollTop).toBe(300 * ROW - 800);
+
+      // 此刻派发的 scroll 就落在程序化写入的那个位置上 = 回声。
+      const measureSpy = vi.mocked(measureTranscript);
+      measureSpy.mockClear();
+      fireEvent.scroll(scroller);
+      await settle();
+
+      expect(measureSpy).not.toHaveBeenCalled();
+      // 回声不得翻转跟随意图：窗口仍在尾部。
+      expect(api.current?.window.following).toBe(true);
+      expect(api.current?.window.end).toBe(300);
+    } finally {
+      geo.restore();
+    }
+  });
+
+  it("pages older history up on a real user scroll away from the bottom", async () => {
+    // 回声过滤不能把真实用户滚动也吞掉：用户把 scrollTop 移离底部（与程序化写入
+    // 的值不同）并派发 scroll，`onUserScroll` → `nudge()` 必须把窗口向上翻一页。
+    const api = { current: null as TranscriptWindowApi | null };
+    const list = tailItems(300);
+    const maxTop = 300 * ROW - 800;
+    const { container, rerender } = render(
+      <ChatView items={list} threadId="t-paging" windowApiRef={api} structuralVersion={1} />,
+    );
+    const scroller = container.querySelector<HTMLElement>("[data-transcript-scroller]")!;
+    const geo = installScrollGeometry({
+      scrollHeight: 300 * ROW,
+      clientHeight: 800,
+      scrollTop: maxTop,
+    });
+    try {
+      rerender(
+        <ChatView items={list} threadId="t-paging" windowApiRef={api} structuralVersion={2} />,
+      );
+      await settle();
+      const before = api.current!.window.start;
+      // 冷启动跟随尾部只挂最后 60 条。
+      expect(before).toBe(300 - 60);
+
+      // 真实用户上翻：顶边正好落在挂载区顶行（gapTopPx = 0），离开底部。
+      geo.state.scrollTop = 240 * ROW;
+      fireEvent.scroll(scroller);
+      await waitFor(() => expect(api.current!.window.start).toBeLessThan(before));
+      // 一页 = DEFAULT_LIMITS.pageSize (100)。
+      expect(api.current!.window.start).toBeLessThanOrEqual(before - 100);
+    } finally {
+      geo.restore();
+    }
   });
 });
