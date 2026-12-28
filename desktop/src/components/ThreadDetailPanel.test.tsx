@@ -1,10 +1,47 @@
 /** @vitest-environment jsdom */
-import { describe, it, expect, afterEach, vi } from "vitest";
-import { act, render, fireEvent, cleanup, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { ThreadDetailPanel } from "./ThreadDetailPanel";
-import { PANEL_WIDTH_STORAGE_KEY, DEFAULT_PANEL_WIDTH } from "../lib/panelWidth";
+import { useWorkspaceTabs } from "../hooks/useWorkspaceTabs";
+import type { RpcCall } from "../lib/rpcCall";
+import type { ProcessInfo, ThreadFsEntry, ThreadFsListResult } from "../lib/protocol";
+import {
+  PANEL_WIDTH_STORAGE_KEY,
+  DEFAULT_PANEL_WIDTH,
+} from "../lib/panelWidth";
+import type { ComponentProps } from "react";
+import type { LivePreviewPanelProps } from "./LivePreviewPanel";
+import type { ThreadTelemetrySnapshot } from "../lib/inferenceTelemetry";
+import { setActiveLocale } from "../lib/i18n";
 
-afterEach(cleanup);
+// MarkdownText 通过 opener 打开外链；FileTabView 的兜底卡片引用 revealItemInDir。
+// 静态 import 在模块顶层被解析，这里统一给出无毒桩。
+vi.mock("@tauri-apps/plugin-opener", () => ({
+  openUrl: vi.fn(async () => {}),
+  revealItemInDir: vi.fn(async () => {}),
+}));
+
+// FileTabView 静态导入 PdfFileView → pdfjs-dist 与其 `?url` worker；本用例集不测
+// PDF 渲染，但模块加载需要两条解析成功（与 FileTabView.test.tsx 同一口径）。
+const pdfMock = vi.hoisted(() => ({
+  getDocument: vi.fn(),
+  GlobalWorkerOptions: { workerSrc: "" },
+}));
+vi.mock("pdfjs-dist", () => pdfMock);
+vi.mock("pdfjs-dist/build/pdf.worker.min.mjs?url", () => ({
+  default: "test-pdf-worker-url",
+}));
+
+beforeEach(() => {
+  localStorage.clear();
+  pdfMock.getDocument.mockReset();
+});
+
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+  setActiveLocale("zh-CN");
+});
 
 // `SubagentTrace` no longer carries its own close button (the panel owns the
 // frame and the close action), so its props have no `onClose`.
@@ -74,193 +111,702 @@ const processProps = {
       exit_code: null,
       elapsed_sec: 1.5,
     },
-  ],
-  selectedProcessId: null,
+  ] as ProcessInfo[],
+  selectedProcessId: null as string | null,
   onOpenProcess: () => {},
   onCloseProcess: () => {},
-  output: null,
+  output: null as { stdout: string; stderr: string; truncated: boolean } | null,
   onKill: async () => {},
 };
 
-const baseProps = {
-  onTabChange: () => {},
-  onClose: () => {},
-  railRows: [],
-  // 计数由 `App` 算好传进来（与状态栏入口同源），面板不再自己过滤。
-  activeCount: 0,
-  selectedTaskId: null,
-  onOpenTask: () => {},
-  traceProps: null,
-  diffProps,
-  processProps,
-  isMobile: false,
+// ---- fake thread/fs backend -------------------------------------------------
+
+interface CallLog {
+  method: string;
+  params: Record<string, unknown>;
+}
+
+type Handler = (params: Record<string, unknown>) => unknown | Promise<unknown>;
+
+function fsRpcError(data: Record<string, unknown>, message = "thread fs error"): Error {
+  return Object.assign(new Error(message), { data });
+}
+
+function makeBackend(
+  handlers: {
+    dirs?: Record<string, ThreadFsEntry[]>;
+    readText?: Handler;
+    writeText?: Handler;
+    root?: string;
+  } = {},
+): { call: RpcCall; calls: CallLog[] } {
+  const calls: CallLog[] = [];
+  const root = handlers.root ?? "/Users/me/project";
+  const call = (async <T,>(method: string, params: unknown): Promise<T> => {
+    const record = (params ?? {}) as Record<string, unknown>;
+    calls.push({ method, params: record });
+    if (method === "thread/fs/list") {
+      const path = typeof record.path === "string" ? record.path : "";
+      const result: ThreadFsListResult = {
+        root,
+        path,
+        entries: handlers.dirs?.[path] ?? [],
+      };
+      return result as unknown as T;
+    }
+    if (method === "thread/fs/readText") {
+      if (handlers.readText) return (await handlers.readText(record)) as T;
+      const path = String(record.path ?? "");
+      const content = "# Hello\n\nBody text";
+      return {
+        path,
+        content,
+        size: new TextEncoder().encode(content).length,
+        modifiedMs: 1000,
+      } as unknown as T;
+    }
+    if (method === "thread/fs/writeText") {
+      if (handlers.writeText) return (await handlers.writeText(record)) as T;
+      const content = String(record.content ?? "");
+      return {
+        path: String(record.path ?? ""),
+        size: new TextEncoder().encode(content).length,
+        modifiedMs: 2000,
+      } as unknown as T;
+    }
+    throw new Error(`unexpected method ${method}`);
+  }) as RpcCall;
+  return { call, calls };
+}
+
+function callsOf(calls: CallLog[], method: string): CallLog[] {
+  return calls.filter((entry) => entry.method === method);
+}
+
+const GUIDE_CONTENT = "# Hello\n\nBody text";
+
+function guideEntry(): ThreadFsEntry {
+  return {
+    name: "guide.md",
+    path: "docs/guide.md",
+    isDir: false,
+    size: new TextEncoder().encode(GUIDE_CONTENT).length,
+    modifiedMs: 1000,
+  };
+}
+
+function guideBackend(writeText?: Handler) {
+  return makeBackend({
+    dirs: { "": [guideEntry()] },
+    readText: (params) => ({
+      path: String(params.path),
+      content: GUIDE_CONTENT,
+      size: new TextEncoder().encode(GUIDE_CONTENT).length,
+      modifiedMs: 1000,
+    }),
+    writeText,
+  });
+}
+
+// ---- preview fixtures -------------------------------------------------------
+
+const previewState = {
+  url: "http://localhost:5173",
+  setUrl: () => {},
+  detectedUrls: [],
+  reloadNonce: 0,
+  reload: () => {},
+  viewport: "auto" as const,
+  setViewport: () => {},
+  demoWide: false,
+  toggleDemoWide: () => {},
+  autoReload: false,
+  toggleAutoReload: vi.fn(),
+  steps: [],
+  checkoutStep: null,
+  playing: false,
+  play: () => {},
+  pause: () => {},
+  intervalMs: 1500 as const,
+  setIntervalMs: () => {},
+  hotReloadToast: null,
+  refreshTimeline: async () => {},
+  checkout: async () => {},
+  toggleSkipped: async () => {},
+  onSnapshotAdded: () => {},
+  loading: false,
+  error: null,
 };
 
-describe("ThreadDetailPanel", () => {
-  it("renders both tabs and switches on click", () => {
-    const onTabChange = vi.fn();
-    render(<ThreadDetailPanel {...baseProps} tab="subagents" onTabChange={onTabChange} />);
-    expect(screen.getByRole("tab", { name: "子 agent" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("tab", { name: "Git Diff" }));
-    expect(onTabChange).toHaveBeenCalledWith("diff");
+const previewProps: LivePreviewPanelProps & { threadId: string } = {
+  threadId: "t1",
+  state: previewState,
+  processes: [],
+  onJumpToDiff: () => {},
+};
+
+const snapshot: ThreadTelemetrySnapshot = {
+  phase: "decode",
+  model: "claude-x",
+  prefillTokPerSec: 3200,
+  decodeTokPerSec: 184,
+  liveTokPerSec: 184,
+  turnAvgTokPerSec: 176,
+  peakTokPerSec: 210,
+  lastTtftMs: 320,
+  lastOutputTokens: 512,
+  lastEstimated: false,
+  prefillMs: 320,
+  decodeMs: 2780,
+  toolMs: 900,
+  samples: [],
+  calls: [],
+  waterfall: [],
+};
+
+// ---- harness ----------------------------------------------------------------
+
+interface HarnessOverrides {
+  hookThreadId?: string;
+  threadId?: string;
+  workspaceRoot?: string | null;
+  call?: RpcCall;
+  onClose?: () => void;
+  railRows?: ComponentProps<typeof ThreadDetailPanel>["railRows"];
+  activeCount?: number;
+  selectedTaskId?: string | null;
+  onOpenTask?: (taskId: string) => void;
+  traceProps?: ComponentProps<typeof ThreadDetailPanel>["traceProps"];
+  diffProps?: ComponentProps<typeof ThreadDetailPanel>["diffProps"];
+  processProps?: ComponentProps<typeof ThreadDetailPanel>["processProps"];
+  isMobile?: boolean;
+  inferenceTelemetryEnabled?: boolean;
+  inferenceProps?: { snapshot: ThreadTelemetrySnapshot };
+  livePreviewEnabled?: boolean;
+  previewProps?: LivePreviewPanelProps & { threadId: string };
+}
+
+function PanelHarness({
+  hookThreadId = "t1",
+  threadId,
+  workspaceRoot,
+  call,
+  onClose = () => {},
+  railRows = [],
+  activeCount = 0,
+  selectedTaskId = null,
+  onOpenTask = () => {},
+  traceProps: trace = null,
+  diffProps: diff = diffProps,
+  processProps: proc = processProps,
+  isMobile = false,
+  inferenceTelemetryEnabled = false,
+  inferenceProps: inf,
+  livePreviewEnabled = false,
+  previewProps: preview,
+}: HarnessOverrides) {
+  const workspaceTabs = useWorkspaceTabs(hookThreadId);
+  const resolvedCall = call ?? makeBackend().call;
+  return (
+    <ThreadDetailPanel
+      workspaceTabs={workspaceTabs}
+      threadId={threadId ?? hookThreadId}
+      workspaceRoot={workspaceRoot}
+      call={resolvedCall}
+      onClose={onClose}
+      railRows={railRows}
+      activeCount={activeCount}
+      selectedTaskId={selectedTaskId}
+      onOpenTask={onOpenTask}
+      traceProps={trace}
+      diffProps={diff}
+      processProps={proc}
+      isMobile={isMobile}
+      inferenceTelemetryEnabled={inferenceTelemetryEnabled}
+      inferenceProps={inf}
+      livePreviewEnabled={livePreviewEnabled}
+      previewProps={preview}
+    />
+  );
+}
+
+function renderPanel(overrides: HarnessOverrides = {}) {
+  const onClose = overrides.onClose ?? vi.fn();
+  const view = render(<PanelHarness {...overrides} onClose={onClose} />);
+  return { ...view, onClose, overrides };
+}
+
+/** 按 `data-workspace-card` 定位启动器卡片。 */
+function card(kind: string): HTMLButtonElement {
+  const node = document.querySelector<HTMLButtonElement>(
+    `[data-workspace-card="${kind}"]`,
+  );
+  if (!node) throw new Error(`card ${kind} not rendered`);
+  return node;
+}
+
+function queryCard(kind: string): HTMLButtonElement | null {
+  return document.querySelector<HTMLButtonElement>(`[data-workspace-card="${kind}"]`);
+}
+
+/** 标签 wrapper（`data-workspace-tab`）以及其中的关闭按钮。 */
+function tabWrapper(tab: HTMLElement): HTMLElement {
+  const wrapper = tab.closest("[data-workspace-tab]");
+  if (!wrapper) throw new Error("tab wrapper not found");
+  return wrapper as HTMLElement;
+}
+
+function tabId(tab: HTMLElement): string {
+  return tabWrapper(tab).getAttribute("data-workspace-tab") ?? "";
+}
+
+function closeButton(tab: HTMLElement): HTMLButtonElement {
+  const button = tabWrapper(tab).querySelector<HTMLButtonElement>("[data-tab-close]");
+  if (!button) throw new Error("tab close button not found");
+  return button;
+}
+
+function sectionEl(): HTMLElement {
+  return document.querySelector<HTMLElement>('[aria-label="会话详情"]')!;
+}
+
+function sectionWidth(): string {
+  return sectionEl().style.width;
+}
+
+/** 从启动器打开「文件」标签，并点开 `docs/guide.md` 文件标签。 */
+async function openGuideFile(): Promise<void> {
+  fireEvent.click(card("files"));
+  await waitFor(() =>
+    expect(document.querySelector('[data-fs-path="docs/guide.md"]')).not.toBeNull(),
+  );
+  fireEvent.click(document.querySelector('[data-fs-path="docs/guide.md"]')!);
+  await waitFor(() =>
+    expect(screen.getByRole("heading", { level: 1, name: "Hello" })).toBeTruthy(),
+  );
+}
+
+/** 在已打开的 guide 文件标签里切到源码模式并改一笔，直到标签出现 dirty 点。 */
+async function makeGuideDirty(next = "# Hello\n\nEdited"): Promise<HTMLTextAreaElement> {
+  fireEvent.click(screen.getByRole("button", { name: "源码" }));
+  const textarea = screen.getByRole("textbox", { name: "源码" }) as HTMLTextAreaElement;
+  expect(textarea.value).toBe(GUIDE_CONTENT);
+  fireEvent.change(textarea, { target: { value: next } });
+  await waitFor(() =>
+    expect(
+      tabWrapper(screen.getByRole("tab", { name: "guide.md" })).querySelector(
+        "[data-dirty-dot]",
+      ),
+    ).not.toBeNull(),
+  );
+  return textarea;
+}
+
+const railRow = (taskId: string, state: string) => ({
+  taskId,
+  objective: `任务 ${taskId}`,
+  state,
+  lastStep: null,
+  finished: state === "completed",
+  parentTaskId: null,
+  usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 },
+  subagentRole: null,
+  model: null,
+});
+
+const proc = (id: string, state: string): ProcessInfo => ({
+  process_id: id,
+  name: id,
+  pid: 1000,
+  command: `run ${id}`,
+  cwd: "/w",
+  status: { state } as ProcessInfo["status"],
+  ready: false,
+  on_exit: "kill",
+  exit_code: null,
+  elapsed_sec: 1,
+});
+
+describe("ThreadDetailPanel workspace", () => {
+  // ---- 1. 初始启动器与门控 ------------------------------------------------
+
+  it("renders the New Tab launcher on first open with only the ungated cards", () => {
+    renderPanel();
+    expect(screen.getByRole("heading", { name: "工作区" })).toBeTruthy();
+    expect(screen.getByText("选择要打开的功能视图")).toBeTruthy();
+
+    expect(card("files")).toBeTruthy();
+    expect(card("subagents")).toBeTruthy();
+    expect(card("processes")).toBeTruthy();
+    // Git Diff 无开关，恒显示。
+    expect(card("diff")).toBeTruthy();
+    expect(queryCard("inference")).toBeNull();
+    expect(queryCard("preview")).toBeNull();
+
+    const tabs = screen.getAllByRole("tab");
+    expect(tabs).toHaveLength(1);
+    expect(tabs[0]).toBe(screen.getByRole("tab", { name: "新标签页" }));
+    expect(tabs[0].getAttribute("aria-selected")).toBe("true");
   });
 
-  it("shows the child list on the subagents tab and opens a card", () => {
-    const onOpenTask = vi.fn();
-    const rows = [
-      {
-        taskId: "task-7",
-        objective: "整理日志",
-        state: "running",
-        lastStep: "读文件",
-        finished: false,
-        parentTaskId: null,
-        usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 },
-        subagentRole: null,
-        model: null,
-      },
-    ];
-    render(<ThreadDetailPanel {...baseProps} tab="subagents" railRows={rows} onOpenTask={onOpenTask} />);
-    fireEvent.click(screen.getByRole("button", { name: /查看子 agent task-7/ }));
-    expect(onOpenTask).toHaveBeenCalledWith("task-7");
+  it("shows the gated cards only when their flags are on", () => {
+    renderPanel({ inferenceTelemetryEnabled: true, livePreviewEnabled: true });
+    expect(card("inference")).toBeTruthy();
+    expect(card("preview")).toBeTruthy();
+    expect(card("diff")).toBeTruthy();
   });
 
-  it("shows the trace without a second back button of its own", () => {
-    const onBack = vi.fn();
-    render(
-      <ThreadDetailPanel
-        {...baseProps}
-        tab="subagents"
-        selectedTaskId="t1"
-        traceProps={{ ...traceProps, onBack }}
-      />,
+  // ---- 2. 卡片导航与多标签 ------------------------------------------------
+
+  it("opens Files from a card, opens a new launcher tab with +, then opens Subagents alongside Files", async () => {
+    const backend = makeBackend();
+    renderPanel({ call: backend.call });
+
+    fireEvent.click(card("files"));
+    await waitFor(() =>
+      expect(callsOf(backend.calls, "thread/fs/list")).toHaveLength(1),
     );
-    // 轨迹正文直接可见（不再有整条轨迹的展开门），且不显示卡片列表。
-    expect(screen.getByText("first line")).toBeTruthy();
-    expect(screen.queryByText("暂无子 agent")).toBeNull();
+    expect(callsOf(backend.calls, "thread/fs/list")[0].params).toMatchObject({
+      threadId: "t1",
+      path: "",
+      includeHidden: false,
+    });
+    expect(screen.getByRole("searchbox", { name: "过滤文件名…" })).toBeTruthy();
+    // 启动器被原地替换成 Files 标签。
+    expect(screen.queryByRole("heading", { name: "工作区" })).toBeNull();
+    expect(screen.getByRole("tab", { name: "文件" }).getAttribute("aria-selected")).toBe(
+      "true",
+    );
 
-    // 外层重复的「← 返回子 agent 列表」已删除：退出的路只有轨迹自己的面包屑。
-    expect(screen.queryByRole("button", { name: /返回子 agent 列表/ })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /全部/ }));
-    // 面包屑的「‹ 全部」就是退回列表；App 把 `onBack` 绑到 `leaveSubagentTask`。
-    expect(onBack).toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "新建标签页" }));
+    expect(screen.getByRole("heading", { name: "工作区" })).toBeTruthy();
+    expect(screen.getAllByRole("tab")).toHaveLength(2);
+    const filesTab = screen.getByRole("tab", { name: "文件" });
+    const newTab = screen.getByRole("tab", { name: "新标签页" });
+    expect(filesTab.getAttribute("aria-selected")).toBe("false");
+    expect(newTab.getAttribute("aria-selected")).toBe("true");
+
+    fireEvent.click(card("subagents"));
+    expect(screen.getAllByRole("tab")).toHaveLength(2);
+    expect(screen.getByRole("tab", { name: "文件" })).toBeTruthy();
+    expect(
+      screen.getByRole("tab", { name: /子 agent/ }).getAttribute("aria-selected"),
+    ).toBe("true");
+    expect(screen.getByText("暂无子 agent")).toBeTruthy();
   });
 
-  describe("子 agent Tab 的计数", () => {
-    const railRow = (taskId: string, state: string) => ({
-      taskId,
-      objective: `任务 ${taskId}`,
-      state,
-      lastStep: null,
-      finished: state === "completed",
-      parentTaskId: null,
-      usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 },
-      subagentRole: null,
-      model: null,
+  // ---- 3. 从文件树打开文件、关闭回退 ---------------------------------------
+
+  it("opens a file from the explorer as a file tab and returns to the launcher after closing all tabs", async () => {
+    const backend = guideBackend();
+    renderPanel({ call: backend.call });
+
+    await openGuideFile();
+
+    const guideTab = screen.getByRole("tab", { name: "guide.md" });
+    expect(guideTab.getAttribute("title")).toBe("docs/guide.md");
+    expect(guideTab.getAttribute("aria-selected")).toBe("true");
+    // 标签图标按扩展名派生 markdown 字形。
+    expect(guideTab.querySelector('[data-icon-kind="markdown"]')).not.toBeNull();
+    expect(callsOf(backend.calls, "thread/fs/readText")).toHaveLength(1);
+    expect(callsOf(backend.calls, "thread/fs/readText")[0].params).toEqual({
+      threadId: "t1",
+      path: "docs/guide.md",
+    });
+
+    // 文件标签不 dirty：直接关。
+    fireEvent.click(closeButton(guideTab));
+    expect(screen.queryByRole("tab", { name: "guide.md" })).toBeNull();
+    expect(screen.getByRole("tab", { name: "文件" }).getAttribute("aria-selected")).toBe(
+      "true",
+    );
+
+    // 再关掉最后一个 Files 标签 → 替换成新的新标签页启动器。
+    fireEvent.click(closeButton(screen.getByRole("tab", { name: "文件" })));
+    expect(screen.getAllByRole("tab")).toHaveLength(1);
+    expect(screen.getByRole("tab", { name: "新标签页" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "工作区" })).toBeTruthy();
+  });
+
+  // ---- 4. dirty 关闭确认 ---------------------------------------------------
+
+  it("guards closing a dirty file tab with Cancel / Discard / Save & close", async () => {
+    const backend = guideBackend();
+    renderPanel({ call: backend.call });
+    await openGuideFile();
+    await makeGuideDirty();
+
+    const guideTab = screen.getByRole("tab", { name: "guide.md" });
+
+    // Cancel：保留标签与草稿。
+    fireEvent.click(closeButton(guideTab));
+    let alert = document.querySelector<HTMLElement>("[data-unsaved-close]");
+    expect(alert).not.toBeNull();
+    expect(alert!.textContent).toContain("guide.md 有未保存的修改。");
+    const buttons = within(alert!).getAllByRole("button");
+    expect(buttons.map((b) => b.textContent)).toEqual([
+      "保存并关闭",
+      "放弃修改",
+      "取消",
+    ]);
+    fireEvent.click(within(alert!).getByRole("button", { name: "取消" }));
+    expect(document.querySelector("[data-unsaved-close]")).toBeNull();
+    expect(screen.getByRole("tab", { name: "guide.md" })).toBeTruthy();
+    expect((document.querySelector("textarea") as HTMLTextAreaElement).value).toBe(
+      "# Hello\n\nEdited",
+    );
+    expect(
+      tabWrapper(screen.getByRole("tab", { name: "guide.md" })).querySelector(
+        "[data-dirty-dot]",
+      ),
+    ).not.toBeNull();
+
+    // 再次关闭 → Discard：直接关闭，不写盘。
+    fireEvent.click(closeButton(screen.getByRole("tab", { name: "guide.md" })));
+    alert = document.querySelector<HTMLElement>("[data-unsaved-close]")!;
+    fireEvent.click(within(alert).getByRole("button", { name: "放弃修改" }));
+    expect(screen.queryByRole("tab", { name: "guide.md" })).toBeNull();
+    expect(document.querySelector("[data-unsaved-close]")).toBeNull();
+    expect(callsOf(backend.calls, "thread/fs/writeText")).toHaveLength(0);
+  });
+
+  it("Save & close writes with expectedModifiedMs and closes the tab on success", async () => {
+    const backend = guideBackend();
+    renderPanel({ call: backend.call });
+    await openGuideFile();
+    await makeGuideDirty();
+
+    fireEvent.click(closeButton(screen.getByRole("tab", { name: "guide.md" })));
+    const alert = document.querySelector<HTMLElement>("[data-unsaved-close]")!;
+    fireEvent.click(within(alert).getByRole("button", { name: "保存并关闭" }));
+
+    await waitFor(() =>
+      expect(callsOf(backend.calls, "thread/fs/writeText")).toHaveLength(1),
+    );
+    expect(callsOf(backend.calls, "thread/fs/writeText")[0].params).toEqual({
+      threadId: "t1",
+      path: "docs/guide.md",
+      content: "# Hello\n\nEdited",
+      expectedModifiedMs: 1000,
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole("tab", { name: "guide.md" })).toBeNull(),
+    );
+    expect(document.querySelector("[data-unsaved-close]")).toBeNull();
+    expect(screen.getByRole("tab", { name: "文件" }).getAttribute("aria-selected")).toBe(
+      "true",
+    );
+  });
+
+  it("Save & close keeps the tab open when the save reports a conflict", async () => {
+    const backend = guideBackend(() => {
+      throw fsRpcError({ code: "conflict", currentModifiedMs: 1500 }, "file changed");
+    });
+    renderPanel({ call: backend.call });
+    await openGuideFile();
+    await makeGuideDirty();
+
+    fireEvent.click(closeButton(screen.getByRole("tab", { name: "guide.md" })));
+    const alert = document.querySelector<HTMLElement>("[data-unsaved-close]")!;
+    fireEvent.click(within(alert).getByRole("button", { name: "保存并关闭" }));
+
+    await waitFor(() =>
+      expect(document.querySelector("[data-conflict-banner]")).not.toBeNull(),
+    );
+    // 冲突后标签与确认条都还在（用户可继续「强制覆盖保存」/「加载最新内容」）。
+    expect(screen.getByRole("tab", { name: "guide.md" })).toBeTruthy();
+    expect(document.querySelector("[data-unsaved-close]")).not.toBeNull();
+    expect(
+      tabWrapper(screen.getByRole("tab", { name: "guide.md" })).querySelector(
+        "[data-dirty-dot]",
+      ),
+    ).not.toBeNull();
+  });
+
+  // ---- 5. 文件标签草稿保活 -------------------------------------------------
+
+  it("keeps file-tab drafts alive while hidden on another tab", async () => {
+    const backend = guideBackend();
+    renderPanel({ call: backend.call });
+    await openGuideFile();
+    await makeGuideDirty("# Draft kept");
+
+    const guideTab = screen.getByRole("tab", { name: "guide.md" });
+    const pane = document.querySelector<HTMLElement>(
+      `[data-file-pane="${tabId(guideTab)}"]`,
+    )!;
+    expect(pane.className).toContain("flex");
+    expect(pane.className).not.toContain("hidden");
+
+    // 切到新启动器标签：文件标签仍在 DOM，但整块 hidden。
+    fireEvent.click(screen.getByRole("button", { name: "新建标签页" }));
+    expect(screen.getByRole("heading", { name: "工作区" })).toBeTruthy();
+    expect(pane.className).toContain("hidden");
+    expect((document.querySelector("textarea") as HTMLTextAreaElement).value).toBe(
+      "# Draft kept",
+    );
+
+    // 切回文件标签：草稿原样在。
+    fireEvent.click(screen.getByRole("tab", { name: "guide.md" }));
+    expect(pane.className).not.toContain("hidden");
+    expect((document.querySelector("textarea") as HTMLTextAreaElement).value).toBe(
+      "# Draft kept",
+    );
+    expect(
+      tabWrapper(screen.getByRole("tab", { name: "guide.md" })).querySelector(
+        "[data-dirty-dot]",
+      ),
+    ).not.toBeNull();
+  });
+
+  // ---- 6. Live Preview 保活 ------------------------------------------------
+
+  describe("Live Preview keep-alive", () => {
+    it("mounts the frame when the preview tab is open, hides it on other tabs, and unmounts on close", () => {
+      renderPanel({ livePreviewEnabled: true, previewProps });
+      // 未打开预览标签时即使开关开着也不挂载。
+      expect(screen.queryByTestId("preview-frame")).toBeNull();
+
+      fireEvent.click(card("preview"));
+      expect(screen.getByRole("tab", { name: "实时演播台" })).toBeTruthy();
+      expect(screen.getByTestId("preview-frame")).toBeTruthy();
+
+      // 切到另一个标签：frame 仍挂载、整块 hidden。
+      fireEvent.click(screen.getByRole("button", { name: "新建标签页" }));
+      expect(screen.getByRole("heading", { name: "工作区" })).toBeTruthy();
+      const frame = screen.getByTestId("preview-frame");
+      expect(frame.closest(".hidden")).not.toBeNull();
+
+      // 关闭预览标签：整块卸载。
+      fireEvent.click(closeButton(screen.getByRole("tab", { name: "实时演播台" })));
+      expect(screen.queryByRole("tab", { name: "实时演播台" })).toBeNull();
+      expect(screen.queryByTestId("preview-frame")).toBeNull();
+    });
+
+    it("remounts the iframe when the preview threadId changes", () => {
+      const { rerender } = renderPanel({
+        livePreviewEnabled: true,
+        previewProps,
+      });
+      fireEvent.click(card("preview"));
+      const first = screen.getByTestId("preview-frame");
+
+      rerender(
+        <PanelHarness
+          livePreviewEnabled
+          previewProps={{ ...previewProps, threadId: "t2" }}
+        />,
+      );
+      const second = screen.getByTestId("preview-frame");
+      expect(second).toBeTruthy();
+      expect(second).not.toBe(first);
+    });
+  });
+
+  // ---- 7. 既有行为适配 -----------------------------------------------------
+
+  describe("subagents tab", () => {
+    it("shows the child list on the subagents tab and opens a card", () => {
+      const onOpenTask = vi.fn();
+      renderPanel({
+        railRows: [
+          {
+            taskId: "task-7",
+            objective: "整理日志",
+            state: "running",
+            lastStep: "读文件",
+            finished: false,
+            parentTaskId: null,
+            usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 },
+            subagentRole: null,
+            model: null,
+          },
+        ],
+        onOpenTask,
+      });
+      fireEvent.click(card("subagents"));
+      fireEvent.click(screen.getByRole("button", { name: /查看子 agent task-7/ }));
+      expect(onOpenTask).toHaveBeenCalledWith("task-7");
+    });
+
+    it("shows the trace without a second back button of its own", () => {
+      const onBack = vi.fn();
+      renderPanel({
+        selectedTaskId: "t1",
+        traceProps: { ...traceProps, onBack },
+      });
+      fireEvent.click(card("subagents"));
+      expect(screen.getByText("first line")).toBeTruthy();
+      expect(screen.queryByText("暂无子 agent")).toBeNull();
+      expect(screen.queryByRole("button", { name: /返回子 agent 列表/ })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: /全部/ }));
+      expect(onBack).toHaveBeenCalled();
     });
 
     it("names the tab plainly when there are no children", () => {
-      render(<ThreadDetailPanel {...baseProps} tab="subagents" railRows={[]} />);
+      renderPanel({ railRows: [] });
+      fireEvent.click(card("subagents"));
       const tab = screen.getByRole("tab", { name: "子 agent" });
       expect(tab.textContent).toBe("子 agent");
     });
 
     it("shows active over total with a spinning ring while any child is running", () => {
-      const rows = [
-        railRow("a", "running"),
-        railRow("b", "waiting_for_permission"),
-        railRow("c", "completed"),
-      ];
-      render(
-        <ThreadDetailPanel {...baseProps} tab="subagents" railRows={rows} activeCount={2} />,
-      );
-
+      renderPanel({
+        railRows: [
+          railRow("a", "running"),
+          railRow("b", "waiting_for_permission"),
+          railRow("c", "completed"),
+        ],
+        activeCount: 2,
+      });
+      fireEvent.click(card("subagents"));
       const tab = screen.getByRole("tab", { name: /子 agent/ });
       expect(tab.textContent).toContain("2/3");
-      // 旋转环是共享状态图标，不是 Tab 自己画的一个点。
       const icon = tab.querySelector("[data-subagent-status-icon]");
       expect(icon).not.toBeNull();
       expect(icon!.getAttribute("data-variant")).toBe("ring");
     });
 
     it("shows just the total once every child has settled", () => {
-      const rows = [railRow("a", "completed"), railRow("b", "failed")];
-      render(
-        <ThreadDetailPanel {...baseProps} tab="subagents" railRows={rows} activeCount={0} />,
-      );
-
+      renderPanel({
+        railRows: [railRow("a", "completed"), railRow("b", "failed")],
+        activeCount: 0,
+      });
+      fireEvent.click(card("subagents"));
       const tab = screen.getByRole("tab", { name: /子 agent/ });
       expect(tab.textContent).toContain("子 agent 2");
       expect(tab.querySelector("[data-subagent-status-icon]")).toBeNull();
     });
   });
 
-  it("shows the diff body on the diff tab", () => {
-    render(
-      <ThreadDetailPanel {...baseProps} tab="diff" diffProps={{ ...diffProps, error: "boom" }} />,
-    );
-    expect(screen.getByText("boom")).toBeTruthy();
-  });
+  describe("processes tab", () => {
+    it("lists processes on the processes tab and opens one", () => {
+      const onOpenProcess = vi.fn();
+      renderPanel({
+        processProps: { ...processProps, onOpenProcess },
+      });
+      fireEvent.click(card("processes"));
+      expect(screen.getByText("dev")).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: /查看进程 dev/ }));
+      expect(onOpenProcess).toHaveBeenCalledWith("proc_1");
+    });
 
-  it("offers a processes tab that switches on click", () => {
-    const onTabChange = vi.fn();
-    render(<ThreadDetailPanel {...baseProps} tab="subagents" onTabChange={onTabChange} />);
-    fireEvent.click(screen.getByRole("tab", { name: /后台进程/ }));
-    expect(onTabChange).toHaveBeenCalledWith("processes");
-  });
-
-  it("lists processes on the processes tab and opens one", () => {
-    const onOpenProcess = vi.fn();
-    render(
-      <ThreadDetailPanel
-        {...baseProps}
-        tab="processes"
-        processProps={{ ...processProps, onOpenProcess }}
-      />,
-    );
-    expect(screen.getByText("dev")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: /查看进程 dev/ }));
-    expect(onOpenProcess).toHaveBeenCalledWith("proc_1");
-  });
-
-  it("shows process detail with output on the processes tab when one is selected", () => {
-    render(
-      <ThreadDetailPanel
-        {...baseProps}
-        tab="processes"
-        processProps={{
+    it("shows process detail with output when one is selected", () => {
+      renderPanel({
+        processProps: {
           ...processProps,
           selectedProcessId: "proc_1",
           output: { stdout: "ready on 3000\n", stderr: "", truncated: false },
-        }}
-      />,
-    );
-    expect(screen.getByText(/ready on 3000/)).toBeTruthy();
-    expect(screen.getByRole("button", { name: /返回进程列表/ })).toBeTruthy();
-  });
-
-  describe("后台进程 Tab 的计数", () => {
-    const proc = (id: string, state: string) => ({
-      process_id: id,
-      name: id,
-      pid: 1000,
-      command: `run ${id}`,
-      cwd: "/w",
-      status: { state },
-      ready: false,
-      on_exit: "kill" as const,
-      exit_code: null,
-      elapsed_sec: 1,
+        },
+      });
+      fireEvent.click(card("processes"));
+      expect(screen.getByText(/ready on 3000/)).toBeTruthy();
+      expect(screen.getByRole("button", { name: /返回进程列表/ })).toBeTruthy();
     });
 
-    const tabWith = (processes: ReturnType<typeof proc>[]) => {
-      render(
-        <ThreadDetailPanel
-          {...baseProps}
-          tab="processes"
-          processProps={{ ...processProps, processes }}
-        />,
-      );
+    const tabWith = (processes: ProcessInfo[]) => {
+      renderPanel({ processProps: { ...processProps, processes } });
+      fireEvent.click(card("processes"));
       return screen.getByRole("tab", { name: /后台进程/ });
     };
 
@@ -291,249 +837,54 @@ describe("ThreadDetailPanel", () => {
     });
   });
 
-  /*
-   * 推理速度 Tab（实验特性 `inference_telemetry`）。
-   *
-   * 门控在面板内：`inferenceTelemetryEnabled` 为假时连 Tab 按钮都不该存在，
-   * 这样 release 构建与开关关闭时的侧栏与改动前逐像素一致。
-   */
-  describe("推理 Tab", () => {
-    const snapshot = {
-      phase: "decode" as const,
-      model: "claude-x",
-      prefillTokPerSec: 3200,
-      decodeTokPerSec: 184,
-      liveTokPerSec: 184,
-      turnAvgTokPerSec: 176,
-      peakTokPerSec: 210,
-      lastTtftMs: 320,
-      lastOutputTokens: 512,
-      lastEstimated: false,
-      prefillMs: 320,
-      decodeMs: 2780,
-      toolMs: 900,
-      samples: [],
-      calls: [],
-      waterfall: [],
-    };
+  it("shows the diff body on the diff tab", () => {
+    renderPanel({ diffProps: { ...diffProps, error: "boom" } });
+    fireEvent.click(card("diff"));
+    expect(screen.getByText("boom")).toBeTruthy();
+  });
 
-    const inferenceProps = {
-      snapshot,
-    };
-
-    it("hides the inference tab unless the flag is on", () => {
-      render(<ThreadDetailPanel {...baseProps} tab="subagents" />);
-      expect(screen.queryByRole("tab", { name: "推理速度" })).toBeNull();
-
-      cleanup();
-      render(
-        <ThreadDetailPanel
-          {...baseProps}
-          tab="subagents"
-          inferenceTelemetryEnabled={false}
-          inferenceProps={inferenceProps}
-        />,
-      );
-      expect(screen.queryByRole("tab", { name: "推理速度" })).toBeNull();
-    });
-
+  describe("inference tab", () => {
     it("renders the inference tab and its panel when the flag is on", () => {
-      render(
-        <ThreadDetailPanel
-          {...baseProps}
-          tab="inference"
-          inferenceTelemetryEnabled
-          inferenceProps={inferenceProps}
-        />,
-      );
+      renderPanel({
+        inferenceTelemetryEnabled: true,
+        inferenceProps: { snapshot },
+      });
+      fireEvent.click(card("inference"));
       expect(screen.getByRole("tab", { name: "推理速度" })).toBeTruthy();
       expect(screen.getByTestId("inference-panel")).toBeTruthy();
     });
 
-    it("switches to the inference tab on click", () => {
-      const onTabChange = vi.fn();
-      render(
-        <ThreadDetailPanel
-          {...baseProps}
-          tab="subagents"
-          onTabChange={onTabChange}
-          inferenceTelemetryEnabled
-          inferenceProps={inferenceProps}
-        />,
-      );
-      fireEvent.click(screen.getByRole("tab", { name: "推理速度" }));
-      expect(onTabChange).toHaveBeenCalledWith("inference");
+    it("does not render an inference card when the flag is off", () => {
+      renderPanel({ inferenceTelemetryEnabled: false, inferenceProps: { snapshot } });
+      expect(queryCard("inference")).toBeNull();
     });
   });
 
-  /*
-   * 实时演播台 Tab（实验特性 `live_preview`）。
-   *
-   * 与「推理速度」同一门控：开关关闭时连 Tab 按钮都不渲染；开启时若同会话内
-   * 切走 Tab，iframe 只隐藏不卸载（保活），换会话则由 `threadId` 的 key 重建。
-   */
-  describe("实时演播台 Tab", () => {
-    const previewState = {
-      url: "http://localhost:5173",
-      setUrl: () => {},
-      detectedUrls: [],
-      reloadNonce: 0,
-      reload: () => {},
-      viewport: "auto" as const,
-      setViewport: () => {},
-      demoWide: false,
-      toggleDemoWide: () => {},
-      autoReload: false,
-      toggleAutoReload: vi.fn(),
-      steps: [],
-      checkoutStep: null,
-      playing: false,
-      play: () => {},
-      pause: () => {},
-      intervalMs: 1500 as const,
-      setIntervalMs: () => {},
-      hotReloadToast: null,
-      refreshTimeline: async () => {},
-      checkout: async () => {},
-      toggleSkipped: async () => {},
-      onSnapshotAdded: () => {},
-      loading: false,
-      error: null,
-    };
+  it("highlights the active tab with accent text and bottom indicator border", () => {
+    renderPanel({ livePreviewEnabled: true, previewProps });
+    fireEvent.click(card("files"));
+    fireEvent.click(screen.getByRole("button", { name: "新建标签页" }));
+    fireEvent.click(card("preview"));
+    const previewTab = screen.getByRole("tab", { name: "实时演播台" });
+    const filesTab = screen.getByRole("tab", { name: "文件" });
+    expect(previewTab.className).toContain("text-accent-fg");
+    expect(previewTab.className).toContain("border-accent-solid");
+    expect(filesTab.className).toContain("border-transparent");
+  });
 
-    const previewProps = {
-      threadId: "t1",
-      state: previewState,
-      processes: [],
-      onJumpToDiff: () => {},
-    };
+  // ---- 宽度 / 拖拽 / 预览演示加宽 ------------------------------------------
 
-    const sectionWidth = (container: HTMLElement) =>
-      (container.querySelector('[aria-label="会话详情"]') as HTMLElement).style.width;
-
-    it("hides the preview tab unless the flag is on", () => {
-      render(<ThreadDetailPanel {...baseProps} tab="subagents" />);
-      expect(screen.queryByRole("tab", { name: "实时演播台" })).toBeNull();
-
-      cleanup();
-      render(
-        <ThreadDetailPanel
-          {...baseProps}
-          tab="subagents"
-          livePreviewEnabled={false}
-          previewProps={previewProps}
-        />,
-      );
-      expect(screen.queryByRole("tab", { name: "实时演播台" })).toBeNull();
-    });
-
-    it("renders the preview tab and keeps the frame mounted when the flag is on", () => {
-      render(
-        <ThreadDetailPanel
-          {...baseProps}
-          tab="preview"
-          livePreviewEnabled
-          previewProps={previewProps}
-        />,
-      );
-      expect(screen.getByRole("tab", { name: "实时演播台" })).toBeTruthy();
-      expect(screen.getByTestId("preview-frame")).toBeTruthy();
-    });
-
-    it("switches to the preview tab on click", () => {
-      const onTabChange = vi.fn();
-      render(
-        <ThreadDetailPanel
-          {...baseProps}
-          tab="subagents"
-          onTabChange={onTabChange}
-          livePreviewEnabled
-          previewProps={previewProps}
-        />,
-      );
-      fireEvent.click(screen.getByRole("tab", { name: "实时演播台" }));
-      expect(onTabChange).toHaveBeenCalledWith("preview");
-    });
-
-    it("highlights the active tab with accent text and bottom indicator border", () => {
-      render(
-        <ThreadDetailPanel
-          {...baseProps}
-          tab="preview"
-          livePreviewEnabled
-          previewProps={{ ...previewProps, threadId: "t1" }}
-        />,
-      );
-      const previewTab = screen.getByRole("tab", { name: "实时演播台" });
-      const diffTab = screen.getByRole("tab", { name: "Git Diff" });
-      expect(previewTab.className).toContain("text-accent-fg");
-      expect(previewTab.className).toContain("border-accent-solid");
-      expect(diffTab.className).toContain("border-transparent");
-    });
-
-    it("keeps the iframe mounted but hidden while on another tab (same thread)", () => {
-      const { rerender } = render(
-        <ThreadDetailPanel
-          {...baseProps}
-          tab="preview"
-          livePreviewEnabled
-          previewProps={previewProps}
-        />,
-      );
-      expect(screen.getByTestId("preview-frame")).toBeTruthy();
-
-      rerender(
-        <ThreadDetailPanel
-          {...baseProps}
-          tab="diff"
-          livePreviewEnabled
-          previewProps={previewProps}
-        />,
-      );
-      // 仍在 DOM 里（保活），但整块被 `hidden` 包住。
-      const frame = screen.getByTestId("preview-frame");
-      expect(frame.closest(".hidden")).not.toBeNull();
-    });
-
-    it("remounts the iframe on thread change", () => {
-      const { rerender } = render(
-        <ThreadDetailPanel
-          {...baseProps}
-          tab="preview"
-          livePreviewEnabled
-          previewProps={previewProps}
-        />,
-      );
-      expect(screen.getByTestId("preview-frame")).toBeTruthy();
-
-      rerender(
-        <ThreadDetailPanel
-          {...baseProps}
-          tab="preview"
-          livePreviewEnabled
-          previewProps={{ ...previewProps, threadId: "t2" }}
-        />,
-      );
-      // 新会话的 key 重建子树：画面仍渲染，但这是重新挂载的一份。
-      expect(screen.getByTestId("preview-frame")).toBeTruthy();
-    });
-
+  describe("panel width and resize", () => {
     it("widens to 640px only in preview demo mode and never persists it", () => {
-      localStorage.removeItem(PANEL_WIDTH_STORAGE_KEY);
-      const { container, rerender } = render(
-        <ThreadDetailPanel
-          {...baseProps}
-          tab="preview"
-          livePreviewEnabled
-          previewProps={previewProps}
-        />,
-      );
-      expect(sectionWidth(container)).toBe(`${DEFAULT_PANEL_WIDTH}px`);
+      const { rerender } = renderPanel({
+        livePreviewEnabled: true,
+        previewProps,
+      });
+      fireEvent.click(card("preview"));
+      expect(sectionWidth()).toBe(`${DEFAULT_PANEL_WIDTH}px`);
 
       rerender(
-        <ThreadDetailPanel
-          {...baseProps}
-          tab="preview"
+        <PanelHarness
           livePreviewEnabled
           previewProps={{ ...previewProps, state: { ...previewState, demoWide: true } }}
         />,
@@ -544,45 +895,41 @@ describe("ThreadDetailPanel", () => {
         Math.max(320, Math.floor(window.innerWidth * 0.6)),
         window.innerWidth,
       );
-      expect(sectionWidth(container)).toBe(`${capped}px`);
+      expect(sectionWidth()).toBe(`${capped}px`);
       expect(capped).toBeGreaterThan(DEFAULT_PANEL_WIDTH);
       expect(localStorage.getItem(PANEL_WIDTH_STORAGE_KEY)).toBeNull();
 
-      // 切走预览 Tab：临时宽度只属于预览，立刻还原。
-      rerender(
-        <ThreadDetailPanel
-          {...baseProps}
-          tab="diff"
-          livePreviewEnabled
-          previewProps={{ ...previewProps, state: { ...previewState, demoWide: true } }}
-        />,
-      );
-      expect(sectionWidth(container)).toBe(`${DEFAULT_PANEL_WIDTH}px`);
+      // 切走预览标签：临时宽度只属于预览，立刻还原。
+      fireEvent.click(screen.getByRole("button", { name: "新建标签页" }));
+      expect(sectionWidth()).toBe(`${DEFAULT_PANEL_WIDTH}px`);
       expect(localStorage.getItem(PANEL_WIDTH_STORAGE_KEY)).toBeNull();
     });
 
     it("never widens preview on mobile", () => {
-      const { container } = render(
-        <ThreadDetailPanel
-          {...baseProps}
-          tab="preview"
-          isMobile
-          livePreviewEnabled
-          previewProps={{ ...previewProps, state: { ...previewState, demoWide: true } }}
-        />,
-      );
-      expect(sectionWidth(container)).toBe("");
+      renderPanel({
+        isMobile: true,
+        livePreviewEnabled: true,
+        previewProps: { ...previewProps, state: { ...previewState, demoWide: true } },
+      });
+      fireEvent.click(card("preview"));
+      expect(sectionWidth()).toBe("");
+    });
+
+    it("caps a persisted normal width at 60% of the viewport", () => {
+      localStorage.setItem(PANEL_WIDTH_STORAGE_KEY, "900");
+      const origWidth = window.innerWidth;
+      Object.defineProperty(window, "innerWidth", { value: 1024, configurable: true });
+      try {
+        renderPanel();
+        // min(900, max(320, floor(1024 * 0.6)) = 614, 1024) = 614
+        expect(sectionWidth()).toBe("614px");
+      } finally {
+        Object.defineProperty(window, "innerWidth", { value: origWidth, configurable: true });
+      }
     });
 
     it("mounts a drag shield over the panel body while resizing and removes it on mouseup", () => {
-      render(
-        <ThreadDetailPanel
-          {...baseProps}
-          tab="preview"
-          livePreviewEnabled
-          previewProps={previewProps}
-        />,
-      );
+      renderPanel();
       expect(screen.queryByTestId("detail-panel-drag-shield")).toBeNull();
 
       const handle = screen.getByRole("separator", { name: "调整会话详情栏宽度" });
@@ -595,37 +942,31 @@ describe("ThreadDetailPanel", () => {
     });
 
     it("starts dragging from the effective width in demoWide mode and exits demoWide on move", () => {
-      localStorage.removeItem(PANEL_WIDTH_STORAGE_KEY);
       const toggleDemoWide = vi.fn();
-      const { container, rerender } = render(
-        <ThreadDetailPanel
-          {...baseProps}
-          tab="preview"
-          livePreviewEnabled
-          previewProps={{
-            ...previewProps,
-            state: { ...previewState, demoWide: true, toggleDemoWide },
-          }}
-        />,
-      );
+      const { rerender } = renderPanel({
+        livePreviewEnabled: true,
+        previewProps: {
+          ...previewProps,
+          state: { ...previewState, demoWide: true, toggleDemoWide },
+        },
+      });
+      fireEvent.click(card("preview"));
       const initialEffective = Math.min(
         640,
         Math.max(320, Math.floor(window.innerWidth * 0.6)),
         window.innerWidth,
       );
-      expect(sectionWidth(container)).toBe(`${initialEffective}px`);
+      expect(sectionWidth()).toBe(`${initialEffective}px`);
 
       const handle = screen.getByRole("separator", { name: "调整会话详情栏宽度" });
       fireEvent.mouseDown(handle, { clientX: 500 });
-      // 向右拖 100px（缩窄）：从 effectiveWidth 起算，应立即退出 demoWide 并缩到 initialEffective - 100。
+      // 向右拖 100px（缩窄）：从 effectiveWidth 起算，立即退出 demoWide。
       fireEvent.mouseMove(document, { clientX: 600 });
       expect(toggleDemoWide).toHaveBeenCalledTimes(1);
 
       // 模拟父状态因 toggleDemoWide 变为 false。
       rerender(
-        <ThreadDetailPanel
-          {...baseProps}
-          tab="preview"
+        <PanelHarness
           livePreviewEnabled
           previewProps={{
             ...previewProps,
@@ -634,63 +975,59 @@ describe("ThreadDetailPanel", () => {
         />,
       );
       fireEvent.mouseUp(document);
-      expect(sectionWidth(container)).toBe(`${initialEffective - 100}px`);
+      expect(sectionWidth()).toBe(`${initialEffective - 100}px`);
     });
 
     it("recomputes the demoWide viewport safety cap on window resize", () => {
       const origWidth = window.innerWidth;
       Object.defineProperty(window, "innerWidth", { value: 1200, configurable: true });
       try {
-        const { container } = render(
-          <ThreadDetailPanel
-            {...baseProps}
-            tab="preview"
-            livePreviewEnabled
-            previewProps={{
-              ...previewProps,
-              state: { ...previewState, demoWide: true },
-            }}
-          />,
-        );
-        expect(sectionWidth(container)).toBe("640px");
+        renderPanel({
+          livePreviewEnabled: true,
+          previewProps: {
+            ...previewProps,
+            state: { ...previewState, demoWide: true },
+          },
+        });
+        fireEvent.click(card("preview"));
+        expect(sectionWidth()).toBe("640px");
 
         act(() => {
           Object.defineProperty(window, "innerWidth", { value: 800, configurable: true });
           window.dispatchEvent(new Event("resize"));
         });
         // 800 * 0.6 = 480 < 640
-        expect(sectionWidth(container)).toBe("480px");
+        expect(sectionWidth()).toBe("480px");
       } finally {
         Object.defineProperty(window, "innerWidth", { value: origWidth, configurable: true });
       }
     });
-  });
 
-  it("closes through the panel header", () => {
-    const onClose = vi.fn();
-    render(<ThreadDetailPanel {...baseProps} tab="subagents" onClose={onClose} />);
-    fireEvent.click(screen.getByRole("button", { name: "关闭详情" }));
-    expect(onClose).toHaveBeenCalled();
-  });
+    it("closes through the panel header", () => {
+      const { onClose } = renderPanel();
+      fireEvent.click(screen.getByRole("button", { name: "关闭详情" }));
+      expect(onClose).toHaveBeenCalled();
+    });
 
-  // 右栏宽度可拖拽：手柄在左缘，往左拖变宽。桌面端才有手柄。
-  it("resizes by dragging the left-edge handle and persists the width", () => {
-    localStorage.removeItem(PANEL_WIDTH_STORAGE_KEY);
-    const { container } = render(<ThreadDetailPanel {...baseProps} tab="subagents" />);
-    const section = container.querySelector('[aria-label="会话详情"]') as HTMLElement;
-    expect(section.style.width).toBe(`${DEFAULT_PANEL_WIDTH}px`);
+    // 右栏宽度可拖拽：手柄在左缘，往左拖变宽。桌面端才有手柄。
+    it("resizes by dragging the left-edge handle and persists the width", () => {
+      renderPanel();
+      expect(sectionWidth()).toBe(`${DEFAULT_PANEL_WIDTH}px`);
 
-    const handle = screen.getByRole("separator", { name: "调整会话详情栏宽度" });
-    fireEvent.mouseDown(handle, { clientX: 500 });
-    fireEvent.mouseMove(document, { clientX: 440 }); // 往左 60px → 变宽 60px
-    fireEvent.mouseUp(document);
+      const handle = screen.getByRole("separator", { name: "调整会话详情栏宽度" });
+      fireEvent.mouseDown(handle, { clientX: 500 });
+      fireEvent.mouseMove(document, { clientX: 440 }); // 往左 60px → 变宽 60px
+      fireEvent.mouseUp(document);
 
-    expect(section.style.width).toBe(`${DEFAULT_PANEL_WIDTH + 60}px`);
-    expect(localStorage.getItem(PANEL_WIDTH_STORAGE_KEY)).toBe(String(DEFAULT_PANEL_WIDTH + 60));
-  });
+      expect(sectionWidth()).toBe(`${DEFAULT_PANEL_WIDTH + 60}px`);
+      expect(localStorage.getItem(PANEL_WIDTH_STORAGE_KEY)).toBe(
+        String(DEFAULT_PANEL_WIDTH + 60),
+      );
+    });
 
-  it("omits the resize handle on mobile", () => {
-    render(<ThreadDetailPanel {...baseProps} tab="subagents" isMobile />);
-    expect(screen.queryByRole("separator", { name: "调整会话详情栏宽度" })).toBeNull();
+    it("omits the resize handle on mobile", () => {
+      renderPanel({ isMobile: true });
+      expect(screen.queryByRole("separator", { name: "调整会话详情栏宽度" })).toBeNull();
+    });
   });
 });
