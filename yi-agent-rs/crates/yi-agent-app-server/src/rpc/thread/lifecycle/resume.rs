@@ -8,11 +8,11 @@ use crate::protocol::{
 };
 use crate::rpc::{AppState, Flow};
 use crate::server::{
-    BuiltAgent, ProcessWatch, attach_delegation, chunk_items_for_replay,
+    BuiltAgent, DriverChannels, DriverRuntime, DriverServices, ProcessWatch,
+    SessionAssembleContext, SessionDriverCtx, attach_delegation, chunk_items_for_replay,
     interrupt_and_wait_for_persist, notify_delegation_unavailable, replace_children_watch,
-    require_thread_id, run_thread_driver, store_lookup, watch_processes, with_session_extra_roots,
-    with_session_model_ref, with_session_preserve_thinking, with_session_reasoning_effort,
-    write_notification, write_notification_await,
+    require_thread_id, run_thread_driver, store_lookup, watch_processes, write_notification,
+    write_notification_await,
 };
 use crate::session::{InterjectionRequest, SessionCommand, ThreadSession, TurnPrompt};
 use serde_json::json;
@@ -233,22 +233,19 @@ pub(crate) async fn handle(
                 tokio::task::yield_now().await;
             }
 
-            let built = match with_session_model_ref(loaded.meta.model_ref.clone(), || {
-                with_session_extra_roots(extra_roots.clone(), || {
-                    with_session_reasoning_effort(loaded.meta.reasoning_effort.clone(), || {
-                        with_session_preserve_thinking(loaded.meta.preserve_thinking, || {
-                            // 组长身份取自**落盘 meta**(唯一权威),不是标题或 cwd,且必须
-                            // 与 `lead_gate` 实时状态做「与」运算(spec §4.3/§4.5):开关关闭时
-                            // 既有组长按普通会话恢复,不注册组长工具,也不应再拿到组长角色提示词。
-                            crate::server::with_session_is_lead(
-                                crate::lead_gate::is_lead_agent_enabled(Some(state.lead_gate))
-                                    && crate::thread_store::is_lead_meta(&loaded.meta),
-                                || (state.build_agent)(Some(session), Path::new(&cwd), mode),
-                            )
-                        })
-                    })
-                })
-            }) {
+            // 组长身份取自**落盘 meta**(唯一权威),不是标题或 cwd,且必须
+            // 与 `lead_gate` 实时状态做「与」运算(spec §4.3/§4.5):开关关闭时
+            // 既有组长按普通会话恢复,不注册组长工具,也不应再拿到组长角色提示词。
+            let ctx = SessionAssembleContext::default()
+                .with_model_ref(loaded.meta.model_ref.clone())
+                .with_extra_roots(extra_roots.clone())
+                .with_reasoning_effort(loaded.meta.reasoning_effort.clone())
+                .with_preserve_thinking(Some(loaded.meta.preserve_thinking))
+                .with_is_lead(
+                    crate::lead_gate::is_lead_agent_enabled(Some(state.lead_gate))
+                        && crate::thread_store::is_lead_meta(&loaded.meta),
+                );
+            let built = match (state.build_agent)(Some(session), Path::new(&cwd), mode, &ctx) {
                 Ok(a) => a,
                 Err(e) => {
                     state.err(id, RpcError::internal(e.to_string())).await?;
@@ -516,45 +513,51 @@ pub(crate) async fn handle(
             let driver_client = state.client.clone();
             let driver_turn_tx = state.turn_tx.clone();
             let driver_thread_id = thread_id.clone();
-            tokio::spawn(run_thread_driver(
-                driver_thread_id,
-                agent,
-                prompt_rx,
-                interrupt_rx,
-                interject_rx,
-                Arc::clone(&in_flight_interjections),
-                session_rx,
-                driver_hub,
-                driver_client,
-                driver_turn_tx,
-                decision_tx,
-                Arc::clone(state.pending),
-                state.permission_timeout,
-                Arc::clone(state.perm_seq),
-                catalog,
-                Arc::clone(&thread_store),
-                Arc::clone(&store_status),
-                provider,
-                config,
-                subagent_rx,
-                mcp,
-                mcp_workdir,
-                side_source,
-                // A degraded re-open is still a re-open; this is how a later turn
-                // retries the attach with this conversation's resolved baseline.
-                Some(crate::server::thread_index::DelegationReattacher::new(
-                    state.runtimes,
-                    state.thread_roots,
-                    state.models_path,
-                    state.cfg,
-                    &cwd,
-                    &thread_id,
-                    &extra_roots,
-                    state.live_settings,
-                    Some(resolved_baseline.baseline),
-                )),
-                context_inspector,
-            ));
+            tokio::spawn(run_thread_driver(SessionDriverCtx {
+                thread_id: driver_thread_id,
+                channels: DriverChannels {
+                    prompt_rx,
+                    interrupt_rx,
+                    interject_rx,
+                    in_flight_interjections: Arc::clone(&in_flight_interjections),
+                    session_rx,
+                    turn_tx: driver_turn_tx,
+                    decision_tx,
+                    subagent_rx,
+                },
+                services: DriverServices {
+                    hub: driver_hub,
+                    client: driver_client,
+                    pending: Arc::clone(state.pending),
+                    permission_timeout: state.permission_timeout,
+                    perm_seq: Arc::clone(state.perm_seq),
+                    catalog,
+                    store: Arc::clone(&thread_store),
+                    status: Arc::clone(&store_status),
+                    mcp,
+                    mcp_workdir,
+                    side_source,
+                    // A degraded re-open is still a re-open; this is how a later turn
+                    // retries the attach with this conversation's resolved baseline.
+                    reattacher: Some(crate::server::thread_index::DelegationReattacher::new(
+                        state.runtimes,
+                        state.thread_roots,
+                        state.models_path,
+                        state.cfg,
+                        &cwd,
+                        &thread_id,
+                        &extra_roots,
+                        state.live_settings,
+                        Some(resolved_baseline.baseline),
+                    )),
+                    context_inspector,
+                },
+                runtime: DriverRuntime {
+                    agent,
+                    provider,
+                    config,
+                },
+            }));
 
             // 回放:thread/started → 若干批量 items/completed → 最近用量 → 响应。
             write_notification(

@@ -91,6 +91,7 @@ impl Host {
             Option<yi_agent_core::Session>,
             &Path,
             crate::thread_store::ThreadMode,
+            &crate::server::SessionAssembleContext,
         ) -> anyhow::Result<BuiltAgent>,
     {
         ServeLauncher {
@@ -224,10 +225,12 @@ async fn the_launcher_starts_a_registered_session_with_a_title_and_a_first_turn(
 async fn a_failing_build_leaves_no_session_behind() {
     let mut host = Host::new();
     let workdir = host.workdir.clone();
-    let build_failure =
-        |_s: Option<yi_agent_core::Session>, _cwd: &Path, _m: crate::thread_store::ThreadMode| {
-            Err::<BuiltAgent, _>(anyhow::anyhow!("no model for you"))
-        };
+    let build_failure = |_s: Option<yi_agent_core::Session>,
+                         _cwd: &Path,
+                         _m: crate::thread_store::ThreadMode,
+                         _ctx: &crate::server::SessionAssembleContext| {
+        Err::<BuiltAgent, _>(anyhow::anyhow!("no model for you"))
+    };
     {
         let mut launcher = host.launcher(&build_failure);
         let error = launch_via_driver(
@@ -260,6 +263,7 @@ where
         Option<yi_agent_core::Session>,
         &Path,
         crate::thread_store::ThreadMode,
+        &crate::server::SessionAssembleContext,
     ) -> anyhow::Result<BuiltAgent>,
 {
     SessionLauncher::launch(
@@ -706,11 +710,12 @@ impl RecordingFactory {
         Option<yi_agent_core::Session>,
         &Path,
         crate::thread_store::ThreadMode,
+        &crate::server::SessionAssembleContext,
     ) -> anyhow::Result<BuiltAgent> {
         let seen = Arc::clone(&self.seen);
-        move |session, cwd, mode| {
+        move |session, cwd, mode, ctx| {
             seen.lock().unwrap().push(session.clone());
-            build_test_agent(session, cwd, mode)
+            build_test_agent(session, cwd, mode, ctx)
         }
     }
 }
@@ -926,8 +931,9 @@ async fn resume_append_cold_applies_the_restored_usage_to_the_built_agent() {
     let recorded = Arc::clone(&seen_tokens);
     let builder = move |session: Option<yi_agent_core::Session>,
                         cwd: &Path,
-                        mode: crate::thread_store::ThreadMode| {
-        let built = build_test_agent(session, cwd, mode)?;
+                        mode: crate::thread_store::ThreadMode,
+                        ctx: &crate::server::SessionAssembleContext| {
+        let built = build_test_agent(session, cwd, mode, ctx)?;
         // 记录「实际建出的 agent 的 live session 句柄」。`build_test_agent` 已经把
         // 历史装进这个句柄,故读到什么就是 agent 真正会用的上下文。
         recorded.lock().unwrap().push(
@@ -1639,12 +1645,13 @@ async fn resume_append_after_a_real_first_turn_keeps_the_transcript() {
     let recorder = Arc::clone(&restored);
     let builder = move |session: Option<yi_agent_core::Session>,
                         cwd: &Path,
-                        mode: crate::thread_store::ThreadMode| {
+                        mode: crate::thread_store::ThreadMode,
+                        ctx: &crate::server::SessionAssembleContext| {
         recorder
             .lock()
             .unwrap()
             .push(session.as_ref().map(|s| s.messages().len()));
-        build_test_agent(session, cwd, mode)
+        build_test_agent(session, cwd, mode, ctx)
     };
     let returned = SessionLauncher::launch(
         &mut host.launcher(&builder),
@@ -1675,8 +1682,11 @@ fn build_usage_agent_for_resume() -> impl Fn(
     Option<yi_agent_core::Session>,
     &Path,
     crate::thread_store::ThreadMode,
+    &crate::server::SessionAssembleContext,
 ) -> anyhow::Result<BuiltAgent> {
-    |session, cwd, mode| crate::server::tests::build_usage_agent_for_tests(session, cwd, mode)
+    |session, cwd, mode, ctx| {
+        crate::server::tests::build_usage_agent_for_tests(session, cwd, mode, ctx)
+    }
 }
 
 /// spec §5.1:冷装配**必须**在实际构造 bash 工具时应用 env;装配失败不得降级成

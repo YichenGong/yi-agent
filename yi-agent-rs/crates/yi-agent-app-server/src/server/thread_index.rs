@@ -16,9 +16,9 @@ use yi_agent_subagent::thread_root::ThreadRoot;
 
 // 这些项仍由 `server.rs`（或其子模块经其 re-export）提供。
 use crate::server::{
-    BuiltAgent, ProjectRuntimes, ThreadRoots, attach_cwd_runtime_with, build_runtime_tooling,
-    err_response, project_key, read_task_trace, wrap_for_delegation, write_notification,
-    write_response,
+    BuiltAgent, ProjectRuntimes, SessionAssembleContext, ThreadRoots, attach_cwd_runtime_with,
+    build_runtime_tooling, err_response, project_key, read_task_trace, wrap_for_delegation,
+    write_notification, write_response,
 };
 
 /// 标签显示名的长度上限。必须与前端 `desktop/src/lib/threadTags.ts` 的
@@ -277,9 +277,8 @@ pub(crate) fn attach_delegation(
     cwd: &str,
     thread_id: &str,
     theme: &crate::theme_tool::ThemeHandle,
-    // 本次会话的关联根（主根之外），由调用方在 `with_session_extra_roots` 的同一
-    // 作用域内捕获后传入——**不在此处再读槽位**，否则调用点一旦漏设就会静默拿到
-    // 空集（或残留值）。
+    // 本次会话的关联根（主根之外），由调用方捕获后传入——**不在此处读线程局部
+    // 槽位**（已删除），否则调用点一旦漏传就会静默拿到空集。
     extra_roots: Vec<PathBuf>,
     lead_inbox: &crate::lead::LeadInbox,
     // 组长动作信箱。转交 `build_runtime_tooling`,使组长会话拿到四个编排工具。
@@ -349,29 +348,29 @@ pub(crate) fn attach_delegation(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .contains_key(thread_id);
     // `build_runtime_tooling` 会换掉工具集，`view_image` 的长边解析器要跟着
-    // 本次会话的绑定走；绑定经 thread-local 传入（见
-    // `assembly::with_session_live_settings`）。
-    match crate::server::assembly::with_session_live_settings(live_settings.cloned(), || {
-        build_runtime_tooling(
-            &thread_cfg,
-            &root,
-            thread_id,
-            built.yolo.clone(),
-            theme.clone(),
-            extra_roots,
-            // 项目键从本次会话的 cwd 求得(与 `ask_lead` 的投递路由同一来源):
-            // 会话给组长留言时,消息必须落到「本目录」的组长信箱。
-            crate::thread_store::ThreadStore::new(Path::new(cwd)).project_key(),
-            lead_inbox.clone(),
-            lead_action_inbox.clone(),
-            workspaces,
-            lead_gate,
-            extra_session_env,
-            peer_inbox.clone(),
-            Some(peer_gate),
-            live_sessions.cloned(),
-        )
-    }) {
+    // 本次会话的绑定走；关联根与运行期设置绑定都经显式装配上下文传入。
+    let tooling_ctx = SessionAssembleContext::default()
+        .with_extra_roots(extra_roots.clone())
+        .with_live_settings(live_settings.cloned());
+    match build_runtime_tooling(
+        &thread_cfg,
+        &root,
+        thread_id,
+        built.yolo.clone(),
+        theme.clone(),
+        &tooling_ctx,
+        // 项目键从本次会话的 cwd 求得(与 `ask_lead` 的投递路由同一来源):
+        // 会话给组长留言时,消息必须落到「本目录」的组长信箱。
+        crate::thread_store::ThreadStore::new(Path::new(cwd)).project_key(),
+        lead_inbox.clone(),
+        lead_action_inbox.clone(),
+        workspaces,
+        lead_gate,
+        extra_session_env,
+        peer_inbox.clone(),
+        Some(peer_gate),
+        live_sessions.cloned(),
+    ) {
         Ok(tooling) => {
             thread_roots
                 .lock()

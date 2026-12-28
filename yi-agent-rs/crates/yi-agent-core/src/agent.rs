@@ -1146,6 +1146,120 @@ impl Agent {
     }
 }
 
+/// Builder returned by [`Agent::rebuild`] to reconstruct an agent around the
+/// same runtime bindings.
+///
+/// Every runtime handle (provider, tools, config, session, permission pair,
+/// live-settings source and provider turn gate) inherits from the source agent
+/// by default, so a rebuild site can never silently drop one. Per-run state
+/// (`cancel_token`, `inbox`, `tool_call_tokens`, `effective_config`) is always
+/// reset by [`AgentRebuild::build`], matching [`Agent::new`] exactly.
+pub struct AgentRebuild<'a> {
+    provider: Arc<dyn Provider>,
+    tools: Arc<ToolRegistry>,
+    config: AgentConfig,
+    session: Arc<Mutex<Session>>,
+    permission_checker: Option<Arc<crate::permission::PermissionChecker>>,
+    decision_rx: Option<DecisionRx>,
+    provider_turn_gate: Option<Arc<dyn ProviderTurnGate>>,
+    live_settings: Option<Arc<dyn AgentSettingsSource>>,
+    _marker: std::marker::PhantomData<&'a Agent>,
+}
+
+impl Agent {
+    /// Start rebuilding an agent from `self`, preserving session, permission,
+    /// live settings, and provider turn gate by default while resetting
+    /// per-run cancellation and inbox state.
+    pub fn rebuild(&self) -> AgentRebuild<'_> {
+        AgentRebuild {
+            provider: Arc::clone(&self.provider),
+            tools: Arc::clone(&self.tools),
+            config: self.config.clone(),
+            session: Arc::clone(&self.session),
+            permission_checker: self.permission_checker.clone(),
+            decision_rx: self.decision_rx.clone(),
+            provider_turn_gate: self.provider_turn_gate.clone(),
+            live_settings: self.live_settings.clone(),
+            _marker: std::marker::PhantomData,
+        }
+    }
+}
+
+impl AgentRebuild<'_> {
+    /// Override the provider used by the rebuilt agent.
+    pub fn provider(mut self, provider: Arc<dyn Provider>) -> Self {
+        self.provider = provider;
+        self
+    }
+
+    /// Override the tool registry used by the rebuilt agent.
+    pub fn tools(mut self, tools: Arc<ToolRegistry>) -> Self {
+        self.tools = tools;
+        self
+    }
+
+    /// Override the configuration used by the rebuilt agent.
+    pub fn config(mut self, config: AgentConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    /// Replace both the permission checker and its decision channel.
+    pub fn permission(
+        mut self,
+        checker: Arc<crate::permission::PermissionChecker>,
+        decision_rx: DecisionRx,
+    ) -> Self {
+        self.permission_checker = Some(checker);
+        self.decision_rx = Some(decision_rx);
+        self
+    }
+
+    /// Replace only the permission checker, keeping the inherited decision
+    /// channel (used by `wrap_for_delegation`).
+    ///
+    /// An inherited decision channel is kept as-is. If the source agent had no
+    /// decision channel the checker is left untouched, so a rebuild can never
+    /// install a half approval pair (a checker with nobody to receive the
+    /// decision).
+    pub fn permission_checker(
+        mut self,
+        checker: Arc<crate::permission::PermissionChecker>,
+    ) -> Self {
+        if self.decision_rx.is_some() {
+            self.permission_checker = Some(checker);
+        }
+        self
+    }
+
+    /// Replace (or clear, with `None`) the live-settings source.
+    pub fn live_settings(mut self, source: Option<Arc<dyn AgentSettingsSource>>) -> Self {
+        self.live_settings = source;
+        self
+    }
+
+    /// Replace (or clear, with `None`) the provider turn gate.
+    pub fn provider_turn_gate(mut self, gate: Option<Arc<dyn ProviderTurnGate>>) -> Self {
+        self.provider_turn_gate = gate;
+        self
+    }
+
+    /// Materialise the rebuilt agent.
+    ///
+    /// Starts from [`Agent::new`] so `cancel_token`, `inbox`, `tool_call_tokens`
+    /// and `effective_config` are exactly what a fresh agent has, then reattaches
+    /// the inherited runtime bindings.
+    pub fn build(self) -> Agent {
+        let mut agent = Agent::new(self.provider, self.tools, self.config);
+        agent.session = self.session;
+        agent.permission_checker = self.permission_checker;
+        agent.decision_rx = self.decision_rx;
+        agent.live_settings = self.live_settings;
+        agent.provider_turn_gate = self.provider_turn_gate;
+        agent
+    }
+}
+
 /// Strip the queue bookkeeping from an unmanaged run's stream.
 fn plain_events(events: BoxStream<'static, QueuedEvent>) -> BoxStream<'static, AgentEvent> {
     events.map(|queued| queued.event).boxed()
@@ -10655,6 +10769,245 @@ mod tests {
             "with_session_arc must reuse the caller's Arc, not mint a new one"
         );
         assert_eq!(rebuilt.session().messages().len(), 1);
+    }
+
+    /// Permission checker with an empty blocklist, enough for rebuild tests that
+    /// only compare handle identity.
+    fn rebuild_test_checker() -> Arc<crate::permission::PermissionChecker> {
+        let blocklist: crate::permission::BlocklistFn = Arc::new(|_| None);
+        Arc::new(crate::permission::PermissionChecker::new(
+            crate::permission::PermissionsConfig::default(),
+            crate::autonomy::YoloSwitch::new(false),
+            std::path::PathBuf::from("/tmp"),
+            blocklist,
+        ))
+    }
+
+    /// A decision channel pair; the caller keeps the sender so the receiver
+    /// stays alive for the whole test.
+    fn rebuild_test_decision_rx() -> (mpsc::Sender<(u64, crate::permission::Decision)>, DecisionRx)
+    {
+        let (tx, rx) = mpsc::channel::<(u64, crate::permission::Decision)>(16);
+        (tx, Arc::new(tokio::sync::Mutex::new(rx)))
+    }
+
+    /// Live-settings source whose snapshot is irrelevant to rebuild tests: they
+    /// only assert the same `Arc` survived the rebuild.
+    struct RebuildTestLiveSource;
+
+    impl AgentSettingsSource for RebuildTestLiveSource {
+        fn snapshot(&self) -> Result<LiveAgentSnapshot, crate::live_settings::LiveSettingsError> {
+            Ok(LiveAgentSnapshot {
+                revision: "rev".into(),
+                max_turns: None,
+                compact_threshold: None,
+                compact_user_budget_tokens: 1,
+                compact_tool_budget_tokens: 1,
+                system_prompt: None,
+                max_history_images: None,
+                max_image_dimension: DEFAULT_MAX_IMAGE_DIMENSION,
+            })
+        }
+    }
+
+    struct RebuildTestTurnLease;
+
+    struct RebuildTestTurnGate;
+
+    impl ProviderTurnGate for RebuildTestTurnGate {
+        fn acquire(&self) -> BoxFuture<'static, Result<Box<dyn ProviderTurnLease>, String>> {
+            Box::pin(async { Ok(Box::new(RebuildTestTurnLease) as Box<dyn ProviderTurnLease>) })
+        }
+    }
+
+    #[test]
+    fn rebuild_inherits_all_runtime_handles_by_default() {
+        let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new(vec![]));
+        let tools = Arc::new(ToolRegistry::new());
+        let config = AgentConfig {
+            model: "old-model".into(),
+            system_prompt: Some("old-prompt".into()),
+            ..Default::default()
+        };
+        let session = Arc::new(Mutex::new(Session::new()));
+        session.lock().unwrap().push(Message::user("kept"));
+        let checker = rebuild_test_checker();
+        let (_decision_tx, decision_rx) = rebuild_test_decision_rx();
+        let live_source: Arc<dyn AgentSettingsSource> = Arc::new(RebuildTestLiveSource);
+        let gate: Arc<dyn ProviderTurnGate> = Arc::new(RebuildTestTurnGate);
+
+        let mut old = Agent::new(provider.clone(), tools.clone(), config)
+            .with_session_arc(session)
+            .with_permission(checker.clone(), decision_rx.clone())
+            .with_provider_turn_gate(gate.clone());
+        old.set_live_settings(live_source.clone());
+
+        let rebuilt = old.rebuild().build();
+
+        // Every runtime handle is the same Arc, never a fresh one.
+        assert!(
+            Arc::ptr_eq(&old.session_handle(), &rebuilt.session_handle()),
+            "rebuild must reuse the session Arc"
+        );
+        assert_eq!(rebuilt.session().messages().len(), 1);
+        assert!(Arc::ptr_eq(
+            &old.permission_checker().unwrap(),
+            &rebuilt.permission_checker().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &old.decision_rx().unwrap(),
+            &rebuilt.decision_rx().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &old.live_settings_source().unwrap(),
+            &rebuilt.live_settings_source().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &old.provider_turn_gate().unwrap(),
+            &rebuilt.provider_turn_gate().unwrap()
+        ));
+        assert!(Arc::ptr_eq(&tools, &rebuilt.tools()));
+        assert!(Arc::ptr_eq(
+            &provider,
+            &rebuilt.snapshot_bindings().provider
+        ));
+
+        // The configuration is carried over field for field.
+        assert_eq!(rebuilt.config().model, "old-model");
+        assert_eq!(
+            rebuilt.config().system_prompt.as_deref(),
+            Some("old-prompt")
+        );
+        assert_eq!(rebuilt.config().max_turns, old.config().max_turns);
+        assert_eq!(
+            rebuilt.config().compact_threshold,
+            old.config().compact_threshold
+        );
+        assert_eq!(
+            rebuilt.config().preserve_thinking,
+            old.config().preserve_thinking
+        );
+        assert_eq!(rebuilt.config().gen_params, old.config().gen_params);
+
+        // Per-run state is fresh, not inherited.
+        assert!(
+            rebuilt.inbox_handle().is_none(),
+            "a rebuilt agent must start without an active inbox"
+        );
+        assert!(!rebuilt.cancel_token().is_cancelled());
+        old.cancel();
+        assert!(
+            !rebuilt.cancel_token().is_cancelled(),
+            "cancelling the old agent must not cancel the rebuilt one"
+        );
+    }
+
+    #[test]
+    fn rebuild_overrides_provider_tools_and_config_without_dropping_bindings() {
+        let old_provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new(vec![]));
+        let old_tools = Arc::new(ToolRegistry::new());
+        let session = Arc::new(Mutex::new(Session::new()));
+        let checker = rebuild_test_checker();
+        let (_decision_tx, decision_rx) = rebuild_test_decision_rx();
+        let live_source: Arc<dyn AgentSettingsSource> = Arc::new(RebuildTestLiveSource);
+        let gate: Arc<dyn ProviderTurnGate> = Arc::new(RebuildTestTurnGate);
+
+        let mut old = Agent::new(old_provider, old_tools, AgentConfig::default())
+            .with_session_arc(session)
+            .with_permission(checker.clone(), decision_rx.clone())
+            .with_provider_turn_gate(gate.clone());
+        old.set_live_settings(live_source.clone());
+
+        let new_provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new(vec![]));
+        let new_tools = Arc::new(ToolRegistry::new());
+        let new_config = AgentConfig {
+            model: "new-model".into(),
+            system_prompt: Some("new-prompt".into()),
+            ..Default::default()
+        };
+
+        let rebuilt = old
+            .rebuild()
+            .provider(new_provider.clone())
+            .tools(new_tools.clone())
+            .config(new_config)
+            .build();
+
+        // Overrides take effect.
+        assert!(Arc::ptr_eq(
+            &new_provider,
+            &rebuilt.snapshot_bindings().provider
+        ));
+        assert!(Arc::ptr_eq(&new_tools, &rebuilt.tools()));
+        assert_eq!(rebuilt.config().model, "new-model");
+        assert_eq!(
+            rebuilt.config().system_prompt.as_deref(),
+            Some("new-prompt")
+        );
+        let effective = rebuilt.snapshot_bindings().effective_config;
+        assert_eq!(effective.lock().unwrap().model, "new-model");
+        assert!(
+            !Arc::ptr_eq(
+                &old.snapshot_bindings().effective_config,
+                &rebuilt.snapshot_bindings().effective_config
+            ),
+            "effective_config must be reseeded, not shared with the old agent"
+        );
+
+        // The rest of the runtime bindings survive the override.
+        assert!(Arc::ptr_eq(
+            &old.session_handle(),
+            &rebuilt.session_handle()
+        ));
+        assert!(Arc::ptr_eq(
+            &checker,
+            &rebuilt.permission_checker().unwrap()
+        ));
+        assert!(Arc::ptr_eq(&decision_rx, &rebuilt.decision_rx().unwrap()));
+        assert!(Arc::ptr_eq(
+            &live_source,
+            &rebuilt.live_settings_source().unwrap()
+        ));
+        assert!(Arc::ptr_eq(&gate, &rebuilt.provider_turn_gate().unwrap()));
+    }
+
+    #[test]
+    fn rebuild_permission_checker_keeps_existing_decision_rx() {
+        let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new(vec![]));
+        let tools = Arc::new(ToolRegistry::new());
+        let checker = rebuild_test_checker();
+        let (_decision_tx, decision_rx) = rebuild_test_decision_rx();
+
+        let old = Agent::new(provider.clone(), tools.clone(), AgentConfig::default())
+            .with_permission(checker.clone(), decision_rx.clone());
+
+        let replacement = rebuild_test_checker();
+        let rebuilt = old
+            .rebuild()
+            .permission_checker(replacement.clone())
+            .build();
+
+        assert!(Arc::ptr_eq(
+            &replacement,
+            &rebuilt.permission_checker().expect("checker replaced")
+        ));
+        assert!(
+            Arc::ptr_eq(
+                &decision_rx,
+                &rebuilt.decision_rx().expect("decision_rx kept")
+            ),
+            "replacing only the checker must keep the existing decision channel"
+        );
+
+        // An old agent with no decision channel must not gain a half approval
+        // pair: neither side is attached.
+        let bare_old = Agent::new(provider, tools, AgentConfig::default());
+        let bare_rebuilt = bare_old.rebuild().permission_checker(replacement).build();
+        assert!(
+            bare_rebuilt.permission_checker().is_none(),
+            "no checker may be attached without a decision channel"
+        );
+        assert!(bare_rebuilt.decision_rx().is_none());
     }
 
     /// Build an agent whose provider blocks forever on its first call.

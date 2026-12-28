@@ -20,9 +20,10 @@ use crate::server::turn::failure::{fail_announced_turn, rollback_turn};
 
 // 这些项仍由 `server.rs`（或其子模块经其 re-export）提供。
 use crate::server::{
-    BuiltAgent, LeadTarget, ProcessWatch, ProjectRuntimes, ThreadRoots, TurnEvent, apply_session,
-    emit_item, opening_user_item, prepare_turn_core, resolve_max_image_dimension,
-    start_thread_core, turn_prepare_rpc_error, update_status, write_notification,
+    BuiltAgent, LeadTarget, ProcessWatch, ProjectRuntimes, SessionAssembleContext, ThreadRoots,
+    TurnEvent, apply_session, emit_item, opening_user_item, prepare_turn_core,
+    resolve_max_image_dimension, start_thread_core, turn_prepare_rpc_error, update_status,
+    write_notification,
 };
 
 /// 逐字流合并器：按 thread 攒 `(item_id, text)`。跨 item_id 不合并（顺序优先）。
@@ -166,6 +167,7 @@ where
         Option<yi_agent_core::Session>,
         &Path,
         crate::thread_store::ThreadMode,
+        &crate::server::SessionAssembleContext,
     ) -> anyhow::Result<BuiltAgent>,
 {
     async fn launch(&mut self, plugin: &str, action: &DriverAction) -> anyhow::Result<String> {
@@ -249,6 +251,7 @@ where
         Option<yi_agent_core::Session>,
         &Path,
         crate::thread_store::ThreadMode,
+        &crate::server::SessionAssembleContext,
     ) -> anyhow::Result<BuiltAgent>,
 {
     /// 起一个会话并投递它的首轮。
@@ -277,14 +280,13 @@ where
         let thread_id = format!("thread-{}", uuid::Uuid::new_v4());
 
         // 被驱动的会话不是组长：组长只按项目懒创建，驱动会话永远带
-        // `driver_project`，两者互斥。
-        let built = crate::server::with_session_is_lead(false, || {
-            (self.build_agent)(
-                None,
-                Path::new(workdir),
-                crate::thread_store::ThreadMode::Yolo,
-            )
-        })?;
+        // `driver_project`，两者互斥。本处无模型/根集覆盖，取默认上下文。
+        let built = (self.build_agent)(
+            None,
+            Path::new(workdir),
+            crate::thread_store::ThreadMode::Yolo,
+            &SessionAssembleContext::default().with_is_lead(false),
+        )?;
         // 生效串取自实际建出的 agent,与 `thread/start`/`thread/resume` 同口径,避免
         // 工厂快照与另读磁盘不一致而上报一个未真正采用的模型。
         let model = built.agent.config().model.clone();
@@ -525,7 +527,7 @@ where
     /// 与 `produce_into_thread` 的三点差异,每一点都是刻意的:
     /// - 复用**已存在的**组长 thread id(不新铸 uuid),因此重复投递落在同一个会话;
     /// - `mode` 用 Normal,而非被动会话所用的 Yolo 强制值(组长会话不是被驱动的会话);
-    /// - 注入组长角色提示词(`with_session_is_lead`),且不设 `driver_project` /
+    /// - 注入组长角色提示词(`ctx.is_lead`),且不设 `driver_project` /
     ///   `driver_ref`——组长不是被驱动的会话。
     ///
     /// **不发任何 RPC 帧**:投递不是客户端请求,没有可应答的 id。唯一可发的是
@@ -579,6 +581,7 @@ where
             Option<yi_agent_core::Session>,
             &Path,
             crate::thread_store::ThreadMode,
+            &crate::server::SessionAssembleContext,
         ) -> anyhow::Result<BuiltAgent>
              + ?Sized
          ),
@@ -621,9 +624,8 @@ where
         //
         // 关联根是**会话属性**(建会话时快照),这里取该会话自己 meta 里的那份,
         // 而**不**现读索引——与 `thread/resume` 同源。
-        let mut built = crate::server::with_session_is_lead(inject_lead_prompt, || {
-            (build_agent)(None, cwd, crate::thread_store::ThreadMode::Normal)
-        })?;
+        let ctx = SessionAssembleContext::default().with_is_lead(inject_lead_prompt);
+        let mut built = (build_agent)(None, cwd, crate::thread_store::ThreadMode::Normal, &ctx)?;
         let model = built.agent.config().model.clone();
         let store = crate::thread_store::ThreadStore::new(cwd);
         let extra_roots: Vec<PathBuf> = match store.load(thread_id) {

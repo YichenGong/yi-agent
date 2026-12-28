@@ -80,7 +80,7 @@ async fn a_git_project_gets_the_delegation_tools() {
         "thread-test",
         yi_agent_core::autonomy::YoloSwitch::new(false),
         test_theme(),
-        Vec::new(),
+        &crate::server::SessionAssembleContext::default(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
         crate::lead::LeadActionInbox::new(),
@@ -175,7 +175,7 @@ fn delegation_tooling_uses_the_threads_live_yolo_switch() {
         "thread-test",
         switch.clone(),
         test_theme(),
-        Vec::new(),
+        &crate::server::SessionAssembleContext::default(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
         crate::lead::LeadActionInbox::new(),
@@ -245,7 +245,7 @@ async fn the_session_env_reaches_the_bash_child() {
         "thread-test",
         yi_agent_core::autonomy::YoloSwitch::new(false),
         test_theme(),
-        Vec::new(),
+        &crate::server::SessionAssembleContext::default(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
         crate::lead::LeadActionInbox::new(),
@@ -312,7 +312,7 @@ async fn a_non_git_cwd_attaches_in_place_with_the_delegation_tools() {
         "thread-test",
         yi_agent_core::autonomy::YoloSwitch::new(false),
         test_theme(),
-        Vec::new(),
+        &crate::server::SessionAssembleContext::default(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
         crate::lead::LeadActionInbox::new(),
@@ -481,7 +481,13 @@ fn two_threads_in_one_cwd_share_the_daemon_but_not_the_root() {
         &crate::peer_messaging::PeerInbox::new(),
         &crate::peer_gate::constant(false),
         None,
-        build_test_agent(None, &cfg.workdir, crate::thread_store::ThreadMode::Normal).unwrap(),
+        build_test_agent(
+            None,
+            &cfg.workdir,
+            crate::thread_store::ThreadMode::Normal,
+            &crate::server::SessionAssembleContext::default(),
+        )
+        .unwrap(),
     );
     let second = attach_delegation(
         &runtimes,
@@ -509,7 +515,13 @@ fn two_threads_in_one_cwd_share_the_daemon_but_not_the_root() {
         &crate::peer_messaging::PeerInbox::new(),
         &crate::peer_gate::constant(false),
         None,
-        build_test_agent(None, &cfg.workdir, crate::thread_store::ThreadMode::Normal).unwrap(),
+        build_test_agent(
+            None,
+            &cfg.workdir,
+            crate::thread_store::ThreadMode::Normal,
+            &crate::server::SessionAssembleContext::default(),
+        )
+        .unwrap(),
     );
 
     assert_eq!(runtimes.lock().unwrap().len(), 1, "one daemon per project");
@@ -573,7 +585,13 @@ fn a_read_only_baseline_wins_over_todays_default_sandbox() {
         &crate::peer_messaging::PeerInbox::new(),
         &crate::peer_gate::constant(false),
         None,
-        build_test_agent(None, &cfg.workdir, crate::thread_store::ThreadMode::Normal).unwrap(),
+        build_test_agent(
+            None,
+            &cfg.workdir,
+            crate::thread_store::ThreadMode::Normal,
+            &crate::server::SessionAssembleContext::default(),
+        )
+        .unwrap(),
     );
     let registry = activation.built.agent.tools();
     let bash = registry.get("bash").expect("bash is registered");
@@ -1104,7 +1122,7 @@ fn delegation_tooling_carries_the_theme_tool() {
         "thread-test",
         yi_agent_core::autonomy::YoloSwitch::new(false),
         test_theme(),
-        Vec::new(),
+        &crate::server::SessionAssembleContext::default(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
         crate::lead::LeadActionInbox::new(),
@@ -1195,7 +1213,12 @@ fn rebuilt_agent_keeps_live_settings_binding() {
         "the attached source must read the shared settings"
     );
 
-    let rebuilt = rebuild_thread_agent_with_theme(built, None, test_theme());
+    let rebuilt = rebuild_thread_agent_with_theme(
+        built,
+        None,
+        test_theme(),
+        &SessionAssembleContext::default(),
+    );
     let carried = rebuilt
         .agent
         .live_settings_source()
@@ -1251,7 +1274,12 @@ fn rebuilding_the_thread_agent_keeps_the_approval_path() {
         "precondition: the bootstrap attaches the checker"
     );
 
-    let rebuilt = rebuild_thread_agent_with_theme(built, None, test_theme());
+    let rebuilt = rebuild_thread_agent_with_theme(
+        built,
+        None,
+        test_theme(),
+        &SessionAssembleContext::default(),
+    );
     assert!(
         rebuilt.agent.permission_checker().is_some(),
         "the rebuilt agent must keep the permission checker"

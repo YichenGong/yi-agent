@@ -139,6 +139,7 @@ pub(crate) async fn driver_tick<F>(
         Option<yi_agent_core::Session>,
         &Path,
         crate::thread_store::ThreadMode,
+        &crate::server::SessionAssembleContext,
     ) -> anyhow::Result<BuiltAgent>,
 {
     let projects = yi_agent_store::resident::list(resident_dir);
@@ -223,6 +224,7 @@ pub(crate) async fn driver_tick_for_projects<F>(
         Option<yi_agent_core::Session>,
         &Path,
         crate::thread_store::ThreadMode,
+        &crate::server::SessionAssembleContext,
     ) -> anyhow::Result<BuiltAgent>,
 {
     // 项目离开活跃列表就必须交出它的锁:锁句柄 Drop 时内核释放 flock,另一个

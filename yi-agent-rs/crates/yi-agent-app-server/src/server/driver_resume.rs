@@ -31,6 +31,7 @@ where
         Option<yi_agent_core::Session>,
         &Path,
         crate::thread_store::ThreadMode,
+        &crate::server::SessionAssembleContext,
     ) -> anyhow::Result<BuiltAgent>,
 {
     /// `resume_append` 的内核:校验 → (冷装配) → 同一投递路径。
@@ -124,7 +125,7 @@ where
     ///    `Io` ⇒ 报 `RestoreFailed`(不无锁继续:锁建不出来的会话不该被当权威);
     /// 3. 严格读一次权威存储(它自己会核 meta 的 id/cwd、坏行直接报错);
     /// 4. 用持久化配置构造 Session(消息、上次输入用量)与 agent(model_ref /
-    ///    extra_roots / effort / preserve_thinking 四个逐会话槽位);
+    ///    extra_roots / effort / preserve_thinking 四个逐会话上下文字段);
     /// 5. `attach_delegation` 重建工具,带持久化的 anchor 与本次的 env;
     /// 6. 登记 `ThreadSession`、pending activation、进程守望者、driver task。
     ///
@@ -199,25 +200,22 @@ where
         }
         session.replace_messages(loaded.messages);
 
-        let built = with_session_model_ref(loaded.meta.model_ref.clone(), || {
-            with_session_extra_roots(extra_roots.clone(), || {
-                with_session_reasoning_effort(loaded.meta.reasoning_effort.clone(), || {
-                    with_session_preserve_thinking(loaded.meta.preserve_thinking, || {
-                        crate::server::with_session_is_lead(
-                            crate::lead_gate::is_lead_agent_enabled(Some(self.lead_gate))
-                                && crate::thread_store::is_lead_meta(&loaded.meta),
-                            || (self.build_agent)(Some(session), Path::new(&cwd), mode),
-                        )
-                    })
-                })
-            })
-        })
-        .map_err(|error| {
-            failed(
-                DriverErrorCode::RestoreFailed,
-                format!("could not rebuild the agent for thread {thread_id}: {error}"),
-            )
-        })?;
+        let ctx = SessionAssembleContext::default()
+            .with_model_ref(loaded.meta.model_ref.clone())
+            .with_extra_roots(extra_roots.clone())
+            .with_reasoning_effort(loaded.meta.reasoning_effort.clone())
+            .with_preserve_thinking(Some(loaded.meta.preserve_thinking))
+            .with_is_lead(
+                crate::lead_gate::is_lead_agent_enabled(Some(self.lead_gate))
+                    && crate::thread_store::is_lead_meta(&loaded.meta),
+            );
+        let built =
+            (self.build_agent)(Some(session), Path::new(&cwd), mode, &ctx).map_err(|error| {
+                failed(
+                    DriverErrorCode::RestoreFailed,
+                    format!("could not rebuild the agent for thread {thread_id}: {error}"),
+                )
+            })?;
         let model = built.agent.config().model.clone();
 
         let runtime_dir = yi_agent_subagent::attach::project_runtime_directory(Path::new(&cwd));
@@ -424,46 +422,52 @@ where
         let driver_client = crate::broadcast::ClientId::local();
         let driver_turn_tx = self.turn_tx.clone();
         let driver_thread_id = thread_id.to_string();
-        tokio::spawn(run_thread_driver(
-            driver_thread_id,
-            agent,
-            prompt_rx,
-            interrupt_rx,
-            interject_rx,
-            Arc::clone(&in_flight_interjections),
-            session_rx,
-            driver_hub,
-            driver_client,
-            driver_turn_tx,
-            decision_tx,
-            Arc::clone(self.pending),
-            self.permission_timeout,
-            Arc::clone(self.perm_seq),
-            catalog,
-            Arc::clone(&store),
-            Arc::clone(&store_status),
-            provider,
-            config,
-            subagent_rx,
-            mcp,
-            mcp_workdir,
-            side_source,
-            // The cold restore already tolerates a degraded attach; this lets a
-            // later turn retry it under this conversation's own sandbox baseline
-            // rather than the process default.
-            Some(crate::server::thread_index::DelegationReattacher::new(
-                self.runtimes,
-                self.thread_roots,
-                self.models_path,
-                self.cfg,
-                &cwd,
-                thread_id,
-                &extra_roots,
-                self.live_settings,
-                sandbox_baseline,
-            )),
-            context_inspector,
-        ));
+        tokio::spawn(run_thread_driver(SessionDriverCtx {
+            thread_id: driver_thread_id,
+            channels: DriverChannels {
+                prompt_rx,
+                interrupt_rx,
+                interject_rx,
+                in_flight_interjections: Arc::clone(&in_flight_interjections),
+                session_rx,
+                turn_tx: driver_turn_tx,
+                decision_tx,
+                subagent_rx,
+            },
+            services: DriverServices {
+                hub: driver_hub,
+                client: driver_client,
+                pending: Arc::clone(self.pending),
+                permission_timeout: self.permission_timeout,
+                perm_seq: Arc::clone(self.perm_seq),
+                catalog,
+                store: Arc::clone(&store),
+                status: Arc::clone(&store_status),
+                mcp,
+                mcp_workdir,
+                side_source,
+                // The cold restore already tolerates a degraded attach; this lets a
+                // later turn retry it under this conversation's own sandbox baseline
+                // rather than the process default.
+                reattacher: Some(crate::server::thread_index::DelegationReattacher::new(
+                    self.runtimes,
+                    self.thread_roots,
+                    self.models_path,
+                    self.cfg,
+                    &cwd,
+                    thread_id,
+                    &extra_roots,
+                    self.live_settings,
+                    sandbox_baseline,
+                )),
+                context_inspector,
+            },
+            runtime: DriverRuntime {
+                agent,
+                provider,
+                config,
+            },
+        }));
 
         // Best-effort: the session is already registered and the driver is
         // running, so a failed announcement must not undo a restore that

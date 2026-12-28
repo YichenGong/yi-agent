@@ -52,7 +52,7 @@ async fn a_pending_compact_must_not_block_other_threads() {
     let factory_provider = Arc::clone(&provider);
     let mut h = Harness::with_config(
         cfg,
-        move |session, cwd, mode| {
+        move |session, cwd, mode, ctx| {
             // 压缩只有在历史足够长时才会真的调 provider（短历史直接判
             // not_reduced）。这里给一条超过默认 user budget 的历史，让
             // `thread/compact` 确实走进那段长请求。
@@ -74,7 +74,7 @@ async fn a_pending_compact_must_not_block_other_threads() {
                 s.replace_messages(messages);
                 Some(s)
             });
-            build_test_agent_with_provider(Arc::clone(&factory_provider), session, cwd, mode)
+            build_test_agent_with_provider(Arc::clone(&factory_provider), session, cwd, mode, ctx)
         },
         PERMISSION_TIMEOUT,
     );

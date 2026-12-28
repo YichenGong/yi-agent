@@ -33,9 +33,9 @@ use crate::server::driver::lead::{
 };
 use crate::server::turn::failure::rollback_turn;
 use crate::server::{
-    ChildrenWatch, ProcessWatch, ProjectRuntimes, ThreadRoots, TraceWatch, TurnEvent,
-    linked_extra_roots, prepare_turn_core, resolve_max_image_dimension, start_thread_core,
-    turn_prepare_rpc_error, write_notification,
+    ChildrenWatch, ProcessWatch, ProjectRuntimes, SessionAssembleContext, ThreadRoots, TraceWatch,
+    TurnEvent, linked_extra_roots, prepare_turn_core, resolve_max_image_dimension,
+    start_thread_core, turn_prepare_rpc_error, write_notification,
 };
 use crate::session::ThreadSession;
 use crate::theme_tool::ThemeHandle;
@@ -156,27 +156,17 @@ impl LeadActionCtx<'_> {
         // 模型,不该让未配置角色的主会话悄悄降级。
         let catalog = yi_agent_runtime::models::load_catalog_from(self.models_path);
         let resolved = resolve_lead_thread_model(&catalog, lead_meta.as_ref(), role);
-        // 与 `thread/start` 同一装配口径:普通会话,关联根取索引快照。thread-local
-        // 顺序与 `thread/start`/`thread/resume` 一致,外层到内层不得调换。
+        // 与 `thread/start` 同一装配口径:普通会话 (`is_lead = false`),关联根取
+        // 索引快照。
         let extra_roots = linked_extra_roots(self.workspaces, &cwd);
-        let built = crate::server::with_session_model_ref(resolved.model_ref.clone(), || {
-            crate::server::with_session_extra_roots(extra_roots.clone(), || {
-                crate::server::with_session_reasoning_effort(
-                    resolved.reasoning_effort.clone(),
-                    || {
-                        crate::server::with_session_preserve_thinking(
-                            resolved.preserve_thinking,
-                            || {
-                                crate::server::with_session_is_lead(false, || {
-                                    (self.build_agent)(None, Path::new(&cwd), mode)
-                                })
-                            },
-                        )
-                    },
-                )
-            })
-        })
-        .map_err(|error| format!("创建会话失败：{error}"))?;
+        let ctx = SessionAssembleContext::default()
+            .with_model_ref(resolved.model_ref.clone())
+            .with_extra_roots(extra_roots.clone())
+            .with_reasoning_effort(resolved.reasoning_effort.clone())
+            .with_preserve_thinking(Some(resolved.preserve_thinking))
+            .with_is_lead(false);
+        let built = (self.build_agent)(None, Path::new(&cwd), mode, &ctx)
+            .map_err(|error| format!("创建会话失败：{error}"))?;
         let model = built.agent.config().model.clone();
         let client = crate::broadcast::ClientId::local();
         let delegation_error = start_thread_core(

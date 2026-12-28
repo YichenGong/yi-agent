@@ -619,36 +619,43 @@ async fn idle_driver_serves_a_set_model_command_without_a_new_turn() {
         None,
         std::path::Path::new("/tmp"),
         crate::thread_store::ThreadMode::Normal,
+        &crate::server::SessionAssembleContext::default(),
     )
     .unwrap();
 
-    let handle = tokio::spawn(run_thread_driver(
-        "thread-idle-setmodel".into(),
-        built.agent,
-        prompt_rx,
-        interrupt_rx,
-        interject_rx,
-        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        session_rx,
-        hub,
-        client,
-        turn_tx,
-        None,
-        Arc::new(Mutex::new(HashMap::new())),
-        Duration::from_secs(5),
-        Arc::new(AtomicU64::new(0)),
-        None,
-        store,
-        ThreadSession::new_status(),
-        built.provider,
-        built.config,
-        tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
-        None,
-        std::env::temp_dir(),
-        None,
-        None,
-        crate::session::empty_context_inspector(),
-    ));
+    let handle = tokio::spawn(run_thread_driver(SessionDriverCtx {
+        thread_id: "thread-idle-setmodel".into(),
+        channels: DriverChannels {
+            prompt_rx,
+            interrupt_rx,
+            interject_rx,
+            in_flight_interjections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            session_rx,
+            turn_tx,
+            decision_tx: None,
+            subagent_rx: tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
+        },
+        services: DriverServices {
+            hub,
+            client,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            permission_timeout: Duration::from_secs(5),
+            perm_seq: Arc::new(AtomicU64::new(0)),
+            catalog: None,
+            store,
+            status: ThreadSession::new_status(),
+            mcp: None,
+            mcp_workdir: std::env::temp_dir(),
+            side_source: None,
+            reattacher: None,
+            context_inspector: crate::session::empty_context_inspector(),
+        },
+        runtime: DriverRuntime {
+            agent: built.agent,
+            provider: built.provider,
+            config: built.config,
+        },
+    }));
 
     let mut effective = crate::test_support::test_config();
     effective.model = "switched-model".into();
@@ -2712,9 +2719,14 @@ fn a_session_model_ref_selects_the_catalog_entry() {
     assert_ne!(cfg.model, "model-b", "precondition: cfg differs from entry");
     let factory = production_factory(cfg, test_theme(), fixed_watcher(test_catalog()));
 
-    let built = with_session_model_ref(Some("B".to_string()), || {
-        factory(None, dir.path(), crate::thread_store::ThreadMode::Normal)
-    })
+    let ctx =
+        crate::server::SessionAssembleContext::default().with_model_ref(Some("B".to_string()));
+    let built = factory(
+        None,
+        dir.path(),
+        crate::thread_store::ThreadMode::Normal,
+        &ctx,
+    )
     .expect("an injected catalog must bootstrap without network");
 
     assert_eq!(built.agent.config().model, "model-b");
@@ -2726,9 +2738,14 @@ fn an_unknown_model_ref_falls_back_to_the_catalog_default() {
     let dir = tempfile::TempDir::new().unwrap();
     let factory = production_factory(test_config(), test_theme(), fixed_watcher(test_catalog()));
 
-    let built = with_session_model_ref(Some("nope".to_string()), || {
-        factory(None, dir.path(), crate::thread_store::ThreadMode::Normal)
-    })
+    let ctx =
+        crate::server::SessionAssembleContext::default().with_model_ref(Some("nope".to_string()));
+    let built = factory(
+        None,
+        dir.path(),
+        crate::thread_store::ThreadMode::Normal,
+        &ctx,
+    )
     .expect("bootstrap");
 
     assert_eq!(built.agent.config().model, "model-a");
@@ -2744,9 +2761,13 @@ fn no_override_and_no_default_falls_back_to_the_global_cfg() {
         fixed_watcher(test_catalog_without_default()),
     );
 
-    let built = with_session_model_ref(None, || {
-        factory(None, dir.path(), crate::thread_store::ThreadMode::Normal)
-    })
+    let ctx = crate::server::SessionAssembleContext::default().with_model_ref(None);
+    let built = factory(
+        None,
+        dir.path(),
+        crate::thread_store::ThreadMode::Normal,
+        &ctx,
+    )
     .expect("bootstrap");
 
     assert_eq!(built.agent.config().model, "test-model");
@@ -2759,33 +2780,51 @@ fn the_session_model_ref_does_not_leak_across_calls() {
     let dir = tempfile::TempDir::new().unwrap();
     let factory = production_factory(test_config(), test_theme(), fixed_watcher(test_catalog()));
 
-    let built = with_session_model_ref(Some("B".to_string()), || {
-        factory(None, dir.path(), crate::thread_store::ThreadMode::Normal)
-    })
+    let ctx =
+        crate::server::SessionAssembleContext::default().with_model_ref(Some("B".to_string()));
+    let built = factory(
+        None,
+        dir.path(),
+        crate::thread_store::ThreadMode::Normal,
+        &ctx,
+    )
     .unwrap();
     assert_eq!(built.agent.config().model, "model-b");
 
-    let built = factory(None, dir.path(), crate::thread_store::ThreadMode::Normal).unwrap();
+    let built = factory(
+        None,
+        dir.path(),
+        crate::thread_store::ThreadMode::Normal,
+        &crate::server::SessionAssembleContext::default(),
+    )
+    .unwrap();
     assert_eq!(
         built.agent.config().model,
         "model-a",
-        "the override must not leak past with_session_model_ref"
+        "the override must not leak past the explicit context"
     );
 }
 
-/// 关联根槽位必须「进入时设定、退出时还原」：daemon 的 worker factory 按项目
-/// 目录构建、被同目录多个会话共享，槽位若不还原，A 会话的关联根会泄漏给同目录
-/// 的下一个会话（拿到不该有的写权限）。
+/// 关联根现在经显式装配上下文逐调用传入：语境不带就不带，谁也不共享。
+/// factory 必须看到调用方给的 `ctx.extra_roots`，而默认上下文永远是空集。
 #[test]
-fn session_extra_roots_slot_scopes_and_restores() {
-    assert!(current_session_extra_roots().is_empty());
+fn session_extra_roots_are_carried_by_the_explicit_context() {
+    assert!(
+        crate::server::SessionAssembleContext::default()
+            .extra_roots
+            .is_empty()
+    );
     let roots = vec![
         std::path::PathBuf::from("/tmp/slot-a"),
         std::path::PathBuf::from("/tmp/slot-b"),
     ];
-    let seen = with_session_extra_roots(roots.clone(), current_session_extra_roots);
-    assert_eq!(seen, roots);
-    assert!(current_session_extra_roots().is_empty());
+    let ctx = crate::server::SessionAssembleContext::default().with_extra_roots(roots.clone());
+    assert_eq!(ctx.extra_roots, roots);
+    assert!(
+        crate::server::SessionAssembleContext::default()
+            .extra_roots
+            .is_empty()
+    );
 }
 
 /// 解析链 §4.2 的工厂一侧：会话 effort 覆盖优先于条目默认。
@@ -2801,9 +2840,14 @@ fn a_session_effort_override_beats_the_entry_default() {
     );
 
     // 会话覆盖 high → 胜过条目默认 low。
-    let built = with_session_reasoning_effort(Some("high".to_string()), || {
-        factory(None, dir.path(), crate::thread_store::ThreadMode::Normal)
-    })
+    let ctx = crate::server::SessionAssembleContext::default()
+        .with_reasoning_effort(Some("high".to_string()));
+    let built = factory(
+        None,
+        dir.path(),
+        crate::thread_store::ThreadMode::Normal,
+        &ctx,
+    )
     .expect("bootstrap");
     assert_eq!(
         built.agent.config().gen_params.reasoning_effort.as_deref(),
@@ -2811,8 +2855,14 @@ fn a_session_effort_override_beats_the_entry_default() {
         "the session override must win over the entry default"
     );
 
-    // 未设槽位 → 跟随条目默认 low。
-    let built = factory(None, dir.path(), crate::thread_store::ThreadMode::Normal).unwrap();
+    // 未设覆盖 → 跟随条目默认 low。
+    let built = factory(
+        None,
+        dir.path(),
+        crate::thread_store::ThreadMode::Normal,
+        &crate::server::SessionAssembleContext::default(),
+    )
+    .unwrap();
     assert_eq!(
         built.agent.config().gen_params.reasoning_effort.as_deref(),
         Some("low"),
@@ -2824,9 +2874,13 @@ fn a_session_effort_override_beats_the_entry_default() {
     // 要求的收敛：二者都必须保留条目默认 low（第 2 级），而不是「不发该字段」。
     // 活线程的清除路径同样落到条目默认（driver 把 gen_params 置空后 provider
     // 自补其烤入的同一条目档），两条路径手感一致。
-    let cleared = with_session_reasoning_effort(None, || {
-        factory(None, dir.path(), crate::thread_store::ThreadMode::Normal)
-    })
+    let cleared_ctx = crate::server::SessionAssembleContext::default().with_reasoning_effort(None);
+    let cleared = factory(
+        None,
+        dir.path(),
+        crate::thread_store::ThreadMode::Normal,
+        &cleared_ctx,
+    )
     .unwrap();
     assert_eq!(
         cleared
@@ -2845,7 +2899,13 @@ fn a_session_effort_override_beats_the_entry_default() {
 fn no_effort_anywhere_stays_unset() {
     let dir = tempfile::TempDir::new().unwrap();
     let factory = production_factory(test_config(), test_theme(), fixed_watcher(test_catalog()));
-    let built = factory(None, dir.path(), crate::thread_store::ThreadMode::Normal).unwrap();
+    let built = factory(
+        None,
+        dir.path(),
+        crate::thread_store::ThreadMode::Normal,
+        &crate::server::SessionAssembleContext::default(),
+    )
+    .unwrap();
     assert_eq!(built.agent.config().gen_params.reasoning_effort, None);
 }
 
@@ -2854,20 +2914,31 @@ fn no_effort_anywhere_stays_unset() {
 fn the_session_effort_override_does_not_leak_across_calls() {
     let dir = tempfile::TempDir::new().unwrap();
     let factory = production_factory(test_config(), test_theme(), fixed_watcher(test_catalog()));
-    let built = with_session_reasoning_effort(Some("max".to_string()), || {
-        factory(None, dir.path(), crate::thread_store::ThreadMode::Normal)
-    })
+    let ctx = crate::server::SessionAssembleContext::default()
+        .with_reasoning_effort(Some("max".to_string()));
+    let built = factory(
+        None,
+        dir.path(),
+        crate::thread_store::ThreadMode::Normal,
+        &ctx,
+    )
     .unwrap();
     assert_eq!(
         built.agent.config().gen_params.reasoning_effort.as_deref(),
         Some("max")
     );
 
-    let built = factory(None, dir.path(), crate::thread_store::ThreadMode::Normal).unwrap();
+    let built = factory(
+        None,
+        dir.path(),
+        crate::thread_store::ThreadMode::Normal,
+        &crate::server::SessionAssembleContext::default(),
+    )
+    .unwrap();
     assert_eq!(
         built.agent.config().gen_params.reasoning_effort,
         None,
-        "the override must not leak past with_session_reasoning_effort"
+        "the override must not leak past the explicit context"
     );
 }
 
@@ -2977,33 +3048,39 @@ pub(crate) fn spawn_driver_with_images(
         "the built agent must carry the requested baseline cap, not a default"
     );
 
-    let handle: tokio::task::JoinHandle<()> = tokio::spawn(run_thread_driver(
-        "thread-hot-image-limit".into(),
-        agent,
-        prompt_rx,
-        interrupt_rx,
-        interject_rx,
-        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        session_rx,
-        hub,
-        client,
-        turn_tx,
-        None,
-        Arc::new(Mutex::new(HashMap::new())),
-        Duration::from_secs(5),
-        Arc::new(AtomicU64::new(0)),
-        None,
-        store,
-        ThreadSession::new_status(),
-        provider,
-        agent_config,
-        tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
-        None,
-        std::env::temp_dir(),
-        None,
-        None,
-        crate::session::empty_context_inspector(),
-    ));
+    let handle: tokio::task::JoinHandle<()> = tokio::spawn(run_thread_driver(SessionDriverCtx {
+        thread_id: "thread-hot-image-limit".into(),
+        channels: DriverChannels {
+            prompt_rx,
+            interrupt_rx,
+            interject_rx,
+            in_flight_interjections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            session_rx,
+            turn_tx,
+            decision_tx: None,
+            subagent_rx: tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
+        },
+        services: DriverServices {
+            hub,
+            client,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            permission_timeout: Duration::from_secs(5),
+            perm_seq: Arc::new(AtomicU64::new(0)),
+            catalog: None,
+            store,
+            status: ThreadSession::new_status(),
+            mcp: None,
+            mcp_workdir: std::env::temp_dir(),
+            side_source: None,
+            reattacher: None,
+            context_inspector: crate::session::empty_context_inspector(),
+        },
+        runtime: DriverRuntime {
+            agent,
+            provider,
+            config: agent_config,
+        },
+    }));
 
     (handle, session_tx, prompt_tx, turn_rx, counts)
 }
@@ -3201,33 +3278,39 @@ async fn a_hot_image_limit_sent_mid_turn_lands_after_the_turn_ends() {
     )
     .with_session(session);
 
-    let handle: tokio::task::JoinHandle<()> = tokio::spawn(run_thread_driver(
-        "thread-hot-image-limit-busy".into(),
-        agent,
-        prompt_rx,
-        interrupt_rx,
-        interject_rx,
-        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        session_rx,
-        hub,
-        client,
-        turn_tx,
-        None,
-        Arc::new(Mutex::new(HashMap::new())),
-        Duration::from_secs(5),
-        Arc::new(AtomicU64::new(0)),
-        None,
-        store,
-        ThreadSession::new_status(),
-        Arc::clone(&provider) as Arc<dyn yi_agent_core::Provider>,
-        agent_config,
-        tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
-        None,
-        std::env::temp_dir(),
-        None,
-        None,
-        crate::session::empty_context_inspector(),
-    ));
+    let handle: tokio::task::JoinHandle<()> = tokio::spawn(run_thread_driver(SessionDriverCtx {
+        thread_id: "thread-hot-image-limit-busy".into(),
+        channels: DriverChannels {
+            prompt_rx,
+            interrupt_rx,
+            interject_rx,
+            in_flight_interjections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            session_rx,
+            turn_tx,
+            decision_tx: None,
+            subagent_rx: tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
+        },
+        services: DriverServices {
+            hub,
+            client,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            permission_timeout: Duration::from_secs(5),
+            perm_seq: Arc::new(AtomicU64::new(0)),
+            catalog: None,
+            store,
+            status: ThreadSession::new_status(),
+            mcp: None,
+            mcp_workdir: std::env::temp_dir(),
+            side_source: None,
+            reattacher: None,
+            context_inspector: crate::session::empty_context_inspector(),
+        },
+        runtime: DriverRuntime {
+            agent,
+            provider: Arc::clone(&provider) as Arc<dyn yi_agent_core::Provider>,
+            config: agent_config,
+        },
+    }));
 
     // 第一轮起来并卡在 provider 里。
     prompt_tx.send(plain_prompt("turn-busy")).await.unwrap();
@@ -3988,7 +4071,7 @@ fn capability_catalog(
 }
 
 /// 带真实 `production_factory` 的 harness：只有这个工厂会读取
-/// `with_session_reasoning_effort` 槽位，故 effort 覆盖真的进入 agent 配置。
+/// `ctx.reasoning_effort`，故 effort 覆盖真的进入 agent 配置。
 async fn harness_with_catalog(
     catalog: &yi_agent_runtime::models::ModelCatalog,
 ) -> (Harness, tempfile::TempDir) {

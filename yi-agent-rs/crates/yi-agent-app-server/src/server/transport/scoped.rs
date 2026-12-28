@@ -325,6 +325,7 @@ where
             Option<yi_agent_core::Session>,
             &Path,
             crate::thread_store::ThreadMode,
+            &crate::server::SessionAssembleContext,
         ) -> anyhow::Result<BuiltAgent>
         + Send
         + Sync
@@ -374,6 +375,7 @@ where
             Option<yi_agent_core::Session>,
             &Path,
             crate::thread_store::ThreadMode,
+            &crate::server::SessionAssembleContext,
         ) -> anyhow::Result<BuiltAgent>
         + Send
         + Sync
@@ -426,6 +428,7 @@ where
             Option<yi_agent_core::Session>,
             &Path,
             crate::thread_store::ThreadMode,
+            &crate::server::SessionAssembleContext,
         ) -> anyhow::Result<BuiltAgent>
         + Send
         + Sync

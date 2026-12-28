@@ -125,27 +125,6 @@ fn live_user_max_history_images(agent: &yi_agent_core::Agent) -> Option<Option<u
         .map(|snapshot| snapshot.max_history_images)
 }
 
-/// Carry the live-settings bindings from `source` onto a freshly rebuilt agent.
-///
-/// Every rebuild below (`SetModel`, `SetReasoningEffort`, `ReloadMcp`,
-/// `SetPreserveThinking`) replaces the `Agent` value. The session `Arc`, the
-/// tool registry and the permission path are already preserved one by one; the
-/// live-settings source and the provider admission gate must be too. Dropping
-/// them would silently freeze the thread's runtime settings at the values it
-/// was started with, and a manual `/compact` would stop taking its own lease.
-fn carry_live_bindings(
-    mut rebuilt: yi_agent_core::Agent,
-    source: &yi_agent_core::Agent,
-) -> yi_agent_core::Agent {
-    if let Some(live) = source.live_settings_source() {
-        rebuilt.set_live_settings(live);
-    }
-    if let Some(gate) = source.provider_turn_gate() {
-        rebuilt = rebuilt.with_provider_turn_gate(gate);
-    }
-    rebuilt
-}
-
 /// 按新的生效配置重建 `Agent` 与 `provider`（不更新调用方句柄）。
 ///
 /// `SetModel` 与将来的模型热刷新共用：先构造新 `provider`，失败即返回
@@ -200,19 +179,13 @@ fn rebuild_agent_for_model(
     if !preserve_session_effort {
         next_config.gen_params.reasoning_effort = effective.reasoning_effort.clone();
     }
-    // 三样必须原样保留：session `Arc`（否则委派 caller 读不到本会话）、
-    // 工具注册表、审批路径（checker + decision_rx）。与
-    // [`rebuild_thread_agent_with_theme`] 的语义一致。
-    let session_handle = agent.session_handle();
-    let tools = agent.tools();
-    let permission = agent.permission_checker();
-    let decision = agent.decision_rx();
-    let mut rebuilt = yi_agent_core::Agent::new(new_provider.clone(), tools, next_config)
-        .with_session_arc(session_handle);
-    if let (Some(checker), Some(rx)) = (permission, decision) {
-        rebuilt = rebuilt.with_permission(checker, rx);
-    }
-    rebuilt = carry_live_bindings(rebuilt, agent);
+    // 其余运行态句柄（session `Arc`、工具注册表、审批路径、live-settings 来源与
+    // provider_turn_gate）由 `Agent::rebuild` 默认继承，不会漏搬。
+    let rebuilt = agent
+        .rebuild()
+        .provider(new_provider.clone())
+        .config(next_config)
+        .build();
     Ok((new_provider, rebuilt))
 }
 
@@ -454,20 +427,15 @@ pub(crate) async fn apply_session_command(
         SessionCommand::SetReasoningEffort { effort, reply } => {
             // effort 不烤进 provider（URL/key 未变），故复用当前 `provider`，
             // 只换 `AgentConfig.gen_params.reasoning_effort` 后重建 agent。
-            // 三样必须原样保留：session `Arc`、工具注册表、审批路径
-            // （checker + decision_rx）。与 `SetModel` 的重建语义一致。
+            // 其余运行态句柄由 `Agent::rebuild` 默认继承。与 `SetModel` 的
+            // 重建语义一致。
             let mut next_config = agent.config().clone();
             next_config.gen_params.reasoning_effort = effort.clone();
-            let session_handle = agent.session_handle();
-            let tools = agent.tools();
-            let permission = agent.permission_checker();
-            let decision = agent.decision_rx();
-            let mut rebuilt = yi_agent_core::Agent::new(Arc::clone(provider), tools, next_config)
-                .with_session_arc(session_handle);
-            if let (Some(checker), Some(rx)) = (permission, decision) {
-                rebuilt = rebuilt.with_permission(checker, rx);
-            }
-            rebuilt = carry_live_bindings(rebuilt, &agent);
+            let rebuilt = agent
+                .rebuild()
+                .provider(Arc::clone(provider))
+                .config(next_config)
+                .build();
             tracing::info!(?effort, "session reasoning effort switched");
             let _ = reply.send(Ok(()));
             agent = rebuilt;
@@ -487,24 +455,17 @@ pub(crate) async fn apply_session_command(
                     .filter_map(|s| s.error.as_ref().map(|e| format!("{}: {e}", s.name)))
                     .collect();
 
-                // 用刷新后的工具集重建 agent:三样照旧保留(session `Arc`、
-                // 审批路径),与 `SetModel` / `SetReasoningEffort` 的重建语义一致。
+                // 用刷新后的工具集重建 agent:session `Arc`、审批路径、live 绑定
+                // 由 `Agent::rebuild` 默认继承，与 `SetModel` /
+                // `SetReasoningEffort` 的重建语义一致。
                 let mut refreshed = (*agent.tools()).clone();
                 mcp.refresh_registry(&mut refreshed);
-                let next_config = agent.config().clone();
-                let session_handle = agent.session_handle();
-                let permission = agent.permission_checker();
-                let decision = agent.decision_rx();
-                let mut rebuilt = yi_agent_core::Agent::new(
-                    Arc::clone(provider),
-                    std::sync::Arc::new(refreshed),
-                    next_config,
-                )
-                .with_session_arc(session_handle);
-                if let (Some(checker), Some(rx)) = (permission, decision) {
-                    rebuilt = rebuilt.with_permission(checker, rx);
-                }
-                rebuilt = carry_live_bindings(rebuilt, &agent);
+                let rebuilt = agent
+                    .rebuild()
+                    .provider(Arc::clone(provider))
+                    .tools(Arc::new(refreshed))
+                    .config(agent.config().clone())
+                    .build();
                 tracing::info!(
                     servers = report.servers.len(),
                     failed = failures.len(),
@@ -543,19 +504,13 @@ pub(crate) async fn apply_session_command(
             }
             let mut next_config = agent.config().clone();
             next_config.preserve_thinking = preserve;
-            // 三样必须原样保留：session `Arc`（否则委派 caller 读不到本会话）、
-            // 工具注册表、审批路径（checker + decision_rx）。与
-            // `SetReasoningEffort` 的重建语义一致。
-            let session_handle = agent.session_handle();
-            let tools = agent.tools();
-            let permission = agent.permission_checker();
-            let decision = agent.decision_rx();
-            let mut rebuilt = yi_agent_core::Agent::new(Arc::clone(provider), tools, next_config)
-                .with_session_arc(session_handle);
-            if let (Some(checker), Some(rx)) = (permission, decision) {
-                rebuilt = rebuilt.with_permission(checker, rx);
-            }
-            rebuilt = carry_live_bindings(rebuilt, &agent);
+            // 其余运行态句柄（session `Arc`、工具注册表、审批路径）由
+            // `Agent::rebuild` 默认继承。与 `SetReasoningEffort` 的重建语义一致。
+            let rebuilt = agent
+                .rebuild()
+                .provider(Arc::clone(provider))
+                .config(next_config)
+                .build();
             tracing::info!(preserve, "session preserve-thinking switched");
             agent = rebuilt;
             *config = agent.config().clone();
@@ -601,8 +556,8 @@ pub(crate) async fn apply_session_command(
             // 故复用当前 provider，只换 `request_max_images` 后重建 agent
             // ——与 `SetReasoningEffort` 的重建语义逐条一致。
             //
-            // 三样必须原样保留：session `Arc`（否则委派 caller 读不到本会话）、
-            // 工具注册表、审批路径（checker + decision_rx）。
+            // 其余运行态句柄（session `Arc`、工具注册表、审批路径）由
+            // `Agent::rebuild` 默认继承。
             //
             // **没有 reply**：这条命令由后台探测任务投递，没有调用方在等回执，
             // 因此这里不 send、也不返回 Err——失败无从报告，也不该报告。
@@ -616,16 +571,11 @@ pub(crate) async fn apply_session_command(
             // 后面写 inspector 用它。若把 `Some(max_images)` 直接当生效值，
             // 用户设的更小上限会被这张卡片谎报成更大的数。
             let effective_max_images = next_config.effective_request_max_images();
-            let session_handle = agent.session_handle();
-            let tools = agent.tools();
-            let permission = agent.permission_checker();
-            let decision = agent.decision_rx();
-            let mut rebuilt = yi_agent_core::Agent::new(Arc::clone(provider), tools, next_config)
-                .with_session_arc(session_handle);
-            if let (Some(checker), Some(rx)) = (permission, decision) {
-                rebuilt = rebuilt.with_permission(checker, rx);
-            }
-            rebuilt = carry_live_bindings(rebuilt, &agent);
+            let rebuilt = agent
+                .rebuild()
+                .provider(Arc::clone(provider))
+                .config(next_config)
+                .build();
             tracing::info!(max_images, "session image limit applied from probe");
             // `/context`：图片上限是策略摘要的一项，热生效后立即同步。
             if let Some(inspector) = inspector {

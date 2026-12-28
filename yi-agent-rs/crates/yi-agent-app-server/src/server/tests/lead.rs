@@ -105,7 +105,7 @@ fn only_the_lead_sees_the_memory_tools() {
             thread_id,
             yi_agent_core::autonomy::YoloSwitch::new(false),
             test_theme(),
-            Vec::new(),
+            &crate::server::SessionAssembleContext::default(),
             "proj-test".to_string(),
             crate::lead::LeadInbox::new(),
             crate::lead::LeadActionInbox::new(),
@@ -234,7 +234,7 @@ fn only_the_lead_sees_the_view_tools() {
             thread_id,
             yi_agent_core::autonomy::YoloSwitch::new(false),
             test_theme(),
-            Vec::new(),
+            &crate::server::SessionAssembleContext::default(),
             "proj-test".to_string(),
             crate::lead::LeadInbox::new(),
             crate::lead::LeadActionInbox::new(),
@@ -358,7 +358,7 @@ fn a_lead_in_a_repo_subdirectory_sees_the_memory_tools() {
         &lead.thread_id,
         yi_agent_core::autonomy::YoloSwitch::new(false),
         test_theme(),
-        Vec::new(),
+        &crate::server::SessionAssembleContext::default(),
         "proj-test".to_string(),
         crate::lead::LeadInbox::new(),
         crate::lead::LeadActionInbox::new(),
@@ -821,8 +821,8 @@ async fn a_lead_thread_never_calls_the_title_model_even_without_a_title() {
     });
     let mut h = Harness::with_config(
         cfg,
-        move |session, cwd, mode| {
-            build_test_agent_with_provider(provider.clone(), session, cwd, mode)
+        move |session, cwd, mode, ctx| {
+            build_test_agent_with_provider(provider.clone(), session, cwd, mode, ctx)
         },
         PERMISSION_TIMEOUT,
     );
@@ -1058,7 +1058,7 @@ fn a_card_session_does_not_get_ask_lead() {
         "thread-card",
         yi_agent_core::autonomy::YoloSwitch::new(false),
         test_theme(),
-        Vec::new(),
+        &crate::server::SessionAssembleContext::default(),
         card_key,
         crate::lead::LeadInbox::new(),
         crate::lead::LeadActionInbox::new(),
@@ -1086,7 +1086,7 @@ fn a_card_session_does_not_get_ask_lead() {
         "thread-plain",
         yi_agent_core::autonomy::YoloSwitch::new(false),
         test_theme(),
-        Vec::new(),
+        &crate::server::SessionAssembleContext::default(),
         repo.path().join(".yi-agent").display().to_string(),
         crate::lead::LeadInbox::new(),
         crate::lead::LeadActionInbox::new(),
@@ -1152,7 +1152,7 @@ fn a_merge_round_session_does_not_get_ask_lead() {
         "thread-merge",
         yi_agent_core::autonomy::YoloSwitch::new(false),
         test_theme(),
-        Vec::new(),
+        &crate::server::SessionAssembleContext::default(),
         merge_key,
         crate::lead::LeadInbox::new(),
         crate::lead::LeadActionInbox::new(),
@@ -1227,7 +1227,7 @@ fn the_lead_does_not_get_ask_lead() {
             thread_id,
             yi_agent_core::autonomy::YoloSwitch::new(false),
             test_theme(),
-            Vec::new(),
+            &crate::server::SessionAssembleContext::default(),
             project_root.join(".yi-agent").display().to_string(),
             crate::lead::LeadInbox::new(),
             crate::lead::LeadActionInbox::new(),
@@ -1507,9 +1507,9 @@ fn lead_session_receives_lead_system_prompt_only_when_enabled() {
     cfg.system_prompt = Some("USER-SEGMENT".into());
 
     // 普通会话：没有任何组长字样。
-    let plain = crate::server::with_session_is_lead(false, || {
-        yi_agent_runtime::bootstrap::build_system_prompt(&cfg)
-    });
+    // `build_system_prompt` 只读 `cfg`（`role_prompt`）——`is_lead` 的参数
+    // 只决定工厂是否写入 `role_prompt`，不再经线程局部槽位。
+    let plain = yi_agent_runtime::bootstrap::build_system_prompt(&cfg);
     assert!(
         !plain.contains("常驻组长"),
         "a normal session must not receive the lead charter"
@@ -1518,9 +1518,7 @@ fn lead_session_receives_lead_system_prompt_only_when_enabled() {
     // 组长：带角色段，且角色段在所有既有块之后。
     let mut lead_cfg = cfg.clone();
     lead_cfg.role_prompt = Some(crate::lead::LEAD_SYSTEM_PROMPT.to_string());
-    let lead = crate::server::with_session_is_lead(true, || {
-        yi_agent_runtime::bootstrap::build_system_prompt(&lead_cfg)
-    });
+    let lead = yi_agent_runtime::bootstrap::build_system_prompt(&lead_cfg);
     assert!(
         lead.contains("常驻组长"),
         "a lead session must receive the lead charter"
@@ -1543,7 +1541,7 @@ fn lead_session_receives_lead_system_prompt_only_when_enabled() {
     );
 }
 
-/// 组长会话经 `thread/resume` 恢复时，`with_session_is_lead` 必须同时受
+/// 组长会话经 `thread/resume` 恢复时，`ctx.is_lead` 必须同时受
 /// `is_lead_meta` 与 `lead_gate` 实时状态门控：开关开时注入角色提示词，
 /// 开关关时即使恢复的是既有组长，也不得把 `LEAD_SYSTEM_PROMPT` 注入到工厂。
 #[tokio::test]
@@ -1557,8 +1555,8 @@ async fn lead_resume_injects_lead_prompt_only_when_gate_is_enabled() {
     let (lead_meta, _) = crate::lead::ensure_lead_meta(&store, &project).expect("seed lead");
 
     // 两次 resume（一次开关开、一次开关关）分别起独立 harness，用工厂捕获
-    // `current_session_is_lead()` —— 这就是 `production_factory_with_binding`
-    // 决定是否写入 `thread_cfg.role_prompt` 的唯一判据。
+    // `ctx.is_lead` —— 这就是 `production_factory_with_binding` 决定是否写入
+    // `thread_cfg.role_prompt` 的唯一判据。
     for expected in [true, false] {
         let seen = Arc::new(AtomicBool::new(!expected));
         let seen_in_factory = Arc::clone(&seen);
@@ -1566,12 +1564,9 @@ async fn lead_resume_injects_lead_prompt_only_when_gate_is_enabled() {
         cfg.workdir = project.clone();
         let mut h = Harness::with_config_and_lead(
             cfg,
-            move |session, cwd, mode| {
-                seen_in_factory.store(
-                    crate::server::runtime_binding::current_session_is_lead(),
-                    Ordering::SeqCst,
-                );
-                build_test_agent(session, cwd, mode)
+            move |session, cwd, mode, ctx| {
+                seen_in_factory.store(ctx.is_lead, Ordering::SeqCst);
+                build_test_agent(session, cwd, mode, ctx)
             },
             PERMISSION_TIMEOUT,
             expected,
@@ -3336,13 +3331,14 @@ fn cancel_first_turn_factory(
     Option<yi_agent_core::Session>,
     &std::path::Path,
     crate::thread_store::ThreadMode,
+    &crate::server::SessionAssembleContext,
 ) -> anyhow::Result<BuiltAgent>
 + Send
 + Sync
 + 'static {
     let provider: Arc<dyn yi_agent_core::Provider> = provider;
-    move |session, cwd, mode| {
-        build_test_agent_with_provider(Arc::clone(&provider), session, cwd, mode)
+    move |session, cwd, mode, ctx| {
+        build_test_agent_with_provider(Arc::clone(&provider), session, cwd, mode, ctx)
     }
 }
 
@@ -3364,6 +3360,7 @@ where
             Option<yi_agent_core::Session>,
             &std::path::Path,
             crate::thread_store::ThreadMode,
+            &crate::server::SessionAssembleContext,
         ) -> anyhow::Result<BuiltAgent>
         + Send
         + Sync
@@ -3384,35 +3381,42 @@ where
         None,
         std::path::Path::new("/tmp"),
         crate::thread_store::ThreadMode::Normal,
+        &crate::server::SessionAssembleContext::default(),
     )
     .unwrap();
-    let handle = tokio::spawn(run_thread_driver(
-        "thread-race".into(),
-        built.agent,
-        prompt_rx,
-        interrupt_rx,
-        interject_rx,
-        Arc::clone(&in_flight),
-        session_rx,
-        hub,
-        client,
-        turn_tx,
-        None,
-        Arc::new(Mutex::new(HashMap::new())),
-        Duration::from_secs(60),
-        Arc::new(AtomicU64::new(1)),
-        None,
-        store,
-        ThreadSession::new_status(),
-        built.provider,
-        built.config,
-        tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
-        None,
-        std::env::temp_dir(),
-        None,
-        None,
-        crate::session::empty_context_inspector(),
-    ));
+    let handle = tokio::spawn(run_thread_driver(SessionDriverCtx {
+        thread_id: "thread-race".into(),
+        channels: DriverChannels {
+            prompt_rx,
+            interrupt_rx,
+            interject_rx,
+            in_flight_interjections: Arc::clone(&in_flight),
+            session_rx,
+            turn_tx,
+            decision_tx: None,
+            subagent_rx: tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).1,
+        },
+        services: DriverServices {
+            hub,
+            client,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            permission_timeout: Duration::from_secs(60),
+            perm_seq: Arc::new(AtomicU64::new(1)),
+            catalog: None,
+            store,
+            status: ThreadSession::new_status(),
+            mcp: None,
+            mcp_workdir: std::env::temp_dir(),
+            side_source: None,
+            reattacher: None,
+            context_inspector: crate::session::empty_context_inspector(),
+        },
+        runtime: DriverRuntime {
+            agent: built.agent,
+            provider: built.provider,
+            config: built.config,
+        },
+    }));
 
     RaceDriver {
         prompt_tx,

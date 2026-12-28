@@ -60,7 +60,8 @@ async fn turn_start_prompt_reaching_the_model_contains_the_attachment_manifest()
     let prompts_factory = Arc::clone(&prompts);
     let build = move |session: Option<yi_agent_core::Session>,
                       _cwd: &std::path::Path,
-                      _mode: crate::thread_store::ThreadMode| {
+                      _mode: crate::thread_store::ThreadMode,
+                      _ctx: &crate::server::SessionAssembleContext| {
         let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(CapturingProvider {
             prompts: Arc::clone(&prompts_factory),
         });
@@ -489,7 +490,8 @@ async fn an_uploaded_image_reaches_the_model_as_a_content_block() {
     let messages_factory = Arc::clone(&messages);
     let build = move |session: Option<yi_agent_core::Session>,
                       _cwd: &std::path::Path,
-                      _mode: crate::thread_store::ThreadMode| {
+                      _mode: crate::thread_store::ThreadMode,
+                      _ctx: &crate::server::SessionAssembleContext| {
         let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(CapturingMessagesProvider {
             messages: Arc::clone(&messages_factory),
         });
@@ -624,7 +626,8 @@ async fn turn_start_drops_an_unknown_upload_id_and_still_runs_the_turn() {
     let messages_factory = Arc::clone(&messages);
     let build = move |session: Option<yi_agent_core::Session>,
                       _cwd: &std::path::Path,
-                      _mode: crate::thread_store::ThreadMode| {
+                      _mode: crate::thread_store::ThreadMode,
+                      _ctx: &crate::server::SessionAssembleContext| {
         let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(CapturingMessagesProvider {
             messages: Arc::clone(&messages_factory),
         });
@@ -1176,7 +1179,8 @@ async fn an_image_reaches_the_model_as_a_content_block() {
     let messages_factory = Arc::clone(&messages);
     let build = move |session: Option<yi_agent_core::Session>,
                       _cwd: &std::path::Path,
-                      _mode: crate::thread_store::ThreadMode| {
+                      _mode: crate::thread_store::ThreadMode,
+                      _ctx: &crate::server::SessionAssembleContext| {
         let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(CapturingMessagesProvider {
             messages: Arc::clone(&messages_factory),
         });
@@ -2076,8 +2080,8 @@ async fn image_only_input_does_not_generate_a_title() {
     });
     let mut h = Harness::with_config(
         cfg,
-        move |session, cwd, mode| {
-            build_test_agent_with_provider(provider.clone(), session, cwd, mode)
+        move |session, cwd, mode, ctx| {
+            build_test_agent_with_provider(provider.clone(), session, cwd, mode, ctx)
         },
         PERMISSION_TIMEOUT,
     );
@@ -2194,7 +2198,8 @@ async fn turn_start_downscales_a_user_image_to_the_live_max_dimension() {
     let messages_factory = Arc::clone(&messages);
     let build = move |session: Option<yi_agent_core::Session>,
                       _cwd: &std::path::Path,
-                      _mode: crate::thread_store::ThreadMode| {
+                      _mode: crate::thread_store::ThreadMode,
+                      _ctx: &crate::server::SessionAssembleContext| {
         let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(CapturingMessagesProvider {
             messages: Arc::clone(&messages_factory),
         });

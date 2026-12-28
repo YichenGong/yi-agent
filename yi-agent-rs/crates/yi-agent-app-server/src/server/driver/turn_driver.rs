@@ -24,6 +24,173 @@ use crate::server::{
     update_status, write_notification, write_notification_await,
 };
 
+/// 单个 thread driver 的会话上下文：把原 25 个位置参数按「通道 / 协作服务 /
+/// 可变运行态」三层收敛成一个具名结构体。
+pub(crate) struct SessionDriverCtx {
+    /// 本 driver 服务的 thread id。
+    pub(crate) thread_id: String,
+    /// 与本 thread 主循环相连的收发通道。
+    pub(crate) channels: DriverChannels,
+    /// 与其他子系统协作的服务句柄。
+    pub(crate) services: DriverServices,
+    /// 随运行演进的 agent 运行态（重建后由 driver 写回最新值）。
+    pub(crate) runtime: DriverRuntime,
+}
+
+/// driver 的收发通道与在途计数。
+pub(crate) struct DriverChannels {
+    pub(crate) prompt_rx: mpsc::Receiver<TurnPrompt>,
+    pub(crate) interrupt_rx: mpsc::Receiver<String>,
+    pub(crate) interject_rx: mpsc::Receiver<InterjectionRequest>,
+    /// 与 `ThreadSession.in_flight_interjections` 是同一个 `Arc`：`lead_send_message`
+    /// 的热运行路径在投递前 `+1`，这里在每条受计数请求的任何终结路径上 `-1`。
+    pub(crate) in_flight_interjections: Arc<AtomicUsize>,
+    pub(crate) session_rx: mpsc::Receiver<SessionCommand>,
+    pub(crate) turn_tx: mpsc::Sender<TurnEvent>,
+    pub(crate) decision_tx: Option<mpsc::Sender<(u64, Decision)>>,
+    /// subagent 用量汇总。由 `watch_children` 写入，本 driver 读出来推给客户端。
+    pub(crate) subagent_rx: tokio::sync::watch::Receiver<SubagentTotals>,
+}
+
+/// driver 依赖的协作服务句柄。
+pub(crate) struct DriverServices {
+    pub(crate) hub: Arc<crate::broadcast::Broadcaster>,
+    /// 发起本 thread 的客户端(取自某次 thread/start)。反向审批请求**广播**给
+    /// 所有客户端(决策 5:谁先答谁生效),故这里不再需要它来寻址;保留它是为了
+    /// 复刻「发起方断开即收尾本轮」的原判据(见下方 `is_connected` 守卫)。
+    pub(crate) client: crate::broadcast::ClientId,
+    pub(crate) pending: Arc<Mutex<HashMap<String, oneshot::Sender<Decision>>>>,
+    pub(crate) permission_timeout: Duration,
+    pub(crate) perm_seq: Arc<AtomicU64>,
+    pub(crate) catalog: Option<yi_agent_runtime::bootstrap::SkillsCatalogHandle>,
+    pub(crate) store: Arc<crate::thread_store::ThreadStore>,
+    /// 该 thread 的共享状态句柄;driver 在各转换点更新并推送
+    /// `thread/status/updated`(与写进 `ThreadSession.status` 的是同一 `Arc`)。
+    pub(crate) status: Arc<std::sync::Mutex<ThreadStatus>>,
+    /// MCP 管理器。driver 每轮开跑前用它检查 `.yi-agent/mcp.json` 是否被改过，
+    /// `SessionCommand::ReloadMcp` 也靠它重新读盘。**非 naked 路径恒为 `Some`**：
+    /// 配置缺失时是一份空快照的 manager，`mcp_reload` 与它是同一个 `Arc`，用户
+    /// 在对话里第一次加 MCP 也能生效。
+    pub(crate) mcp: Option<Arc<yi_agent_mcp::McpManager>>,
+    /// 该 thread 的 cwd：`config.workdir` 在 driver 里被 clone 过多次，但
+    /// MCP 配置固定在 thread cwd 下的 `.yi-agent/mcp.json`，故显式传入更清楚。
+    pub(crate) mcp_workdir: std::path::PathBuf,
+    /// This conversation as a *parent*: the source a `/side` inherits, when the
+    /// host has the side capability. `None` for a host without it, and for a
+    /// conversation that had nothing forkable when its driver started.
+    ///
+    /// Owned by the driver for its whole life: dropping it removes the entry, so
+    /// every exit path (return, panic, task abort) unpublishes without a cleanup
+    /// call we could forget.
+    pub(crate) side_source: Option<Arc<crate::side_conversation::LiveParentSource>>,
+    /// How to retry this conversation's delegation attach on a later turn.
+    ///
+    /// `None` means "this driver must never try": a `--naked` host, a bare test
+    /// driver, and any conversation that was never meant to delegate. Those keep
+    /// byte-identical behaviour and still report `this conversation has no
+    /// delegation root`, which is the truth for them.
+    ///
+    /// `Some` is captured once when the driver is spawned, from the same inputs the
+    /// initial attach was given: a conversation that opened degraded because the
+    /// shell had not yet registered its lease must be able to heal on a later turn,
+    /// under the identity it would have had, instead of staying rootless until the
+    /// process restarts.
+    pub(crate) reattacher: Option<crate::server::thread_index::DelegationReattacher>,
+    /// 本会话的 `/context` 共享快照句柄。与 `ThreadSession` 上那份是同一个 `Arc`：
+    /// driver 在切模型 / 重载 MCP / 改策略后同步元数据，RPC 读它出快照。
+    pub(crate) context_inspector: Arc<yi_agent_core::ContextInspector>,
+}
+
+/// driver 随运行演进的 agent 运行态。
+pub(crate) struct DriverRuntime {
+    pub(crate) agent: yi_agent_core::Agent,
+    /// clear / compact 需要它们：compact 要调 provider 生成摘要，两者都要重建 agent。
+    /// 二者是 driver 的「权威句柄」：`apply_session_command` 成功后会把新 provider /
+    /// config 写回，后续重建必须从最新值出发，不能回退到启动时的那份。
+    pub(crate) provider: Arc<dyn yi_agent_core::Provider>,
+    /// 权威 config 句柄，与 `provider` 一起由 `apply_session_command` 写回，
+    /// 语义见 `provider` 字段上的说明。
+    pub(crate) config: yi_agent_core::AgentConfig,
+}
+
+/// Driver 的循环携带状态：把跨 turn 存活的状态收进一个结构体，供各阶段方法
+/// 以 `&mut self` 共享。
+struct ThreadDriver {
+    ctx: SessionDriverCtx,
+    // The root this thread drives its activity through, captured on the turn that
+    // activated it. Later turns carry `activate: None` (activation is once per thread),
+    // so the driver has to remember instead of asking the prompt again.
+    //
+    // 本对话的委派工具在装配期就装好了（`register_application_subagent_tools_in_thread`），
+    // 它们每次调用都重新解析 root 的实时句柄。驱动这里只需要知道“这一轮有没有一个
+    // 已激活的 root”，用来决定通报 `ready` 以及是否显式禁用委派。
+    foreground_root: Option<Arc<yi_agent_subagent::thread_root::ThreadRoot>>,
+    // 每个 thread 一个 translator:item id 带 turn_id 前缀(`item-<turn_id>-<n>`),
+    // 故即便 resume 后计数器归 1,新 item 也不会与回放的历史 id 冲突。
+    translator: Translator,
+    // `/clear` 之前已经烧掉的 subagent 用量。daemon 的 task 记录不会随 clear 删除，
+    // 故必须靠基线把旧量扣掉，否则清零后旧数字会被下一次推送带回来。
+    subagent_baseline: SubagentTotals,
+    // 最近一次从 watch 收到的原始汇总（未减基线）。
+    subagent_raw: SubagentTotals,
+    // 只在首个 turn 尝试激活:objective 会被写进 root 任务,不能用占位串,也不能
+    // 每轮重写。即使 `activate` 为 None 也置位,避免每轮重试。
+    activation_attempted: bool,
+    // 内层 select 期间收到的会话命令。此刻 turn 正在跑，不能改 agent，
+    // 暂存到这里，等本轮收尾时执行（见 persist_and_finish_turn 之后的处理）。
+    pending_session_command: Option<SessionCommand>,
+    // 探测到的图片上限也走「本轮收尾后生效」，但**不占用户的槽**：
+    // `pending_session_command` 只有一个位置，探测若挤进去，同一轮里用户点的
+    // 切模型就会被回「另有一个会话命令待执行」——一个后台行为不该有能力拒绝
+    // 用户的显式操作。同一条目重复探测只留最新的一个值。
+    pending_image_limit: Option<u32>,
+    // 模型热刷新（`model/upsert` 后投递）同样不占用户的槽：它是配置变更驱动的
+    // 后台热生效，没有回执，也绝不该让用户同时点的操作被回「另有一个会话命令
+    // 待执行」。与 `pending_image_limit` 一样后到的覆盖先到的，保留最新一次。
+    pending_model_refresh: Option<(
+        Box<yi_agent_runtime::config::RuntimeConfig>,
+        Option<String>,
+        bool,
+    )>,
+    // Execution completion alone is not evidence that the final snapshot was saved.
+    last_persist: Result<(), String>,
+    pending_persistence: crate::server::turn::persist::PendingPersistence,
+}
+
+/// `prepare_turn` 的产物：本轮已定型的输入、送给模型的 blocks 与本轮累加器。
+struct PreparedTurn {
+    turn_id: String,
+    user_prompt: String,
+    user_attachments: Vec<crate::protocol::Attachment>,
+    user_image_refs: Vec<crate::protocol::ImageRef>,
+    user_links: Vec<crate::protocol::InlineLink>,
+    blocks: Vec<yi_agent_core::ContentBlock>,
+    completed_items: Vec<crate::protocol::Item>,
+    last_usage: Option<crate::thread_store::TurnUsage>,
+    turn_usage_total: Option<crate::thread_store::TurnUsage>,
+    deferred_title_fallback: Option<String>,
+    turn_started_at: Option<i64>,
+    turn_started_instant: Option<std::time::Instant>,
+}
+
+/// 一轮事件流结束时的收尾状态（仅供 `finish_and_drain_deferred` 消费）。
+/// `_run_control` 必须活到收尾结束：dropping it cancels the run.
+struct DriveOutcome {
+    counted: CountedInFlight,
+    pending_fallbacks: Vec<String>,
+    preview_pending: PreviewPending,
+    turn_completed_normally: bool,
+    saw_terminal_event: bool,
+    _run_control: Option<yi_agent_core::ManagedRunControl>,
+}
+
+/// `drive_turn_stream` 的三种去向：正常进入收尾、跳过本轮收尾（启动失败已落盘）、
+/// 或立即退出整个 driver（写帧失败 / 客户端断连）。
+enum DriveFlow {
+    Finished(Box<DriveOutcome>),
+    SkipTurn,
+    Exit,
+}
 /// 单个 thread 的 driver task:串行消费 turn,驱动 `agent.run()` 的 stream,
 /// 经 `Translator` 写成协议通知。
 ///
@@ -33,220 +200,245 @@ use crate::server::{
 /// **权限审批闭环**:遇到 `AgentEvent::PermissionRequest` 时,driver 发出反向
 /// 请求 `item/toolCall/requestApproval`(id 取自进程级 `perm_seq`)并等待客户端
 /// 经 `pending` 登记表回传的决定;超时或中断按 `Deny` 处理。
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_thread_driver(
-    thread_id: String,
-    mut agent: yi_agent_core::Agent,
-    mut prompt_rx: mpsc::Receiver<TurnPrompt>,
-    mut interrupt_rx: mpsc::Receiver<String>,
-    mut interject_rx: mpsc::Receiver<InterjectionRequest>,
-    // 与 `ThreadSession.in_flight_interjections` 是同一个 `Arc`：`lead_send_message`
-    // 的热运行路径在投递前 `+1`，这里在每条受计数请求的任何终结路径上 `-1`。
-    in_flight_interjections: Arc<AtomicUsize>,
-    mut session_rx: mpsc::Receiver<SessionCommand>,
-    hub: Arc<crate::broadcast::Broadcaster>,
-    // 发起本 thread 的客户端(取自某次 thread/start)。反向审批请求**广播**给
-    // 所有客户端(决策 5:谁先答谁生效),故这里不再需要它来寻址;保留它是为了
-    // 复刻「发起方断开即收尾本轮」的原判据(见下方 `is_connected` 守卫)。
-    client: crate::broadcast::ClientId,
-    turn_tx: mpsc::Sender<TurnEvent>,
-    decision_tx: Option<mpsc::Sender<(u64, Decision)>>,
-    pending: Arc<Mutex<HashMap<String, oneshot::Sender<Decision>>>>,
-    permission_timeout: Duration,
-    perm_seq: Arc<AtomicU64>,
-    catalog: Option<yi_agent_runtime::bootstrap::SkillsCatalogHandle>,
-    store: Arc<crate::thread_store::ThreadStore>,
-    // 该 thread 的共享状态句柄;driver 在各转换点更新并推送
-    // `thread/status/updated`(与写进 `ThreadSession.status` 的是同一 `Arc`)。
-    status: Arc<std::sync::Mutex<ThreadStatus>>,
-    // clear / compact 需要它们：compact 要调 provider 生成摘要，两者都要重建 agent。
-    // 二者是 driver 的「权威句柄」：`apply_session_command` 成功后会把新 provider /
-    // config 写回，后续重建必须从最新值出发，不能回退到启动时的那份。
-    mut provider: Arc<dyn yi_agent_core::Provider>,
-    mut config: yi_agent_core::AgentConfig,
-    // subagent 用量汇总。由 `watch_children` 写入，本 driver 读出来推给客户端。
-    mut subagent_rx: tokio::sync::watch::Receiver<SubagentTotals>,
-    // MCP 管理器。driver 每轮开跑前用它检查 `.yi-agent/mcp.json` 是否被改过，
-    // `SessionCommand::ReloadMcp` 也靠它重新读盘。**非 naked 路径恒为 `Some`**：
-    // 配置缺失时是一份空快照的 manager，`mcp_reload` 与它是同一个 `Arc`，用户
-    // 在对话里第一次加 MCP 也能生效。
-    mcp: Option<Arc<yi_agent_mcp::McpManager>>,
-    // 该 thread 的 cwd：`config.workdir` 在 driver 里被 clone 过多次，但
-    // MCP 配置固定在 thread cwd 下的 `.yi-agent/mcp.json`，故显式传入更清楚。
-    mcp_workdir: std::path::PathBuf,
-    // This conversation as a *parent*: the source a `/side` inherits, when the
-    // host has the side capability. `None` for a host without it, and for a
-    // conversation that had nothing forkable when its driver started.
-    //
-    // Owned by the driver for its whole life: dropping it removes the entry, so
-    // every exit path (return, panic, task abort) unpublishes without a cleanup
-    // call we could forget.
-    side_source: Option<Arc<crate::side_conversation::LiveParentSource>>,
-    // How to retry this conversation's delegation attach on a later turn.
-    //
-    // `None` means "this driver must never try": a `--naked` host, a bare test
-    // driver, and any conversation that was never meant to delegate. Those keep
-    // byte-identical behaviour and still report `this conversation has no
-    // delegation root`, which is the truth for them.
-    //
-    // `Some` is captured once when the driver is spawned, from the same inputs the
-    // initial attach was given: a conversation that opened degraded because the
-    // shell had not yet registered its lease must be able to heal on a later turn,
-    // under the identity it would have had, instead of staying rootless until the
-    // process restarts.
-    reattacher: Option<crate::server::thread_index::DelegationReattacher>,
-    // 本会话的 `/context` 共享快照句柄。与 `ThreadSession` 上那份是同一个 `Arc`：
-    // driver 在切模型 / 重载 MCP / 改策略后同步元数据，RPC 读它出快照。
-    context_inspector: Arc<yi_agent_core::ContextInspector>,
-) {
-    // The root this thread drives its activity through, captured on the turn that
-    // activated it. Later turns carry `activate: None` (activation is once per thread),
-    // so the driver has to remember instead of asking the prompt again.
-    let mut foreground_root: Option<Arc<yi_agent_subagent::thread_root::ThreadRoot>> = None;
-    // 本对话的委派工具在装配期就装好了（`register_application_subagent_tools_in_thread`），
-    // 它们每次调用都重新解析 root 的实时句柄。驱动这里只需要知道“这一轮有没有一个
-    // 已激活的 root”，用来决定通报 `ready` 以及是否显式禁用委派。
+pub(crate) async fn run_thread_driver(ctx: SessionDriverCtx) {
+    ThreadDriver::new(ctx).run().await;
+}
 
-    // 每个 thread 一个 translator:item id 带 turn_id 前缀(`item-<turn_id>-<n>`),
-    // 故即便 resume 后计数器归 1,新 item 也不会与回放的历史 id 冲突。
-    // 累计基线：本 thread 已落盘轮次之和。读失败按 0 处理——最坏是首次打开时
-    // 累计偏小，绝不能让 driver 起不来。
-    let (baseline, persisted_usage) = store
-        .load(&thread_id)
-        .ok()
-        .flatten()
-        .map(|loaded| (loaded.totals, loaded.usage))
-        .unwrap_or_default();
-    // `persisted_usage` 只用于填充空闲态推送里的单轮展示字段，不参与累计。
-    let mut translator =
-        Translator::new(thread_id.clone(), baseline).with_persisted_usage(persisted_usage);
-    // `/clear` 之前已经烧掉的 subagent 用量。daemon 的 task 记录不会随 clear 删除，
-    // 故必须靠基线把旧量扣掉，否则清零后旧数字会被下一次推送带回来。
-    let mut subagent_baseline = SubagentTotals::default();
-    // 最近一次从 watch 收到的原始汇总（未减基线）。
-    let mut subagent_raw = SubagentTotals::default();
-    // 只在首个 turn 尝试激活:objective 会被写进 root 任务,不能用占位串,也不能
-    // 每轮重写。即使 `activate` 为 None 也置位,避免每轮重试。
-    let mut activation_attempted = false;
-    // 内层 select 期间收到的会话命令。此刻 turn 正在跑，不能改 agent，
-    // 暂存到这里，等本轮收尾时执行（见 persist_and_finish_turn 之后的处理）。
-    let mut pending_session_command: Option<SessionCommand> = None;
-    // 探测到的图片上限也走「本轮收尾后生效」，但**不占用户的槽**：
-    // `pending_session_command` 只有一个位置，探测若挤进去，同一轮里用户点的
-    // 切模型就会被回「另有一个会话命令待执行」——一个后台行为不该有能力拒绝
-    // 用户的显式操作。同一条目重复探测只留最新的一个值。
-    let mut pending_image_limit: Option<u32> = None;
-    // 模型热刷新（`model/upsert` 后投递）同样不占用户的槽：它是配置变更驱动的
-    // 后台热生效，没有回执，也绝不该让用户同时点的操作被回「另有一个会话命令
-    // 待执行」。与 `pending_image_limit` 一样后到的覆盖先到的，保留最新一次。
-    let mut pending_model_refresh: Option<(
-        Box<yi_agent_runtime::config::RuntimeConfig>,
-        Option<String>,
-        bool,
-    )> = None;
-    // Execution completion alone is not evidence that the final snapshot was saved.
-    let mut last_persist: Result<(), String> = Ok(());
-    let mut pending_persistence = crate::server::turn::persist::PendingPersistence::default();
-    'turn_loop: loop {
+impl ThreadDriver {
+    fn new(ctx: SessionDriverCtx) -> Self {
+        // 累计基线：本 thread 已落盘轮次之和。读失败按 0 处理——最坏是首次打开时
+        // 累计偏小，绝不能让 driver 起不来。
+        let (baseline, persisted_usage) = ctx
+            .services
+            .store
+            .load(&ctx.thread_id)
+            .ok()
+            .flatten()
+            .map(|loaded| (loaded.totals, loaded.usage))
+            .unwrap_or_default();
+        // `persisted_usage` 只用于填充空闲态推送里的单轮展示字段，不参与累计。
+        let translator =
+            Translator::new(ctx.thread_id.clone(), baseline).with_persisted_usage(persisted_usage);
+        Self {
+            ctx,
+            foreground_root: None,
+            translator,
+            subagent_baseline: SubagentTotals::default(),
+            subagent_raw: SubagentTotals::default(),
+            activation_attempted: false,
+            pending_session_command: None,
+            pending_image_limit: None,
+            pending_model_refresh: None,
+            last_persist: Ok(()),
+            pending_persistence: crate::server::turn::persist::PendingPersistence::default(),
+        }
+    }
+
+    /// 外层主循环骨架：等 prompt → 准备本轮 → 驱动事件流 → 收尾。
+    async fn run(mut self) {
+        loop {
+            let Some(prompt) = self.wait_for_next_prompt().await else {
+                break;
+            };
+            let Some(mut prepared) = self.prepare_turn(prompt).await else {
+                continue;
+            };
+            match self.drive_turn_stream(&mut prepared).await {
+                DriveFlow::Exit => return,
+                DriveFlow::SkipTurn => continue,
+                DriveFlow::Finished(outcome) => {
+                    self.finish_and_drain_deferred(prepared, *outcome).await;
+                }
+            }
+        }
+    }
+
+    /// 阶段 1：等待下一个 prompt，期间处理空闲路径的会话命令、subagent 用量与插话。
+    async fn wait_for_next_prompt(&mut self) -> Option<TurnPrompt> {
+        let Self {
+            ctx,
+            translator,
+            subagent_baseline,
+            subagent_raw,
+            last_persist,
+            pending_persistence,
+            ..
+        } = self;
+        let SessionDriverCtx {
+            thread_id,
+            channels,
+            services,
+            runtime,
+        } = ctx;
+        let DriverChannels {
+            prompt_rx,
+            session_rx,
+            interject_rx,
+            in_flight_interjections,
+            turn_tx,
+            subagent_rx,
+            ..
+        } = channels;
+        let DriverServices {
+            hub,
+            store,
+            status,
+            mcp,
+            mcp_workdir,
+            side_source,
+            context_inspector,
+            ..
+        } = services;
+        let DriverRuntime {
+            agent,
+            provider,
+            config,
+        } = runtime;
         // 空闲路径:没有 turn 在跑时收到的会话命令,立即执行——此刻改 agent 是安全的。
         // 没有这条路径,空闲 thread 永远读不到 clear / compact(命令会一直躺在 channel 里)。
         //
         // 只在 `select!` 里做 `recv`,把执行放到 `select!` 之外:`apply_session_command`
         // 按值消费并返回 agent,若写进分支体就会与另一分支的 `prompt_rx` 借用冲突。
-        let turn_prompt = tokio::select! {
-            Some(command) = session_rx.recv() => {
-                if let SessionCommand::PauseWriter { reply } = command {
-                    if pending_persistence.has_work() { last_persist = pending_persistence.retry(&store, &thread_id); }
-                    match &last_persist {
-                        Err(error) => { let _ = reply.send(Err(error.clone())); },
-                        Ok(()) => {
-                            let (control, resume) = tokio::sync::oneshot::channel();
-                            if reply.send(Ok(control)).is_ok() && resume.await == Ok(true) { break; }
+        loop {
+            let turn_prompt = tokio::select! {
+                Some(command) = session_rx.recv() => {
+                    if let SessionCommand::PauseWriter { reply } = command {
+                        if pending_persistence.has_work() { *last_persist = pending_persistence.retry(store, thread_id); }
+                        match &*last_persist {
+                            Err(error) => { let _ = reply.send(Err(error.clone())); },
+                            Ok(()) => {
+                                let (control, resume) = tokio::sync::oneshot::channel();
+                                if reply.send(Ok(control)).is_ok() && resume.await == Ok(true) { return None; }
+                            }
+                        }
+                        continue;
+                    }
+                    if pending_persistence.has_work() {
+                        *last_persist = pending_persistence.retry(store, thread_id);
+                        if let Err(error) = &*last_persist {
+                            command.refuse(format!("previous turn is unsaved: {error}"));
+                            continue;
+                        }
+                    }
+                    let clearing = matches!(&command, SessionCommand::Clear { .. });
+                    let placeholder = agent.rebuild().build();
+                    let owned = std::mem::replace(agent, placeholder);
+                    let outcome = apply_session_command(
+                        owned, command, provider, config, store, thread_id, hub, turn_tx,
+                        status, mcp.as_ref(), mcp_workdir,
+                        pending_persistence,
+                        Some(context_inspector),
+                    )
+                    .await;
+                    *agent = outcome.0;
+                    *last_persist = std::mem::replace(last_persist, Ok(())).and(outcome.1);
+                    if clearing {
+                        // 顺序要紧：先把当前原始汇总钉成基线，再归零 translator。
+                        // 不钉的话，下一次 children 推送仍带着 clear 前的量，数字会
+                        // 立刻弹回旧值。
+                        *subagent_baseline = *subagent_raw;
+                        for n in translator.reset_totals() {
+                            let _ = write_notification(hub, &n).await;
+                        }
+                    }
+                    // 每个改过父会话来源的入口都要重发布：清空之后的历史为空，
+                    // 重发布会让之后的 `/side` 得到明确的 parent_not_started，而不是
+                    // 继承清空前的旧内容。
+                    if let Some(source) = side_source.as_ref() {
+                        source.refresh(agent);
+                    }
+                    continue;
+                }
+                // subagent 用量变化：`watch_children` 已把它算好送过来。空闲时也要
+                // 处理，否则子任务在 turn 之外收尾时报的量要等到下一轮才显示。
+                Ok(()) = subagent_rx.changed() => {
+                    *subagent_raw = *subagent_rx.borrow_and_update();
+                    let totals = (*subagent_raw).saturating_sub(*subagent_baseline);
+                    let notification = translator.set_subagent_totals(totals);
+                    let _ = write_notification(hub, &notification).await;
+                    continue;
+                }
+                // 竞态点 A（spec §3.3）：主循环看到 `active_turn_id.is_some()` 后把请求
+                // `try_send` 进 `interject_tx`，但 driver 读到它之前本轮已收尾、回到了
+                // 这个空闲 `select!`。此刻兜底：
+                // * 先归还计数（投递前已 `+1`）——无论后面怎么处理，这条请求到此终结；
+                // * 组长投递（`fallback_to_new_turn`）绝不能静默丢：交给主循环按热空闲
+                //   路径自动新开一轮；
+                // * 用户手动插话仍照旧退回草稿框（`turn/interjectionsReturned`）。
+                Some(request) = interject_rx.recv() => {
+                    if request.counted {
+                        crate::session::release_in_flight(in_flight_interjections);
+                    }
+                    if request.fallback_to_new_turn {
+                        // `.await` 不能省：`mpsc::Sender::send` 是异步的，丢掉这个
+                        // Future 就等于什么都没发（消息会静默消失）。
+                        let _ = turn_tx
+                            .send(TurnEvent::FallbackPrompt {
+                                thread_id: thread_id.clone(),
+                                text: request.text,
+                            })
+                            .await;
+                    } else {
+                        for n in translator.on_event(
+                            yi_agent_core::AgentEvent::InterjectionsReturned {
+                                items: vec![yi_agent_core::Interjection {
+                                    seq: 0,
+                                    text: request.display_text,
+                                    tag: Some(request.interjection_id),
+                                }],
+                            },
+                        ) {
+                            let _ = write_notification(hub, &n).await;
                         }
                     }
                     continue;
                 }
-                if pending_persistence.has_work() {
-                    last_persist = pending_persistence.retry(&store, &thread_id);
-                    if let Err(error) = &last_persist {
-                        command.refuse(format!("previous turn is unsaved: {error}"));
-                        continue;
-                    }
-                }
-                let clearing = matches!(&command, SessionCommand::Clear { .. });
-                let outcome = apply_session_command(
-                    agent, command, &mut provider, &mut config, &store, &thread_id, &hub, &turn_tx,
-                    &status, mcp.as_ref(), &mcp_workdir,
-                    &mut pending_persistence,
-                    Some(&context_inspector),
-                )
-                .await;
-                agent = outcome.0;
-                last_persist = last_persist.and(outcome.1);
-                if clearing {
-                    // 顺序要紧：先把当前原始汇总钉成基线，再归零 translator。
-                    // 不钉的话，下一次 children 推送仍带着 clear 前的量，数字会
-                    // 立刻弹回旧值。
-                    subagent_baseline = subagent_raw;
-                    for n in translator.reset_totals() {
-                        let _ = write_notification(&hub, &n).await;
-                    }
-                }
-                // 每个改过父会话来源的入口都要重发布：清空之后的历史为空，
-                // 重发布会让之后的 `/side` 得到明确的 parent_not_started，而不是
-                // 继承清空前的旧内容。
-                if let Some(source) = &side_source {
-                    source.refresh(&agent);
-                }
-                continue;
-            }
-            // subagent 用量变化：`watch_children` 已把它算好送过来。空闲时也要
-            // 处理，否则子任务在 turn 之外收尾时报的量要等到下一轮才显示。
-            Ok(()) = subagent_rx.changed() => {
-                subagent_raw = *subagent_rx.borrow_and_update();
-                let totals = subagent_raw.saturating_sub(subagent_baseline);
-                let notification = translator.set_subagent_totals(totals);
-                let _ = write_notification(&hub, &notification).await;
-                continue;
-            }
-            // 竞态点 A（spec §3.3）：主循环看到 `active_turn_id.is_some()` 后把请求
-            // `try_send` 进 `interject_tx`，但 driver 读到它之前本轮已收尾、回到了
-            // 这个空闲 `select!`。此刻兜底：
-            // * 先归还计数（投递前已 `+1`）——无论后面怎么处理，这条请求到此终结；
-            // * 组长投递（`fallback_to_new_turn`）绝不能静默丢：交给主循环按热空闲
-            //   路径自动新开一轮；
-            // * 用户手动插话仍照旧退回草稿框（`turn/interjectionsReturned`）。
-            Some(request) = interject_rx.recv() => {
-                if request.counted {
-                    crate::session::release_in_flight(&in_flight_interjections);
-                }
-                if request.fallback_to_new_turn {
-                    // `.await` 不能省：`mpsc::Sender::send` 是异步的，丢掉这个
-                    // Future 就等于什么都没发（消息会静默消失）。
-                    let _ = turn_tx
-                        .send(TurnEvent::FallbackPrompt {
-                            thread_id: thread_id.clone(),
-                            text: request.text,
-                        })
-                        .await;
-                } else {
-                    for n in translator.on_event(
-                        yi_agent_core::AgentEvent::InterjectionsReturned {
-                            items: vec![yi_agent_core::Interjection {
-                                seq: 0,
-                                text: request.display_text,
-                                tag: Some(request.interjection_id),
-                            }],
-                        },
-                    ) {
-                        let _ = write_notification(&hub, &n).await;
-                    }
-                }
-                continue;
-            }
-            maybe_prompt = prompt_rx.recv() => maybe_prompt,
-        };
-        let Some(TurnPrompt {
+                maybe_prompt = prompt_rx.recv() => maybe_prompt,
+            };
+            return turn_prompt;
+        }
+    }
+
+    /// 阶段 2：准备本轮（未落盘拦截、reattacher、激活、委派状态、blocks、checkpoint、
+    /// 标题、MCP 重载、skills 刷新）。返回 `None` 表示跳过本轮回到外层等待。
+    async fn prepare_turn(&mut self, prompt: TurnPrompt) -> Option<PreparedTurn> {
+        let Self {
+            ctx,
+            foreground_root,
+            translator,
+            activation_attempted,
+            last_persist,
+            pending_persistence,
+            ..
+        } = self;
+        let SessionDriverCtx {
+            thread_id,
+            channels,
+            services,
+            runtime,
+        } = ctx;
+        let DriverChannels {
+            interrupt_rx,
+            turn_tx,
+            ..
+        } = channels;
+        let DriverServices {
+            hub,
+            catalog,
+            store,
+            status,
+            mcp,
+            mcp_workdir,
+            side_source,
+            reattacher,
+            ..
+        } = services;
+        let DriverRuntime {
+            agent,
+            provider,
+            config,
+        } = runtime;
+        let TurnPrompt {
             turn_id,
             prompt,
             mut activate,
@@ -257,15 +449,12 @@ pub(crate) async fn run_thread_driver(
             links: turn_links,
             started_at: turn_started_at,
             started_instant: turn_started_instant,
-        }) = turn_prompt
-        else {
-            break; // prompt_rx 关闭:driver 收尾退出
-        };
+        } = prompt;
         if pending_persistence.has_work() {
-            last_persist = pending_persistence.retry(&store, &thread_id);
-            if let Err(error) = &last_persist {
+            *last_persist = pending_persistence.retry(store, thread_id);
+            if let Err(error) = &*last_persist {
                 let _ = write_notification(
-                    &hub,
+                    hub,
                     &Notification::Error {
                         message: format!(
                             "Previous turn is unsaved: {error}; repair storage before retrying"
@@ -274,7 +463,7 @@ pub(crate) async fn run_thread_driver(
                 )
                 .await;
                 let _ = write_notification(
-                    &hub,
+                    hub,
                     &Notification::TurnCompleted {
                         thread_id: thread_id.clone(),
                         turn_id: turn_id.clone(),
@@ -287,9 +476,9 @@ pub(crate) async fn run_thread_driver(
                     },
                 )
                 .await;
-                let _ = update_status(&hub, &status, &thread_id, ThreadStatus::Idle).await;
-                let _ = turn_tx.send(finished_event(&thread_id, &turn_id)).await;
-                continue;
+                let _ = update_status(hub, status, thread_id, ThreadStatus::Idle).await;
+                let _ = turn_tx.send(finished_event(thread_id, &turn_id)).await;
+                return None;
             }
         }
         // Activation is attempted once per thread *per success*, not once per thread.
@@ -361,7 +550,7 @@ pub(crate) async fn run_thread_driver(
         // Without the fallback, a reattached thread whose first `activate` fails
         // would never retry because `pending_activation` still holds `None`.
         let activation_target =
-            pending_activation_target(activation_attempted, activate, foreground_root.as_ref());
+            pending_activation_target(*activation_attempted, activate, foreground_root.as_ref());
         // 本轮激活失败的原因。它是 `ready: false` 的唯一诚实来源之一：attach 拿到了
         // root、但激活（探活并写入 objective）失败时，工具仍装着（调用时才报错），
         // 状态必须说清是哪一步没成。
@@ -369,14 +558,14 @@ pub(crate) async fn run_thread_driver(
         if let Some(binding) = activation_target {
             // Kept so every turn after this one can still report activity: the
             // activation happens once per thread, so later prompts carry `None`.
-            foreground_root = Some(Arc::clone(&binding));
+            *foreground_root = Some(Arc::clone(&binding));
             let objective = prompt.clone();
             // 同步调用放到阻塞线程池:driver 是 async 任务,直接调用会占住 executor。
             // `activate` 先探活、必要时重建 runtime,所以即便 daemon 在这轮之前
             // 已经死掉(例如承载它的终端被关掉),这里也能自愈后再激活。
             let outcome = tokio::task::spawn_blocking(move || binding.activate(&objective)).await;
             match outcome {
-                Ok(Ok(())) => activation_attempted = true,
+                Ok(Ok(())) => *activation_attempted = true,
                 Ok(Err(cause)) => {
                     tracing::warn!(
                         stage = "activation",
@@ -414,11 +603,11 @@ pub(crate) async fn run_thread_driver(
         // 是状态机的 bug，不是运行时的可选路径。debug_assert 让它在测试里立刻暴露，
         // release 构建不受影响。
         debug_assert!(
-            foreground_root.is_none() || activation_attempted || activation_failure.is_some(),
+            foreground_root.is_none() || *activation_attempted || activation_failure.is_some(),
             "a foreground root implies a successful or a recorded-failed activation"
         );
         let delegation_failure = delegation_failure(
-            activation_attempted,
+            *activation_attempted,
             activation_failure,
             foreground_root.is_some(),
             reattach_error,
@@ -451,7 +640,7 @@ pub(crate) async fn run_thread_driver(
                 }
             }
         };
-        let _ = write_notification(&hub, &notification).await;
+        let _ = write_notification(hub, &notification).await;
 
         // 本轮累加器:最终 item 与最近一次用量(用于落盘)。
         // `last_usage` 记录的是本轮**最后一次** provider 调用的完整快照
@@ -490,8 +679,8 @@ pub(crate) async fn run_thread_driver(
         // turn 开始就把提问落进 checkpoint：即使这一轮随后立刻崩溃，
         // 至少提问不会丢。
         checkpoint(
-            &store,
-            &thread_id,
+            store,
+            thread_id,
             build_partial(
                 PartialTurnInput {
                     turn_id: &turn_id,
@@ -518,7 +707,7 @@ pub(crate) async fn run_thread_driver(
         // 决定不再改变），避免同一轮重复触发或漏触发。
         let mut deferred_title_fallback: Option<String> = None;
         if !user_prompt.trim().is_empty() {
-            match store.touch(&thread_id, Some(&user_prompt)) {
+            match store.touch(thread_id, Some(&user_prompt)) {
                 Ok(true) => {
                     let fallback = crate::thread_store::title_from(&user_prompt);
                     if crate::ces_demo_gate::is_process_ces_demo_enabled() {
@@ -528,10 +717,10 @@ pub(crate) async fn run_thread_driver(
                             thread_id.clone(),
                             user_prompt.clone(),
                             fallback,
-                            Arc::clone(&provider),
+                            Arc::clone(provider),
                             config.clone(),
-                            Arc::clone(&store),
-                            Arc::clone(&hub),
+                            Arc::clone(store),
+                            Arc::clone(hub),
                         ));
                     }
                 }
@@ -548,8 +737,8 @@ pub(crate) async fn run_thread_driver(
         // `needs_reload` 返回 false,而 agent 的 registry 仍是旧的(工具在自己
         // 执行期间加不进本轮工具表),新工具永远注册不进来。只看「磁盘变没变」
         // 是个会被自己骗过的代理指标,必须再比一次「registry 与快照是否一致」。
-        if let Some(mcp) = &mcp
-            && (mcp.needs_reload(&mcp_workdir, yi_agent_mcp::now_unix())
+        if let Some(mcp) = mcp.as_ref()
+            && (mcp.needs_reload(mcp_workdir, yi_agent_mcp::now_unix())
                 || mcp.needs_registry_refresh(&agent.tools()))
         {
             // 只读盘重载:快照若已是最新(上面的第二种情形),`reload` 会逐条
@@ -557,7 +746,7 @@ pub(crate) async fn run_thread_driver(
             //
             // 探测慢 server(首次 `npx` 拉包最坏可达 55s)期间用户点 Stop 不能干等:
             // 同时监听 `interrupt_rx`,匹配当前 turn 就放弃 reload、按 Cancelled 收尾。
-            let reload = mcp.reload(&mcp_workdir, yi_agent_mcp::now_unix());
+            let reload = mcp.reload(mcp_workdir, yi_agent_mcp::now_unix());
             tokio::pin!(reload);
             let report = loop {
                 tokio::select! {
@@ -573,14 +762,14 @@ pub(crate) async fn run_thread_driver(
                             if let crate::protocol::Notification::ItemCompleted { item, .. } = &n {
                                 completed_items.push(item.clone());
                             }
-                            let _ = write_notification(&hub, &n).await;
+                            let _ = write_notification(hub, &n).await;
                         }
                         let turn_completed_at = match translator.completed_at() {
                             0 => crate::thread_store::now_millis(),
                             at => at,
                         };
-                        last_persist = persist_and_finish_turn(
-                            &thread_id,
+                        *last_persist = persist_and_finish_turn(
+                            thread_id,
                             Some(&turn_id),
                             turn_completed_at,
                             turn_started_at,
@@ -589,21 +778,21 @@ pub(crate) async fn run_thread_driver(
                             &user_attachments,
                             &user_image_refs,
                             &user_links,
-                            &agent,
+                            agent,
                             std::mem::take(&mut completed_items),
                             last_usage.take(),
                             turn_usage_total.take(),
-                            &store,
-                            &hub,
-                            &turn_tx,
-                            &status,
-                            &mut pending_persistence,
+                            store,
+                            hub,
+                            turn_tx,
+                            status,
+                            pending_persistence,
                         )
                         .await;
-                        if let Some(source) = &side_source {
-                            source.refresh(&agent);
+                        if let Some(source) = side_source.as_ref() {
+                            source.refresh(agent);
                         }
-                        continue 'turn_loop;
+                        return None;
                     }
                 }
             };
@@ -614,58 +803,111 @@ pub(crate) async fn run_thread_driver(
             }
             let mut refreshed = (*agent.tools()).clone();
             mcp.refresh_registry(&mut refreshed);
-            let next_config = agent.config().clone();
-            let session_handle = agent.session_handle();
-            let permission = agent.permission_checker();
-            let decision = agent.decision_rx();
-            // Carry the live bindings across the rebuild: a rebuilt agent that
-            // silently dropped them would keep serving the settings it was
-            // started with, and a manual `/compact` would stop taking its own
-            // admission lease. Both are cheap `Arc` clones.
-            let live_settings = agent.live_settings_source();
-            let provider_turn_gate = agent.provider_turn_gate();
-            let mut rebuilt =
-                yi_agent_core::Agent::new(Arc::clone(&provider), Arc::new(refreshed), next_config)
-                    .with_session_arc(session_handle);
-            if let (Some(checker), Some(rx)) = (permission, decision) {
-                rebuilt = rebuilt.with_permission(checker, rx);
-            }
-            if let Some(source) = live_settings {
-                rebuilt.set_live_settings(source);
-            }
-            if let Some(gate) = provider_turn_gate {
-                rebuilt = rebuilt.with_provider_turn_gate(gate);
-            }
-            agent = rebuilt;
+            // The inherited handles (provider, session, permission, live bindings)
+            // carry over through `Agent::rebuild`; only the registry changes.
+            let next_agent = agent.rebuild().tools(Arc::new(refreshed)).build();
+            *agent = next_agent;
             // 每轮 MCP 刷新会重建 agent；权威 `config` 句柄必须跟上，否则之后
             // 由 `config` 出发的路径仍会看到旧配置。
-            config = agent.config().clone();
+            *config = agent.config().clone();
             tracing::info!("MCP registry refreshed for this turn");
             // 重建换了 provider 对象与工具集，来源必须整组替换：读侧不能看到
             // 「新 provider + 旧 config」。
-            if let Some(source) = &side_source {
-                source.refresh(&agent);
+            if let Some(source) = side_source.as_ref() {
+                source.refresh(agent);
             }
         }
 
         // 每轮开跑前刷新 skills catalog:skills 热重载,让本轮看到最新的
         // system prompt(catalog 未变时输出逐字节相同,不破坏 prompt cache)。
-        if let Some(handle) = &catalog
+        if let Some(handle) = catalog.as_ref()
             && let Some(new_prompt) = handle.current_system_prompt()
         {
             agent.set_system_prompt(Some(new_prompt));
             // prompt 是旁支要继承的一部分。skills 热重载改了它，就必须让之后
             // 打开的旁支看到新值，否则同一个父会话前后两个旁支会拿到不同口径
             // 的 prompt 而没有任何标记。
-            if let Some(source) = &side_source {
-                source.refresh(&agent);
+            if let Some(source) = side_source.as_ref() {
+                source.refresh(agent);
             }
         }
 
+        Some(PreparedTurn {
+            turn_id,
+            user_prompt,
+            user_attachments,
+            user_image_refs,
+            user_links,
+            blocks,
+            completed_items,
+            last_usage,
+            turn_usage_total,
+            deferred_title_fallback,
+            turn_started_at,
+            turn_started_instant,
+        })
+    }
+
+    /// 阶段 3：启动本轮事件流并驱动内层 `select!`（审批、delta、checkpoint、subagent、
+    /// interrupt、interject、session_rx），直到流结束或需要退出/跳过收尾。
+    async fn drive_turn_stream(&mut self, prepared: &mut PreparedTurn) -> DriveFlow {
+        let Self {
+            ctx,
+            translator,
+            subagent_baseline,
+            subagent_raw,
+            pending_session_command,
+            pending_image_limit,
+            pending_model_refresh,
+            last_persist,
+            pending_persistence,
+            ..
+        } = self;
+        let SessionDriverCtx {
+            thread_id,
+            channels,
+            services,
+            runtime,
+        } = ctx;
+        let DriverChannels {
+            interrupt_rx,
+            interject_rx,
+            in_flight_interjections,
+            session_rx,
+            turn_tx,
+            decision_tx,
+            subagent_rx,
+            ..
+        } = channels;
+        let DriverServices {
+            hub,
+            client,
+            pending,
+            permission_timeout,
+            perm_seq,
+            store,
+            status,
+            ..
+        } = services;
+        let DriverRuntime { agent, .. } = runtime;
+        let PreparedTurn {
+            turn_id,
+            user_prompt,
+            user_attachments,
+            user_image_refs,
+            user_links,
+            blocks,
+            completed_items,
+            last_usage,
+            turn_usage_total,
+            turn_started_at,
+            turn_started_instant,
+            ..
+        } = prepared;
         // Tracked, not plain: the plain API detaches the run's real task, so a turn
         // that ended would leave the loop unjoined and "the execution stopped" would
         // be a claim rather than an observation.
-        let tracked = agent.run_tracked_blocks(blocks).await;
+        let tracked = agent.run_tracked_blocks(std::mem::take(blocks)).await;
         // The control owns the run's task tree: dropping it cancels the run. It has
         // to live until this turn's stream is drained, so it is bound here even
         // though a turn no longer has an execution row to retire.
@@ -678,7 +920,7 @@ pub(crate) async fn run_thread_driver(
             Err(e) => {
                 // run() 本身失败:翻译成 Error → turn/completed(failed)。
                 for n in translator.on_event(yi_agent_core::AgentEvent::Error(e)) {
-                    let _ = write_notification(&hub, &n).await;
+                    let _ = write_notification(hub, &n).await;
                 }
                 // A startup failure still owns a user input. Persist it through the
                 // same retryable path rather than permanently poisoning the barrier.
@@ -686,32 +928,32 @@ pub(crate) async fn run_thread_driver(
                     0 => crate::thread_store::now_millis(),
                     at => at,
                 };
-                last_persist = persist_and_finish_turn(
-                    &thread_id,
-                    Some(&turn_id),
+                *last_persist = persist_and_finish_turn(
+                    thread_id,
+                    Some(turn_id),
                     failed_at,
-                    turn_started_at,
+                    *turn_started_at,
                     translator.duration_ms(),
-                    Some(&user_prompt),
-                    &user_attachments,
-                    &user_image_refs,
-                    &user_links,
-                    &agent,
-                    std::mem::take(&mut completed_items),
+                    Some(user_prompt),
+                    user_attachments,
+                    user_image_refs,
+                    user_links,
+                    agent,
+                    std::mem::take(completed_items),
                     last_usage.take(),
                     turn_usage_total.take(),
-                    &store,
-                    &hub,
-                    &turn_tx,
-                    &status,
-                    &mut pending_persistence,
+                    store,
+                    hub,
+                    turn_tx,
+                    status,
+                    pending_persistence,
                 )
                 .await;
                 // Same for delegation. `run_tracked_blocks` failed, so there is no
                 // control to join -- and that is exactly the honest evidence: the
                 // execution never started, so its tools cannot be running. Reporting
                 // `tools_stopped` from a real observation (the manager's list) still
-                continue;
+                return DriveFlow::SkipTurn;
             }
         };
 
@@ -742,7 +984,7 @@ pub(crate) async fn run_thread_driver(
         // 不经过正常收尾 drain；离开作用域时把仍未归还的 tag 逐个 release，
         // 保证计数器永不泄漏。正常收尾会先 `drain_all()`，届时 guard 内已空，
         // 不会重复归还。
-        let mut counted = CountedInFlight::new(&in_flight_interjections);
+        let mut counted = CountedInFlight::new(Arc::clone(in_flight_interjections));
         // 本轮未能消费的降级插话文本，待 `persist_and_finish_turn` 发出 `Finished`
         // 之后统一以 `TurnEvent::FallbackPrompt` 交回主循环开新轮。
         let mut pending_fallbacks: Vec<String> = Vec::new();
@@ -780,8 +1022,8 @@ pub(crate) async fn run_thread_driver(
                                 id: perm_id.clone(),
                                 method: "item/toolCall/requestApproval",
                                 params: json!({
-                                    "thread_id": thread_id,
-                                    "turn_id": turn_id,
+                                    "thread_id": thread_id.as_str(),
+                                    "turn_id": turn_id.as_str(),
                                     "request_id": request_id,
                                     "tool_name": tool_name,
                                     "tool_input": tool_input,
@@ -795,15 +1037,15 @@ pub(crate) async fn run_thread_driver(
                                     tracing::error!("failed to serialize reverse request: {e}");
                                     pending.lock().await.remove(&perm_id);
                                     // 序列化失败即放弃本轮:无回复可回填。
-                                    let _ = turn_tx.send(finished_event(&thread_id, &turn_id)).await;
+                                    let _ = turn_tx.send(finished_event(thread_id, turn_id)).await;
                                     // 本轮就此结束：turn-start 写的 checkpoint 必须清掉，
                                     // 否则盘上留一条已结束 turn 的残留，重启后 resume 会
                                     // 把最后这一轮误标为 interrupted。与其它 clear 站点同款：
                                     // 尽力删，失败只记 stderr，绝不影响收尾。
-                                    if let Err(e) = store.clear_partial(&thread_id) {
+                                    if let Err(e) = store.clear_partial(thread_id) {
                                         eprintln!("[app-server] failed to clear turn checkpoint ({thread_id}): {e}");
                                     }
-                                    return;
+                                    return DriveFlow::Exit;
                                 }
                             };
                             // 反向审批请求**广播**给所有客户端(spec §4.4;Tier 1
@@ -829,8 +1071,8 @@ pub(crate) async fn run_thread_driver(
                             //
                             // 只推给"订阅了该 thread"的客户端 + 全收的客户端（桌面）：
                             // 没打开这个会话的手机不该被它的审批打断。
-                            let _ = hub.broadcast_await(Some(&thread_id), frame).await;
-                            if !hub.is_connected(&client) {
+                            let _ = hub.broadcast_await(Some(thread_id), frame).await;
+                            if !hub.is_connected(client) {
                                 // 发起客户端已断开:与旧语义一致(写失败即收尾)。
                                 pending.lock().await.remove(&perm_id);
                                 // 断连不等于本轮可以静默消失：仍在线的其它订阅者
@@ -844,10 +1086,10 @@ pub(crate) async fn run_thread_driver(
                                 //（spec §3.2.3）；本轮没走到终结算，translator
                                 // 的 duration_ms 还是 None，不能直接照搬。
                                 let duration_ms = translator.duration_ms().or_else(|| {
-                                    turn_started_instant
+                                    (*turn_started_instant)
                                         .map(|i| i.elapsed().as_millis() as u64)
                                         .or_else(|| {
-                                            turn_started_at.map(|s| {
+                                            (*turn_started_at).map(|s| {
                                                 completed_at.saturating_sub(s).max(0) as u64
                                             })
                                         })
@@ -861,41 +1103,41 @@ pub(crate) async fn run_thread_driver(
                                             .to_string(),
                                     ),
                                     completed_at: Some(completed_at),
-                                    started_at: turn_started_at,
+                                    started_at: *turn_started_at,
                                     duration_ms,
                                 };
                                 // 状态机帧必须可靠送达：队列满时等出口泵抽干，
                                 // 不走可丢的 fire-and-forget。
-                                let _ = write_notification_await(&hub, &interrupted).await;
+                                let _ = write_notification_await(hub, &interrupted).await;
                                 // 推进未读完成水位，让列表排序口径闭环；
                                 // 失败只记 stderr，不阻断清理。
-                                if let Err(e) = store.mark_turn_completed(&thread_id, completed_at)
+                                if let Err(e) = store.mark_turn_completed(thread_id, completed_at)
                                 {
                                     eprintln!(
                                         "[app-server] failed to record turn completion watermark ({thread_id}): {e}"
                                     );
                                 }
                                 // 客户端断连即放弃本轮:无回复可回填。
-                                let _ = turn_tx.send(finished_event(&thread_id, &turn_id)).await;
+                                let _ = turn_tx.send(finished_event(thread_id, turn_id)).await;
                                 // 本轮就此结束（客户端断连，不是崩溃）：清掉 checkpoint，
                                 // 否则重启后会把这一轮误报为 interrupted。与其它站点同款。
-                                if let Err(e) = store.clear_partial(&thread_id) {
+                                if let Err(e) = store.clear_partial(thread_id) {
                                     eprintln!("[app-server] failed to clear turn checkpoint ({thread_id}): {e}");
                                 }
-                                return;
+                                return DriveFlow::Exit;
                             }
                             // 反向请求已写出:进入等待审批状态。
                             let _ = update_status(
-                                &hub,
-                                &status,
-                                &thread_id,
+                                hub,
+                                status,
+                                thread_id,
                                 ThreadStatus::AwaitingApproval,
                             )
                             .await;
 
                             // 等客户端决定;超时或中断按 Deny 处理。只接受针对当前 turn 的中断,
                             // 其它 turn 的残留信号忽略后继续等待(deadline 不重置)。
-                            let timeout = tokio::time::sleep(permission_timeout);
+                            let timeout = tokio::time::sleep(*permission_timeout);
                             tokio::pin!(timeout);
                             let decision = loop {
                                 tokio::select! {
@@ -907,7 +1149,7 @@ pub(crate) async fn run_thread_driver(
                                     Some(target) = interrupt_rx.recv() => {
                                         // 只接受针对当前 turn 的中断;重复/陈旧的信号依旧排空,
                                         // 避免连续点击 Stop 把容量 8 的通道填满。
-                                        if target == turn_id && !cancel_sent {
+                                        if target == *turn_id && !cancel_sent {
                                             cancel_sent = true;
                                             cancel_token.cancel();
                                             pending.lock().await.remove(&perm_id);
@@ -919,10 +1161,10 @@ pub(crate) async fn run_thread_driver(
 
                             // 决定已到(或超时/中断按 Deny):恢复为 Running,
                             // 继续消费本轮 stream。
-                            let _ = update_status(&hub, &status, &thread_id, ThreadStatus::Running)
+                            let _ = update_status(hub, status, thread_id, ThreadStatus::Running)
                                 .await;
 
-                            if let Some(tx) = &decision_tx {
+                            if let Some(tx) = decision_tx.as_ref() {
                                 let _ = tx.send((request_id, decision)).await;
                             }
                         }
@@ -933,11 +1175,11 @@ pub(crate) async fn run_thread_driver(
                                 observe_preview_event(
                                     &e,
                                     &mut preview_pending,
-                                    &store,
-                                    &thread_id,
-                                    &turn_id,
+                                    store,
+                                    thread_id,
+                                    turn_id,
                                     &preview_storage_root,
-                                    &hub,
+                                    hub,
                                 )
                                 .await;
                             }
@@ -1032,7 +1274,7 @@ pub(crate) async fn run_thread_driver(
                                     ..
                                 } = &n
                                 {
-                                    last_usage = Some(crate::thread_store::TurnUsage {
+                                    *last_usage = Some(crate::thread_store::TurnUsage {
                                         model: model.clone(),
                                         input_tokens: *input_tokens,
                                         output_tokens: *output_tokens,
@@ -1043,7 +1285,7 @@ pub(crate) async fn run_thread_driver(
                                     // 同一条通知里带着translator 算好的累计量：本轮值随时
                                     // 刷新，turn 收尾时取最后一次（= 全部调用之和）。
                                     let totals = translator.turn_totals();
-                                    turn_usage_total = Some(crate::thread_store::TurnUsage {
+                                    *turn_usage_total = Some(crate::thread_store::TurnUsage {
                                         model: model.clone(),
                                         input_tokens: saturate_u32(totals.input_tokens),
                                         output_tokens: saturate_u32(totals.output_tokens),
@@ -1093,17 +1335,17 @@ pub(crate) async fn run_thread_driver(
                                     }
                                 }
                                 for out in to_send {
-                                    if write_notification(&hub, &out).await.is_err() {
+                                    if write_notification(hub, &out).await.is_err() {
                                         // 客户端可能已断开;先上报 Finished,
                                         // 避免 active_turn_id 永久卡住。
                                         // 写帧失败即放弃本轮:无回复可回填。
-                                        let _ = turn_tx.send(finished_event(&thread_id, &turn_id)).await;
+                                        let _ = turn_tx.send(finished_event(thread_id, turn_id)).await;
                                         // 本轮就此结束（写失败，不是崩溃）：清掉 checkpoint，
                                         // 否则重启后会把这一轮误报为 interrupted。与其它站点同款。
-                                        if let Err(e) = store.clear_partial(&thread_id) {
+                                        if let Err(e) = store.clear_partial(thread_id) {
                                             eprintln!("[app-server] failed to clear turn checkpoint ({thread_id}): {e}");
                                         }
-                                        return;
+                                        return DriveFlow::Exit;
                                     }
                                 }
                             }
@@ -1111,9 +1353,9 @@ pub(crate) async fn run_thread_driver(
                         None => {
                             // 流结束：把该 thread 攒下的逐字流刷出，避免丢尾
                             // （最后一个 tick 之后、流结束之前可能仍有待发 delta）。
-                            if let Some((pid, text)) = coalescer.take(&thread_id) {
+                            if let Some((pid, text)) = coalescer.take(thread_id) {
                                 let _ = write_notification(
-                                    &hub,
+                                    hub,
                                     &Notification::ItemDelta {
                                         thread_id: thread_id.clone(),
                                         item_id: pid,
@@ -1131,7 +1373,7 @@ pub(crate) async fn run_thread_driver(
                     // 也必须按时送达。
                     for (t, (pid, text)) in coalescer.take_all() {
                         let _ = write_notification(
-                            &hub,
+                            hub,
                             &Notification::ItemDelta {
                                 thread_id: t,
                                 item_id: pid,
@@ -1143,18 +1385,18 @@ pub(crate) async fn run_thread_driver(
                 }
                 _ = checkpoint_tick.tick(), if checkpoint_dirty => {
                     checkpoint(
-                        &store,
-                        &thread_id,
+                        store,
+                        thread_id,
                         build_partial(
                             PartialTurnInput {
-                                turn_id: &turn_id,
-                                user_prompt: &user_prompt,
-                                user_attachments: &user_attachments,
-                                user_image_refs: &user_image_refs,
-                                user_links: &user_links,
-                                started_at: turn_started_at,
+                                turn_id,
+                                user_prompt,
+                                user_attachments,
+                                user_image_refs,
+                                user_links,
+                                started_at: *turn_started_at,
                             },
-                            &completed_items,
+                            completed_items,
                             agent.session().messages().to_vec(),
                             last_usage.clone(),
                             turn_usage_total.clone(),
@@ -1165,26 +1407,26 @@ pub(crate) async fn run_thread_driver(
                 // subagent 用量在 turn 进行中变了：立刻推一条，让数字随子任务
                 // 每次 provider 调用增长（这正是不落盘、走实时通道的理由）。
                 Ok(()) = subagent_rx.changed() => {
-                    subagent_raw = *subagent_rx.borrow_and_update();
-                    let totals = subagent_raw.saturating_sub(subagent_baseline);
+                    *subagent_raw = *subagent_rx.borrow_and_update();
+                    let totals = (*subagent_raw).saturating_sub(*subagent_baseline);
                     let notification = translator.set_subagent_totals(totals);
-                    if write_notification(&hub, &notification).await.is_err() {
+                    if write_notification(hub, &notification).await.is_err() {
                         // 写帧失败即放弃本轮：与其它写失败站点同款。
                         let _ = turn_tx
-                            .send(finished_event(&thread_id, &turn_id))
+                            .send(finished_event(thread_id, turn_id))
                             .await;
-                        if let Err(e) = store.clear_partial(&thread_id) {
+                        if let Err(e) = store.clear_partial(thread_id) {
                             eprintln!(
                                 "[app-server] failed to clear turn checkpoint ({thread_id}): {e}"
                             );
                         }
-                        return;
+                        return DriveFlow::Exit;
                     }
                 }
                 Some(target) = interrupt_rx.recv() => {
                     // 只接受针对当前 turn 的中断;重复/陈旧的信号排空后忽略(不重复
                     // cancel),避免连续点击 Stop 把容量 8 的通道填满。
-                    if target == turn_id && !cancel_sent {
+                    if target == *turn_id && !cancel_sent {
                         cancel_sent = true;
                         cancel_token.cancel();
                     }
@@ -1193,7 +1435,7 @@ pub(crate) async fn run_thread_driver(
                 Some(request) = interject_rx.recv() => {
                     // 只并入这条请求所指的 turn;上一轮的残留请求（竞态点 B，
                     // spec §3.3）不能落进错误的上下文。
-                    let matches_turn = request.turn_id == turn_id;
+                    let matches_turn = request.turn_id == *turn_id;
                     let accepted = matches_turn
                         && inbox
                             .as_ref()
@@ -1228,7 +1470,7 @@ pub(crate) async fn run_thread_driver(
                         // 未能并入(非当前 turn / 无句柄 / inbox 满):这条请求到此
                         // 终结，先归还计数。
                         if request.counted {
-                            crate::session::release_in_flight(&in_flight_interjections);
+                            crate::session::release_in_flight(in_flight_interjections);
                         }
                         if request.fallback_to_new_turn {
                             // 组长投递：绝不退回草稿框，交给主循环开新轮。
@@ -1244,7 +1486,7 @@ pub(crate) async fn run_thread_driver(
                                     }],
                                 },
                             ) {
-                                let _ = write_notification(&hub, &n).await;
+                                let _ = write_notification(hub, &n).await;
                             }
                         }
                     }
@@ -1259,9 +1501,9 @@ pub(crate) async fn run_thread_driver(
                         preserve_session_effort,
                     } = command
                     {
-                        pending_model_refresh = Some((effective, model_ref, preserve_session_effort));
+                        *pending_model_refresh = Some((effective, model_ref, preserve_session_effort));
                     } else if let SessionCommand::HotApplyImageLimit { max_images } = command {
-                        pending_image_limit = Some(max_images);
+                        *pending_image_limit = Some(max_images);
                     } else if pending_session_command.is_some() {
                         match command {
                             SessionCommand::Clear { reply } => {
@@ -1292,12 +1534,78 @@ pub(crate) async fn run_thread_driver(
                             SessionCommand::HotRefreshModel { .. } => {}
                         }
                     } else {
-                        pending_session_command = Some(command);
+                        *pending_session_command = Some(command);
                     }
                 }
             }
         }
 
+        DriveFlow::Finished(Box::new(DriveOutcome {
+            counted,
+            pending_fallbacks,
+            preview_pending,
+            turn_completed_normally,
+            saw_terminal_event,
+            _run_control,
+        }))
+    }
+
+    /// 阶段 4：收尾（补发缺失终结事件、落盘、延迟标题、清空预览暂存、归还 in-flight、
+    /// 排空延迟命令、`side_source.refresh`）。
+    async fn finish_and_drain_deferred(&mut self, prepared: PreparedTurn, outcome: DriveOutcome) {
+        let Self {
+            ctx,
+            translator,
+            pending_session_command,
+            pending_image_limit,
+            pending_model_refresh,
+            last_persist,
+            pending_persistence,
+            ..
+        } = self;
+        let SessionDriverCtx {
+            thread_id,
+            channels,
+            services,
+            runtime,
+        } = ctx;
+        let DriverChannels { turn_tx, .. } = channels;
+        let DriverServices {
+            hub,
+            store,
+            status,
+            mcp,
+            mcp_workdir,
+            side_source,
+            context_inspector,
+            ..
+        } = services;
+        let DriverRuntime {
+            agent,
+            provider,
+            config,
+        } = runtime;
+        let PreparedTurn {
+            turn_id,
+            user_prompt,
+            user_attachments,
+            user_image_refs,
+            user_links,
+            mut completed_items,
+            mut last_usage,
+            mut turn_usage_total,
+            mut deferred_title_fallback,
+            turn_started_at,
+            ..
+        } = prepared;
+        let DriveOutcome {
+            mut counted,
+            mut pending_fallbacks,
+            mut preview_pending,
+            turn_completed_normally,
+            saw_terminal_event,
+            _run_control,
+        } = outcome;
         // 流在本轮未发出任何终结事件的情况下关闭（例如 agent loop 任务异常
         // 终止）：补发一条 Failed 的 `TurnCompleted`，否则客户端 `turnActive`
         // 永远停在运行态，这次回合结束也不会进未读口径。`saw_terminal_event`
@@ -1310,7 +1618,7 @@ pub(crate) async fn run_thread_driver(
                 if let crate::protocol::Notification::ItemCompleted { item, .. } = &n {
                     completed_items.push(item.clone());
                 }
-                let _ = write_notification(&hub, &n).await;
+                let _ = write_notification(hub, &n).await;
             }
         }
 
@@ -1322,8 +1630,8 @@ pub(crate) async fn run_thread_driver(
             0 => crate::thread_store::now_millis(),
             at => at,
         };
-        last_persist = persist_and_finish_turn(
-            &thread_id,
+        *last_persist = persist_and_finish_turn(
+            thread_id,
             Some(&turn_id),
             turn_completed_at,
             turn_started_at,
@@ -1333,15 +1641,15 @@ pub(crate) async fn run_thread_driver(
             &user_attachments,
             &user_image_refs,
             &user_links,
-            &agent,
+            agent,
             std::mem::take(&mut completed_items),
             last_usage.take(),
             turn_usage_total.take(),
-            &store,
-            &hub,
-            &turn_tx,
-            &status,
-            &mut pending_persistence,
+            store,
+            hub,
+            turn_tx,
+            status,
+            pending_persistence,
         )
         .await;
 
@@ -1352,10 +1660,10 @@ pub(crate) async fn run_thread_driver(
                 thread_id.clone(),
                 user_prompt.clone(),
                 fallback,
-                Arc::clone(&provider),
+                Arc::clone(provider),
                 config.clone(),
-                Arc::clone(&store),
-                Arc::clone(&hub),
+                Arc::clone(store),
+                Arc::clone(hub),
             ));
         }
 
@@ -1394,93 +1702,99 @@ pub(crate) async fn run_thread_driver(
         if let Some((effective, model_ref, preserve_session_effort)) = pending_model_refresh.take()
             && last_persist.is_ok()
         {
+            let placeholder = agent.rebuild().build();
+            let owned = std::mem::replace(agent, placeholder);
             let (next_agent, applied) = apply_session_command(
-                agent,
+                owned,
                 SessionCommand::HotRefreshModel {
                     effective,
                     model_ref,
                     preserve_session_effort,
                 },
-                &mut provider,
-                &mut config,
-                &store,
-                &thread_id,
-                &hub,
-                &turn_tx,
-                &status,
+                provider,
+                config,
+                store,
+                thread_id,
+                hub,
+                turn_tx,
+                status,
                 mcp.as_ref(),
-                &mcp_workdir,
-                &mut pending_persistence,
-                Some(&context_inspector),
+                mcp_workdir,
+                pending_persistence,
+                Some(context_inspector),
             )
             .await;
-            agent = next_agent;
-            last_persist = last_persist.and(applied);
+            *agent = next_agent;
+            *last_persist = std::mem::replace(last_persist, Ok(())).and(applied);
         }
         if let Some(max_images) = pending_image_limit.take()
             && last_persist.is_ok()
         {
+            let placeholder = agent.rebuild().build();
+            let owned = std::mem::replace(agent, placeholder);
             let (next_agent, applied) = apply_session_command(
-                agent,
+                owned,
                 SessionCommand::HotApplyImageLimit { max_images },
-                &mut provider,
-                &mut config,
-                &store,
-                &thread_id,
-                &hub,
-                &turn_tx,
-                &status,
+                provider,
+                config,
+                store,
+                thread_id,
+                hub,
+                turn_tx,
+                status,
                 mcp.as_ref(),
-                &mcp_workdir,
-                &mut pending_persistence,
-                Some(&context_inspector),
+                mcp_workdir,
+                pending_persistence,
+                Some(context_inspector),
             )
             .await;
-            agent = next_agent;
-            last_persist = last_persist.and(applied);
+            *agent = next_agent;
+            *last_persist = std::mem::replace(last_persist, Ok(())).and(applied);
         }
         if let Some(command) = pending_session_command.take() {
-            if let Err(error) = &last_persist {
+            if let Err(error) = &*last_persist {
                 command.refuse(format!("turn could not be saved: {error}"));
-                continue;
+                return;
             }
             let clearing = matches!(&command, SessionCommand::Clear { .. });
+            let placeholder = agent.rebuild().build();
+            let owned = std::mem::replace(agent, placeholder);
             let outcome = apply_session_command(
-                agent,
+                owned,
                 command,
-                &mut provider,
-                &mut config,
-                &store,
-                &thread_id,
-                &hub,
-                &turn_tx,
-                &status,
+                provider,
+                config,
+                store,
+                thread_id,
+                hub,
+                turn_tx,
+                status,
                 mcp.as_ref(),
-                &mcp_workdir,
-                &mut pending_persistence,
-                Some(&context_inspector),
+                mcp_workdir,
+                pending_persistence,
+                Some(context_inspector),
             )
             .await;
-            agent = outcome.0;
-            last_persist = last_persist.and(outcome.1);
+            *agent = outcome.0;
+            *last_persist = std::mem::replace(last_persist, Ok(())).and(outcome.1);
             if clearing {
                 for n in translator.reset_totals() {
-                    let _ = write_notification(&hub, &n).await;
+                    let _ = write_notification(hub, &n).await;
                 }
             }
             // 与空闲路径同一规则：清空/压缩都换了父会话的可继承历史，来源必须
             // 整组重发布，之后打开的旁支才是当前状态。
-            if let Some(source) = &side_source {
-                source.refresh(&agent);
+            if let Some(source) = side_source.as_ref() {
+                source.refresh(agent);
             }
-            continue;
+            return;
         }
 
         // 本轮已经进了父会话的历史。下一次 `/side` 必须看到它——这不是「父变了
         // 所以作废旧旁支」，而是「父有了新内容所以新旁支要包含它」。已打开的旁支
         // 早已按快照冻结，不会因为这次发布而变。
-        if let Some(source) = &side_source {
-            source.refresh(&agent);
+        if let Some(source) = side_source.as_ref() {
+            source.refresh(agent);
         }
     }
 }
@@ -1530,13 +1844,13 @@ fn delegation_failure(
 /// driver 的内层事件循环有几处「写帧失败 / 客户端断连」直接 `return`，正常收尾
 /// 的 `drain_all()` 到不了。guard 让这些早退也安全：离开作用域时把残留 tag 逐个
 /// `release_in_flight`。正常收尾先 `drain_all()` 清空，drop 时无残留，不会重复归还。
-struct CountedInFlight<'a> {
+struct CountedInFlight {
     tags: HashSet<String>,
-    counter: &'a AtomicUsize,
+    counter: Arc<AtomicUsize>,
 }
 
-impl<'a> CountedInFlight<'a> {
-    fn new(counter: &'a AtomicUsize) -> Self {
+impl CountedInFlight {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
         Self {
             tags: HashSet::new(),
             counter,
@@ -1551,19 +1865,19 @@ impl<'a> CountedInFlight<'a> {
     /// 该 tag 已终结：归还槽位。重复调用是幂等的（第二次 `remove` 为 `false`）。
     fn consume(&mut self, tag: &str) {
         if self.tags.remove(tag) {
-            crate::session::release_in_flight(self.counter);
+            crate::session::release_in_flight(&self.counter);
         }
     }
 
     /// 归还所有残留并清空（正常收尾用）。
     fn drain_all(&mut self) {
         for _ in self.tags.drain() {
-            crate::session::release_in_flight(self.counter);
+            crate::session::release_in_flight(&self.counter);
         }
     }
 }
 
-impl Drop for CountedInFlight<'_> {
+impl Drop for CountedInFlight {
     fn drop(&mut self) {
         self.drain_all();
     }
