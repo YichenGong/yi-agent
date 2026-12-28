@@ -29,6 +29,9 @@ pub const PERSISTENT_MODE_FLAG: &str = "persistent_mode";
 /// 对话流中将每轮 Agent 执行过程收进可折叠区域并展示耗时的实验开关。dev-only，默认关闭。
 pub const COLLAPSIBLE_TURN_PROCESS_FLAG: &str = "collapsible_turn_process";
 
+/// app-server 意外关闭重启后自动续跑运行中会话的总开关。dev-only，默认关闭。
+pub const AUTO_RESUME_ON_RESTART_FLAG: &str = "auto_resume_on_restart";
+
 pub const REGISTRY: &[FlagDef] = &[
     FlagDef {
         name: LEAD_AGENT_FLAG,
@@ -61,6 +64,13 @@ pub const REGISTRY: &[FlagDef] = &[
     FlagDef {
         name: COLLAPSIBLE_TURN_PROCESS_FLAG,
         summary: "折叠执行过程：执行中展开完整过程，完成后自动折叠并展示本轮开发耗时，仅保留用户输入与最终报告",
+        owner: "yichen",
+        expires_on: "2027-06-30",
+        default: false,
+    },
+    FlagDef {
+        name: AUTO_RESUME_ON_RESTART_FLAG,
+        summary: "重启自动续跑：app-server 意外关闭并重启时，自动恢复并续跑关闭前仍在运行的普通、组长与看板会话（不含等待审批中的会话）",
         owner: "yichen",
         expires_on: "2027-06-30",
         default: false,
@@ -270,5 +280,13 @@ mod tests {
         );
         assert!(!def.summary.is_empty());
         assert!(!def.owner.is_empty());
+    }
+
+    #[test]
+    fn auto_resume_on_restart_flag_is_registered_and_default_off() {
+        let def = find(AUTO_RESUME_ON_RESTART_FLAG)
+            .expect("auto_resume_on_restart flag must be registered");
+        assert!(!def.default, "auto_resume_on_restart must default to false");
+        assert_eq!(def.owner, "yichen");
     }
 }
