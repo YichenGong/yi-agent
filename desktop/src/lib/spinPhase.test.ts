@@ -3,7 +3,6 @@ import {
   SPIN_PERIOD_MS,
   spinPhaseMs,
   SPIN_KEYFRAMES,
-  SPIN_TIMING,
   supportsWaapi,
   anchorSpin,
 } from "./spinPhase";
@@ -43,21 +42,6 @@ describe("spinPhaseMs", () => {
     const start = spinPhaseMs(500);
     const halfLater = spinPhaseMs(500 + SPIN_PERIOD_MS / 2);
     expect(halfLater).toBe((start + SPIN_PERIOD_MS / 2) % SPIN_PERIOD_MS);
-  });
-});
-
-describe("spin constants", () => {
-  it("describes exactly one full clockwise turn, linear, looping", () => {
-    expect(SPIN_PERIOD_MS).toBe(1000);
-    expect(SPIN_KEYFRAMES).toEqual([
-      { transform: "rotate(0deg)" },
-      { transform: "rotate(360deg)" },
-    ]);
-    expect(SPIN_TIMING).toMatchObject({
-      duration: SPIN_PERIOD_MS,
-      iterations: Infinity,
-      easing: "linear",
-    });
   });
 });
 

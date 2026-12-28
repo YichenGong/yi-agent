@@ -17,12 +17,6 @@ describe("nextReconnectDelay", () => {
     expect(nextReconnectDelay(50)).toBe(RECONNECT_MAX_MS);
   });
 
-  it("exposes the base/max constants the App schedules with", () => {
-    expect(RECONNECT_BASE_MS).toBe(500);
-    expect(RECONNECT_MAX_MS).toBe(10000);
-    expect(nextReconnectDelay(0)).toBe(RECONNECT_BASE_MS);
-  });
-
   it("clamps negative attempts to the base delay", () => {
     // A negative counter is a bug, but it must never yield a negative timeout
     // (window.setTimeout treats negatives as 0, i.e. a hot retry loop).

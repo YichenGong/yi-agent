@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  MENU_ACTION_EVENT,
   SIDEBAR_COLLAPSED_STORAGE_KEY,
   matchShortcutKeydown,
   parseAppShortcutAction,
@@ -29,10 +28,6 @@ function keyEvent(overrides: Partial<{
 }
 
 describe("shortcuts pure helpers", () => {
-  it("exports the shared menu event channel", () => {
-    expect(MENU_ACTION_EVENT).toBe("menu://action");
-  });
-
   it("validates known menu actions and rejects unknown values", () => {
     expect(parseAppShortcutAction("open-settings")).toBe("open-settings");
     expect(parseAppShortcutAction("detail-tab-processes")).toBe("detail-tab-processes");

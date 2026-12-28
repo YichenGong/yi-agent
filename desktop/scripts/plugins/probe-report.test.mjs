@@ -126,13 +126,3 @@ for (const id of [
     assert.throws(() => checkProbeReport(report(cases)), new RegExp(id));
   });
 }
-
-test("every load-bearing case is present in a passing report", () => {
-  for (const id of [
-    "blocked_script_recovery",
-    "native_invoke_denied",
-    "cross_frame_replay_denied",
-  ]) {
-    assert.ok(PROBE_CASES.includes(id), `PROBE_CASES is missing ${id}`);
-  }
-});

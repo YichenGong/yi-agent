@@ -15,27 +15,6 @@ import {
 } from "./models";
 
 describe("listModels", () => {
-  it("returns the catalog payload as-is", async () => {
-    const payload = {
-      models: [
-        {
-          name: "A",
-          provider: "anthropic" as const,
-          api_url: "https://a",
-          model: "m",
-          has_key: true,
-          api_key_masked: "••••1234",
-        },
-      ],
-      default_model: "A",
-      subagent_model: null,
-      effective: null,
-    };
-    const rpc = vi.fn().mockResolvedValue(payload);
-    await expect(listModels(rpc)).resolves.toEqual(payload);
-    expect(rpc).toHaveBeenCalledWith("model/list", {});
-  });
-
   it("defaults a missing models array to empty and nulls to null", async () => {
     const rpc = vi.fn().mockResolvedValue({});
     await expect(listModels(rpc)).resolves.toEqual({

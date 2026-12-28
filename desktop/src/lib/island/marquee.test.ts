@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { marqueeRows, nextMarqueeIndex, safeMarqueeIndex, type MarqueePhase } from "./marquee";
+import { marqueeRows, nextMarqueeIndex, safeMarqueeIndex } from "./marquee";
 
 describe("nextMarqueeIndex", () => {
   it("advances within the list", () => {
@@ -69,12 +69,5 @@ describe("marqueeRows", () => {
   it("keeps a single item single even while moving", () => {
     // 长度 1 不翻页：即使传入 moving 也不该渲染出一行重复的标题。
     expect(marqueeRows(["only"], 0, true)).toEqual(["only"]);
-  });
-});
-
-describe("MarqueePhase", () => {
-  it("only allows idle and moving", () => {
-    const phases: MarqueePhase[] = ["idle", "moving"];
-    expect(phases).toHaveLength(2);
   });
 });
