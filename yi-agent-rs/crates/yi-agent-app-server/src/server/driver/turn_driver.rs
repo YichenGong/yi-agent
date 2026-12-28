@@ -562,29 +562,9 @@ pub(crate) async fn run_thread_driver(
             }
             let mut refreshed = (*agent.tools()).clone();
             mcp.refresh_registry(&mut refreshed);
-            let next_config = agent.config().clone();
-            let session_handle = agent.session_handle();
-            let permission = agent.permission_checker();
-            let decision = agent.decision_rx();
-            // Carry the live bindings across the rebuild: a rebuilt agent that
-            // silently dropped them would keep serving the settings it was
-            // started with, and a manual `/compact` would stop taking its own
-            // admission lease. Both are cheap `Arc` clones.
-            let live_settings = agent.live_settings_source();
-            let provider_turn_gate = agent.provider_turn_gate();
-            let mut rebuilt =
-                yi_agent_core::Agent::new(Arc::clone(&provider), Arc::new(refreshed), next_config)
-                    .with_session_arc(session_handle);
-            if let (Some(checker), Some(rx)) = (permission, decision) {
-                rebuilt = rebuilt.with_permission(checker, rx);
-            }
-            if let Some(source) = live_settings {
-                rebuilt.set_live_settings(source);
-            }
-            if let Some(gate) = provider_turn_gate {
-                rebuilt = rebuilt.with_provider_turn_gate(gate);
-            }
-            agent = rebuilt;
+            // The inherited handles (provider, session, permission, live bindings)
+            // carry over through `Agent::rebuild`; only the registry changes.
+            agent = agent.rebuild().tools(Arc::new(refreshed)).build();
             // 每轮 MCP 刷新会重建 agent；权威 `config` 句柄必须跟上，否则之后
             // 由 `config` 出发的路径仍会看到旧配置。
             config = agent.config().clone();

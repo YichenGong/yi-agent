@@ -421,12 +421,12 @@ pub(crate) fn registry_with_theme_tool(
     register_theme_tool(&mut registry, theme);
     registry
 }
-/// 用带主题工具的工具集重建 thread agent,并保留原 agent 的审批路径。
+/// 用带主题工具的工具集重建 thread agent。
 ///
-/// `Agent::new` 从零开始、不含权限检查器与决定接收端,所以重建后必须用
-/// [`Agent::permission_checker`] / [`Agent::decision_rx`] 取回并重新装上——
-/// 否则非 git 目录下的 thread 会退化成不弹审批。两个取回器都为 `None`
-/// (AutoAllow)时保持不装,与原 agent 一致。
+/// 走 [`Agent::rebuild`]：默认继承原 agent 的 session、审批路径
+/// （`permission_checker` + `decision_rx`）、live-settings 来源与
+/// `provider_turn_gate`，故不会漏搬审批路径（漏搬会让非 git 目录退化成不弹审批）
+/// 或运行期设置来源。
 ///
 /// provider 沿用 bootstrap 的同一个实例:再建一个会重读凭据、多一个 client。
 pub(crate) fn rebuild_thread_agent_with_theme(
@@ -451,31 +451,13 @@ pub(crate) fn rebuild_thread_agent_with_theme(
     // 只认 `RuntimeConfig`（无该字段），故值经 thread-local 由本函数落到
     // `AgentConfig` 上（镜像 effort 的做法）。未设定时按默认 `true`。
     config.preserve_thinking = current_session_preserve_thinking();
-    let permission = agent.permission_checker();
-    let decision = agent.decision_rx();
-    // Reuse the original session `Arc`, not a deep clone: a `CallerContext`
-    // bound to this thread's live conversation must keep seeing the same
-    // session across the rebuild.
-    let session_handle = agent.session_handle();
-    // A rebuild replaces the `Agent` value, so the live-settings source and the
-    // provider admission gate have to be carried over explicitly. Losing them
-    // here would freeze this thread's runtime settings at start-up values and
-    // make a manual `/compact` skip its own admission lease.
-    let live_settings = agent.live_settings_source();
-    let provider_turn_gate = agent.provider_turn_gate();
     let registry = registry_with_theme_tool(&tools, theme);
-    let mut rebuilt =
-        yi_agent_core::Agent::new(provider.clone(), Arc::new(registry), config.clone())
-            .with_session_arc(session_handle);
-    if let (Some(checker), Some(rx)) = (permission, decision) {
-        rebuilt = rebuilt.with_permission(checker, rx);
-    }
-    if let Some(source) = live_settings {
-        rebuilt.set_live_settings(source);
-    }
-    if let Some(gate) = provider_turn_gate {
-        rebuilt = rebuilt.with_provider_turn_gate(gate);
-    }
+    let mut rebuilt = agent
+        .rebuild()
+        .provider(provider.clone())
+        .tools(Arc::new(registry))
+        .config(config.clone())
+        .build();
     apply_session(&mut rebuilt, session);
     BuiltAgent {
         agent: rebuilt,
@@ -518,23 +500,12 @@ pub(crate) fn attach_persistent_mode(
     config.persistent_mode_gate = Some(Arc::clone(gate));
     let mut registry = (*agent.tools()).clone();
     yi_agent_tools::register_sleep_tool(&mut registry, controller.clone());
-    let session_handle = agent.session_handle();
-    let permission = agent.permission_checker();
-    let decision = agent.decision_rx();
-    let live_settings = agent.live_settings_source();
-    let provider_turn_gate = agent.provider_turn_gate();
-    let mut rebuilt =
-        yi_agent_core::Agent::new(provider.clone(), Arc::new(registry), config.clone())
-            .with_session_arc(session_handle);
-    if let (Some(checker), Some(rx)) = (permission, decision) {
-        rebuilt = rebuilt.with_permission(checker, rx);
-    }
-    if let Some(source) = live_settings {
-        rebuilt.set_live_settings(source);
-    }
-    if let Some(turn_gate) = provider_turn_gate {
-        rebuilt = rebuilt.with_provider_turn_gate(turn_gate);
-    }
+    let rebuilt = agent
+        .rebuild()
+        .provider(provider.clone())
+        .tools(Arc::new(registry))
+        .config(config.clone())
+        .build();
     (
         BuiltAgent {
             agent: rebuilt,
@@ -568,20 +539,13 @@ pub(crate) fn wrap_for_delegation(built: BuiltAgent, tooling: RuntimeTooling) ->
     // bound just below, survives the rebuild and keeps reading the thread's
     // current transcript rather than a snapshot taken here.
     let session_handle = agent.session_handle();
-    let live_settings = agent.live_settings_source();
-    let provider_turn_gate = agent.provider_turn_gate();
-    let mut rebuilt =
-        yi_agent_core::Agent::new(provider.clone(), tooling.registry.clone(), config.clone())
-            .with_session_arc(session_handle.clone());
-    if let Some(rx) = decision_rx.clone() {
-        rebuilt = rebuilt.with_permission(tooling.permission.clone(), rx);
-    }
-    if let Some(source) = live_settings {
-        rebuilt.set_live_settings(source);
-    }
-    if let Some(gate) = provider_turn_gate {
-        rebuilt = rebuilt.with_provider_turn_gate(gate);
-    }
+    // The runtime's checker only pairs with an inherited decision channel; when
+    // the agent carries none the rebuild keeps the legacy "no approval pair".
+    let rebuilt = agent
+        .rebuild()
+        .tools(tooling.registry.clone())
+        .permission_checker(tooling.permission.clone())
+        .build();
     // Bind the caller to the rebuilt agent's *live* session handle. `tooling`'s
     // `caller` and the registry's tool instances share one inner slot, so this
     // bind is what makes `fork: true` read this conversation.

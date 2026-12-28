@@ -2852,17 +2852,18 @@ fn run_headless(
     std::process::exit(exit_code);
 }
 
-/// Rebuild the driver's agent around an existing session `Arc`.
+/// Rebuild the driver's agent around the existing runtime handles.
 ///
 /// Every `/clear`, `/compact`, `/model`, MCP-refresh and runtime-attach in the
-/// TUI driver goes through here for one reason: the session `Arc` must survive
-/// the rebuild. The delegation tools' [`crate::tui::subagents::CallerContext`]
-/// is bound to that `Arc` after the runtime attaches, and `spawn_agent{fork}`
-/// re-reads it live on each call. Swapping in a fresh session would leave the
-/// bound handle pointing at a discarded transcript, so a later `fork:true` would
-/// silently see the wrong conversation (or none).
+/// TUI driver needs one thing above all: the session `Arc` must survive the
+/// rebuild. The delegation tools' [`crate::tui::subagents::CallerContext`] is
+/// bound to that `Arc` after the runtime attaches, and `spawn_agent{fork}`
+/// re-reads it live on each call. `Agent::rebuild` inherits that `Arc` (plus
+/// the approval pair and live-settings source) by default, so a rebuild can
+/// never leave the bound handle pointing at a discarded transcript.
 #[allow(dead_code)] // Static facade: the tests and rebuilds without a live source use it.
 fn rebuild_driver_agent(
+    old: &yi_agent_core::Agent,
     provider: Arc<dyn Provider>,
     tools: Arc<yi_agent_core::ToolRegistry>,
     config: yi_agent_core::AgentConfig,
@@ -2870,39 +2871,13 @@ fn rebuild_driver_agent(
     decision_rx: Arc<
         tokio::sync::Mutex<tokio::sync::mpsc::Receiver<(u64, yi_agent_core::permission::Decision)>>,
     >,
-    session: Arc<std::sync::Mutex<yi_agent_core::Session>>,
 ) -> yi_agent_core::Agent {
-    rebuild_driver_agent_with_live_settings(
-        provider,
-        tools,
-        config,
-        checker,
-        decision_rx,
-        session,
-        None,
-    )
-}
-
-/// [`rebuild_driver_agent`] plus the session's live runtime-settings source.
-///
-/// Every rebuild replaces the `Agent` value, so the source has to be reattached
-/// here rather than once at start-up (see `LiveRebuild::live_settings`).
-#[allow(clippy::too_many_arguments)]
-fn rebuild_driver_agent_with_live_settings(
-    provider: Arc<dyn Provider>,
-    tools: Arc<yi_agent_core::ToolRegistry>,
-    config: yi_agent_core::AgentConfig,
-    checker: Arc<yi_agent_core::permission::PermissionChecker>,
-    decision_rx: Arc<
-        tokio::sync::Mutex<tokio::sync::mpsc::Receiver<(u64, yi_agent_core::permission::Decision)>>,
-    >,
-    session: Arc<std::sync::Mutex<yi_agent_core::Session>>,
-    live_settings: Option<yi_agent_core::live_settings::SharedSettingsSource>,
-) -> yi_agent_core::Agent {
-    let agent = yi_agent_core::Agent::new(provider, tools, config)
-        .with_session_arc(session)
-        .with_permission(checker, decision_rx);
-    yi_agent_runtime::bootstrap::attach_live_source(agent, live_settings)
+    old.rebuild()
+        .provider(provider)
+        .tools(tools)
+        .config(config)
+        .permission(checker, decision_rx)
+        .build()
 }
 
 /// The live provider + agent config every driver rebuild is built from.
@@ -3037,7 +3012,7 @@ impl LiveRebuild {
                 tokio::sync::mpsc::Receiver<(u64, yi_agent_core::permission::Decision)>,
             >,
         >,
-        session: Arc<std::sync::Mutex<yi_agent_core::Session>>,
+        old: &yi_agent_core::Agent,
     ) -> yi_agent_core::Agent {
         self.config.model = effective.model.clone();
         self.config.compact_threshold = {
@@ -3056,7 +3031,7 @@ impl LiveRebuild {
             .clone()
             .or(self.entry_effort.clone());
         self.provider = provider;
-        self.rebuild(tools, checker, decision_rx, session)
+        self.rebuild(old, tools, checker, decision_rx)
     }
 
     /// Set (or clear, with `None`) the session effort override, keeping the
@@ -3075,10 +3050,17 @@ impl LiveRebuild {
             .or(self.entry_effort.clone());
     }
 
-    /// Reassemble the agent from the current provider + config, reusing the
-    /// caller's session `Arc` (see [`rebuild_driver_agent`]).
+    /// Reassemble the agent from the current provider + config, inheriting the
+    /// old agent's session `Arc`, approval pair and live-settings source (see
+    /// [`Agent::rebuild`] and [`rebuild_driver_agent`]).
+    ///
+    /// `live_settings` prefers the old agent's own source: in production it is
+    /// the same `Arc` that `LiveRebuild` captured at assembly, so reattaching
+    /// `self.live_settings` on every rebuild is preserved while a source only
+    /// present on `self` still fills in when the old agent has none.
     fn rebuild(
         &self,
+        old: &yi_agent_core::Agent,
         tools: Arc<yi_agent_core::ToolRegistry>,
         checker: Arc<yi_agent_core::permission::PermissionChecker>,
         decision_rx: Arc<
@@ -3086,17 +3068,17 @@ impl LiveRebuild {
                 tokio::sync::mpsc::Receiver<(u64, yi_agent_core::permission::Decision)>,
             >,
         >,
-        session: Arc<std::sync::Mutex<yi_agent_core::Session>>,
     ) -> yi_agent_core::Agent {
-        rebuild_driver_agent_with_live_settings(
-            Arc::clone(&self.provider),
-            tools,
-            self.config.clone(),
-            checker,
-            decision_rx,
-            session,
-            self.live_settings.clone(),
-        )
+        let live_settings = old
+            .live_settings_source()
+            .or_else(|| self.live_settings.clone());
+        old.rebuild()
+            .provider(Arc::clone(&self.provider))
+            .tools(tools)
+            .config(self.config.clone())
+            .permission(checker, decision_rx)
+            .live_settings(live_settings)
+            .build()
     }
 }
 
@@ -3722,10 +3704,10 @@ fn run_tui_agent(
                             current_tools = next_tools;
                             current_checker = next_checker;
                             agent = live.rebuild(
+                                &agent,
                                 Arc::clone(&current_tools),
                                 Arc::clone(&current_checker),
                                 Arc::clone(&rebuild_decision_rx),
-                                Arc::clone(&handle),
                             );
                             caller_for_attach.bind(handle);
                             current_runtime =
@@ -3786,10 +3768,10 @@ fn run_tui_agent(
                             // `last_input_tokens` is dropped like a fresh session.
                             let handle = agent.session_handle();
                             agent = live.rebuild(
+                                &agent,
                                 Arc::clone(&current_tools),
                                 Arc::clone(&current_checker),
                                 Arc::clone(&rebuild_decision_rx),
-                                Arc::clone(&handle),
                             );
                             handle.lock().unwrap().replace_messages(Vec::new());
                             // 手动清空丢掉了历史里已注入的持久模式指令块：通知控制器
@@ -3851,10 +3833,10 @@ fn run_tui_agent(
                                 Ok(Some(new_session)) => {
                                     let new_msg_count = new_session.messages().len();
                                     agent = live.rebuild(
+                                        &agent,
                                         Arc::clone(&current_tools),
                                         Arc::clone(&current_checker),
                                         Arc::clone(&rebuild_decision_rx),
-                                        Arc::clone(&handle),
                                     );
                                     handle.lock().unwrap().replace_messages(
                                         new_session.messages().to_vec(),
@@ -3958,12 +3940,11 @@ fn run_tui_agent(
                             let mut refreshed = (*current_tools).clone();
                             mcp_for_driver.refresh_registry(&mut refreshed);
                             current_tools = Arc::new(refreshed);
-                            let handle = agent.session_handle();
                             agent = live.rebuild(
+                                &agent,
                                 Arc::clone(&current_tools),
                                 Arc::clone(&current_checker),
                                 Arc::clone(&rebuild_decision_rx),
-                                handle,
                             );
                             let _ = agent_tx
                                 .send(yi_agent_core::AgentEvent::Notice {
@@ -3985,12 +3966,11 @@ fn run_tui_agent(
                             current_tools = Arc::new(refreshed);
                             // Reuse the session Arc: a fresh one would orphan the
                             // handle the delegation caller is bound to.
-                            let handle = agent.session_handle();
                             agent = live.rebuild(
+                                &agent,
                                 Arc::clone(&current_tools),
                                 Arc::clone(&current_checker),
                                 Arc::clone(&rebuild_decision_rx),
-                                handle,
                             );
                             publish_side_source(
                                 side_publisher_for_driver.as_ref(),
@@ -4018,14 +3998,13 @@ fn run_tui_agent(
                                     // provider,而不是启动时那个 —— 否则 `/effort
                                     // default` 会让请求省略字段,再被**旧** provider
                                     // 补回上一模型的档位(Task 8 评审 R1)。
-                                    let handle = agent.session_handle();
                                     agent = live.apply_selection(
                                         &effective,
                                         provider,
                                         Arc::clone(&current_tools),
                                         Arc::clone(&current_checker),
                                         Arc::clone(&rebuild_decision_rx),
-                                        handle,
+                                        &agent,
                                     );
                                     publish_side_source(
                                         side_publisher_for_driver.as_ref(),
@@ -4089,12 +4068,11 @@ fn run_tui_agent(
                             // 当前（`/model` 之后即新 provider），故 `/effort
                             // default` 只会回落到**当前**条目默认。
                             live.set_effort(effort.clone());
-                            let handle = agent.session_handle();
                             agent = live.rebuild(
+                                &agent,
                                 Arc::clone(&current_tools),
                                 Arc::clone(&current_checker),
                                 Arc::clone(&rebuild_decision_rx),
-                                handle,
                             );
                             publish_side_source(
                                 side_publisher_for_driver.as_ref(),
@@ -4195,12 +4173,11 @@ fn run_tui_agent(
                     let mut refreshed = (*current_tools).clone();
                     mcp_for_driver.refresh_registry(&mut refreshed);
                     current_tools = Arc::new(refreshed);
-                    let handle = agent.session_handle();
                     agent = live.rebuild(
+                        &agent,
                         Arc::clone(&current_tools),
                         Arc::clone(&current_checker),
                         Arc::clone(&rebuild_decision_rx),
-                        handle,
                     );
                     tracing::info!("MCP config changed on disk; registry reloaded");
                 }
@@ -5321,12 +5298,12 @@ mod tests {
         let mut next_config = rebuild_config.clone();
         next_config.gen_params.reasoning_effort = Some("high".into());
         agent = rebuild_driver_agent(
+            &agent,
             Arc::clone(&provider),
             Arc::new(yi_agent_core::ToolRegistry::new()),
             next_config.clone(),
             Arc::clone(&checker),
             Arc::clone(&decision_rx),
-            Arc::clone(&session),
         );
         rebuild_config = next_config;
 
@@ -5348,12 +5325,12 @@ mod tests {
         let mut cleared = rebuild_config.clone();
         cleared.gen_params.reasoning_effort = None;
         agent = rebuild_driver_agent(
+            &agent,
             provider,
             Arc::new(yi_agent_core::ToolRegistry::new()),
             cleared.clone(),
             checker,
             decision_rx,
-            Arc::clone(&session),
         );
         assert_eq!(
             agent.config().gen_params.reasoning_effort,
@@ -5403,7 +5380,7 @@ mod tests {
             Arc::new(yi_agent_core::ToolRegistry::new()),
             Arc::clone(&checker),
             Arc::clone(&decision_rx),
-            Arc::clone(&session),
+            &agent,
         );
         assert_eq!(agent.config().model, "model-b");
         assert_eq!(
@@ -5416,10 +5393,10 @@ mod tests {
         // deliberately kept) — otherwise its stale baked effort wins.
         live.set_effort(None);
         let cleared = live.rebuild(
+            &agent,
             Arc::new(yi_agent_core::ToolRegistry::new()),
             Arc::clone(&checker),
             Arc::clone(&decision_rx),
-            Arc::clone(&session),
         );
         assert!(
             Arc::ptr_eq(&live.provider, &switched_provider),
@@ -5493,7 +5470,6 @@ mod tests {
             Arc::new(yi_agent_core::ToolRegistry::new()),
             yi_agent_core::AgentConfig::default(),
         );
-        let session = agent.session_handle();
 
         // `/effort high`: the session override (level 1), provider kept.
         live.set_effort(Some("high".into()));
@@ -5512,7 +5488,7 @@ mod tests {
             Arc::new(yi_agent_core::ToolRegistry::new()),
             Arc::clone(&checker),
             Arc::clone(&decision_rx),
-            session,
+            &agent,
         );
         let sent = agent.config().gen_params.reasoning_effort.clone();
         let (reported, source) =
@@ -5545,7 +5521,7 @@ mod tests {
             Arc::new(yi_agent_core::ToolRegistry::new()),
             checker,
             decision_rx,
-            agent.session_handle(),
+            &agent,
         );
         let sent = agent.config().gen_params.reasoning_effort.clone();
         let (reported, _) =
@@ -5851,7 +5827,6 @@ mod tests {
             Arc::new(yi_agent_core::ToolRegistry::new()),
             yi_agent_core::AgentConfig::default(),
         );
-        let session = agent.session_handle();
 
         // `/model Y` (silent): unset stays unset, and stays unsent.
         let mut y = test_config();
@@ -5863,7 +5838,7 @@ mod tests {
             Arc::new(yi_agent_core::ToolRegistry::new()),
             Arc::clone(&checker),
             Arc::clone(&decision_rx),
-            Arc::clone(&session),
+            &agent,
         );
         let sent = agent.config().gen_params.reasoning_effort.clone();
         let (reported, source) =
@@ -5882,7 +5857,7 @@ mod tests {
             Arc::new(yi_agent_core::ToolRegistry::new()),
             Arc::clone(&checker),
             Arc::clone(&decision_rx),
-            Arc::clone(&session),
+            &agent,
         );
         let sent = agent.config().gen_params.reasoning_effort.clone();
         let (reported, source) =
@@ -6681,12 +6656,12 @@ mod tests {
 
         for _ in 0..2 {
             agent = rebuild_driver_agent(
+                &agent,
                 Arc::new(NeverCalledProvider),
                 Arc::new(yi_agent_core::ToolRegistry::new()),
                 yi_agent_core::AgentConfig::default(),
                 Arc::clone(&checker),
                 Arc::clone(&decision_rx),
-                Arc::clone(&session),
             );
             assert!(
                 Arc::ptr_eq(&session, &agent.session_handle()),
