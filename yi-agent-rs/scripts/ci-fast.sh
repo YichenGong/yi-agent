@@ -42,22 +42,33 @@ if [ -z "$(printf '%s\n' "$paths" | sed '/^$/d')" ]; then
 fi
 
 # 1. 增量 rustfmt（只查实际存在的 .rs 文件）
-rs_files=()
+#    Tauri crate（desktop/src-tauri）是 edition 2021，其余 workspace 是 2024；
+#    混用会因 import 排序规则差异误报，所以按 edition 分组检查。
+rs_files_2024=()
+rs_files_2021=()
 while IFS= read -r p; do
   [ -z "$p" ] && continue
   case "$p" in
     *.rs)
       if [ -f "$REPO_ROOT/$p" ]; then
-        rs_files+=("$REPO_ROOT/$p")
+        case "$p" in
+          desktop/src-tauri/*) rs_files_2021+=("$REPO_ROOT/$p") ;;
+          *) rs_files_2024+=("$REPO_ROOT/$p") ;;
+        esac
       fi
       ;;
   esac
 done <<<"$paths"
 
-if [ "${#rs_files[@]}" -gt 0 ]; then
-  printf 'ci-fast: rustfmt --check (%d file(s))\n' "${#rs_files[@]}"
-  rustfmt --edition 2024 --check "${rs_files[@]}" || exit $?
-else
+if [ "${#rs_files_2024[@]}" -gt 0 ]; then
+  printf 'ci-fast: rustfmt --edition 2024 --check (%d file(s))\n' "${#rs_files_2024[@]}"
+  rustfmt --edition 2024 --check "${rs_files_2024[@]}" || exit $?
+fi
+if [ "${#rs_files_2021[@]}" -gt 0 ]; then
+  printf 'ci-fast: rustfmt --edition 2021 --check (%d file(s))\n' "${#rs_files_2021[@]}"
+  rustfmt --edition 2021 --check "${rs_files_2021[@]}" || exit $?
+fi
+if [ "${#rs_files_2024[@]}" -eq 0 ] && [ "${#rs_files_2021[@]}" -eq 0 ]; then
   printf 'ci-fast: skip rustfmt (no .rs changes)\n'
 fi
 
