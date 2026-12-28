@@ -6,6 +6,7 @@ import {
   type Notification,
   type RetryCause,
   type SubagentTotals,
+  type TextQuote,
   type ThreadContextStatus,
   type ThreadStatus,
   type TurnStatus,
@@ -584,6 +585,7 @@ export class Session {
     text: string,
     attachments: Attachment[] = [],
     links: InlineLink[] = [],
+    quotes: TextQuote[] = [],
   ): void {
     // 用户又发了一条：上一段的 CoT 到此为止，不会与这一轮的思考混成一块。
     this.breakReasoningRun();
@@ -593,6 +595,7 @@ export class Session {
       text,
       ...(attachments.length > 0 ? { attachments } : {}),
       ...(links.length > 0 ? { links } : {}),
+      ...(quotes.length > 0 ? { quotes } : {}),
     });
   }
 

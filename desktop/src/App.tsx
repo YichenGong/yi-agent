@@ -43,6 +43,7 @@ import { ThreadStore, type ThreadView as ThreadView_ } from "./lib/threadStore";
 import type { DraftInlineLink } from "./lib/inlineLinks";
 import { reconcileLinksAfterTextChange } from "./lib/inlineLinks";
 import { DRAFT_ATTACHMENT_KEY, type DraftThread } from "./lib/draftThread";
+import type { PendingQuote, PendingSideQuote } from "./lib/textQuoteAnchor";
 import { ClientRegistry } from "./lib/clientRegistry";
 import { useSideSession } from "./hooks/useSideSession";
 import { useAppUpdater } from "./hooks/useAppUpdater";
@@ -406,6 +407,24 @@ export default function App() {
   const [pending, setPending] = useState<Record<string, PendingAttachment[]>>(
     {},
   );
+  /** 每个会话（或草稿键）待发送的引用附件。 */
+  const [pendingQuotes, setPendingQuotes] = useState<Record<string, PendingQuote[]>>({});
+  /** 当前激活（编辑/高亮）的待发引用 id。 */
+  const [activeQuoteId, setActiveQuoteId] = useState<string | null>(null);
+  /** 宿主请求 ChatView 定位/强调/编辑某条引用。 */
+  const [quoteFocusRequest, setQuoteFocusRequest] = useState<{
+    seq: number;
+    itemId: string;
+    quote: Pick<PendingQuote, "text" | "prefix" | "suffix"> & { textOffset?: number };
+    mode: "edit" | "flash";
+    quoteId?: string;
+  } | null>(null);
+  const quoteFocusSeq = useRef(0);
+  const quoteIdSeq = useRef(0);
+  /** 划词「在侧边聊天中提问」留下的待发引用。 */
+  const [pendingSideQuote, setPendingSideQuote] = useState<PendingSideQuote | null>(null);
+  /** 同一引用重复发起时递增，驱动侧边输入框重新聚焦。 */
+  const [sideQuoteRevision, setSideQuoteRevision] = useState(0);
   /**
    * 新建会话草稿态（null = 不在草稿态）。
    *
@@ -930,8 +949,6 @@ export default function App() {
    * 关开关时要把 Tab 切回默认值，而切 Tab 的副作用只应有一处实现。
    */
   const changeDetailTabRef = useRef<(tab: ThreadDetailTab) => void>(() => {});
-  /** 草稿编辑写回父会话（`useSideSession` 首问失败时要把原问题还回输入框）。 */
-  const changeDraftRef = useRef<(text: string, id?: string | null) => void>(() => {});
   /**
    * 单活旁问（spec §6.1）。整个 `desktop` 只维护当前这一条旁问：
    * 4 个 RPC + 3 条定向通知，绝不 `thread/subscribe`、绝不定时轮询。
@@ -953,7 +970,6 @@ export default function App() {
     },
     parentId: sess.currentId,
     navRev,
-    onRestoreDraft: (question) => changeDraftRef.current(question, sess.currentIdRef.current),
     onClosed: (reason) => {
       // 服务端主动关闭（父被 clear/delete、开关关闭、owner 断连……）：立刻回到
       // 主视图由 hook 完成，这里只把**原因**说出来。不能说成父会话的错误——
@@ -965,6 +981,21 @@ export default function App() {
   });
   const sideSessionRef = useRef(sideSession);
   sideSessionRef.current = sideSession;
+
+  // 侧边聊天关闭后丢弃待发引用（消失的会话不该在下次打开时偷偷带出旧引用）。
+  // 只在「曾经打开过 → 关闭」时清；打开失败（一直 null）时保留，供用户重试。
+  const prevSideIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const currentSideId = sideSession.active?.sideId ?? null;
+    if (currentSideId !== null) {
+      prevSideIdRef.current = currentSideId;
+      return;
+    }
+    if (prevSideIdRef.current !== null) {
+      prevSideIdRef.current = null;
+      setPendingSideQuote(null);
+    }
+  }, [sideSession.active]);
 
   /**
    * 切会话（含切到/离开旁问）就清掉上一条 scoped 提示。
@@ -1047,9 +1078,20 @@ export default function App() {
    * 目标身份取自**这次调用时**的槽位与绑定代际：闭包捕获它们，之后用户切走
    * 也不会把动作发到新选择上（控制器的动作回调同样传捕获值）。
    */
+  /** 打开右侧详情栏前先关掉侧边聊天（右侧分栏互斥，spec §2.5）。 */
+  const closeSideForPanel = useCallback(() => {
+    const side = sideSessionRef.current;
+    if (!isMobile && (side.active !== null || side.phase === "opening")) {
+      side.closeSide("panel-switch");
+      setPendingSideQuote(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isMobile]);
+
   const openSubagentTask = useCallback(
     (threadId: string, taskId: string) => {
       // 点卡片即回到右栏：打开栏并把 Tab 拨回「子 agent」。
+      closeSideForPanel();
       sess.setPanelOpen(true);
       sess.setDetailTab("subagents");
       // 手机端只读态下 `agent/*` 会被 `require_known_thread` 拒：先轻量激活。刻意
@@ -1064,7 +1106,7 @@ export default function App() {
     },
     // `sess` 的 setter 身份稳定（useState 的 setter），故无需进依赖。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [serverBindingGeneration, trace.controller],
+    [serverBindingGeneration, trace.controller, closeSideForPanel],
   );
 
   /**
@@ -1113,10 +1155,11 @@ export default function App() {
    * `sess.setDetailTab`：Tab 的副作用只能有一处。
    */
   const openInferenceTab = useCallback(() => {
+    closeSideForPanel();
     sess.setPanelOpen(true);
     changeDetailTab("inference");
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [changeDetailTab]);
+  }, [changeDetailTab, closeSideForPanel]);
 
   // 会话级后台进程关注点（列表/详情 id/增量输出 + 详情轮询与列表重拉）整体搬进
   // hook，见 `hooks/useProcessState.ts`。详情 Tab 的开合不在这里：它属会话关注点，
@@ -1535,6 +1578,7 @@ export default function App() {
     setDraftThread,
     setKanbanProject,
     setPending,
+    setPendingQuotes,
     sideSessionRef,
     store,
     trace,
@@ -1916,6 +1960,8 @@ export default function App() {
     deleteCachedContent,
     pending,
     setPending,
+    pendingQuotes,
+    setPendingQuotes,
     sess,
     newThread,
     kanbanProject,
@@ -2339,8 +2385,6 @@ export default function App() {
       maybePrewarmRuntime(id);
     }
   };
-  // `useSideSession` 首问失败时把原问题还回输入框（避免吞掉用户输入）。
-  changeDraftRef.current = (text, id) => changeDraft(text, id ?? store.currentId);
 
   /**
    * 拖入的路径落点：光标位置（不驱动渲染，故用 ref）与最近一次定位请求。
@@ -2515,14 +2559,21 @@ export default function App() {
    * 旁支以 `sideId` 区分：同一父下重开旁问会得到新的 `sideId`，上一代的在途
    * 回包不能解开新一代的锁（spec §5.2「双击或重复 Enter 不重复发送」）。
    */
+  /** 主会话（或草稿）的输入/会话身份键。桌面端即使侧边聊天打开也保持主会话在前。 */
+  const mainConversationKey = JSON.stringify([
+    "main",
+    activeSlotRef.current,
+    sess.currentId ?? (draftThread !== null ? DRAFT_ATTACHMENT_KEY : null),
+  ]);
+  /** 当前旁支会话的身份键；没有旁支时为 null。 */
+  const sideConversationKey =
+    activeSide !== null ? JSON.stringify(["side", activeSide.sideId]) : null;
+  /**
+   * 当前输入区绑定哪条会话：桌面端右侧分栏时主输入区仍属于主会话；只有移动端
+   * 整页切换把输入区交给旁支。
+   */
   const composerConversationKey =
-    activeSide !== null
-      ? JSON.stringify(["side", activeSide.sideId])
-      : JSON.stringify([
-          "main",
-          activeSlotRef.current,
-          sess.currentId ?? (draftThread !== null ? DRAFT_ATTACHMENT_KEY : null),
-        ]);
+    isMobile && sideConversationKey !== null ? sideConversationKey : mainConversationKey;
 
   /**
    * 当前会话的**单一判别投影**（spec §5.1）。
@@ -2532,7 +2583,7 @@ export default function App() {
    * 漏判就能发生。这里只做一次判别，下面所有分支都从它读。
    */
   const conversation: CurrentConversation =
-    activeSide !== null
+    isMobile && activeSide !== null
       ? { kind: "side", view: activeSide }
       : {
           kind: "main",
@@ -2569,7 +2620,9 @@ export default function App() {
     currentWorkspaceCwd: activeThreadMeta?.cwd ?? null,
     fallbackWorkspaceCwd: sess.workspaces[0]?.path ?? null,
     turnRunning: Boolean(
-      activeSide === null ? current?.session.turnActive : activeSide.running,
+      activeSide === null || !isMobile
+        ? current?.session.turnActive
+        : activeSide.running,
     ),
     fontScale: prefs.fontScale,
     onOpenSettings: () => prefs.setSettingsOpen(true),
@@ -2583,6 +2636,7 @@ export default function App() {
     onChangeFontScale: prefs.changeFontScale,
     onStopTurn: () => stopTurn(),
     onOpenDetailTab: (tab) => {
+      closeSideForPanel();
       if (!sess.panelOpen) sess.setPanelOpen(true);
       changeDetailTab(tab);
     },
@@ -2605,9 +2659,9 @@ export default function App() {
 
   // 用「长度 + id 序列」识别旁支正文的结构变化（纯文本追加不算）：与父
   // `Session` 的 `structuralVersion` 同一判据，避免流式每个 delta 都重建前缀。
-  if (conversation.kind === "side") {
-    const key = composerConversationKey;
-    const shape = `${conversation.view.items.length}:${conversation.view.items.map((i) => i.id).join(",")}`;
+  if (activeSide !== null && sideConversationKey !== null) {
+    const key = sideConversationKey;
+    const shape = `${activeSide.items.length}:${activeSide.items.map((i) => i.id).join(",")}`;
     if (sideLastShape.current.get(key) !== shape) {
       sideLastShape.current.set(key, shape);
       sideStructuralVersion.current.set(
@@ -2616,6 +2670,10 @@ export default function App() {
       );
     }
   }
+  const sideStructuralVersionValue =
+    sideConversationKey !== null
+      ? (sideStructuralVersion.current.get(sideConversationKey) ?? 0)
+      : 0;
 
   /**
    * 当前活动连接上的旁支能力。主视图与旁支视图都按**当前槽位**判定：单活
@@ -2640,7 +2698,7 @@ export default function App() {
    * 恒为零：旁支是只读问答，没有子任务。
    */
   const sideUsageTotals: UsageTotals | null =
-    activeSide === null
+    activeSide === null || !isMobile
       ? null
       : {
           input: activeSide.usage.total.input,
@@ -2663,6 +2721,9 @@ export default function App() {
     text: string;
   } | null = (() => {
     if (activeSide !== null) {
+      // 桌面端侧边聊天是右侧独立面板：旁支的提示/错误由面板自己展示，不串到
+      // 左边主输入区（两边的反馈各归各）。移动端整页切换时仍在同一输入区上。
+      if (!isMobile) return null;
       if (activeSide.notice !== null) return { tone: "info", text: activeSide.notice };
       if (!sideCanControl) {
         // 只读设备：说明**为什么**发不出去，而不是让用户对着灰按钮猜。
@@ -2698,7 +2759,8 @@ export default function App() {
    * 详情与操作只能回父视图（旁支没有父的审批入口）。
    */
   const statusConversationLabel: string | null = (() => {
-    if (activeSide === null) return null;
+    // 桌面端右侧分栏：主视图仍是主会话，状态栏不该把主视图标成「/side」。
+    if (activeSide === null || !isMobile) return null;
     const parts = [
       "/side",
       tr("app.status.side.readonly"),
@@ -2713,10 +2775,164 @@ export default function App() {
 
   /** 输入框的会话上下文：视图、能力、可控制性三者一起传。 */
   const composerConversation = {
-    view: (activeSide !== null ? "side" : "main") as "main" | "side",
+    view: (conversation.kind === "side" ? "side" : "main") as "main" | "side",
     supported: sideSupported,
     canControl: sideCanControl,
   };
+
+  // ---- 划词引用附件的宿主状态（spec §2.2–2.3）------------------------------
+  /** 当前待发引用所属的桶：草稿态用专用键，否则用当前会话 id。 */
+  const quoteBucketKey =
+    draftThread !== null ? DRAFT_ATTACHMENT_KEY : sess.currentId;
+  const activeQuotes = quoteBucketKey !== null ? (pendingQuotes[quoteBucketKey] ?? []) : [];
+
+  /** 请求 ChatView 定位/编辑某条引用（点击芯片、新建或重复添加时）。 */
+  const focusQuote = useCallback((quoteId: string) => {
+    const bucketKey =
+      draftThreadRef.current !== null ? DRAFT_ATTACHMENT_KEY : store.currentId;
+    if (bucketKey === null) return;
+    const quote = (pendingQuotes[bucketKey] ?? []).find((q) => q.id === quoteId);
+    if (!quote) return;
+    setActiveQuoteId(quote.id);
+    quoteFocusSeq.current += 1;
+    setQuoteFocusRequest({
+      seq: quoteFocusSeq.current,
+      itemId: quote.itemId,
+      quote: {
+        text: quote.text,
+        prefix: quote.prefix,
+        suffix: quote.suffix,
+        textOffset: quote.textOffset,
+      },
+      mode: "edit",
+      quoteId: quote.id,
+    });
+  }, [pendingQuotes]);
+
+  const addPendingQuote = useCallback((input: Omit<PendingQuote, "id" | "comment">) => {
+    const bucketKey =
+      draftThreadRef.current !== null ? DRAFT_ATTACHMENT_KEY : store.currentId;
+    if (bucketKey === null) return;
+    const existing = (pendingQuotes[bucketKey] ?? []).find(
+      (q) =>
+        q.itemId === input.itemId &&
+        q.textOffset === input.textOffset &&
+        q.text === input.text,
+    );
+    if (existing) {
+      // 重复添加同一选区：不新增芯片，激活已有那条并打开评论浮层。
+      setActiveQuoteId(existing.id);
+      quoteFocusSeq.current += 1;
+      setQuoteFocusRequest({
+        seq: quoteFocusSeq.current,
+        itemId: existing.itemId,
+        quote: {
+          text: existing.text,
+          prefix: existing.prefix,
+          suffix: existing.suffix,
+          textOffset: existing.textOffset,
+        },
+        mode: "edit",
+        quoteId: existing.id,
+      });
+      return;
+    }
+    quoteIdSeq.current += 1;
+    const id =
+      typeof globalThis.crypto?.randomUUID === "function"
+        ? globalThis.crypto.randomUUID()
+        : `quote-${quoteIdSeq.current}`;
+    const quote: PendingQuote = { id, ...input };
+    setPendingQuotes((prev) => ({
+      ...prev,
+      [bucketKey]: [...(prev[bucketKey] ?? []), quote],
+    }));
+    setActiveQuoteId(id);
+    quoteFocusSeq.current += 1;
+    setQuoteFocusRequest({
+      seq: quoteFocusSeq.current,
+      itemId: quote.itemId,
+      quote: {
+        text: quote.text,
+        prefix: quote.prefix,
+        suffix: quote.suffix,
+        textOffset: quote.textOffset,
+      },
+      mode: "edit",
+      quoteId: quote.id,
+    });
+  }, [pendingQuotes]);
+
+  const updateQuoteComment = useCallback((quoteId: string, comment: string | undefined) => {
+    const bucketKey =
+      draftThreadRef.current !== null ? DRAFT_ATTACHMENT_KEY : store.currentId;
+    if (bucketKey === null) return;
+    const trimmed = comment?.trim() ?? "";
+    setPendingQuotes((prev) => {
+      const list = prev[bucketKey];
+      if (!list) return prev;
+      let changed = false;
+      const next = list.map((q) => {
+        if (q.id !== quoteId) return q;
+        const nextComment = trimmed === "" ? undefined : trimmed;
+        if (q.comment === nextComment) return q;
+        changed = true;
+        const { comment: _drop, ...rest } = q;
+        return nextComment !== undefined ? { ...rest, comment: nextComment } : rest;
+      });
+      return changed ? { ...prev, [bucketKey]: next } : prev;
+    });
+  }, []);
+
+  const removePendingQuote = useCallback((quoteId: string) => {
+    const bucketKey =
+      draftThreadRef.current !== null ? DRAFT_ATTACHMENT_KEY : store.currentId;
+    if (bucketKey === null) return;
+    setPendingQuotes((prev) => {
+      const list = prev[bucketKey];
+      if (!list || !list.some((q) => q.id === quoteId)) return prev;
+      return { ...prev, [bucketKey]: list.filter((q) => q.id !== quoteId) };
+    });
+    setActiveQuoteId((cur) => (cur === quoteId ? null : cur));
+    setQuoteFocusRequest((cur) => (cur?.quoteId === quoteId ? null : cur));
+  }, []);
+
+  const closeQuoteComment = useCallback(() => {
+    setActiveQuoteId(null);
+  }, []);
+
+  /**
+   * 划词气泡「在侧边聊天中提问」：写入待发引用、收起详情栏、必要时新开旁支。
+   * 侧边面板已打开时不重复 `side/open`；只更新待发引用并让面板重新聚焦。
+   */
+  const askInSideChat = useCallback((quote: PendingSideQuote) => {
+    setActiveQuoteId(null);
+    setPendingSideQuote(quote);
+    setSideQuoteRevision((n) => n + 1);
+    closeSubagentPanel();
+    const side = sideSessionRef.current;
+    if (side.active === null && side.phase === "idle") {
+      void side.open("");
+    }
+  }, [closeSubagentPanel]);
+
+  const clearSideQuote = useCallback(() => {
+    setPendingSideQuote(null);
+  }, []);
+
+  // 切会话 / 切换到草稿态时：清掉上一条会话的激活态（引用列表按桶隔离，但激活
+  // 指针与评论浮层不应跨会话残留）。
+  useEffect(() => {
+    setActiveQuoteId(null);
+    setQuoteFocusRequest(null);
+  }, [quoteBucketKey]);
+
+  // 被编辑/激活的引用从当前桶里消失（移除或发送成功）时，同步清掉激活指针。
+  useEffect(() => {
+    if (activeQuoteId === null) return;
+    if (activeQuotes.some((q) => q.id === activeQuoteId)) return;
+    setActiveQuoteId(null);
+  }, [activeQuotes, activeQuoteId]);
 
   /**
    * 旁问的命令与开关动作（打开 / 关闭 / `/help` `/config` `/usage` / `/back`）
@@ -2727,6 +2943,7 @@ export default function App() {
     setSideNotice,
     setCurrentError,
     tr,
+    closeDetailPanel: closeSubagentPanel,
   });
 
   /**
@@ -2994,6 +3211,21 @@ export default function App() {
       changeDraft,
       changeDraftState,
       pending,
+      pendingQuotes,
+      activeQuoteId,
+      quoteFocusRequest,
+      pendingSideQuote,
+      sideQuoteRevision,
+      onAddQuote: addPendingQuote,
+      onAskSideQuote: askInSideChat,
+      onUpdateQuoteComment: updateQuoteComment,
+      onDeleteQuote: removePendingQuote,
+      onSelectQuote: focusQuote,
+      onClearSideQuote: clearSideQuote,
+      sideNotice,
+      sideStructuralVersionValue,
+      sideCanControl,
+      onCloseQuoteComment: closeQuoteComment,
       caretSeek,
       composerCaret,
       composerCardRef,

@@ -37,6 +37,7 @@ const PAGES = {
   "island-idle": "/scripts/browser/island.html",
   "island-running": "/scripts/browser/island.html",
   "island-mixed": "/scripts/browser/island.html",
+  "quote-side-chat": "/scripts/browser/quote-side-chat.html",
 };
 
 const USAGE = `Usage: npm run shot -- (--page <name> | --url <url>) [options]

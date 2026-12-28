@@ -1,0 +1,255 @@
+/** @vitest-environment jsdom */
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type { SideSession } from "../hooks/useSideSession";
+import type { SideCommand } from "../lib/sideCommands";
+import type { PendingSideQuote } from "../lib/textQuoteAnchor";
+import { SideChatPanel } from "./SideChatPanel";
+
+afterEach(() => {
+  cleanup();
+});
+
+function makeSide(overrides: Partial<SideSession> = {}): SideSession {
+  return {
+    sideId: "side-1",
+    parentId: "t1",
+    hostKey: "local",
+    status: "idle",
+    items: [],
+    draft: "",
+    usage: {
+      total: { input: 0, output: 0, cache_creation: 0, cache_read: 0, reasoning: 0 },
+      complete: true,
+    },
+    running: false,
+    stopping: false,
+    error: null,
+    notice: null,
+    closed: false,
+    ...overrides,
+  };
+}
+
+function renderPanel(overrides: {
+  side?: SideSession | null;
+  phase?: "idle" | "opening" | "open";
+  pendingSideQuote?: PendingSideQuote | null;
+  onSubmit?: (text: string) => Promise<boolean | void> | boolean | void;
+  onClearQuote?: () => void;
+  onClose?: () => void;
+  onStop?: () => void | Promise<void>;
+  onSideCommand?: (command: SideCommand) => Promise<boolean> | boolean;
+  supported?: boolean;
+  canControl?: boolean;
+  draft?: string;
+  onDraftChange?: (text: string) => void;
+} = {}) {
+  const onSubmit = overrides.onSubmit ?? vi.fn().mockResolvedValue(true);
+  const onClearQuote = overrides.onClearQuote ?? vi.fn();
+  const onClose = overrides.onClose ?? vi.fn();
+  const onStop = overrides.onStop ?? vi.fn();
+  const onDraftChange = overrides.onDraftChange ?? vi.fn();
+  const onSideCommand =
+    overrides.onSideCommand ?? vi.fn().mockResolvedValue(true);
+  const utils = render(
+    <SideChatPanel
+      side={"side" in overrides ? (overrides.side ?? null) : makeSide()}
+      phase={overrides.phase ?? "open"}
+      pendingSideQuote={overrides.pendingSideQuote ?? null}
+      onClearQuote={onClearQuote}
+      onSubmit={onSubmit}
+      onSideCommand={onSideCommand}
+      supported={overrides.supported ?? true}
+      canControl={overrides.canControl ?? true}
+      onStop={onStop}
+      onClose={onClose}
+      draft={overrides.draft ?? ""}
+      onDraftChange={onDraftChange}
+    />,
+  );
+  return {
+    ...utils,
+    onSubmit,
+    onClearQuote,
+    onClose,
+    onStop,
+    onDraftChange,
+    onSideCommand,
+  };
+}
+
+describe("SideChatPanel", () => {
+  it("renders the header with title, /side badge and close button", () => {
+    const { onClose } = renderPanel();
+    const panel = screen.getByTestId("side-chat-panel");
+    expect(panel.className).toContain("w-[400px]");
+    expect(panel.className).toContain("max-w-[45vw]");
+    expect(panel.className).toContain("border-l");
+    expect(screen.getByText("侧边聊天")).toBeTruthy();
+    expect(screen.getByText("/side")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "关闭侧边聊天" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders the pending side quote card above the composer and dismisses it", () => {
+    const onClearQuote = vi.fn();
+    renderPanel({
+      pendingSideQuote: { itemId: "a1", text: "quoted excerpt" },
+      onClearQuote,
+    });
+    const card = screen.getByTestId("side-quote-card");
+    expect(card.textContent).toContain("引用内容");
+    expect(card.textContent).toContain("quoted excerpt");
+    fireEvent.click(screen.getByRole("button", { name: "移除引用" }));
+    expect(onClearQuote).toHaveBeenCalledTimes(1);
+  });
+
+  it("focuses the side composer and submits the formatted quote with a question, then clears the quote", async () => {
+    const quote: PendingSideQuote = { itemId: "a1", text: "quoted excerpt" };
+    const { onSubmit, onClearQuote } = renderPanel({ pendingSideQuote: quote });
+    const input = screen.getByTestId("side-chat-input") as HTMLTextAreaElement;
+    expect(document.activeElement).toBe(input);
+    expect(input.placeholder).toBe("围绕引用内容继续提问…");
+
+    fireEvent.change(input, { target: { value: "why does this happen?" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    await waitFor(() =>
+      expect(onSubmit).toHaveBeenCalledWith("> quoted excerpt\n\nwhy does this happen?"),
+    );
+    await waitFor(() => expect(onClearQuote).toHaveBeenCalledTimes(1));
+  });
+
+  it("submits the formatted quote alone when the question is empty", async () => {
+    const quote: PendingSideQuote = { itemId: "a1", text: "line one\nline two" };
+    const { onSubmit, onClearQuote } = renderPanel({ pendingSideQuote: quote });
+    fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
+    await waitFor(() =>
+      expect(onSubmit).toHaveBeenCalledWith("> line one\n> line two"),
+    );
+    await waitFor(() => expect(onClearQuote).toHaveBeenCalledTimes(1));
+  });
+
+  it("keeps the quote and restores the typed question when submit fails", async () => {
+    const quote: PendingSideQuote = { itemId: "a1", text: "quoted excerpt" };
+    const onSubmit = vi.fn().mockResolvedValue(false);
+    const { onClearQuote, onDraftChange } = renderPanel({
+      pendingSideQuote: quote,
+      onSubmit,
+    });
+    const input = screen.getByTestId("side-chat-input") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "my question" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    await waitFor(() =>
+      expect(onSubmit).toHaveBeenCalledWith("> quoted excerpt\n\nmy question"),
+    );
+    await waitFor(() => expect(input.value).toBe("my question"));
+    expect(onClearQuote).not.toHaveBeenCalled();
+    expect(onDraftChange).toHaveBeenLastCalledWith("my question");
+  });
+
+  it("shows only Stop while the side turn is running and calls onStop", () => {
+    const onStop = vi.fn();
+    renderPanel({ side: makeSide({ running: true, status: "running" }), onStop });
+    expect(screen.queryByRole("button", { name: /^send$/i })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /^stop$/i }));
+    expect(onStop).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the side error banner with a dismiss action", () => {
+    const onDismissError = vi.fn();
+    render(
+      <SideChatPanel
+        side={makeSide({ error: { message: "forced -32603", reason: null } })}
+        phase="open"
+        pendingSideQuote={null}
+        onClearQuote={vi.fn()}
+        onSubmit={vi.fn()}
+        onStop={vi.fn()}
+        onClose={vi.fn()}
+        onDismissError={onDismissError}
+        draft=""
+        onDraftChange={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("forced -32603")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "关闭错误提示" }));
+    expect(onDismissError).toHaveBeenCalledTimes(1);
+  });
+
+  it("dispatches side-scoped /usage through onSideCommand, never the model, and clears the command", async () => {
+    const { onSideCommand, onSubmit, onDraftChange } = renderPanel();
+    const input = screen.getByTestId("side-chat-input") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "/usage" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    await waitFor(() =>
+      expect(onSideCommand).toHaveBeenCalledWith({
+        kind: "command",
+        name: "usage",
+        args: null,
+      }),
+    );
+    expect(onSubmit).not.toHaveBeenCalled();
+    await waitFor(() => expect(input.value).toBe(""));
+    expect(onDraftChange).toHaveBeenLastCalledWith("");
+  });
+
+  it("blocks commands that are unsafe in a side conversation and keeps the draft", () => {
+    const { onSideCommand, onSubmit } = renderPanel();
+    const input = screen.getByTestId("side-chat-input") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "/clear" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    expect(onSideCommand).not.toHaveBeenCalled();
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(input.value).toBe("/clear");
+    expect(screen.getByRole("status").textContent).toContain("旁问里不能执行 /clear");
+  });
+
+  it("blocks a side command while a pending quote is attached", () => {
+    const { onSideCommand, onSubmit } = renderPanel({
+      pendingSideQuote: { itemId: "a1", text: "quoted excerpt" },
+    });
+    const input = screen.getByTestId("side-chat-input") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "/usage" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    expect(onSideCommand).not.toHaveBeenCalled();
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(screen.getByRole("status").textContent).toContain("先处理待发附件");
+  });
+
+  it("keeps the command text when onSideCommand rejects it", async () => {
+    const onSideCommand = vi.fn().mockResolvedValue(false);
+    renderPanel({ onSideCommand });
+    const input = screen.getByTestId("side-chat-input") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "/usage" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    await waitFor(() => expect(onSideCommand).toHaveBeenCalledTimes(1));
+    expect(input.value).toBe("/usage");
+  });
+
+  it("does not overwrite text typed while an accepted send is in flight", async () => {
+    let resolveSubmit: ((value: boolean) => void) | null = null;
+    const onSubmit = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveSubmit = resolve;
+        }),
+    );
+    renderPanel({ onSubmit });
+    const input = screen.getByTestId("side-chat-input") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "first question" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+
+    fireEvent.change(input, { target: { value: "next draft" } });
+    resolveSubmit!(true);
+    await waitFor(() => expect(input.value).toBe("next draft"));
+  });
+});

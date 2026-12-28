@@ -242,7 +242,7 @@ export function MessageInput({
    * 失败把原文留在草稿里并可被 dismiss。本组件只负责「别重复发」这一层
    * （`takeLock` 按会话身份），不参与清稿判定。
    */
-  onSubmitSide?: ((text: string) => Promise<void>) | null;
+  onSubmitSide?: ((text: string) => Promise<unknown>) | null;
   /**
    * 当前会话的完整身份（主会话是父身份，旁支是含 generation 的完整序列化）。
    *
