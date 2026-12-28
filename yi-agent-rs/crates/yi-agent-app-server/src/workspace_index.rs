@@ -4,11 +4,12 @@
 //! 读-改-写用进程内 `Mutex` 串行化,写入用 temp 文件 + rename 原子替换。
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 struct WorkspacesFile {
     #[serde(default)]
     dirs: Vec<String>,
@@ -33,6 +34,26 @@ impl std::fmt::Display for LinkError {
 pub struct WorkspaceIndex {
     path: PathBuf,
     lock: Mutex<()>,
+    /// 内存缓存：`(文件戳, 内容)`。文件不存在时戳为 `None`，同样缓存空态。
+    cache: RwLock<Option<(Option<FileStamp>, WorkspacesFile)>>,
+}
+
+/// 判断磁盘文件是否变过的便宜指纹：修改时间 + 长度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    mtime: Option<SystemTime>,
+    len: u64,
+}
+
+/// 取文件戳。文件不存在或不可 stat 时为 `None`。
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Some(FileStamp {
+            mtime: meta.modified().ok(),
+            len: meta.len(),
+        }),
+        Err(_) => None,
+    }
 }
 
 /// 全局索引默认路径：`<instance_home>/workspaces.json`。
@@ -46,6 +67,7 @@ impl WorkspaceIndex {
         Self {
             path,
             lock: Mutex::new(()),
+            cache: RwLock::new(None),
         }
     }
 
@@ -121,6 +143,22 @@ impl WorkspaceIndex {
     }
 
     fn read(&self) -> WorkspacesFile {
+        let stamp = file_stamp(&self.path);
+        {
+            let cache = self.cache.read().unwrap_or_else(|p| p.into_inner());
+            if let Some((cached_stamp, cached_file)) = cache.as_ref()
+                && *cached_stamp == stamp
+            {
+                return cached_file.clone();
+            }
+        }
+        let file = self.read_from_disk();
+        let fresh_stamp = file_stamp(&self.path);
+        *self.cache.write().unwrap_or_else(|p| p.into_inner()) = Some((fresh_stamp, file.clone()));
+        file
+    }
+
+    fn read_from_disk(&self) -> WorkspacesFile {
         let raw = match std::fs::read_to_string(&self.path) {
             Ok(raw) => raw,
             Err(e) => {
@@ -148,7 +186,10 @@ impl WorkspaceIndex {
         }
         let bytes = serde_json::to_vec_pretty(file)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        crate::thread_store::write_atomic(&self.path, &bytes)
+        crate::thread_store::write_atomic(&self.path, &bytes)?;
+        let stamp = file_stamp(&self.path);
+        *self.cache.write().unwrap_or_else(|p| p.into_inner()) = Some((stamp, file.clone()));
+        Ok(())
     }
 
     /// 把 `child` 关联到 `primary` 之下。两边都必须是已存在的目录。
@@ -384,6 +425,49 @@ mod tests {
     fn list_missing_file_is_empty() {
         let (_d, idx) = index();
         assert!(idx.list().is_empty());
+    }
+
+    #[test]
+    fn list_hits_memory_cache_and_refreshes_on_external_write() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("workspaces.json");
+        let idx = WorkspaceIndex::new(path.clone());
+
+        idx.add(Path::new("/tmp/a")).unwrap();
+        // 写入后读回走内存缓存，内容与刚写的一致。
+        assert_eq!(idx.list(), vec!["/tmp/a".to_string()]);
+
+        // 外部直接覆写磁盘文件（内容与长度都变，不依赖 mtime 粒度）→ 缓存必须失效。
+        let external = serde_json::json!({
+            "dirs": ["/tmp/external", "/tmp/external-second-entry"]
+        });
+        std::fs::write(&path, serde_json::to_vec(&external).unwrap()).unwrap();
+        assert_eq!(
+            idx.list(),
+            vec![
+                "/tmp/external".to_string(),
+                "/tmp/external-second-entry".to_string()
+            ]
+        );
+
+        // 外部删文件 → 缓存同样失效，回到空列表。
+        std::fs::remove_file(&path).unwrap();
+        assert!(idx.list().is_empty());
+    }
+
+    #[test]
+    fn cache_is_populated_on_read_and_updated_on_write() {
+        let (_d, idx) = index();
+        assert!(idx.read().dirs.is_empty());
+        assert!(
+            idx.cache.read().unwrap().is_some(),
+            "read() must populate the in-memory cache even when the file is missing"
+        );
+        idx.add(Path::new("/tmp/a")).unwrap();
+        let guard = idx.cache.read().unwrap();
+        let (stamp, file) = guard.as_ref().expect("write() must update the cache");
+        assert_eq!(file.dirs, vec!["/tmp/a".to_string()]);
+        assert_eq!(*stamp, file_stamp(&idx.path));
     }
 
     #[test]
