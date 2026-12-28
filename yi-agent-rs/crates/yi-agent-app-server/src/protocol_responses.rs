@@ -524,6 +524,354 @@ pub struct ThreadSubscribeResult {
     pub subscribed: Vec<String>,
 }
 
+/// `thread/start` 的应答体。
+///
+/// 与旧 `lifecycle/mod.rs` 的 `json!` 输出逐键一致：七个键全发，`model_ref` /
+/// `reasoning_effort` 缺省即 `null`；`permission_mode` 是 lowercase 枚举。
+/// TS 侧 `model_ref` / `reasoning_effort` / `preserve_thinking` 标可选：旧服务端
+/// 可能省略这些键，客户端按「缺省」兜底。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ThreadStartResult {
+    pub thread_id: String,
+    pub cwd: String,
+    pub model: String,
+    #[ts(optional = nullable)]
+    pub model_ref: Option<String>,
+    #[ts(as = "Option<ThreadModeWire>")]
+    #[ts(optional)]
+    #[ts(inline)]
+    pub permission_mode: crate::thread_store::ThreadMode,
+    #[ts(optional = nullable)]
+    pub reasoning_effort: Option<String>,
+    // 常发；`?` 只为对齐旧服务端「缺省按 true 读」。
+    #[ts(as = "Option<bool>")]
+    #[ts(optional)]
+    pub preserve_thinking: bool,
+}
+
+/// `thread/resume` 的应答体：`thread/start` 的字段 + 可选的 `turnTimings`。
+///
+/// `turnTimings` 与 `thread/readItems` 同口径「有才给」：没有 timing 记录
+/// （空会话 / 旧会话）或热会话懒激活分支时整键省略，响应与老服务端逐字节一致。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ThreadResumeResult {
+    pub thread_id: String,
+    pub cwd: String,
+    pub model: String,
+    #[ts(optional = nullable)]
+    pub model_ref: Option<String>,
+    #[ts(as = "Option<ThreadModeWire>")]
+    #[ts(optional)]
+    #[ts(inline)]
+    pub permission_mode: crate::thread_store::ThreadMode,
+    #[ts(optional = nullable)]
+    pub reasoning_effort: Option<String>,
+    // 常发；`?` 只为对齐旧服务端「缺省按 true 读」。
+    #[ts(as = "Option<bool>")]
+    #[ts(optional)]
+    pub preserve_thinking: bool,
+    #[serde(rename = "turnTimings", skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub turn_timings: Option<Vec<WireTurnTiming>>,
+}
+
+/// `turn/start` 的应答体：仅返回新回合的 id。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct TurnStartResult {
+    pub turn_id: String,
+}
+
+/// `turn/interject` 的应答体：被追加的回合 id 与本次追加的 id（线格式均为字符串）。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct TurnInterjectResult {
+    pub turn_id: String,
+    pub interjection_id: String,
+}
+
+/// `kanban/installed` 的应答体：已装看板的项目路径列表。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct KanbanInstalledResult {
+    pub installed: Vec<String>,
+}
+
+/// 看板不可用的原因（稳定线名，与 `rpc/kanban/ops.rs::UnavailableReason::as_str` 一一对应）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[serde(rename_all = "snake_case")]
+pub enum KanbanUnavailableReason {
+    Starting,
+    NotRunning,
+    Busy,
+    Disabled,
+    NotAdded,
+    Error,
+}
+
+/// `kanban/board` 的应答体：内部标记 `state: "ok" | "unavailable"`。
+///
+/// `Unavailable` 的 `reason` 在线上**始终**发出（旧 `unavailable_payload` 恒带该键）；
+/// TS 侧标 `?` 只为兼容旧夹具/旧服务端缺省该键的情形。`detail` 恒发。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum KanbanBoardResult {
+    Ok {
+        #[ts(type = "unknown")]
+        board: serde_json::Value,
+    },
+    Unavailable {
+        // 线上恒发；`?` 只为兼容旧响应/夹具缺省该键。
+        #[ts(as = "Option<KanbanUnavailableReason>")]
+        #[ts(optional)]
+        reason: KanbanUnavailableReason,
+        detail: String,
+    },
+}
+
+/// 模型提供方（`model/list` 的 `provider` 字段）。
+///
+/// 镜像 `yi_agent_runtime::models::ModelProvider`（serde lowercase）；TS 侧内联成
+/// `"anthropic" | "openai"`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[ts(rename = "ModelProvider")]
+#[serde(rename_all = "lowercase")]
+pub enum ModelProviderWire {
+    Anthropic,
+    Openai,
+}
+
+impl From<yi_agent_runtime::models::ModelProvider> for ModelProviderWire {
+    fn from(provider: yi_agent_runtime::models::ModelProvider) -> Self {
+        match provider {
+            yi_agent_runtime::models::ModelProvider::Anthropic => Self::Anthropic,
+            yi_agent_runtime::models::ModelProvider::Openai => Self::Openai,
+        }
+    }
+}
+
+/// 子代理角色（`model/list` 的 `subagent_role_models` 键）。
+///
+/// 镜像 `yi_agent_core::subagent::SubagentRole`（serde snake_case）；TS 侧与旧
+/// `models.ts` 的 `SubagentRole` 同形（`"explore" | "plan" | "coding" | "review" | "chore"`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+#[ts(rename = "SubagentRole")]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentRoleWire {
+    Explore,
+    Plan,
+    Coding,
+    Review,
+    Chore,
+}
+
+impl From<yi_agent_core::subagent::SubagentRole> for SubagentRoleWire {
+    fn from(role: yi_agent_core::subagent::SubagentRole) -> Self {
+        match role {
+            yi_agent_core::subagent::SubagentRole::Explore => Self::Explore,
+            yi_agent_core::subagent::SubagentRole::Plan => Self::Plan,
+            yi_agent_core::subagent::SubagentRole::Coding => Self::Coding,
+            yi_agent_core::subagent::SubagentRole::Review => Self::Review,
+            yi_agent_core::subagent::SubagentRole::Chore => Self::Chore,
+        }
+    }
+}
+
+/// 单请求图片张数上限的探测结论（`model/list` 条目 `limits` 字段）。
+///
+/// 镜像 `yi_agent_runtime::models::ModelLimits` 的既有序列化：
+/// `max_images` 缺省省略（`skip_serializing_if`），`error` 缺省仍发 `null`。
+/// TS 侧两者都标 `?`（旧服务端/夹具可缺省）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ModelLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    #[ts(type = "number | null")]
+    pub max_images: Option<u32>,
+    #[ts(type = "number")]
+    pub probed_at: u64,
+    #[ts(optional = nullable)]
+    pub error: Option<String>,
+}
+
+impl From<&yi_agent_runtime::models::ModelLimits> for ModelLimits {
+    fn from(limits: &yi_agent_runtime::models::ModelLimits) -> Self {
+        Self {
+            max_images: limits.max_images,
+            probed_at: limits.probed_at,
+            error: limits.error.clone(),
+        }
+    }
+}
+
+/// 单条通道的探测结论（`model/list` 条目 `reasoning_capabilities` 的成员）。
+///
+/// 镜像 `yi_agent_runtime::models::ChannelCapability`：`error` 缺省仍发 `null`，
+/// TS 侧标 `?`（旧服务端/夹具可缺省）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ChannelCapability {
+    pub supported: Vec<String>,
+    #[ts(type = "number")]
+    pub probed_at: u64,
+    #[ts(optional = nullable)]
+    pub error: Option<String>,
+}
+
+impl From<&yi_agent_runtime::models::ChannelCapability> for ChannelCapability {
+    fn from(cap: &yi_agent_runtime::models::ChannelCapability) -> Self {
+        Self {
+            supported: cap.supported.clone(),
+            probed_at: cap.probed_at,
+            error: cap.error.clone(),
+        }
+    }
+}
+
+/// 三条通道各自的能力（`model/list` 条目 `reasoning_capabilities` 字段）。
+///
+/// 镜像 `yi_agent_runtime::models::ReasoningCapabilities`：三个键常发（`None` 即
+/// `null`）；TS 侧标 `?`（旧服务端/夹具可缺省）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ReasoningCapabilities {
+    #[ts(optional = nullable)]
+    pub chat: Option<ChannelCapability>,
+    #[ts(optional = nullable)]
+    pub responses: Option<ChannelCapability>,
+    #[ts(optional = nullable)]
+    pub anthropic: Option<ChannelCapability>,
+}
+
+impl From<&yi_agent_runtime::models::ReasoningCapabilities> for ReasoningCapabilities {
+    fn from(caps: &yi_agent_runtime::models::ReasoningCapabilities) -> Self {
+        Self {
+            chat: caps.chat.as_ref().map(ChannelCapability::from),
+            responses: caps.responses.as_ref().map(ChannelCapability::from),
+            anthropic: caps.anthropic.as_ref().map(ChannelCapability::from),
+        }
+    }
+}
+
+/// `model/list` 清单里的一条（key 只回掩码，绝不回明文）。
+///
+/// 与旧 `rpc/model/ops.rs::entry_view` 的 `json!` 输出逐键一致：所有键常发，
+/// 可空字段 `None` 即 `null`。TS 侧除必填字段外均可选可空（旧服务端可缺省）。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ModelEntryView {
+    pub name: String,
+    #[ts(type = "\"anthropic\" | \"openai\"")]
+    pub provider: String,
+    pub api_url: String,
+    pub model: String,
+    #[ts(optional = nullable)]
+    #[ts(type = "number | null")]
+    pub context_length: Option<u32>,
+    #[ts(optional = nullable)]
+    pub api_style: Option<String>,
+    #[ts(optional = nullable)]
+    pub reasoning_effort: Option<String>,
+    #[ts(optional = nullable)]
+    pub reasoning_capabilities: Option<ReasoningCapabilities>,
+    #[ts(optional = nullable)]
+    pub limits: Option<ModelLimits>,
+    pub has_key: bool,
+    pub api_key_masked: String,
+}
+
+impl From<&yi_agent_runtime::models::ModelEntry> for ModelEntryView {
+    fn from(entry: &yi_agent_runtime::models::ModelEntry) -> Self {
+        Self {
+            name: entry.name.clone(),
+            provider: entry.provider.as_str().to_string(),
+            api_url: entry.api_url.clone(),
+            model: entry.model.clone(),
+            context_length: entry.context_length,
+            api_style: entry.api_style.clone(),
+            reasoning_effort: entry.reasoning_effort.clone(),
+            reasoning_capabilities: entry.reasoning_capabilities.as_ref().map(From::from),
+            limits: entry.limits.as_ref().map(From::from),
+            has_key: !entry.api_key.is_empty(),
+            api_key_masked: yi_agent_runtime::models::mask_key(&entry.api_key),
+        }
+    }
+}
+
+/// `model/list` 的 `effective` 字段：当前默认**实际解析到哪里**（清单条目或 `.env`）。
+///
+/// 与旧 `effective_view` 的 `json!` 输出逐键一致：所有键常发，可空字段 `None` 即
+/// `null`。`source` 为 `"catalog" | "env"`；`provider` 保留 `string`（`.env` 分支
+/// 原样透出 `cfg.provider`，与旧 `models.ts` 的 `provider: string` 一致）。
+/// TS 侧 `context_length` / `api_style` / `reasoning_effort` / `reasoning_capabilities`
+/// 可选可空（旧服务端可能不带这些键）。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct EffectiveModel {
+    #[ts(type = "\"catalog\" | \"env\"")]
+    pub source: String,
+    pub model_ref: Option<String>,
+    pub provider: String,
+    pub api_url: String,
+    pub model: String,
+    #[ts(optional = nullable)]
+    #[ts(type = "number | null")]
+    pub context_length: Option<u32>,
+    #[ts(optional = nullable)]
+    pub api_style: Option<String>,
+    #[ts(optional = nullable)]
+    pub reasoning_effort: Option<String>,
+    #[ts(optional = nullable)]
+    pub reasoning_capabilities: Option<ReasoningCapabilities>,
+    pub has_key: bool,
+    pub api_key_masked: String,
+}
+
+impl From<&yi_agent_runtime::models::ModelEntry> for EffectiveModel {
+    fn from(entry: &yi_agent_runtime::models::ModelEntry) -> Self {
+        let view = ModelEntryView::from(entry);
+        Self {
+            source: "catalog".to_string(),
+            model_ref: Some(view.name),
+            provider: view.provider,
+            api_url: view.api_url,
+            model: view.model,
+            context_length: view.context_length,
+            api_style: view.api_style,
+            reasoning_effort: view.reasoning_effort,
+            reasoning_capabilities: view.reasoning_capabilities,
+            has_key: view.has_key,
+            api_key_masked: view.api_key_masked,
+        }
+    }
+}
+
+/// `model/list` 的完整应答体：清单 + 两个全局引用 + 角色覆写表 + 实际生效项。
+///
+/// 与旧 `rpc/model/ops.rs` 的 `json!` 输出逐键一致：
+/// - `default_model` / `subagent_model` / `effective` 常发（`None` 即 `null`）；
+/// - `subagent_role_models` **总是对象**（空即 `{}`，而非省略/null）；
+/// - TS 侧 `subagent_role_models` 仍标 `?`：旧服务端可能不发该键，读取方按 `{}` 兜底。
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ModelListResult {
+    pub models: Vec<ModelEntryView>,
+    pub default_model: Option<String>,
+    pub subagent_model: Option<String>,
+    // 常发且恒为对象；`as = Option<..>` + `optional` 只为 TS 侧保留旧 `?` 语义。
+    #[ts(as = "Option<std::collections::BTreeMap<SubagentRoleWire, String>>")]
+    #[ts(optional)]
+    pub subagent_role_models: std::collections::BTreeMap<SubagentRoleWire, String>,
+    pub effective: Option<EffectiveModel>,
+}
+
 // ===========================================================================
 // 第二层：`yi-agent-core` / `yi-agent-tools` 源类型在 `app-server` 的 `*Wire` 镜像
 // ===========================================================================
@@ -1509,5 +1857,295 @@ mod tests {
         })
         .unwrap();
         assert_eq!(v, json!({ "subscribed": ["t1", "t2"] }));
+    }
+
+    /// `thread/start` 应答体：七个键全发（可空值为 `null`），权限模式小写。
+    #[test]
+    fn thread_start_result_matches_legacy_shape() {
+        let v = serde_json::to_value(ThreadStartResult {
+            thread_id: "t1".into(),
+            cwd: "/w".into(),
+            model: "m".into(),
+            model_ref: None,
+            permission_mode: crate::thread_store::ThreadMode::Yolo,
+            reasoning_effort: None,
+            preserve_thinking: true,
+        })
+        .unwrap();
+        assert_eq!(
+            v,
+            json!({
+                "thread_id": "t1",
+                "cwd": "/w",
+                "model": "m",
+                "model_ref": null,
+                "permission_mode": "yolo",
+                "reasoning_effort": null,
+                "preserve_thinking": true,
+            })
+        );
+    }
+
+    /// `thread/resume` 应答体：没有 timing 记录时整键省略 `turnTimings`。
+    #[test]
+    fn thread_resume_result_omits_turn_timings_when_none() {
+        let v = serde_json::to_value(ThreadResumeResult {
+            thread_id: "t1".into(),
+            cwd: "/w".into(),
+            model: "m".into(),
+            model_ref: Some("A".into()),
+            permission_mode: crate::thread_store::ThreadMode::Normal,
+            reasoning_effort: Some("low".into()),
+            preserve_thinking: false,
+            turn_timings: None,
+        })
+        .unwrap();
+        assert_eq!(
+            v,
+            json!({
+                "thread_id": "t1",
+                "cwd": "/w",
+                "model": "m",
+                "model_ref": "A",
+                "permission_mode": "normal",
+                "reasoning_effort": "low",
+                "preserve_thinking": false,
+            })
+        );
+        assert!(v.get("turnTimings").is_none(), "None 时必须省略: {v}");
+    }
+
+    /// `thread/resume` 应答体：带 timing 时用 camelCase 键、条目保留 snake_case，
+    /// 与旧 `serde_json::to_value(&loaded.turn_timings)` 逐字节等价。
+    #[test]
+    fn thread_resume_result_emits_turn_timings_when_present() {
+        let v = serde_json::to_value(ThreadResumeResult {
+            thread_id: "t1".into(),
+            cwd: "/w".into(),
+            model: "m".into(),
+            model_ref: None,
+            permission_mode: crate::thread_store::ThreadMode::Normal,
+            reasoning_effort: None,
+            preserve_thinking: true,
+            turn_timings: Some(vec![
+                WireTurnTiming {
+                    turn_id: "u1".into(),
+                    started_at: 1_000,
+                    completed_at: Some(2_000),
+                    duration_ms: Some(1_000),
+                },
+                WireTurnTiming {
+                    turn_id: "u2".into(),
+                    started_at: 3_000,
+                    completed_at: None,
+                    duration_ms: None,
+                },
+            ]),
+        })
+        .unwrap();
+        assert_eq!(
+            v["turnTimings"],
+            json!([
+                {"turn_id": "u1", "started_at": 1_000, "completed_at": 2_000, "duration_ms": 1_000},
+                {"turn_id": "u2", "started_at": 3_000},
+            ])
+        );
+    }
+
+    /// `turn/start` 应答体只有 `turn_id` 一个键。
+    #[test]
+    fn turn_start_result_carries_only_turn_id() {
+        let v = serde_json::to_value(TurnStartResult {
+            turn_id: "turn-1".into(),
+        })
+        .unwrap();
+        assert_eq!(v, json!({ "turn_id": "turn-1" }));
+    }
+
+    /// `turn/interject` 应答体：`turn_id` 与 `interjection_id` 都是字符串。
+    #[test]
+    fn turn_interject_result_carries_both_ids() {
+        let v = serde_json::to_value(TurnInterjectResult {
+            turn_id: "turn-1".into(),
+            interjection_id: "interject-turn-1-abc".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            v,
+            json!({
+                "turn_id": "turn-1",
+                "interjection_id": "interject-turn-1-abc",
+            })
+        );
+    }
+
+    /// `kanban/installed` 应答体：`installed` 是已装看板的项目路径数组。
+    #[test]
+    fn kanban_installed_result_carries_project_paths() {
+        let v = serde_json::to_value(KanbanInstalledResult {
+            installed: vec!["/a".into(), "/b".into()],
+        })
+        .unwrap();
+        assert_eq!(v, json!({ "installed": ["/a", "/b"] }));
+    }
+
+    /// `kanban/board` 的 ok / unavailable 两个分支都带 `state` 标签；
+    /// unavailable 的 `reason` 始终发出。
+    #[test]
+    fn kanban_board_result_matches_legacy_tagged_shapes() {
+        let ok = serde_json::to_value(KanbanBoardResult::Ok {
+            board: json!({ "cards": [] }),
+        })
+        .unwrap();
+        assert_eq!(ok, json!({ "state": "ok", "board": { "cards": [] } }));
+
+        let unavailable = serde_json::to_value(KanbanBoardResult::Unavailable {
+            reason: KanbanUnavailableReason::Starting,
+            detail: "boot".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            unavailable,
+            json!({ "state": "unavailable", "reason": "starting", "detail": "boot" })
+        );
+        for (reason, wire) in [
+            (KanbanUnavailableReason::Starting, "starting"),
+            (KanbanUnavailableReason::NotRunning, "not_running"),
+            (KanbanUnavailableReason::Busy, "busy"),
+            (KanbanUnavailableReason::Disabled, "disabled"),
+            (KanbanUnavailableReason::NotAdded, "not_added"),
+            (KanbanUnavailableReason::Error, "error"),
+        ] {
+            let v = serde_json::to_value(KanbanBoardResult::Unavailable {
+                reason,
+                detail: "d".into(),
+            })
+            .unwrap();
+            assert_eq!(v["state"], "unavailable");
+            assert_eq!(v["reason"], wire, "wire name of {reason:?}");
+            assert!(v.get("reason").is_some(), "reason 必须始终发出: {v}");
+        }
+    }
+
+    /// `model/list` 顶层形状：空角色覆写是 `{}`（不是 null/缺键），
+    /// 条目与 effective 的可空字段在 `None` 时仍发 `null`。
+    #[test]
+    fn model_list_result_matches_legacy_shape() {
+        let v = serde_json::to_value(ModelListResult {
+            models: vec![ModelEntryView {
+                name: "A".into(),
+                provider: "openai".into(),
+                api_url: "https://a".into(),
+                model: "m".into(),
+                context_length: None,
+                api_style: None,
+                reasoning_effort: None,
+                reasoning_capabilities: None,
+                limits: None,
+                has_key: false,
+                api_key_masked: "••••".into(),
+            }],
+            default_model: Some("A".into()),
+            subagent_model: None,
+            subagent_role_models: std::collections::BTreeMap::new(),
+            effective: None,
+        })
+        .unwrap();
+        assert_eq!(
+            v,
+            json!({
+                "models": [{
+                    "name": "A",
+                    "provider": "openai",
+                    "api_url": "https://a",
+                    "model": "m",
+                    "context_length": null,
+                    "api_style": null,
+                    "reasoning_effort": null,
+                    "reasoning_capabilities": null,
+                    "limits": null,
+                    "has_key": false,
+                    "api_key_masked": "••••",
+                }],
+                "default_model": "A",
+                "subagent_model": null,
+                "subagent_role_models": {},
+                "effective": null,
+            })
+        );
+    }
+
+    /// 模型子视图：`limits` 遵循运行期 `skip_serializing_if`（`max_images` 缺省省略），
+    /// `error` 仍常发 `null`；能力通道缺省常发 `null`。
+    #[test]
+    fn model_view_subtypes_match_legacy_shapes() {
+        let limits = serde_json::to_value(ModelLimits {
+            max_images: None,
+            probed_at: 7,
+            error: None,
+        })
+        .unwrap();
+        assert_eq!(limits, json!({ "probed_at": 7, "error": null }));
+
+        let limits_some = serde_json::to_value(ModelLimits {
+            max_images: Some(10),
+            probed_at: 7,
+            error: Some("e".into()),
+        })
+        .unwrap();
+        assert_eq!(
+            limits_some,
+            json!({ "max_images": 10, "probed_at": 7, "error": "e" })
+        );
+
+        let caps = serde_json::to_value(ReasoningCapabilities {
+            chat: Some(ChannelCapability {
+                supported: vec!["low".into()],
+                probed_at: 9,
+                error: None,
+            }),
+            responses: None,
+            anthropic: None,
+        })
+        .unwrap();
+        assert_eq!(
+            caps,
+            json!({
+                "chat": { "supported": ["low"], "probed_at": 9, "error": null },
+                "responses": null,
+                "anthropic": null,
+            })
+        );
+
+        let effective = serde_json::to_value(EffectiveModel {
+            source: "env".into(),
+            model_ref: None,
+            provider: "openai".into(),
+            api_url: "https://env".into(),
+            model: "env-model".into(),
+            context_length: None,
+            api_style: None,
+            reasoning_effort: None,
+            reasoning_capabilities: None,
+            has_key: true,
+            api_key_masked: "••••9999".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            effective,
+            json!({
+                "source": "env",
+                "model_ref": null,
+                "provider": "openai",
+                "api_url": "https://env",
+                "model": "env-model",
+                "context_length": null,
+                "api_style": null,
+                "reasoning_effort": null,
+                "reasoning_capabilities": null,
+                "has_key": true,
+                "api_key_masked": "••••9999",
+            })
+        );
     }
 }

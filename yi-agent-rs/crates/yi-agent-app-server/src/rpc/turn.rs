@@ -9,7 +9,7 @@
 
 use serde_json::json;
 
-use crate::protocol::{RequestEnvelope, RequestId, RpcError};
+use crate::protocol::{RequestEnvelope, RequestId, RpcError, TurnInterjectResult};
 use crate::rpc::{AppState, Flow};
 use crate::server::{require_thread_id, start_turn_core, store_lookup};
 use crate::session::InterjectionRequest;
@@ -223,10 +223,11 @@ pub(crate) async fn handle(
             state
                 .ok(
                     id,
-                    json!({
-                        "turn_id": turn_id,
-                        "interjection_id": interjection_id,
-                    }),
+                    serde_json::to_value(TurnInterjectResult {
+                        turn_id,
+                        interjection_id,
+                    })
+                    .unwrap_or(serde_json::Value::Null),
                 )
                 .await?;
         }

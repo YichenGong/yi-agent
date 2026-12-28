@@ -3,14 +3,13 @@
 //! 臂体从 `rpc/thread/mod.rs` 的 `handle()` 逐字搬出（wave2 C3d）。`resume` 与
 //! `delete`（含 `fork` / `clear`）各自成片，`start` 留在本文件。
 
-use crate::protocol::{Notification, RequestEnvelope, RequestId, RpcError};
+use crate::protocol::{Notification, RequestEnvelope, RequestId, RpcError, ThreadStartResult};
 use crate::rpc::{AppState, Flow};
 use crate::server::{
     linked_extra_roots, notify_delegation_unavailable, resolve_thread_cwd, start_thread_core,
     with_session_extra_roots, with_session_model_ref, with_session_preserve_thinking,
     with_session_reasoning_effort, write_notification,
 };
-use serde_json::json;
 use std::path::Path;
 
 pub(crate) mod delete;
@@ -278,17 +277,18 @@ pub(crate) async fn handle(
             state
                 .ok(
                     id,
-                    json!({
-                        "thread_id": thread_id,
-                        "cwd": cwd,
-                        "model": model,
-                        "model_ref": model_ref,
-                        "permission_mode": mode,
+                    serde_json::to_value(ThreadStartResult {
+                        thread_id,
+                        cwd,
+                        model,
+                        model_ref,
+                        permission_mode: mode,
                         // 上报实际生效值：传入的覆盖（若受支持）或解析出的
                         // 条目默认/配置值，与实际建出的 agent 同源。
-                        "reasoning_effort": reasoning_effort,
-                        "preserve_thinking": preserve_thinking,
-                    }),
+                        reasoning_effort,
+                        preserve_thinking,
+                    })
+                    .unwrap_or(serde_json::Value::Null),
                 )
                 .await?;
         }

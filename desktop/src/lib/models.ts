@@ -6,120 +6,22 @@
  * 一句可判定的谓词。形状取宿主 JSON-RPC 的线格式（`snake_case`），桌面端
  * 其余代码按字段直用，不做二次映射。
  */
+import type { ModelListResult } from "./generated/ModelListResult";
+import type { SubagentRole } from "./generated/SubagentRole";
 import type { RpcCall } from "./rpcCall";
 import { RPC } from "./routes";
 import { t } from "./i18n";
 
 export type ModelRpc = RpcCall;
 
-/** 模型清单里的一条，与宿主 `model/list` 返回的条目形状一致（key 只回掩码）。 */
-export type ModelEntryView = {
-  name: string;
-  provider: "anthropic" | "openai";
-  api_url: string;
-  model: string;
-  has_key: boolean;
-  api_key_masked: string;
-  /**
-   * 该条目声明的接口风格：`auto`（默认）/ `responses` / `chat`。**缺省/null = 未声明**
-   * （回落 `auto` 的解析语义）；旧服务端不发送此字段，读取时按 `null` 处理。
-   */
-  api_style?: string | null;
-  /**
-   * 该条目声明的推理档位（七个白名单值之一）。**缺省/null = 未声明**，请求就不带
-   * `reasoning_effort`，由模型自行决定。
-   */
-  reasoning_effort?: string | null;
-  /**
-   * 该条目在各通道上**实测**支持哪些档位（加模型/改连接后由宿主后台探测）。
-   *
-   * **缺省/null = 能力未知**（还没测、或整轮探测失败）。未知时必须平铺七档——
-   * 这与探测功能上线前的行为一致；把它当成「零个档位」会让用户无从下手。
-   */
-  reasoning_capabilities?: ReasoningCapabilities | null;
-  /**
-   * 该条目单请求图片张数上限的**实测**结论（加模型/改连接后由宿主后台探测写入）。
-   *
-   * **缺省/null = 尚未探测**，此时不做张数裁剪（与探测上线前的行为一致）。
-   *
-   * 注意区分两层「null」：
-   * - 整个 `limits` 为 null → 从来没测过，按「不限」处理；
-   * - `limits.max_images` 为 null → 测过但**没得出结论**（`limits.error` 里有原因），
-   *   同样按「不限」处理。
-   *
-   * **绝不把「探测失败」当成「0 张」**：那会把用户发的每一张图都裁掉，比超限 400
-   * 更难排查——用户看到的是一轮没有任何图片的对话，而不是一条明确的报错。
-   */
-  limits?: ModelLimits | null;
-  /**
-   * 该条目声明的上下文窗口（tokens）。**缺省/null = 未声明**，此时按宿主默认
-   * （200,000）或全局软上限 `compact.max_context_length` 计算。
-   */
-  context_length?: number | null;
-};
-
-/**
- * 单请求图片张数上限的探测结论。
- *
- * 上限是**探测出来**的，不是内置的一张按模型名的表：不同网关、不同模型的上限
- * 各不相同，写死任何一个数字都会在换模型时变成错的。所以未探测到就不设限。
- */
-export type ModelLimits = {
-  /** 上限（张）。null = 这一轮探测没得出结论，见 `error`。 */
-  max_images?: number | null;
-  /** epoch 秒。`0` = 老数据/坏数据，只用于展示，不参与判定。 */
-  probed_at: number;
-  /** 非空 = 这一轮探测未能完成（鉴权失败、超时、无法归因），`max_images` 不可信。 */
-  error?: string | null;
-};
-
-/**
- * 单条通道的探测结论。
- *
- * `error` 非空 = 这一轮没得出可归因的结论（鉴权失败、超时、基线被拒），此时
- * `supported` 没有意义，读取方一律按「未知」处理。
- */
-export type ChannelCapability = {
-  supported: string[];
-  /** epoch 秒。`0` = 老数据/坏数据，只用于展示，不参与判定。 */
-  probed_at: number;
-  error?: string | null;
-};
-
-/** 三个通道各自的能力；缺省 = 该通道没测过。 */
-export type ReasoningCapabilities = {
-  chat?: ChannelCapability | null;
-  responses?: ChannelCapability | null;
-  anthropic?: ChannelCapability | null;
-};
-
-/**
- * 当前默认**实际解析到哪里**：清单条目（`catalog`）还是回退 `.env`（`env`）。
- *
- * 面板只拿它「如实告知」，不做判断：`source` 是宿主算好的权威结论，前端不复算
- * ——兜底链的细节（环境变量、宿主配置）前端根本看不见。key 只出掩码，原文不经过
- * 桌面端：`has_key` 说「有没有」，`api_key_masked` 是唯一可显示的凭证形态。
- */
-export type EffectiveModel = {
-  source: "catalog" | "env";
-  /** 命中的清单条目名；`source === "env"` 时为 `null`（还没进清单）。 */
-  model_ref: string | null;
-  provider: string;
-  api_url: string;
-  model: string;
-  has_key: boolean;
-  api_key_masked: string;
-  /** 实际生效模型的上下文窗口（tokens）；与清单条目同一口径，null = 未声明。 */
-  context_length?: number | null;
-};
-
-/**
- * 子代理角色。顺序即 UI 顺序：`Explore` / `Plan` / `Coding` / `Review` / `Chore`。
- *
- * 与宿主 `SubagentRole` 的线格式一致，名字绝不改写——它就是 `model/setSubagentRole`
- * 的 `role` 参数值。
- */
-export type SubagentRole = "explore" | "plan" | "coding" | "review" | "chore";
+// 模型视图类型由 ts-rs 从 `protocol_responses.rs` 生成（`just bindings` 同步）。
+// 这里只做再导出，保持既有 `from "./models"` 的导入不发散；不要手写重复定义。
+export type { ChannelCapability } from "./generated/ChannelCapability";
+export type { EffectiveModel } from "./generated/EffectiveModel";
+export type { ModelEntryView } from "./generated/ModelEntryView";
+export type { ModelLimits } from "./generated/ModelLimits";
+export type { ReasoningCapabilities } from "./generated/ReasoningCapabilities";
+export type { SubagentRole } from "./generated/SubagentRole";
 
 /** 角色顺序常量：角标、下拉、计数都按这个顺序走，避免多处各写一份。 */
 export const SUBAGENT_ROLES: readonly SubagentRole[] = [
@@ -157,21 +59,13 @@ export const SUBAGENT_ROLE_META: ReadonlyArray<{
   description: string;
 }> = getSubagentRoleMeta();
 
-/** `model/list` 的完整回包：清单 + 两个全局引用 + 实际生效的那一份。 */
-export type ModelList = {
-  models: ModelEntryView[];
-  default_model: string | null;
-  subagent_model: string | null;
-  /**
-   * 各角色的模型覆写：角色 → 清单条目名。
-   *
-   * 缺省 = 老后端不发送该字段，等价于「无覆写」（全部跟随子 agent 默认），
-   * **不是**一个需要显式开启的开关。读取方一律按 `{}` 处理。
-   */
-  subagent_role_models?: Partial<Record<SubagentRole, string>>;
-  /** 宿主未提供时回 `null`，面板只渲染已知信息（老宿主/降级都能用）。 */
-  effective: EffectiveModel | null;
-};
+/**
+ * `model/list` 的完整回包：清单 + 两个全局引用 + 实际生效的那一份。
+ *
+ * 形状来自生成的 `ModelListResult`（`subagent_role_models` 在旧服务端可缺省，
+ * 读取方一律按 `{}` 兜底）。
+ */
+export type ModelList = ModelListResult;
 
 /**
  * 读机器级模型清单。

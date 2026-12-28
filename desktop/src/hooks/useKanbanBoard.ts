@@ -24,21 +24,15 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { RpcCall } from "../lib/rpcCall";
 
-export type KanbanUnavailableReason =
-  | "starting"
-  | "not_running"
-  | "busy"
-  | "disabled"
-  | "not_added"
-  | "error";
+import type {
+  KanbanBoardResult,
+  KanbanUnavailableReason,
+} from "../lib/protocol";
 
-export type KanbanBoardPayload =
-  | {
-      state: "unavailable";
-      reason?: KanbanUnavailableReason;
-      detail: string;
-    }
-  | { state: "ok"; board: unknown };
+export type { KanbanUnavailableReason };
+
+/** `kanban/board` 的应答形状（生成的 `KanbanBoardResult`；旧导出名保留给组件）。 */
+export type KanbanBoardPayload = KanbanBoardResult;
 
 /** 保底态下顶部那条轻量提示的类型：分别是「启动中」与「同步慢」。 */
 export type KanbanSyncNotice = "starting" | "busy" | null;

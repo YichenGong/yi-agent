@@ -97,6 +97,24 @@ export type { ThreadReadItemsResult } from "./generated/ThreadReadItemsResult";
 export type { ThreadReadItemResult } from "./generated/ThreadReadItemResult";
 export type { ThreadListResult } from "./generated/ThreadListResult";
 export type { ThreadSubscribeResult } from "./generated/ThreadSubscribeResult";
+// 组 2：`thread/start`、`thread/resume`、`turn/start`、`turn/interject`。
+export type { ThreadStartResult } from "./generated/ThreadStartResult";
+export type { ThreadResumeResult } from "./generated/ThreadResumeResult";
+export type { TurnStartResult } from "./generated/TurnStartResult";
+export type { TurnInterjectResult } from "./generated/TurnInterjectResult";
+// 组 3：`model/list` 及模型子视图。
+export type { ModelListResult } from "./generated/ModelListResult";
+export type { ModelEntryView } from "./generated/ModelEntryView";
+export type { ModelLimits } from "./generated/ModelLimits";
+export type { ChannelCapability } from "./generated/ChannelCapability";
+export type { ReasoningCapabilities } from "./generated/ReasoningCapabilities";
+export type { EffectiveModel } from "./generated/EffectiveModel";
+export type { ModelProvider } from "./generated/ModelProvider";
+export type { SubagentRole } from "./generated/SubagentRole";
+// 组 4：`kanban/board`、`kanban/installed`。
+export type { KanbanBoardResult } from "./generated/KanbanBoardResult";
+export type { KanbanUnavailableReason } from "./generated/KanbanUnavailableReason";
+export type { KanbanInstalledResult } from "./generated/KanbanInstalledResult";
 
 import type { ApprovalRequestParams } from "./generated/ApprovalRequestParams";
 import type { WireTurnTiming } from "./generated/WireTurnTiming";

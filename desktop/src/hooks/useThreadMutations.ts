@@ -27,7 +27,7 @@ import { clearUnsupportedRememberedEffort } from "../lib/newThreadEffort";
 import type { ThreadStore } from "../lib/threadStore";
 import type { ClientRegistry } from "../lib/clientRegistry";
 import type { RpcClient } from "../lib/rpc";
-import type { ThreadSummary, WorkspaceGroup } from "../lib/protocol";
+import type { ThreadStartResult, ThreadSummary, WorkspaceGroup } from "../lib/protocol";
 import type { TagId } from "../lib/threadTags";
 import type { TranslateFn } from "../lib/i18n";
 import type { SubscriptionWindow } from "../lib/subscriptionWindow";
@@ -238,14 +238,10 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     const c = clientRef.current;
     if (!c) return null;
     try {
-      const t = await c.request<{
-        thread_id: string;
-        cwd: string;
-        model: string;
-        model_ref?: string | null;
-        permission_mode?: ThreadMode;
-        reasoning_effort?: string | null;
-      }>("thread/start", threadStartParams(input));
+      const t = await c.request<ThreadStartResult>(
+        "thread/start",
+        threadStartParams(input),
+      );
       warm.current.add(t.thread_id);
       // 新建即已建出运行环境 ⇒ 免激活（spec §3.5 触发点清单）。四个字段一次
       // `batch` 落地：这本来就是一次「新会话就绪」的原子状态，分开写会白白多

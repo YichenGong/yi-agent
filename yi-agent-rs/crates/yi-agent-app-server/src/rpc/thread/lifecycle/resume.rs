@@ -2,7 +2,10 @@
 //!
 //! 从 `rpc/thread/mod.rs` 的 `handle()` 逐字搬出，只做三处允许的改写。
 
-use crate::protocol::{Notification, RequestEnvelope, RequestId, RpcError, TurnStatus};
+use crate::protocol::{
+    Notification, RequestEnvelope, RequestId, RpcError, ThreadResumeResult, TurnStatus,
+    WireTurnTiming,
+};
 use crate::rpc::{AppState, Flow};
 use crate::server::{
     BuiltAgent, ProcessWatch, attach_delegation, chunk_items_for_replay,
@@ -89,15 +92,17 @@ pub(crate) async fn handle(
                 state
                     .ok(
                         id,
-                        json!({
-                            "thread_id": existing.thread_id,
-                            "cwd": existing.cwd,
-                            "model": existing.model,
-                            "model_ref": model_ref,
-                            "permission_mode": permission_mode,
-                            "reasoning_effort": reasoning_effort,
-                            "preserve_thinking": preserve_thinking,
-                        }),
+                        serde_json::to_value(ThreadResumeResult {
+                            thread_id: existing.thread_id.clone(),
+                            cwd: existing.cwd.clone(),
+                            model: existing.model.clone(),
+                            model_ref,
+                            permission_mode,
+                            reasoning_effort,
+                            preserve_thinking,
+                            turn_timings: None,
+                        })
+                        .unwrap_or(serde_json::Value::Null),
                     )
                     .await?;
                 return Ok(Flow::Continue);
@@ -586,23 +591,32 @@ pub(crate) async fn handle(
                     eprintln!("[app-server] failed to promote recovered turn ({thread_id}): {e}");
                 }
             }
-            let mut result = json!({
-                "thread_id": thread_id,
-                "cwd": cwd,
-                "model": model,
-                "model_ref": loaded.meta.model_ref,
-                "permission_mode": loaded.meta.permission_mode,
-                "reasoning_effort": reasoning_effort,
-                "preserve_thinking": preserve_thinking,
-            });
             // 每回合耗时与 `thread/readItems` 同口径「有才给」：没有 timing 记录
             // （空会话 / 旧会话）时整键省略，响应与老服务端逐字节一致；桌面端
             // 冷开/回收后重开只走 resume，不带上它耗时列就永远是空的。
-            if !loaded.turn_timings.is_empty() {
-                result["turnTimings"] =
-                    serde_json::to_value(&loaded.turn_timings).unwrap_or(serde_json::Value::Null);
-            }
-            state.ok(id, result).await?;
+            let turn_timings = (!loaded.turn_timings.is_empty()).then(|| {
+                loaded
+                    .turn_timings
+                    .iter()
+                    .map(WireTurnTiming::from)
+                    .collect()
+            });
+            let result = ThreadResumeResult {
+                thread_id,
+                cwd,
+                model,
+                model_ref: loaded.meta.model_ref,
+                permission_mode: loaded.meta.permission_mode,
+                reasoning_effort,
+                preserve_thinking,
+                turn_timings,
+            };
+            state
+                .ok(
+                    id,
+                    serde_json::to_value(result).unwrap_or(serde_json::Value::Null),
+                )
+                .await?;
         }
         _ => return Ok(Flow::Unknown),
     }
