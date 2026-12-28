@@ -2394,6 +2394,7 @@ mod resolve_tests {
             max_direct_children: crate::config::DIRECT_CHILDREN_DEFAULT,
             workdir: std::path::PathBuf::from("."),
             system_prompt: None,
+            append_system_prompt: None,
             compact_threshold: 1000,
             compact_ratio: 80,
             model_context_length: None,

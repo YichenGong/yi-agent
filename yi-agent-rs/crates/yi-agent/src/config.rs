@@ -42,9 +42,13 @@ pub struct Cli {
     #[arg(long)]
     pub workdir: Option<PathBuf>,
 
-    /// Custom system prompt
+    /// Replace the built-in default system prompt (skills catalog, project instructions, and tools still apply)
     #[arg(long)]
     pub system_prompt: Option<String>,
+
+    /// Append custom instructions after the system prompt
+    #[arg(long)]
+    pub append_system_prompt: Option<String>,
 
     /// Model max context length in tokens (fallback: 200000)
     #[arg(long)]
@@ -399,6 +403,7 @@ impl From<&Cli> for yi_agent_runtime::config::ConfigOverrides {
             max_turns: cli.max_turns,
             workdir: cli.workdir.clone(),
             system_prompt: cli.system_prompt.clone(),
+            append_system_prompt: cli.append_system_prompt.clone(),
             model_context_length: cli.model_context_length,
             compact_ratio: cli.compact_ratio,
             compact_keep_turns: cli.compact_keep_turns,
@@ -581,7 +586,7 @@ mod tests {
         }
     }
 
-    /// 所有 17 个覆盖项字段都必须从 clap 参数一一映射,漏映射会静默改变 CLI 行为。
+    /// 所有覆盖项字段都必须从 clap 参数一一映射,漏映射会静默改变 CLI 行为。
     #[test]
     fn cli_adapter_maps_all_overrides() {
         let cli = Cli::parse_from([
@@ -600,6 +605,8 @@ mod tests {
             "/tmp/adapter-workdir",
             "--system-prompt",
             "be terse",
+            "--append-system-prompt",
+            "extra rules",
             "--model-context-length",
             "123456",
             "--compact-ratio",
@@ -638,6 +645,10 @@ mod tests {
             Some(PathBuf::from("/tmp/adapter-workdir"))
         );
         assert_eq!(overrides.system_prompt.as_deref(), Some("be terse"));
+        assert_eq!(
+            overrides.append_system_prompt.as_deref(),
+            Some("extra rules")
+        );
         assert_eq!(overrides.model_context_length, Some(123_456));
         assert_eq!(overrides.compact_ratio, Some(42));
         assert_eq!(overrides.compact_keep_turns, Some(9));
@@ -659,6 +670,21 @@ mod tests {
         assert_eq!(overrides.skills_catalog_budget, Some(2_048));
         assert_eq!(overrides.max_history_images, Some(8));
         assert_eq!(overrides.max_image_dimension, Some(1_024));
+    }
+
+    #[test]
+    fn cli_parses_system_prompt_and_append_system_prompt_together() {
+        let cli = Cli::parse_from([
+            "yi-agent",
+            "--system-prompt",
+            "custom",
+            "--append-system-prompt",
+            "extra",
+        ]);
+
+        let overrides: ConfigOverrides = (&cli).into();
+        assert_eq!(overrides.system_prompt.as_deref(), Some("custom"));
+        assert_eq!(overrides.append_system_prompt.as_deref(), Some("extra"));
     }
 
     /// 所有 clap derive 标志与默认值的表驱动矩阵。
@@ -777,6 +803,7 @@ mod tests {
             assert_eq!(overrides.max_turns, None);
             assert_eq!(overrides.workdir, None);
             assert_eq!(overrides.system_prompt, None);
+            assert_eq!(overrides.append_system_prompt, None);
             assert_eq!(overrides.model_context_length, None);
             assert_eq!(overrides.compact_ratio, None);
             assert_eq!(overrides.compact_keep_turns, None);

@@ -76,6 +76,8 @@ pub struct LivePromptComposer {
     role: PromptRole,
     /// Built-in default instructions.
     head: String,
+    /// Optional instructions appended after the base prompt (`--append-system-prompt`).
+    append_prompt: Option<String>,
     /// Project instructions and the date, in the historical order.
     tail: String,
     /// Role-specific suffix (the project lead's charter), appended after the
@@ -117,6 +119,12 @@ impl LivePromptComposer {
         Ok(Self {
             role,
             head: yi_agent_core::AgentConfig::default_system_prompt(),
+            append_prompt: cfg
+                .append_system_prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
             tail: stable_tail(&cfg.workdir),
             role_prompt: cfg
                 .role_prompt
@@ -174,11 +182,14 @@ impl LivePromptComposer {
             _ => (String::new(), false),
         };
 
-        let mut prompt = String::with_capacity(self.head.len() + self.tail.len() + 256);
-        prompt.push_str(&self.head);
-        if let Some(user) = user {
+        // The effective user segment *replaces* the built-in head when present;
+        // the static append segment follows whichever base won.
+        let base = user.unwrap_or(&self.head);
+        let mut prompt = String::with_capacity(base.len() + self.tail.len() + 256);
+        prompt.push_str(base);
+        if let Some(append) = &self.append_prompt {
             prompt.push_str("\n\nUser-provided instructions:\n");
-            prompt.push_str(user);
+            prompt.push_str(append);
         }
         prompt.push_str(&self.tail);
         if !catalog.is_empty() {
@@ -257,24 +268,32 @@ impl LivePromptComposer {
     }
 }
 
-/// The historical prompt order, minus the user segment, plus an optional
-/// role-specific suffix appended last.
+/// The historical prompt order, minus the replacement head, plus an optional
+/// append segment and an optional role-specific suffix appended last.
 ///
-/// Byte-identical to the previous `resolve_system_prompt` when `role` is `None`,
-/// which now delegates here so there is only one implementation.
+/// Byte-identical to [`LivePromptComposer::render`] (without a catalog) for the
+/// same inputs, so the static (no live source) assembly path shares one
+/// implementation of the order.
 ///
-/// The static (no live source) assembly path has no composer, so it needs the
-/// same last-position rule spelled out here. Keeping one implementation of the
-/// order is why this takes the role segment instead of re-appending it.
+/// `user` (when non-blank) **replaces** [`AgentConfig::default_system_prompt`];
+/// `append` (when non-blank) is placed right after the base prompt under the
+/// `User-provided instructions:` header.
+///
+/// [`AgentConfig::default_system_prompt`]: yi_agent_core::AgentConfig::default_system_prompt
 pub(crate) fn base_prompt_with_role(
     user: Option<&str>,
+    append: Option<&str>,
     workdir: &Path,
     role: Option<&str>,
 ) -> String {
-    let mut prompt = yi_agent_core::AgentConfig::default_system_prompt();
-    if let Some(user) = user.map(str::trim).filter(|value| !value.is_empty()) {
+    let user = user.map(str::trim).filter(|value| !value.is_empty());
+    let mut prompt = match user {
+        Some(custom) => custom.to_string(),
+        None => yi_agent_core::AgentConfig::default_system_prompt(),
+    };
+    if let Some(append) = append.map(str::trim).filter(|value| !value.is_empty()) {
         prompt.push_str("\n\nUser-provided instructions:\n");
-        prompt.push_str(user);
+        prompt.push_str(append);
     }
     prompt.push_str(&stable_tail(workdir));
     if let Some(role) = role.map(str::trim).filter(|value| !value.is_empty()) {
@@ -415,21 +434,16 @@ mod tests {
         .unwrap();
     }
 
-    fn composer_in(project: &Path, policy: InitialCatalogPolicy) -> LivePromptComposer {
-        let mut cfg = sample_config();
-        cfg.workdir = project.to_path_buf();
-        cfg.system_prompt = None;
-        LivePromptComposer::new(&cfg, PromptRole::Normal, None, policy).unwrap()
-    }
-
     fn composer_with_skills(
         project: &Path,
         skills_root: &Path,
+        append: Option<&str>,
         policy: InitialCatalogPolicy,
     ) -> LivePromptComposer {
         let mut cfg = sample_config();
         cfg.workdir = project.to_path_buf();
         cfg.system_prompt = None;
+        cfg.append_system_prompt = append.map(str::to_string);
         let service = Arc::new(SkillsService::new(vec![(
             skills_root.to_path_buf(),
             SkillScope::User,
@@ -437,7 +451,8 @@ mod tests {
         LivePromptComposer::new(&cfg, PromptRole::Normal, Some(service), policy).unwrap()
     }
 
-    /// default → user → AGENTS.md → date → catalog, in that exact order.
+    /// base (default, or a replacement) → append → AGENTS.md → date → catalog,
+    /// in that exact order.
     #[test]
     fn normal_role_orders_every_segment() {
         let project = tempfile::TempDir::new().unwrap();
@@ -445,39 +460,136 @@ mod tests {
         std::fs::write(project.path().join("AGENTS.md"), "PROJECT-INSTRUCTIONS").unwrap();
         skill_dir(skills.path(), "alpha-skill", "first catalog entry");
 
-        let composer =
-            composer_with_skills(project.path(), skills.path(), InitialCatalogPolicy::Bounded);
+        let composer = composer_with_skills(
+            project.path(),
+            skills.path(),
+            Some("APPEND-SEGMENT"),
+            InitialCatalogPolicy::Bounded,
+        );
+        let default = yi_agent_core::AgentConfig::default_system_prompt();
+
+        // Without a replacement, the default head stays first and the append
+        // block follows it before every stable segment.
         let prompt = composer
-            .render(Some("USER-A"), 8192, ValueSource::Settings)
+            .render(None, 8192, ValueSource::Settings)
             .unwrap()
             .unwrap();
-
-        let default = yi_agent_core::AgentConfig::default_system_prompt();
-        let user_at = prompt.find("USER-A").expect("user segment");
-        let project_at = prompt.find("PROJECT-INSTRUCTIONS").expect("project block");
-        let date_at = prompt.find("Current date:").expect("date");
-        let catalog_at = prompt.find("alpha-skill").expect("catalog");
-
         assert!(
             prompt.starts_with(&default),
             "default instructions come first"
         );
-        assert!(user_at < project_at, "user before project: {prompt}");
+        let append_at = prompt
+            .find("User-provided instructions:\nAPPEND-SEGMENT")
+            .expect("append segment");
+        let project_at = prompt.find("PROJECT-INSTRUCTIONS").expect("project block");
+        let date_at = prompt.find("Current date:").expect("date");
+        let catalog_at = prompt.find("alpha-skill").expect("catalog");
+        assert_eq!(
+            append_at,
+            default.len() + "\n\n".len(),
+            "append follows the base prompt directly"
+        );
+        assert!(append_at < project_at, "append before project: {prompt}");
         assert!(project_at < date_at, "project before date: {prompt}");
         assert!(date_at < catalog_at, "catalog after date: {prompt}");
+
+        // A non-blank user segment replaces the default head; the append block
+        // still follows the head and precedes the stable segments.
+        let replaced = composer
+            .render(Some("REPLACE-HEAD"), 8192, ValueSource::Settings)
+            .unwrap()
+            .unwrap();
+        assert!(
+            replaced.starts_with("REPLACE-HEAD\n\nUser-provided instructions:\nAPPEND-SEGMENT"),
+            "replacement head then append: {replaced}"
+        );
+        assert!(
+            !replaced.contains(&default),
+            "the user segment must replace the default instructions"
+        );
+        let append_at = replaced
+            .find("User-provided instructions:\nAPPEND-SEGMENT")
+            .expect("append segment");
+        let project_at = replaced
+            .find("PROJECT-INSTRUCTIONS")
+            .expect("project block");
+        let date_at = replaced.find("Current date:").expect("date");
+        let catalog_at = replaced.find("alpha-skill").expect("catalog");
+        assert!(append_at < project_at, "append before project: {replaced}");
+        assert!(project_at < date_at, "project before date: {replaced}");
+        assert!(date_at < catalog_at, "catalog after date: {replaced}");
     }
 
-    /// Clearing the user segment removes that block and nothing else.
+    /// `render(Some(..))` replaces the default head; clearing restores it while
+    /// keeping every stable segment.
+    #[test]
+    fn user_segment_replaces_default_and_clearing_restores_default() {
+        let project = tempfile::TempDir::new().unwrap();
+        let skills = tempfile::TempDir::new().unwrap();
+        skill_dir(skills.path(), "alpha-skill", "first catalog entry");
+        let composer = composer_with_skills(
+            project.path(),
+            skills.path(),
+            None,
+            InitialCatalogPolicy::Bounded,
+        );
+        let default = yi_agent_core::AgentConfig::default_system_prompt();
+
+        let replaced = composer
+            .render(Some("Custom persona"), 8192, ValueSource::Settings)
+            .unwrap()
+            .unwrap();
+        assert!(
+            replaced.starts_with("Custom persona"),
+            "the custom prompt starts the output: {replaced}"
+        );
+        assert!(
+            !replaced.contains(&default),
+            "the user segment replaces the default instructions"
+        );
+        assert!(!replaced.contains("User-provided instructions:"));
+        assert!(replaced.contains("## Environment"));
+        assert!(replaced.contains("Current date:"));
+        assert!(replaced.contains("alpha-skill"));
+
+        for blank in [None, Some(""), Some("   ")] {
+            let cleared = composer
+                .render(blank, 8192, ValueSource::Settings)
+                .unwrap()
+                .unwrap();
+            assert!(
+                cleared.starts_with(&default),
+                "clearing the user segment restores the default: {cleared}"
+            );
+            assert!(!cleared.contains("Custom persona"));
+            assert!(!cleared.contains("User-provided instructions:"));
+            assert!(cleared.contains("## Environment"));
+            assert!(cleared.contains("Current date:"));
+            assert!(cleared.contains("alpha-skill"));
+        }
+    }
+
+    /// Clearing the user segment removes that replacement and nothing else.
     #[test]
     fn clearing_the_user_segment_keeps_every_other_block() {
         let project = tempfile::TempDir::new().unwrap();
+        let skills = tempfile::TempDir::new().unwrap();
         std::fs::write(project.path().join("AGENTS.md"), "PROJECT-INSTRUCTIONS").unwrap();
-        let composer = composer_in(project.path(), InitialCatalogPolicy::Bounded);
+        skill_dir(skills.path(), "alpha-skill", "first catalog entry");
+        let composer = composer_with_skills(
+            project.path(),
+            skills.path(),
+            None,
+            InitialCatalogPolicy::Bounded,
+        );
+        let default = yi_agent_core::AgentConfig::default_system_prompt();
 
         let with_user = composer
             .render(Some("USER-A"), 8192, ValueSource::Settings)
             .unwrap()
             .unwrap();
+        assert!(with_user.starts_with("USER-A"));
+        assert!(!with_user.contains(&default));
         for blank in [None, Some(""), Some("   ")] {
             let cleared = composer
                 .render(blank, 8192, ValueSource::Settings)
@@ -485,14 +597,25 @@ mod tests {
                 .unwrap();
             assert!(!cleared.contains("USER-A"), "the segment must be gone");
             assert!(!cleared.contains("User-provided instructions:"));
+            assert!(
+                cleared.starts_with(&default),
+                "clearing must restore the default instructions"
+            );
             assert!(cleared.contains("PROJECT-INSTRUCTIONS"));
             assert!(cleared.contains("Current date:"));
-            assert_eq!(
-                cleared.len(),
-                with_user.len() - "\n\nUser-provided instructions:\nUSER-A".len(),
-                "only the user block may change"
-            );
+            assert!(cleared.contains("alpha-skill"));
         }
+
+        // Only the head differs: the stable tail and catalog are byte-identical.
+        let cleared = composer
+            .render(None, 8192, ValueSource::Settings)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cleared.strip_prefix(&default).unwrap(),
+            with_user.strip_prefix("USER-A").unwrap(),
+            "only the head may change"
+        );
     }
 
     /// Naked sessions render no prompt at all.
@@ -615,6 +738,7 @@ mod tests {
         let composer = composer_with_skills(
             project.path(),
             skills.path(),
+            None,
             InitialCatalogPolicy::IncludeAll {
                 budget: 8192,
                 source: ValueSource::Default,
@@ -683,6 +807,7 @@ mod tests {
         let composer = composer_with_skills(
             project.path(),
             skills.path(),
+            None,
             InitialCatalogPolicy::IncludeAll {
                 budget: 8192,
                 source: ValueSource::Default,
@@ -714,8 +839,12 @@ mod tests {
         let project = tempfile::TempDir::new().unwrap();
         let skills = tempfile::TempDir::new().unwrap();
         skill_dir(skills.path(), "alpha-skill", "first catalog entry");
-        let composer =
-            composer_with_skills(project.path(), skills.path(), InitialCatalogPolicy::Bounded);
+        let composer = composer_with_skills(
+            project.path(),
+            skills.path(),
+            None,
+            InitialCatalogPolicy::Bounded,
+        );
 
         let first = composer
             .render(Some("USER-A"), 8192, ValueSource::Settings)
@@ -737,22 +866,85 @@ mod tests {
         assert!(third.starts_with(&first[..first.len().min(64)]));
     }
 
-    /// `base_prompt` is the single implementation the old bootstrap helper uses.
+    /// `base_prompt_with_role` is the single static implementation, sharing the
+    /// composer's order: base → append → AGENTS.md → date → role.
     #[test]
     fn base_prompt_matches_the_historical_order() {
         let project = tempfile::TempDir::new().unwrap();
         std::fs::write(project.path().join("AGENTS.md"), "PROJECT-INSTRUCTIONS").unwrap();
-        let prompt = base_prompt_with_role(Some("USER-A"), project.path(), None);
+        let prompt = base_prompt_with_role(Some("USER-A"), None, project.path(), None);
         let default = yi_agent_core::AgentConfig::default_system_prompt();
-        assert!(prompt.starts_with(&default));
+        assert!(prompt.starts_with("USER-A"));
+        assert!(
+            !prompt.contains(&default),
+            "the user segment replaces default"
+        );
         let user_at = prompt.find("USER-A").unwrap();
         let project_at = prompt.find("PROJECT-INSTRUCTIONS").unwrap();
         let date_at = prompt.find("Current date:").unwrap();
         assert!(user_at < project_at && project_at < date_at);
 
-        let without = base_prompt_with_role(None, project.path(), None);
+        let without = base_prompt_with_role(None, None, project.path(), None);
         assert!(!without.contains("User-provided instructions:"));
         assert!(without.starts_with(&default));
+
+        let appended = base_prompt_with_role(None, Some("APPEND-A"), project.path(), Some("ROLE"));
+        assert!(appended.starts_with(&format!(
+            "{default}\n\nUser-provided instructions:\nAPPEND-A"
+        )));
+        let append_at = appended
+            .find("User-provided instructions:\nAPPEND-A")
+            .expect("append");
+        let project_at = appended.find("PROJECT-INSTRUCTIONS").expect("project");
+        let date_at = appended.find("Current date:").expect("date");
+        let role_at = appended.find("ROLE").expect("role");
+        assert!(append_at < project_at && project_at < date_at && date_at < role_at);
+    }
+
+    /// Static and live paths must compose byte-identically for the same inputs
+    /// (without a skills catalog).
+    #[test]
+    fn base_prompt_with_role_matches_composer_for_replace_and_append() {
+        let project = tempfile::TempDir::new().unwrap();
+        std::fs::write(project.path().join("AGENTS.md"), "PROJECT-INSTRUCTIONS").unwrap();
+        let mut cfg = sample_config();
+        cfg.workdir = project.path().to_path_buf();
+        cfg.system_prompt = Some("R".into());
+        cfg.append_system_prompt = Some("A".into());
+        cfg.role_prompt = Some("ROLE".into());
+        let composer = LivePromptComposer::new(
+            &cfg,
+            PromptRole::Normal,
+            None,
+            InitialCatalogPolicy::Bounded,
+        )
+        .unwrap();
+        let rendered = composer
+            .render(cfg.system_prompt.as_deref(), 8192, ValueSource::Settings)
+            .unwrap()
+            .unwrap();
+        let expected = base_prompt_with_role(Some("R"), Some("A"), project.path(), Some("ROLE"));
+        assert_eq!(rendered, expected);
+
+        // The same matches with no replacement and an appended segment.
+        let mut cfg = sample_config();
+        cfg.workdir = project.path().to_path_buf();
+        cfg.append_system_prompt = Some("A".into());
+        let composer = LivePromptComposer::new(
+            &cfg,
+            PromptRole::Normal,
+            None,
+            InitialCatalogPolicy::Bounded,
+        )
+        .unwrap();
+        let rendered = composer
+            .render(None, 8192, ValueSource::Settings)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rendered,
+            base_prompt_with_role(None, Some("A"), project.path(), None)
+        );
     }
 
     /// The barrier fires at most once, so a rebuild after the re-check can run.
@@ -765,6 +957,7 @@ mod tests {
         let composer = Arc::new(composer_with_skills(
             project.path(),
             skills.path(),
+            None,
             InitialCatalogPolicy::Bounded,
         ));
         let target = Arc::as_ptr(&composer) as usize;

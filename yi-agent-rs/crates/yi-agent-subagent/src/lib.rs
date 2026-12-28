@@ -1927,6 +1927,7 @@ mod tests {
             max_direct_children: yi_agent_runtime::config::DIRECT_CHILDREN_DEFAULT,
             workdir: workdir.to_path_buf(),
             system_prompt: None,
+            append_system_prompt: None,
             compact_threshold: 160_000,
             compact_ratio: 80,
             model_context_length: None,

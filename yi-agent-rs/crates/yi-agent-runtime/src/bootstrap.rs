@@ -550,6 +550,39 @@ pub fn live_source_for(
     )
 }
 
+/// Build the per-session live source for a naked session.
+///
+/// A naked session renders no system prompt at all, yet it still wants non-prompt
+/// runtime settings (`max_turns`, compaction limits, image caps): the composer is
+/// built with [`PromptRole::Naked`], so `snapshot().system_prompt` is always
+/// `None` while the other fields flow through unchanged. Using the normal
+/// composer here would silently re-inject a full prompt on the first turn and
+/// break the naked contract, so `agent.system_prompt` and `append_system_prompt`
+/// are both ignored for a naked session.
+///
+/// [`PromptRole::Naked`]: crate::live_settings::prompt::PromptRole::Naked
+pub fn live_source_for_naked(
+    cfg: &RuntimeConfig,
+    binding: Option<&crate::live_settings::binding::RuntimeSettingsBinding>,
+) -> Option<yi_agent_core::live_settings::SharedSettingsSource> {
+    let binding = binding?;
+    let prompt = Arc::new(
+        crate::live_settings::prompt::LivePromptComposer::new(
+            cfg,
+            crate::live_settings::prompt::PromptRole::Naked,
+            None,
+            crate::live_settings::prompt::InitialCatalogPolicy::Bounded,
+        )
+        .expect("a naked composer without skills cannot fail"),
+    );
+    Some(
+        binding.agent_source(crate::live_settings::binding::AgentSettingsContext {
+            model_context_length: cfg.model_context_length.filter(|&v| v > 0),
+            prompt,
+        }),
+    )
+}
+
 /// The composer a session's prompts are composed by.
 ///
 /// A catalog handle already owns one (built with the skills service and the
@@ -795,14 +828,14 @@ pub(crate) fn load_project_instructions(workdir: &Path) -> Option<String> {
     }
 }
 
-/// Resolve the effective system prompt: fall back to the built-in default
-/// when the user did not provide one. Project instructions from
-/// `<workdir>/AGENTS.md` are appended next, then the current local date at the
-/// tail so the model knows today's date without disrupting the cached prefix.
+/// Resolve the effective system prompt: fall back to the built-in default when
+/// the user did not provide one (`system_prompt`, when non-blank, replaces the
+/// default). Project instructions from `<workdir>/AGENTS.md` follow, then the
+/// current local date at the tail so the model knows today's date without
+/// disrupting the cached prefix.
 ///
-/// Order is deliberate and test-pinned: default → user → project → date. The
-/// project block comes after the user's own prompt because it is repository
-/// state, not model-native instruction, and is labelled as such.
+/// Order is deliberate and test-pinned: base (default or replacement) →
+/// optional append → project → environment → date.
 ///
 /// Regression note: this loading was silently dropped when
 /// `34c63d2c merge: integrate subagent runtime` resolved the prompt helper in
@@ -811,10 +844,21 @@ pub(crate) fn load_project_instructions(workdir: &Path) -> Option<String> {
 /// exist to make that loss impossible to repeat unnoticed.
 #[cfg(test)]
 fn resolve_system_prompt(user: Option<String>, workdir: &Path) -> Option<String> {
+    resolve_system_prompt_with_append(user, None, workdir)
+}
+
+/// [`resolve_system_prompt`] with an optional `append_system_prompt` segment.
+#[cfg(test)]
+fn resolve_system_prompt_with_append(
+    user: Option<String>,
+    append: Option<String>,
+    workdir: &Path,
+) -> Option<String> {
     // One implementation lives in the composer; this keeps the historical
     // name for the tests that pin the order without a live source.
     Some(crate::live_settings::prompt::base_prompt_with_role(
         user.as_deref(),
+        append.as_deref(),
         workdir,
         None,
     ))
@@ -829,6 +873,7 @@ fn resolve_system_prompt(user: Option<String>, workdir: &Path) -> Option<String>
 fn resolve_system_prompt_with_role(cfg: &RuntimeConfig) -> Option<String> {
     Some(crate::live_settings::prompt::base_prompt_with_role(
         cfg.system_prompt.as_deref(),
+        cfg.append_system_prompt.as_deref(),
         &cfg.workdir,
         cfg.role_prompt.as_deref(),
     ))
@@ -979,11 +1024,11 @@ pub fn resolve_side_config(
 /// fixed side policy at the very end.
 ///
 /// The inherited part goes through the same [`LivePromptComposer`] as a normal
-/// session, so the segment order (default → user → project AGENTS.md → date →
-/// catalog) and the catalog rendering have exactly one implementation. The
-/// catalog is resolved **read-only**: `SkillsService` scans and renders, but this
-/// path never calls `install_system_skills`, never asks the user, never installs
-/// a refresh handle and never executes a skill.
+/// session, so the segment order (base → optional append → project AGENTS.md →
+/// environment → date → catalog) and the catalog rendering have exactly one
+/// implementation. The catalog is resolved **read-only**: `SkillsService` scans
+/// and renders, but this path never calls `install_system_skills`, never asks
+/// the user, never installs a refresh handle and never executes a skill.
 ///
 /// The side policy is appended by the composer as the very last block and is
 /// therefore not displaceable by a later skills refresh.
@@ -1607,20 +1652,145 @@ mod tests {
     }
 
     #[test]
-    fn resolve_system_prompt_custom_keeps_base_instructions() {
+    fn resolve_system_prompt_custom_replaces_default_instructions() {
         let project = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            project.path().join("AGENTS.md"),
+            "Always run focused tests.",
+        )
+        .expect("write AGENTS.md");
         let resolved = resolve_system_prompt(Some("custom".into()), project.path());
         let default = yi_agent_core::AgentConfig::default_system_prompt();
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let prompt = resolved.expect("normal mode should have a system prompt");
         assert!(
-            resolved.as_deref().is_some_and(|r| r.starts_with(&default)
-                && r.contains("User-provided instructions:\ncustom")
-                && r.ends_with(&today)),
-            "resolved should retain base instructions, append custom prompt, and end with date: {resolved:?}"
+            prompt.starts_with("custom"),
+            "resolved should start with custom prompt: {prompt:?}"
+        );
+        assert!(
+            !prompt.contains(&default),
+            "custom prompt must replace the default instructions: {prompt:?}"
+        );
+        assert!(
+            prompt.contains("Project instructions (AGENTS.md):\nAlways run focused tests."),
+            "project instructions still apply: {prompt:?}"
+        );
+        assert!(
+            prompt.contains("## Environment"),
+            "environment section still applies: {prompt:?}"
+        );
+        assert!(
+            prompt.ends_with(&today),
+            "resolved should end with today's date: {prompt:?}"
         );
     }
 
-    /// 项目指令注入：`<workdir>/AGENTS.md` 必须在 user prompt 之后、日期之前
+    #[test]
+    fn resolve_system_prompt_append_keeps_default_instructions() {
+        let project = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            project.path().join("AGENTS.md"),
+            "Always run focused tests.",
+        )
+        .expect("write AGENTS.md");
+        let resolved =
+            resolve_system_prompt_with_append(None, Some("extra".into()), project.path());
+        let default = yi_agent_core::AgentConfig::default_system_prompt();
+        let prompt = resolved.expect("normal mode should have a system prompt");
+        assert!(
+            prompt.starts_with(&default),
+            "default instructions still start the output: {prompt:?}"
+        );
+        let append_at = prompt
+            .find("User-provided instructions:\nextra")
+            .expect("append segment");
+        let project_at = prompt
+            .find("Project instructions (AGENTS.md):")
+            .expect("project instructions");
+        let date_at = prompt.find("Current date:").expect("date");
+        assert_eq!(
+            append_at,
+            default.len() + "\n\n".len(),
+            "append follows the default head directly"
+        );
+        assert!(append_at < project_at, "append before project: {prompt:?}");
+        assert!(project_at < date_at, "project before date: {prompt:?}");
+    }
+
+    #[test]
+    fn resolve_system_prompt_custom_and_append_compose_in_order() {
+        let project = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            project.path().join("AGENTS.md"),
+            "Always run focused tests.",
+        )
+        .expect("write AGENTS.md");
+        let resolved = resolve_system_prompt_with_append(
+            Some("CUSTOM".into()),
+            Some("extra".into()),
+            project.path(),
+        );
+        let default = yi_agent_core::AgentConfig::default_system_prompt();
+        let prompt = resolved.expect("normal mode should have a system prompt");
+        assert!(
+            prompt.starts_with("CUSTOM\n\nUser-provided instructions:\nextra"),
+            "custom head followed by append: {prompt:?}"
+        );
+        assert!(
+            !prompt.contains(&default),
+            "custom prompt must replace the default instructions: {prompt:?}"
+        );
+        let append_at = prompt
+            .find("User-provided instructions:\nextra")
+            .expect("append segment");
+        let project_at = prompt
+            .find("Project instructions (AGENTS.md):")
+            .expect("project instructions");
+        let date_at = prompt.find("Current date:").expect("date");
+        assert!(append_at < project_at, "append before project: {prompt:?}");
+        assert!(project_at < date_at, "project before date: {prompt:?}");
+    }
+
+    #[test]
+    fn live_source_for_naked_always_yields_none_system_prompt() {
+        use crate::live_settings::LiveSettings;
+        use crate::live_settings::binding::RuntimeSettingsBinding;
+        use crate::live_settings::sources::FrozenRuntimeSources;
+        use crate::settings::store::PatchMode;
+
+        let project = tempfile::TempDir::new().unwrap();
+        let live = LiveSettings::shared(project.path().join("settings.json"));
+        live.commit(
+            &serde_json::json!({
+                "agent.system_prompt": "SHOULD-NOT-APPEAR",
+                "agent.max_turns": 7,
+            }),
+            PatchMode::ReplaceProvided,
+        )
+        .unwrap();
+        let binding = RuntimeSettingsBinding {
+            live: Arc::clone(&live),
+            sources: Arc::new(FrozenRuntimeSources::default()),
+        };
+        let mut cfg = sample_config();
+        cfg.workdir = project.path().to_path_buf();
+        cfg.append_system_prompt = Some("ALSO-IGNORED".into());
+
+        let source = live_source_for_naked(&cfg, Some(&binding)).expect("live source");
+        let snapshot = source.snapshot().expect("snapshot");
+        assert!(
+            snapshot.system_prompt.is_none(),
+            "a naked session must never receive a system prompt: {:?}",
+            snapshot.system_prompt
+        );
+        assert_eq!(
+            snapshot.max_turns,
+            Some(7),
+            "non-prompt live settings still flow through"
+        );
+    }
+
+    /// 项目指令注入：`<workdir>/AGENTS.md` 必须在追加的 user 指令之后、日期之前
     /// 进入 system prompt。这条行为曾在 2026-08-15 的一次整合
     /// （`34c63d2c merge: integrate subagent runtime`）中被静默丢弃，本测试
     /// 钉住恢复后的顺序契约，防止再次被 merge 悄悄吃掉。
@@ -1633,7 +1803,11 @@ mod tests {
         )
         .expect("write AGENTS.md");
 
-        let resolved = resolve_system_prompt(Some("Use concise output.".into()), project.path());
+        let resolved = resolve_system_prompt_with_append(
+            None,
+            Some("Use concise output.".into()),
+            project.path(),
+        );
         let prompt = resolved.expect("normal mode should have a system prompt");
 
         assert!(prompt.contains("User-provided instructions:\nUse concise output."));
@@ -1680,7 +1854,8 @@ mod tests {
         .expect("write AGENTS.md");
 
         let prompt =
-            resolve_system_prompt(Some("Be brief.".into()), project.path()).expect("prompt");
+            resolve_system_prompt_with_append(None, Some("Be brief.".into()), project.path())
+                .expect("prompt");
 
         let custom = prompt.find("User-provided instructions:").unwrap();
         let project_rules = prompt.find("Project instructions (AGENTS.md):").unwrap();
