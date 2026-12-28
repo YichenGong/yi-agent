@@ -12,8 +12,9 @@
  * - `subagents` / `processes` / `diff` / `inference` → 既有对应视图；
  * - `preview` → `LivePreviewPanel`，只在预览标签存在时挂载并保活，关掉标签才卸载。
  *
- * 关闭 dirty 文件标签前先弹内联确认条（保存并关闭 / 放弃修改 / 取消）：
- * 「保存并关闭」先 `await` 该标签注册的保存回调，只有返回 `true` 才真正关标签。
+ * 关闭 dirty 文件标签前先把它切到当前标签，再弹内联确认条（保存并关闭 / 放弃修改 /
+ * 取消）：「保存并关闭」先 `await` 该标签注册的保存回调，只有返回 `true` 才真正
+ * 关标签；保存失败时的冲突/错误横幅始终显示在用户眼前，而不是藏在 hidden 面板里。
  *
  * 宽度可拖拽调整，持久化在 `lib/panelWidth.ts`（与左侧栏同一套约定）。
  * 左缘的拖拽手柄只在桌面端出现：手机端它是抽屉，宽度由媒体查询定。
@@ -364,6 +365,9 @@ export function ThreadDetailPanel({
 
   const requestClose = (tab: WorkspaceTab) => {
     if (tab.kind === "file" && tab.dirty) {
+      // 非当前标签也必须先激活：之后「保存并关闭」若失败（冲突 / 写盘报错），
+      // 错误横幅渲染在 FileTabView 里，hidden 面板会让用户看不到失败原因。
+      activateTab(tab.id);
       setPendingClose(tab.id);
       return;
     }

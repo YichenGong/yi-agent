@@ -208,6 +208,42 @@ function guideBackend(writeText?: Handler) {
   });
 }
 
+const README_CONTENT = "# Readme\n\nOther text";
+
+function readmeEntry(): ThreadFsEntry {
+  return {
+    name: "README.md",
+    path: "README.md",
+    isDir: false,
+    size: new TextEncoder().encode(README_CONTENT).length,
+    modifiedMs: 1000,
+  };
+}
+
+/** 根目录同时列出 `docs/guide.md` 与 `README.md`，用于验证「非当前 dirty 标签」。 */
+function twoFileBackend(writeText?: Handler) {
+  return makeBackend({
+    dirs: { "": [guideEntry(), readmeEntry()] },
+    readText: (params) => {
+      const path = String(params.path);
+      const content = path === "README.md" ? README_CONTENT : GUIDE_CONTENT;
+      return {
+        path,
+        content,
+        size: new TextEncoder().encode(content).length,
+        modifiedMs: 1000,
+      };
+    },
+    writeText,
+  });
+}
+
+/**
+ * 未传 `call` 时的兜底后端：放在模块级保持身份稳定（每次渲染都 `makeBackend()`
+ * 会让 `call` 引用一直变，未来按 `call` 做 memo 的代码会被迫失效）。
+ */
+const fallbackCall: RpcCall = makeBackend().call;
+
 // ---- preview fixtures -------------------------------------------------------
 
 const previewState = {
@@ -306,7 +342,7 @@ function PanelHarness({
   previewProps: preview,
 }: HarnessOverrides) {
   const workspaceTabs = useWorkspaceTabs(hookThreadId);
-  const resolvedCall = call ?? makeBackend().call;
+  const resolvedCall = call ?? fallbackCall;
   return (
     <ThreadDetailPanel
       workspaceTabs={workspaceTabs}
@@ -621,6 +657,97 @@ describe("ThreadDetailPanel workspace", () => {
         "[data-dirty-dot]",
       ),
     ).not.toBeNull();
+  });
+
+  it("activates an inactive dirty file tab on close request so the conflict banner is visible", async () => {
+    const backend = twoFileBackend(() => {
+      throw fsRpcError({ code: "conflict", currentModifiedMs: 1500 }, "file changed");
+    });
+    renderPanel({ call: backend.call });
+
+    // guide.md dirty，随后切回「文件」标签再打开 README.md 把它挤到非当前标签。
+    await openGuideFile();
+    await makeGuideDirty();
+    fireEvent.click(screen.getByRole("tab", { name: "文件" }));
+    await waitFor(() =>
+      expect(document.querySelector('[data-fs-path="README.md"]')).not.toBeNull(),
+    );
+    fireEvent.click(document.querySelector('[data-fs-path="README.md"]')!);
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { level: 1, name: "Readme" })).toBeTruthy(),
+    );
+
+    const guideTab = screen.getByRole("tab", { name: "guide.md" });
+    expect(guideTab.getAttribute("aria-selected")).toBe("false");
+    const pane = document.querySelector<HTMLElement>(
+      `[data-file-pane="${tabId(guideTab)}"]`,
+    )!;
+    expect(pane.className).toContain("hidden");
+
+    // 点非当前 dirty 标签的 ×：立即激活它并弹出确认条。
+    fireEvent.click(closeButton(guideTab));
+    expect(guideTab.getAttribute("aria-selected")).toBe("true");
+    expect(pane.className).not.toContain("hidden");
+    const alert = document.querySelector<HTMLElement>("[data-unsaved-close]")!;
+    expect(alert).not.toBeNull();
+
+    // 保存失败（冲突）：标签与确认条都留着，冲突横幅在可见面板里。
+    fireEvent.click(within(alert).getByRole("button", { name: "保存并关闭" }));
+    await waitFor(() =>
+      expect(document.querySelector("[data-conflict-banner]")).not.toBeNull(),
+    );
+    expect(guideTab.getAttribute("aria-selected")).toBe("true");
+    expect(pane.className).not.toContain("hidden");
+    expect(pane.querySelector("[data-conflict-banner]")).not.toBeNull();
+    expect(screen.getByRole("tab", { name: "guide.md" })).toBeTruthy();
+    expect(document.querySelector("[data-unsaved-close]")).not.toBeNull();
+  });
+
+  it("Cancel keeps and Discard closes an inactive dirty tab after activation", async () => {
+    const backend = twoFileBackend();
+    renderPanel({ call: backend.call });
+
+    await openGuideFile();
+    await makeGuideDirty();
+    fireEvent.click(screen.getByRole("tab", { name: "文件" }));
+    await waitFor(() =>
+      expect(document.querySelector('[data-fs-path="README.md"]')).not.toBeNull(),
+    );
+    fireEvent.click(document.querySelector('[data-fs-path="README.md"]')!);
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { level: 1, name: "Readme" })).toBeTruthy(),
+    );
+
+    // Cancel：激活 dirty 标签后保留它，确认条收起。
+    let guideTab = screen.getByRole("tab", { name: "guide.md" });
+    expect(guideTab.getAttribute("aria-selected")).toBe("false");
+    fireEvent.click(closeButton(guideTab));
+    expect(guideTab.getAttribute("aria-selected")).toBe("true");
+    fireEvent.click(
+      within(document.querySelector<HTMLElement>("[data-unsaved-close]")!).getByRole(
+        "button",
+        { name: "取消" },
+      ),
+    );
+    expect(document.querySelector("[data-unsaved-close]")).toBeNull();
+    expect(screen.getByRole("tab", { name: "guide.md" })).toBeTruthy();
+    expect(guideTab.getAttribute("aria-selected")).toBe("true");
+
+    // 先切回 README.md 再点 dirty 标签的 × → Discard：不写盘直接关掉。
+    fireEvent.click(screen.getByRole("tab", { name: "README.md" }));
+    guideTab = screen.getByRole("tab", { name: "guide.md" });
+    expect(guideTab.getAttribute("aria-selected")).toBe("false");
+    fireEvent.click(closeButton(guideTab));
+    expect(guideTab.getAttribute("aria-selected")).toBe("true");
+    fireEvent.click(
+      within(document.querySelector<HTMLElement>("[data-unsaved-close]")!).getByRole(
+        "button",
+        { name: "放弃修改" },
+      ),
+    );
+    expect(screen.queryByRole("tab", { name: "guide.md" })).toBeNull();
+    expect(document.querySelector("[data-unsaved-close]")).toBeNull();
+    expect(callsOf(backend.calls, "thread/fs/writeText")).toHaveLength(0);
   });
 
   // ---- 5. 文件标签草稿保活 -------------------------------------------------
