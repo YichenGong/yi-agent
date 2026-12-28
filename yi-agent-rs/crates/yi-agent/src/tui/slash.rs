@@ -138,7 +138,7 @@ impl SlashCommand {
             // `handle_model_command` 与未知名提示文案）。
             SlashCommand::Model => Some("[<name>|default|add|set-default|set-subagent]"),
             // `default` 同 `/model` 是保留字（清空本会话覆盖、回落条目默认）。
-            SlashCommand::Effort => Some("[none|minimal|low|medium|high|xhigh|max|default]"),
+            SlashCommand::Effort => Some("[none|minimal|low|medium|high|xhigh|max|status|default]"),
             SlashCommand::Kanban => Some(
                 "[list [--all]|start|stop|on|off|merge <id>|merge-cancel <id>|merge-recover <id> <action-id> [done|needs_you]]",
             ),
@@ -236,15 +236,21 @@ pub fn help_text_with_flag(target: Option<&str>, persistent_enabled: bool) -> St
         .filter(|name| !name.is_empty())
     {
         Some(name) => match SlashCommand::from_name(name) {
-            Some(command) => format!(
-                "/{}{}\n{}",
-                command.name(),
-                command
-                    .argument_usage()
-                    .map(|usage| format!(" {usage}"))
-                    .unwrap_or_default(),
-                command.description()
-            ),
+            Some(command) => {
+                if let Some(reason) = command.unavailable_reason() {
+                    format!("/{} 当前不可用：{reason}", command.name())
+                } else {
+                    format!(
+                        "/{}{}\n{}",
+                        command.name(),
+                        command
+                            .argument_usage()
+                            .map(|usage| format!(" {usage}"))
+                            .unwrap_or_default(),
+                        command.description()
+                    )
+                }
+            }
             None => match super::side::SIDE_HELP_ENTRIES.iter().find(|(usage, _)| {
                 let canonical = usage.split_whitespace().next().unwrap_or_default();
                 canonical == name
@@ -608,7 +614,7 @@ pub fn parse_effort_args(args: &str) -> Result<EffortAction, String> {
         ["default"] => Ok(EffortAction::Clear),
         [tier] if REASONING_EFFORT_TIERS.contains(tier) => Ok(EffortAction::Set((*tier).into())),
         _ => Err(format!(
-            "用法: /effort [{}|default]",
+            "用法: /effort [{}|status|default]",
             REASONING_EFFORT_TIERS.join("|")
         )),
     }
@@ -1423,7 +1429,10 @@ mod tests {
         for (command, usage) in [
             (SlashCommand::Agent, "<task-id>"),
             (SlashCommand::Message, "<task-id> <text>"),
-            (SlashCommand::Cancel, "<task-id> [--recursive]"),
+            (
+                SlashCommand::Cancel,
+                "<task-id> [--recursive] [--confirm <token>]",
+            ),
             // `default` 是保留字:清单里同名的条目无法被选中,用法文案据此列出。
             // 三个子命令与保留字同列,因为它们在 `/model` 之后的位置上同样是
             // 关键字而不是条目标识。
@@ -1536,12 +1545,26 @@ mod tests {
     #[test]
     fn parse_effort_args_rejects_unknown_tier_and_extra_tokens() {
         let usage = format!(
-            "用法: /effort [{}|default]",
+            "用法: /effort [{}|status|default]",
             REASONING_EFFORT_TIERS.join("|")
         );
         assert_eq!(parse_effort_args("bogus"), Err(usage.clone()));
         assert_eq!(parse_effort_args("high max"), Err(usage.clone()));
         assert_eq!(parse_effort_args("HIGH"), Err(usage));
+    }
+
+    #[test]
+    fn effort_usage_and_parse_error_advertise_status() {
+        let usage = SlashCommand::Effort.argument_usage().unwrap();
+        assert!(
+            usage.contains("status"),
+            "the usage must list the status word the parser accepts: {usage}"
+        );
+        let err = parse_effort_args("bad").unwrap_err();
+        assert!(
+            err.contains("status"),
+            "the parse error must list the status word: {err}"
+        );
     }
 
     #[test]
@@ -1553,7 +1576,7 @@ mod tests {
         assert_eq!(SlashCommand::Effort.name(), "effort");
         assert_eq!(
             SlashCommand::Effort.argument_usage(),
-            Some("[none|minimal|low|medium|high|xhigh|max|default]")
+            Some("[none|minimal|low|medium|high|xhigh|max|status|default]")
         );
         assert!(SlashCommand::all().contains(&SlashCommand::Effort));
         assert!(help_text(None).contains("/effort"));
@@ -1998,6 +2021,38 @@ mod tests {
         assert_eq!(SlashCommand::Quit.unavailable_reason(), None);
         assert_eq!(SlashCommand::Cost.unavailable_reason(), None);
         assert_eq!(SlashCommand::Daemon.unavailable_reason(), None);
+    }
+
+    #[test]
+    fn targeted_help_reports_hidden_commands_as_unavailable() {
+        for command in [
+            SlashCommand::Approve,
+            SlashCommand::Deny,
+            SlashCommand::Budget,
+            SlashCommand::Priority,
+        ] {
+            let reason = command
+                .unavailable_reason()
+                .expect("a hidden command must carry a reason");
+            let text = help_text_with_flag(Some(command.name()), true);
+            assert_eq!(
+                text,
+                format!("/{} 当前不可用：{reason}", command.name()),
+                "targeted help must state why the command is unusable"
+            );
+            assert!(
+                !text.contains(command.description()),
+                "unavailable help must not present the description as if usable: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn targeted_help_keeps_the_usage_format_for_available_commands() {
+        let text = help_text_with_flag(Some("agents"), true);
+        assert!(text.starts_with("/agents [--all|--active]"), "{text}");
+        assert!(text.contains("显示 agent 任务树"), "{text}");
+        assert!(!text.contains("当前不可用"), "{text}");
     }
 
     #[test]
