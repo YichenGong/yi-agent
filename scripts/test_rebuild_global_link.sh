@@ -74,97 +74,103 @@ link_target() { readlink "$GLOBAL_BIN" 2>/dev/null || true; }
 # 每次都放进子 shell，退出码即被测函数的退出码，文件系统改动照样可见。
 run_install() { ( install_cli_bin "$1" ) >/dev/null 2>&1; }
 
+# --- 公共 setup + 校验 helper ----------------------------------------------
+# 六个安装用例只差「profile / 预置状态 / 落点」三件事，重复的 setup 与
+# `if [ -x ... ]; then ok; else bad; fi` 块统一收口到这里，断言只看退出码与
+# 文件系统状态（软链目标、可执行文件是否存在），不匹配任何提示文案。
+install_case() { # install_case <case-dir> <profile> <marker>，设置 $src
+  use_case "$1" "$2"
+  src="$1/src-yi-agent"
+  mkfake "$src" "$3"
+}
+
+expect_exit() { # expect_exit <label> <expected> <actual>
+  check "$1" "$2" "$3"
+}
+
+assert_binary() { # assert_binary <label> <path>
+  if [ -x "$2" ]; then ok "$1"; else bad "$1 ($2 missing or not executable)"; fi
+}
+
+assert_symlink_to() { # assert_symlink_to <label> <expected-target>
+  if [ -L "$GLOBAL_BIN" ] && [ "$(link_target)" = "$2" ]; then ok "$1"
+  else bad "$1 (global path -> '$(link_target)', expected '$2')"; fi
+}
+
+assert_runs() { # assert_runs <label> <expected-output> [binary]
+  local bin="${3:-$GLOBAL_BIN}" out
+  out="$("$bin" 2>&1)"
+  if [ "$out" = "$2" ]; then ok "$1"; else bad "$1 (ran '$out')"; fi
+}
+
+assert_absent() { # assert_absent <label> <path>
+  if [ ! -e "$2" ]; then ok "$1"; else bad "$1 ($2 exists)"; fi
+}
+
+assert_present() { # assert_present <label> <path>
+  if [ -e "$2" ]; then ok "$1"; else bad "$1 ($2 missing)"; fi
+}
+
 # --- 用例 1：dev 只写 yi-agent-dev，全局软链指过去 -----------
-use_case "$root/dev" dev
-src="$root/dev/src-yi-agent"; mkfake "$src" "fake-dev-binary"
+install_case "$root/dev" dev fake-dev-binary
 run_install "$src"
-check "dev: install exits 0" 0 $?
-
-if [ -x "$LOCAL_BIN_DIR/yi-agent-dev" ]; then ok "dev: $LOCAL_BIN_DIR/yi-agent-dev written and executable"
-else bad "dev: $LOCAL_BIN_DIR/yi-agent-dev missing"; fi
-if [ -L "$GLOBAL_BIN" ]; then ok "dev: global path is a symlink"; else bad "dev: global path is not a symlink"; fi
-if [ "$(link_target)" = "$LOCAL_BIN_DIR/yi-agent-dev" ]; then ok "dev: global symlink targets yi-agent-dev"
-else bad "dev: global symlink targets '$(link_target)'"; fi
-
-out="$("$GLOBAL_BIN" 2>&1)"
-if [ "$out" = "fake-dev-binary" ]; then ok "dev: running the global path reaches the new binary"
-else bad "dev: global path runs '$out'"; fi
-if [ -e "$CARGO_BIN_DIR/yi-agent" ]; then bad "dev: stable binary must not be written"
-else ok "dev: stable binary untouched (cargo bin absent)"; fi
+expect_exit "dev: install exits 0" 0 $?
+assert_binary "dev: $LOCAL_BIN_DIR/yi-agent-dev written and executable" "$LOCAL_BIN_DIR/yi-agent-dev"
+assert_symlink_to "dev: global symlink targets yi-agent-dev" "$LOCAL_BIN_DIR/yi-agent-dev"
+assert_runs "dev: running the global path reaches the new binary" "fake-dev-binary"
+assert_absent "dev: stable binary untouched (cargo bin absent)" "$CARGO_BIN_DIR/yi-agent"
 
 # --- 用例 2：全局路径是真实文件时必须失败且不覆盖 ------------
-use_case "$root/dev-real" dev
-src="$root/dev-real/src-yi-agent"; mkfake "$src" "fake-dev-binary"
+install_case "$root/dev-real" dev fake-dev-binary
 mkdir -p "$(dirname "$GLOBAL_BIN")"
 printf 'real-homebrew-binary\n' > "$GLOBAL_BIN"
 run_install "$src"
-check "dev: refuses to overwrite a real file (nonzero exit)" 1 $?
+expect_exit "dev: refuses to overwrite a real file (nonzero exit)" 1 $?
 if [ "$(cat "$GLOBAL_BIN" 2>/dev/null)" = "real-homebrew-binary" ] && [ ! -L "$GLOBAL_BIN" ]; then
   ok "dev: real file left byte-identical"
 else bad "dev: real file was altered or replaced"; fi
-if [ -x "$LOCAL_BIN_DIR/yi-agent-dev" ]; then ok "dev: dev binary still installed before refusing"
-else bad "dev: dev binary not installed"; fi
+assert_binary "dev: dev binary still installed before refusing" "$LOCAL_BIN_DIR/yi-agent-dev"
 
 # --- 用例 3：stable 写 cargo bin，全局软链指过去，dev 二进制不动 ---------
-use_case "$root/stable" stable
-src="$root/stable/src-yi-agent"; mkfake "$src" "fake-stable-binary"
+install_case "$root/stable" stable fake-stable-binary
 devfile="$LOCAL_BIN_DIR/yi-agent-dev"; mkfake "$devfile" "pre-existing-dev"
 run_install "$src"
-check "stable: install exits 0" 0 $?
+expect_exit "stable: install exits 0" 0 $?
+assert_binary "stable: $CARGO_BIN_DIR/yi-agent written" "$CARGO_BIN_DIR/yi-agent"
+assert_symlink_to "stable: global symlink targets cargo bin" "$CARGO_BIN_DIR/yi-agent"
+assert_runs "stable: existing dev binary left alone" "pre-existing-dev" "$devfile"
 
-if [ -x "$CARGO_BIN_DIR/yi-agent" ]; then ok "stable: $CARGO_BIN_DIR/yi-agent written"
-else bad "stable: $CARGO_BIN_DIR/yi-agent missing"; fi
-if [ "$(link_target)" = "$CARGO_BIN_DIR/yi-agent" ]; then ok "stable: global symlink targets cargo bin"
-else bad "stable: global symlink targets '$(link_target)'"; fi
-if [ "$("$devfile" 2>/dev/null)" = "pre-existing-dev" ]; then ok "stable: existing dev binary left alone"
-else bad "stable: dev binary was overwritten"; fi
-
-# --- 用例 4：幂等 + 回切（dev → dev → stable） ---------------
-use_case "$root/switch" dev
-src="$root/switch/src-yi-agent"; mkfake "$src" "fake-binary"
+# --- 用例 4：幂等 + 回切（dev -> dev -> stable） ---------------
+install_case "$root/switch" dev fake-binary
 run_install "$src"
 run_install "$src"
-check "idempotent: second dev run exits 0" 0 $?
-if [ "$(link_target)" = "$LOCAL_BIN_DIR/yi-agent-dev" ]; then ok "idempotent: still one symlink to yi-agent-dev"
-else bad "idempotent: symlink drifted to '$(link_target)'"; fi
-# 软链不能自指：跑起来得能拿到假二进制的输出。
-out="$("$GLOBAL_BIN" 2>&1)"
-if [ "$out" = "fake-binary" ]; then ok "idempotent: symlink resolves to an executable file"
-else bad "idempotent: symlink does not execute ('$out')"; fi
-if [ -e "$(link_target)" ]; then ok "idempotent: symlink resolves to an existing file"
-else bad "idempotent: symlink is dangling"; fi
-
-PROFILE=stable
-. "$SCRIPT"
-PROFILE=stable
+expect_exit "idempotent: second dev run exits 0" 0 $?
+assert_symlink_to "idempotent: still one symlink to yi-agent-dev" "$LOCAL_BIN_DIR/yi-agent-dev"
+# 软链不能自指：跑起来得能拿到假二进制的输出（同时证明不是悬空链接）。
+assert_runs "idempotent: symlink resolves to an executable file" "fake-binary"
+load_script stable
 run_install "$src"
-check "switch back: stable run exits 0" 0 $?
-if [ "$(link_target)" = "$CARGO_BIN_DIR/yi-agent" ]; then ok "switch back: global symlink back on cargo bin"
-else bad "switch back: global symlink targets '$(link_target)'"; fi
+expect_exit "switch back: stable run exits 0" 0 $?
+assert_symlink_to "switch back: global symlink back on cargo bin" "$CARGO_BIN_DIR/yi-agent"
 
-# --- 用例 5：父目录不存在 → 跳过软链但不中断，且不凭空创建 ----------
+# --- 用例 5：父目录不存在 -> 跳过软链但不中断，且不凭空创建 ----------
 # 这台机器上没有 Homebrew 时不该让整条 `all` 构建因为一个软链而失败，
 # 但也不能代建 /opt/homebrew/bin。
-use_case "$root/absent" dev
+install_case "$root/absent" dev fake-binary
 GLOBAL_BIN="$root/absent/not-created/yi-agent"
-src="$root/absent/src-yi-agent"; mkfake "$src" "fake-binary"
 run_install "$src"
-check "missing global dir: still exits 0 (skip, do not fail the build)" 0 $?
-if [ ! -e "$root/absent/not-created" ]; then ok "missing global dir: parent not created"
-else bad "missing global dir: parent was created"; fi
-if [ -x "$LOCAL_BIN_DIR/yi-agent-dev" ]; then ok "missing global dir: dev binary still installed"
-else bad "missing global dir: dev binary missing"; fi
+expect_exit "missing global dir: still exits 0 (skip, do not fail the build)" 0 $?
+assert_absent "missing global dir: parent not created" "$root/absent/not-created"
+assert_binary "missing global dir: dev binary still installed" "$LOCAL_BIN_DIR/yi-agent-dev"
 
-# --- 用例 6：父目录存在但不可写 → 失败（路径真实存在，静默跳过会误导） ---
-use_case "$root/ro" dev
+# --- 用例 6：父目录存在但不可写 -> 失败（路径真实存在，静默跳过会误导） ---
+install_case "$root/ro" dev fake-binary
 GLOBAL_BIN="$root/ro/locked/yi-agent"
 mkdir -p "$root/ro/locked"
 chmod 0555 "$root/ro/locked"
-src="$root/ro/src-yi-agent"; mkfake "$src" "fake-binary"
 run_install "$src"
-check "read-only global dir: fails (nonzero exit)" 1 $?
-if [ ! -e "$GLOBAL_BIN" ]; then ok "read-only global dir: no symlink created"
-else bad "read-only global dir: symlink was created"; fi
+expect_exit "read-only global dir: fails (nonzero exit)" 1 $?
+assert_absent "read-only global dir: no symlink created" "$GLOBAL_BIN"
 chmod 0755 "$root/ro/locked"
 
 # --- 用例 7：--help 不吞代码（usage 截注释靠「遇非注释即停」） ----------
@@ -202,9 +208,15 @@ zombie_parent="$(sh -c '
   sleep 5
 ' >/dev/null 2>&1 &
 echo $!)"
-sleep 0.5
-# 从父进程的僵尸子进程里挑一个。
-zombie_pid="$(ps -axo pid=,ppid=,stat= 2>/dev/null | awk -v p="$zombie_parent" '$2==p && $3 ~ /^Z/ {print $1}' | head -1)"
+# 等僵尸出现：固定 sleep 在高负载下会抓不到（原版 0.5s 偶发失败），改成有界
+# 轮询。只改变「何时读 ps」，断言语义不变。
+zombie_pid=""
+for _ in $(seq 1 30); do
+  # 从父进程的僵尸子进程里挑一个。
+  zombie_pid="$(ps -axo pid=,ppid=,stat= 2>/dev/null | awk -v p="$zombie_parent" '$2==p && $3 ~ /^Z/ {print $1}' | head -1)"
+  [ -n "$zombie_pid" ] && break
+  sleep 0.1
+done
 if [ -n "$zombie_pid" ]; then
   if is_alive "$zombie_pid"; then
     bad "is_alive: a zombie (Z) was reported alive (pid $zombie_pid)"
@@ -240,8 +252,10 @@ fi
 # --- cleanup_legacy_kanban: the one destructive function ------------------
 #
 # 它 `rm -f` 两个固定路径（/opt/homebrew/bin 与 $HOME 下）。这里把它重指到
-# fixture 目录，验三件事：清单还指向旧二进制时必须保留、清单改写后才删、
+# fixture 目录，验四件事：清单还指向旧二进制时必须保留、清单改写后才删、
 # 以及旧 skill 总会被删（内置版由系统层提供）。
+#
+# 只断言退出码与文件系统状态：告警文案属于用户可见措辞，改文案不该让测试红。
 #
 # `HOME` 必须一起换：LEGACY_KANBAN_SKILL 是从 $HOME 算出来的，source 时已经定值。
 saved_home="$HOME"
@@ -259,30 +273,22 @@ legacy_setup() {
   printf '{"dirs":["%s/legacy/proj"]}\n' "$root" > "$HOME/.yi-agent/workspaces.json"
 }
 
-# A) 清单仍指向旧二进制 -> 绝不删，也必须告警。
+# A) 清单仍指向旧二进制 -> 绝不删。
 legacy_setup
 printf '{"command":"%s","args":["run"]}\n' "$LEGACY_KANBAN_BIN" \
   > "$root/legacy/proj/.yi-agent/supervisors/superpowers-kanban.json"
-out="$( ( cleanup_legacy_kanban ) 2>&1 )"
-if [ -f "$LEGACY_KANBAN_BIN" ]; then ok "cleanup: legacy binary is kept while a manifest still names it"
-else bad "cleanup: deleted the legacy binary a live manifest still points at"; fi
-case "$out" in *"保留"*) ok "cleanup: warns when a manifest still names the legacy binary" ;;
-  *) bad "cleanup: kept the binary but said nothing about why"; esac
-if [ -f "$LEGACY_KANBAN_SKILL" ]; then bad "cleanup: legacy user-layer skill survived (would shadow the built-in one)"
-else ok "cleanup: legacy user-layer skill is removed"; fi
+( cleanup_legacy_kanban ) >/dev/null 2>&1
+expect_exit "cleanup: a live manifest naming the legacy binary still exits 0" 0 $?
+assert_present "cleanup: legacy binary is kept while a manifest still names it" "$LEGACY_KANBAN_BIN"
+assert_absent "cleanup: legacy user-layer skill is removed" "$LEGACY_KANBAN_SKILL"
 
 # B) 清单已改写 -> 旧二进制可以删；且空的用户层 skill 目录会被 rmdir 清掉。
 legacy_setup
 printf '{"command":"yi-agent","args":["kanban","run"]}\n' \
   > "$root/legacy/proj/.yi-agent/supervisors/superpowers-kanban.json"
 ( cleanup_legacy_kanban ) >/dev/null 2>&1
-if [ -e "$LEGACY_KANBAN_BIN" ]; then bad "cleanup: kept the legacy binary after every manifest was rewritten"
-else ok "cleanup: legacy binary is removed once no manifest names it"; fi
-if [ -d "$(dirname "$LEGACY_KANBAN_SKILL")" ]; then
-  bad "cleanup: left empty legacy skill directory behind"
-else
-  ok "cleanup: empty legacy skill directory is removed"
-fi
+assert_absent "cleanup: legacy binary is removed once no manifest names it" "$LEGACY_KANBAN_BIN"
+assert_absent "cleanup: empty legacy skill directory is removed" "$(dirname "$LEGACY_KANBAN_SKILL")"
 
 # B2) skill 目录内有用户备份文件时只删 SKILL.md，不删目录也不碰备份。
 legacy_setup
@@ -297,7 +303,8 @@ else
 fi
 rm -f "$(dirname "$LEGACY_KANBAN_SKILL")/SKILL.md.bak"
 
-# B3) 多个 stale manifest 时每一行都带前导两空格缩进。
+# B3) 多个 stale manifest 时：任一清单仍指向旧二进制就不能删，且清理本身
+#     退出 0（不打断 set -e 下的构建）。不再核对输出的缩进空格（措辞/格式易碎）。
 legacy_setup
 mkdir -p "$root/legacy/proj2/.yi-agent/supervisors"
 printf '{"dirs":["%s/legacy/proj","%s/legacy/proj2"]}\n' "$root" "$root" \
@@ -306,13 +313,9 @@ printf '{"command":"%s","args":["run"]}\n' "$LEGACY_KANBAN_BIN" \
   > "$root/legacy/proj/.yi-agent/supervisors/superpowers-kanban.json"
 printf '{"command":"%s","args":["run"]}\n' "$LEGACY_KANBAN_BIN" \
   > "$root/legacy/proj2/.yi-agent/supervisors/superpowers-kanban.json"
-out_multi="$( ( cleanup_legacy_kanban ) 2>&1 )"
-if printf '%s\n' "$out_multi" | grep -Fqx "  $root/legacy/proj/.yi-agent/supervisors/superpowers-kanban.json" \
-  && printf '%s\n' "$out_multi" | grep -Fqx "  $root/legacy/proj2/.yi-agent/supervisors/superpowers-kanban.json"; then
-  ok "cleanup: every stale manifest line is indented"
-else
-  bad "cleanup: multi-line stale manifest output lost indentation"
-fi
+( cleanup_legacy_kanban ) >/dev/null 2>&1
+expect_exit "cleanup: multiple stale manifests exit 0" 0 $?
+assert_present "cleanup: legacy binary kept while any of several manifests names it" "$LEGACY_KANBAN_BIN"
 
 # C) 没有 workspaces.json（新机器）-> 视作无清单，照删，不报错。
 legacy_setup

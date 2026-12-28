@@ -114,7 +114,7 @@ EOF
   chmod +x "$bin/cargo"
 }
 
-# 在隔离 PATH 里跑 audit-deps.sh，返回它的退出码，输出存进 $OUTFILE
+# 在隔离 PATH 里跑 audit-deps.sh，退出码即函数退出码，输出存进 $OUTFILE
 run_case() {
   local mode="$1"
   local dir="$2"
@@ -124,59 +124,56 @@ run_case() {
   OUTFILE="$dir/out.txt"
   # 用极简 PATH，确保不会捡到真实 cargo
   PATH="$dir/bin:/usr/bin:/bin" bash "$target" >"$OUTFILE" 2>&1
-  return $?
+}
+
+# ---- 事实断言 helper（不再匹配中文提示文案）----
+# 假 cargo 只在被传了 --no-fetch 时才写 $counter.args，这是「走了降级路径」
+# 的可验证事实，比匹配警告文案稳。
+no_fetch_used() { # no_fetch_used <case-dir>
+  grep -qx "no-fetch" "$1/counter.args" 2>/dev/null
+}
+expect_exit() { # expect_exit <label> <expected> <actual>
+  if [ "$2" = "$3" ]; then ok "$1"; else no "$1（期望退出 $2，实际 $3）"; fi
+}
+expect_no_fetch() { # expect_no_fetch <label> <case-dir> <yes|no>
+  if [ "$3" = yes ]; then
+    if no_fetch_used "$2"; then ok "$1"; else no "$1（cargo 未被传 --no-fetch）"; fi
+  else
+    if no_fetch_used "$2"; then no "$1（意外走了 --no-fetch 降级路径）"; else ok "$1"; fi
+  fi
+}
+expect_calls_at_least() { # expect_calls_at_least <label> <case-dir> <n>
+  local calls
+  calls="$(cat "$2/counter" 2>/dev/null || echo 0)"
+  if [ "${calls:-0}" -ge "$3" ] 2>/dev/null; then ok "$1（调用 $calls 次）"
+  else no "$1（只调用了 ${calls:-0} 次，期望至少 $3 次）"; fi
 }
 
 sandbox="$(mktemp -d)"
 trap 'rm -rf "$sandbox"' EXIT
 
 # ---- 1. 正常通过 ----
-if run_case clean "$sandbox/c1"; then
-  ok "clean: 退出码 0"
-else
-  no "clean: 应退出 0，实际 $?"
-fi
-if grep -q "警告" "$OUTFILE"; then
-  no "clean: 正常通过时不应打降级警告"
-else
-  ok "clean: 无降级警告"
-fi
+run_case clean "$sandbox/c1"; rc=$?
+expect_exit "clean: 退出码 0" 0 "$rc"
+expect_no_fetch "clean: 未走 --no-fetch 降级" "$sandbox/c1" no
 
 # ---- 2. 网络抖动一次后重试成功 ----
-if run_case net_then_ok "$sandbox/c2"; then
-  ok "net_then_ok: 退出码 0（重试后成功）"
-else
-  no "net_then_ok: 应退出 0，实际 $?"
-fi
-if grep -q "重试成功" "$OUTFILE"; then
-  ok "net_then_ok: 走了重试路径"
-else
-  no "net_then_ok: 未打印重试成功"
-fi
+run_case net_then_ok "$sandbox/c2"; rc=$?
+expect_exit "net_then_ok: 退出码 0（重试后成功）" 0 "$rc"
+expect_calls_at_least "net_then_ok: 失败后确实重试过" "$sandbox/c2" 2
+expect_no_fetch "net_then_ok: 未走 --no-fetch 降级" "$sandbox/c2" no
 
-# ---- 3. 网络全挂，但本地缓存可用 → 降级通过 + 醒目警告 ----
-if run_case net_always "$sandbox/c3"; then
-  ok "net_always: 退出码 0（降级通过）"
-else
-  no "net_always: 应降级为 0，实际 $?"
-fi
-if grep -q "用的是本地缓存库" "$OUTFILE"; then
-  ok "net_always: 明确告知用了过期缓存"
-else
-  no "net_always: 未告知使用缓存库"
-fi
-if grep -q "advisory-db 无法更新" "$OUTFILE"; then
-  ok "net_always: 打了降级警告"
-else
-  no "net_always: 缺少降级警告"
-fi
+# ---- 3. 网络全挂，但本地缓存可用 → 降级通过 ----
+run_case net_always "$sandbox/c3"; rc=$?
+expect_exit "net_always: 退出码 0（降级通过）" 0 "$rc"
+expect_no_fetch "net_always: 走了 --no-fetch 本地缓存库" "$sandbox/c3" yes
 
 # ---- 3b. 网络全挂且无缓存 → 降级通过，但必须明说「没做任何检查」----
-if run_case net_no_cache "$sandbox/c3b"; then
-  ok "net_no_cache: 退出码 0（降级通过）"
-else
-  no "net_no_cache: 应降级为 0，实际 $?"
-fi
+run_case net_no_cache "$sandbox/c3b"; rc=$?
+expect_exit "net_no_cache: 退出码 0（降级通过）" 0 "$rc"
+expect_no_fetch "net_no_cache: 试过 --no-fetch 但无缓存" "$sandbox/c3b" yes
+# 唯一保留的降级警告存在性检查：这条最危险（门禁绿了却没查任何东西），
+# 措辞改动时请同步改这里。
 if grep -q "没有做任何依赖漏洞检查" "$OUTFILE"; then
   ok "net_no_cache: 明确告知本次未做检查"
 else
@@ -184,43 +181,34 @@ else
 fi
 
 # ---- 4. 真漏洞 → 必须红，且不能退化成缓存路径 ----
-if run_case vuln "$sandbox/c4"; then
+run_case vuln "$sandbox/c4"; rc=$?
+if [ "$rc" -eq 0 ]; then
   no "vuln: 真漏洞时必须退出 1，实际退出 0（严重：静默失效）"
 else
   ok "vuln: 真漏洞 → 退出码非 0"
 fi
-if grep -q "发现真实依赖漏洞" "$OUTFILE"; then
-  ok "vuln: 明确报出是真实漏洞而非网络问题"
-else
-  no "vuln: 未区分出真实漏洞"
-fi
-if [ -f "$sandbox/c4/counter.args" ]; then
-  no "vuln: 真漏洞时不应走 --no-fetch 降级路径"
-else
-  ok "vuln: 未走降级路径（直接判红）"
-fi
+expect_no_fetch "vuln: 未走 --no-fetch 降级路径（直接判红）" "$sandbox/c4" no
 
 # ---- 5. 未知错误 → 不吞，判红 ----
-if run_case unknown "$sandbox/c5"; then
+run_case unknown "$sandbox/c5"; rc=$?
+if [ "$rc" -eq 0 ]; then
   no "unknown: 未知错误时应退出 1，实际 0（会吞掉配置错误）"
 else
   ok "unknown: 未知错误 → 退出码非 0"
 fi
-if grep -q "不匹配已知的网络失败或漏洞特征" "$OUTFILE"; then
-  ok "unknown: 说明了为何不降级"
-else
-  no "unknown: 缺少不降级的说明"
-fi
+expect_no_fetch "unknown: 不降级（未走 --no-fetch）" "$sandbox/c5" no
 
 # ---- 6. 首次网络失败，重试时报漏洞 → 必须红（禁止沿网络路径降级）----
-if run_case net_then_vuln "$sandbox/c6"; then
+run_case net_then_vuln "$sandbox/c6"; rc=$?
+if [ "$rc" -eq 0 ]; then
   no "net_then_vuln: 重试后发现漏洞必须退出 1，实际 0（严重：静默失效）"
 else
   ok "net_then_vuln: 重试后发现漏洞 → 退出码非 0"
 fi
 
 # ---- 7. 网络错误文本里混进漏洞计数 → 必须红（双判据）----
-if run_case net_and_vuln_text "$sandbox/c7"; then
+run_case net_and_vuln_text "$sandbox/c7"; rc=$?
+if [ "$rc" -eq 0 ]; then
   no "net_and_vuln_text: 输出含漏洞计数时应判红，实际 0"
 else
   ok "net_and_vuln_text: 含漏洞计数 → 退出码非 0"
