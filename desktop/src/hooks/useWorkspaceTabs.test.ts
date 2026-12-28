@@ -1,0 +1,301 @@
+/** @vitest-environment jsdom */
+/**
+ * `useWorkspaceTabs` 的纯状态转移与按会话隔离契约。
+ *
+ * 这层是右栏浏览器式多标签的唯一状态来源：纯函数负责所有跳转（单例去重、
+ * 文件标签去重、关闭时选邻居、最后一个标签回退到新标签页），hook 只负责
+ * 把每个 `threadId` 的 `ThreadWorkspaceState` 存在内存里，切会话再切回来
+ * 标签原样还在。断言全部用返回值上的 id / 字段，不依赖内部写入方式。
+ */
+import { act, cleanup, renderHook } from "@testing-library/react";
+import { afterEach, describe, expect, it } from "vitest";
+
+import {
+  activateTab,
+  closeTab,
+  createInitialWorkspaceState,
+  openFileTab,
+  openNewTab,
+  openSingletonTab,
+  setFileTabDirty,
+  useWorkspaceTabs,
+  type ThreadWorkspaceState,
+  type WorkspaceTab,
+} from "./useWorkspaceTabs";
+
+afterEach(cleanup);
+
+function kinds(state: ThreadWorkspaceState): string[] {
+  return state.tabs.map((tab) => tab.kind);
+}
+
+function activeTab(state: ThreadWorkspaceState): WorkspaceTab {
+  const tab = state.tabs.find((t) => t.id === state.activeTabId);
+  if (!tab) throw new Error(`active tab ${state.activeTabId} missing from state`);
+  return tab;
+}
+
+describe("createInitialWorkspaceState", () => {
+  it("starts with a single active new_tab", () => {
+    const state = createInitialWorkspaceState();
+    expect(state.tabs).toHaveLength(1);
+    expect(state.tabs[0].kind).toBe("new_tab");
+    expect(state.activeTabId).toBe(state.tabs[0].id);
+  });
+});
+
+describe("openNewTab", () => {
+  it("appends and activates a fresh launcher tab", () => {
+    const initial = createInitialWorkspaceState();
+    const next = openNewTab(initial);
+    expect(kinds(next)).toEqual(["new_tab", "new_tab"]);
+    expect(new Set(next.tabs.map((t) => t.id)).size).toBe(2);
+    expect(next.activeTabId).toBe(next.tabs[1].id);
+    expect(next.tabs[0]).toBe(initial.tabs[0]);
+  });
+});
+
+describe("openSingletonTab", () => {
+  it("replaces the active new_tab in place", () => {
+    const initial = createInitialWorkspaceState();
+
+    const replacedOnly = openSingletonTab(initial, "files");
+    expect(replacedOnly.tabs).toHaveLength(1);
+    expect(replacedOnly.tabs[0].kind).toBe("files");
+    expect(replacedOnly.activeTabId).toBe(replacedOnly.tabs[0].id);
+
+    const twoLaunchers = openNewTab(initial);
+    const replacedSecond = openSingletonTab(twoLaunchers, "files");
+    expect(kinds(replacedSecond)).toEqual(["new_tab", "files"]);
+    expect(replacedSecond.tabs[0]).toBe(twoLaunchers.tabs[0]);
+    expect(replacedSecond.activeTabId).toBe(replacedSecond.tabs[1].id);
+  });
+
+  it("appends a singleton tab when the active tab is not a new_tab", () => {
+    const onFiles = openSingletonTab(createInitialWorkspaceState(), "files");
+    const withSubagents = openSingletonTab(onFiles, "subagents");
+    expect(kinds(withSubagents)).toEqual(["files", "subagents"]);
+    expect(withSubagents.tabs[0]).toBe(onFiles.tabs[0]);
+    expect(withSubagents.activeTabId).toBe(withSubagents.tabs[1].id);
+  });
+
+  it("activates an existing singleton and drops a redundant active new_tab", () => {
+    const filesState = openSingletonTab(createInitialWorkspaceState(), "files");
+    const filesId = filesState.tabs[0].id;
+
+    const withLauncher = openNewTab(filesState);
+    expect(activeTab(withLauncher).kind).toBe("new_tab");
+
+    const refocused = openSingletonTab(withLauncher, "files");
+    expect(refocused.tabs).toHaveLength(1);
+    expect(refocused.tabs[0].id).toBe(filesId);
+    expect(refocused.activeTabId).toBe(filesId);
+
+    // Active tab is not a launcher: focus the existing singleton without removing anything.
+    const withFile = openFileTab(filesState, "docs/README.md");
+    const fileId = withFile.activeTabId;
+    const focusedFiles = openSingletonTab(withFile, "files");
+    expect(focusedFiles.tabs.map((t) => t.id)).toEqual([filesId, fileId]);
+    expect(focusedFiles.activeTabId).toBe(filesId);
+  });
+});
+
+describe("openFileTab", () => {
+  it("appends a titled file tab and focuses an already-open path without duplicating", () => {
+    const opened = openFileTab(createInitialWorkspaceState(), "docs/README.md");
+    expect(kinds(opened)).toEqual(["new_tab", "file"]);
+    const readme = opened.tabs[1];
+    expect(readme).toMatchObject({
+      kind: "file",
+      path: "docs/README.md",
+      title: "README.md",
+    });
+    expect(opened.activeTabId).toBe(readme.id);
+
+    const withMain = openFileTab(opened, "src/main.ts");
+    expect(withMain.tabs).toHaveLength(3);
+    expect(withMain.tabs[2]).toMatchObject({
+      kind: "file",
+      path: "src/main.ts",
+      title: "main.ts",
+    });
+    expect(withMain.activeTabId).toBe(withMain.tabs[2].id);
+
+    const refocused = openFileTab(withMain, "docs/README.md");
+    expect(refocused.tabs).toHaveLength(3);
+    expect(
+      refocused.tabs.filter((t) => t.kind === "file" && t.path === "docs/README.md"),
+    ).toHaveLength(1);
+    expect(refocused.tabs[1]).toBe(readme);
+    expect(refocused.tabs[2]).toBe(withMain.tabs[2]);
+    expect(refocused.activeTabId).toBe(readme.id);
+  });
+});
+
+describe("activateTab", () => {
+  it("switches to an existing tab and ignores unknown or already-active ids", () => {
+    const started = openSingletonTab(createInitialWorkspaceState(), "files");
+    const state = openFileTab(started, "docs/README.md");
+    const filesId = state.tabs[0].id;
+
+    const focused = activateTab(state, filesId);
+    expect(focused.activeTabId).toBe(filesId);
+    expect(focused.tabs).toBe(state.tabs);
+
+    expect(activateTab(state, "missing-tab")).toBe(state);
+    expect(activateTab(focused, filesId)).toBe(focused);
+  });
+});
+
+describe("closeTab", () => {
+  it("activates the right neighbor, else the left neighbor", () => {
+    const files = openSingletonTab(createInitialWorkspaceState(), "files");
+    const withA = openFileTab(files, "a.ts");
+    const withB = openFileTab(withA, "b.ts");
+    const [filesTab, aTab, bTab] = withB.tabs;
+
+    // Close the active middle tab: right neighbor wins.
+    const onA = activateTab(withB, aTab.id);
+    const closedMiddle = closeTab(onA, aTab.id);
+    expect(closedMiddle.tabs.map((t) => t.id)).toEqual([filesTab.id, bTab.id]);
+    expect(closedMiddle.activeTabId).toBe(bTab.id);
+
+    // Close the active rightmost tab: falls back to the left neighbor.
+    const closedRightmost = closeTab(withB, bTab.id);
+    expect(closedRightmost.tabs.map((t) => t.id)).toEqual([filesTab.id, aTab.id]);
+    expect(closedRightmost.activeTabId).toBe(aTab.id);
+
+    // Closing a non-active tab keeps the active tab unchanged.
+    const closedBackground = closeTab(withB, filesTab.id);
+    expect(closedBackground.tabs.map((t) => t.id)).toEqual([aTab.id, bTab.id]);
+    expect(closedBackground.activeTabId).toBe(bTab.id);
+
+    expect(closeTab(withB, "missing-tab")).toBe(withB);
+  });
+
+  it("replaces the last remaining tab with a fresh new_tab", () => {
+    const filesOnly = openSingletonTab(createInitialWorkspaceState(), "files");
+    const afterClose = closeTab(filesOnly, filesOnly.activeTabId);
+    expect(afterClose.tabs).toHaveLength(1);
+    expect(afterClose.tabs[0].kind).toBe("new_tab");
+    expect(afterClose.activeTabId).toBe(afterClose.tabs[0].id);
+
+    const initial = createInitialWorkspaceState();
+    const afterClosingLauncher = closeTab(initial, initial.activeTabId);
+    expect(afterClosingLauncher.tabs).toHaveLength(1);
+    expect(afterClosingLauncher.tabs[0].kind).toBe("new_tab");
+    expect(afterClosingLauncher.tabs[0].id).not.toBe(initial.tabs[0].id);
+    expect(afterClosingLauncher.activeTabId).toBe(afterClosingLauncher.tabs[0].id);
+  });
+});
+
+describe("setFileTabDirty", () => {
+  it("marks only the target file tab dirty without mutating other tabs", () => {
+    const files = openSingletonTab(createInitialWorkspaceState(), "files");
+    const withReadme = openFileTab(files, "docs/README.md");
+    const state = openFileTab(withReadme, "src/main.ts");
+    const readme = state.tabs[1];
+
+    const dirty = setFileTabDirty(state, readme.id, true);
+    expect(dirty).not.toBe(state);
+    expect(dirty.tabs[1]).not.toBe(readme);
+    expect(dirty.tabs[1]).toMatchObject({ kind: "file", path: "docs/README.md", dirty: true });
+    expect(dirty.tabs[0]).toBe(state.tabs[0]);
+    expect(dirty.tabs[2]).toBe(state.tabs[2]);
+    expect(dirty.activeTabId).toBe(state.activeTabId);
+    // Original state (and the original tab object) stayed clean.
+    expect(readme).not.toHaveProperty("dirty");
+    expect(state.tabs[1]).toBe(readme);
+
+    const cleaned = setFileTabDirty(dirty, readme.id, false);
+    expect(cleaned.tabs[1]).toMatchObject({ dirty: false });
+
+    // Non-file tabs are unaffected.
+    expect(setFileTabDirty(state, state.tabs[0].id, true)).toBe(state);
+    expect(setFileTabDirty(state, "missing-tab", true)).toBe(state);
+  });
+});
+
+describe("useWorkspaceTabs", () => {
+  it("keeps a separate tab state per thread across switches", () => {
+    const { result, rerender } = renderHook(
+      ({ threadId }: { threadId: string | null }) => useWorkspaceTabs(threadId),
+      { initialProps: { threadId: "thread-a" as string | null } },
+    );
+
+    expect(result.current.tabs.map((t) => t.kind)).toEqual(["new_tab"]);
+    const initialTabId = result.current.tabs[0].id;
+    expect(result.current.activeTab.id).toBe(initialTabId);
+
+    // Re-rendering before any action keeps the initial tab identity stable.
+    rerender({ threadId: "thread-a" });
+    expect(result.current.tabs[0].id).toBe(initialTabId);
+
+    act(() => result.current.openNewTab());
+    expect(result.current.tabs.map((t) => t.kind)).toEqual(["new_tab", "new_tab"]);
+    // The untouched initial launcher keeps its identity; only the new one is fresh.
+    expect(result.current.tabs[0].id).toBe(initialTabId);
+    const extraTabId = result.current.tabs[1].id;
+    expect(extraTabId).not.toBe(initialTabId);
+
+    // Closing the extra launcher falls back to the left neighbor (the initial one).
+    act(() => result.current.closeTab(extraTabId));
+    expect(result.current.tabs.map((t) => t.id)).toEqual([initialTabId]);
+    expect(result.current.activeTab.id).toBe(initialTabId);
+
+    act(() => result.current.openSingletonTab("files"));
+    expect(result.current.tabs.map((t) => t.kind)).toEqual(["files"]);
+    expect(result.current.activeTab.kind).toBe("files");
+
+    rerender({ threadId: "thread-b" });
+    expect(result.current.tabs.map((t) => t.kind)).toEqual(["new_tab"]);
+
+    act(() => result.current.openFileTab("src/b.ts"));
+    expect(result.current.tabs.map((t) => t.kind)).toEqual(["new_tab", "file"]);
+    expect(result.current.activeTab).toMatchObject({
+      kind: "file",
+      path: "src/b.ts",
+      title: "b.ts",
+    });
+
+    rerender({ threadId: "thread-a" });
+    expect(result.current.tabs.map((t) => t.kind)).toEqual(["files"]);
+    expect(result.current.activeTab.kind).toBe("files");
+
+    // A null thread gets its own bucket and does not leak into real threads.
+    rerender({ threadId: null });
+    expect(result.current.tabs.map((t) => t.kind)).toEqual(["new_tab"]);
+    act(() => result.current.openSingletonTab("processes"));
+    expect(result.current.activeTab.kind).toBe("processes");
+
+    rerender({ threadId: "thread-b" });
+    expect(result.current.tabs.map((t) => t.kind)).toEqual(["new_tab", "file"]);
+
+    rerender({ threadId: null });
+    expect(result.current.activeTab.kind).toBe("processes");
+  });
+
+  it("routes every action to the active thread's state", () => {
+    const { result } = renderHook(() => useWorkspaceTabs("thread-actions"));
+
+    act(() => result.current.openSingletonTab("files"));
+    const filesId = result.current.tabs[0].id;
+
+    act(() => result.current.openNewTab());
+    expect(result.current.tabs.map((t) => t.kind)).toEqual(["files", "new_tab"]);
+
+    act(() => result.current.openFileTab("docs/README.md"));
+    expect(result.current.tabs.map((t) => t.kind)).toEqual(["files", "new_tab", "file"]);
+    const readmeId = result.current.activeTab.id;
+
+    act(() => result.current.setFileTabDirty(readmeId, true));
+    expect(result.current.activeTab).toMatchObject({ kind: "file", dirty: true });
+
+    act(() => result.current.activateTab(filesId));
+    expect(result.current.activeTab.id).toBe(filesId);
+
+    act(() => result.current.closeTab(readmeId));
+    expect(result.current.tabs.map((t) => t.kind)).toEqual(["files", "new_tab"]);
+    expect(result.current.activeTab.id).toBe(filesId);
+  });
+});
