@@ -212,9 +212,6 @@ fn join_windows_root_relative(primary: &Path, path: &str) -> PathBuf {
 /// Expand leading `~` / `~/` (and `~\` on Windows) using `yi_agent_paths::os_home()`.
 /// Does not expand `~user/...`. Expanded paths still go through full root containment
 /// and symlink canonicalization checks.
-// Task 3 wires this into glob/grep argument parsing; `allow` rather than `expect`
-// so consuming it later needs no attribute cleanup.
-#[allow(dead_code)]
 pub(crate) fn expand_tilde(path: &str) -> String {
     let home = yi_agent_paths::os_home();
     expand_tilde_with(path, home.as_deref(), cfg!(windows))

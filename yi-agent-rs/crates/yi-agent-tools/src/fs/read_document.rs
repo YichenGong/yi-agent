@@ -439,7 +439,8 @@ impl Tool for ReadDocumentTool {
             Ok(a) => a,
             Err(e) => return ToolsError::ArgsParse(e).into(),
         };
-        let resolved = match resolve_and_check_roots(self.ctx.roots(), &args.path) {
+        let read_roots = self.ctx.read_roots();
+        let resolved = match resolve_and_check_roots(&read_roots, &args.path) {
             Ok(p) => p,
             Err(e) => return e.into(),
         };
@@ -791,6 +792,66 @@ mod tests {
             .await;
         let text = format!("{result:?}");
         assert!(text.contains("escapes root"), "got: {text}");
+    }
+
+    #[tokio::test]
+    async fn read_document_allows_file_inside_read_only_root_but_rejects_escape() {
+        let primary = TempDir::new().unwrap();
+        let skills = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        std::fs::write(skills.path().join("ref.md"), "# 技能参考\n正文内容\n").unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "TOP_SECRET_MARKER\n").unwrap();
+
+        let tool = ReadDocumentTool::new(Arc::new(
+            ToolsContext::with_roots(vec![primary.path().to_path_buf()])
+                .with_read_only_roots(vec![skills.path().to_path_buf()]),
+        ));
+
+        let ok = tool
+            .call(serde_json::json!({ "path": skills.path().join("ref.md").to_string_lossy() }))
+            .await;
+        let ok_text = format!("{ok:?}");
+        assert!(
+            !ok.is_error,
+            "read_document must allow files inside read_only_roots: {ok_text}"
+        );
+        assert!(ok_text.contains("正文内容"), "got: {ok_text}");
+
+        let escaped = tool
+            .call(
+                serde_json::json!({ "path": outside.path().join("secret.txt").to_string_lossy() }),
+            )
+            .await;
+        assert!(
+            escaped.is_error,
+            "read_document must reject paths outside all roots: {escaped:?}"
+        );
+        let escaped_text = format!("{escaped:?}");
+        assert!(escaped_text.contains("escapes root"), "got: {escaped_text}");
+        assert!(!escaped_text.contains("TOP_SECRET_MARKER"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_document_rejects_symlink_inside_read_only_root_pointing_outside() {
+        let primary = TempDir::new().unwrap();
+        let skills = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "TOP_SECRET_MARKER\n").unwrap();
+        let link = skills.path().join("escape.txt");
+        std::os::unix::fs::symlink(outside.path().join("secret.txt"), &link).unwrap();
+
+        let tool = ReadDocumentTool::new(Arc::new(
+            ToolsContext::with_roots(vec![primary.path().to_path_buf()])
+                .with_read_only_roots(vec![skills.path().to_path_buf()]),
+        ));
+        let result = tool
+            .call(serde_json::json!({ "path": link.to_string_lossy() }))
+            .await;
+        let text = format!("{result:?}");
+        assert!(result.is_error, "escaping symlink must be rejected: {text}");
+        assert!(text.contains("escapes root"), "got: {text}");
+        assert!(!text.contains("TOP_SECRET_MARKER"), "got: {text}");
     }
 
     /// spike §4 陷阱 1 + 2 的回归测试：自闭合 `<w:pStyle .../>` 必须产出标题层级。
