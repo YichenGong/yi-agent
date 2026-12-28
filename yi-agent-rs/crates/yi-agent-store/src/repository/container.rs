@@ -142,14 +142,19 @@ mod container_role_tests {
     }
 
     /// Rebuilds the exact pre-v19 shape: no role column, no container tables.
+    ///
+    /// `IF EXISTS` on every drop: v22 already removed the two turn-fencing
+    /// tables (`session_host_executions`, `session_binding_operations`), so a
+    /// latest-version database no longer has them to drop. The v19 branch
+    /// recreates all four and v22 removes the fencing two again on reopen.
     fn downgrade_to_v18(repository: &mut RuntimeRepository) {
         repository
             .connection_for_test()
             .execute_batch(
-                "DROP TABLE session_host_executions;
-                 DROP TABLE session_migration_errors;
-                 DROP TABLE session_binding_operations;
-                 DROP TABLE session_containers;
+                "DROP TABLE IF EXISTS session_host_executions;
+                 DROP TABLE IF EXISTS session_migration_errors;
+                 DROP TABLE IF EXISTS session_binding_operations;
+                 DROP TABLE IF EXISTS session_containers;
                  ALTER TABLE tasks DROP COLUMN role;
                  ALTER TABLE tasks DROP COLUMN objective;
                  DELETE FROM schema_migrations WHERE version >= 19;",
