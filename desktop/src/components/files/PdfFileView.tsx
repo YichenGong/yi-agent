@@ -425,8 +425,9 @@ export function PdfFileView({
                           className="rounded border border-line bg-raised/40"
                           style={{
                             aspectRatio: PLACEHOLDER_ASPECT,
-                            width: PLACEHOLDER_MAX_WIDTH,
-                            maxWidth: "100%",
+                            // 用实测列宽约束占位盒：`maxWidth: "100%"` 在 `w-fit` 祖先
+                            // 下是循环依赖，会把内层列撑到 640px 触发永久横向滚动条。
+                            width: Math.min(PLACEHOLDER_MAX_WIDTH, containerWidth || PLACEHOLDER_MAX_WIDTH),
                           }}
                         />
                       )}

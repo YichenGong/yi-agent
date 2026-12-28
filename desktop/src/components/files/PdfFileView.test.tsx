@@ -512,6 +512,50 @@ describe("PdfFileView", () => {
     }
   });
 
+  it("bounds page placeholder width to the fit container so narrow viewports do not scroll horizontally", async () => {
+    installDocument(2, { pageWidth: 600, pageHeight: 800 });
+    const originalClientWidth = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      "clientWidth",
+    );
+    let clientWidth = 624;
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get() {
+        return clientWidth;
+      },
+    });
+    const placeholderOf = async (container: HTMLElement) =>
+      (await waitFor(() => {
+        const el = container.querySelector('[data-page-placeholder="1"]') as HTMLElement | null;
+        expect(el).toBeTruthy();
+        return el as HTMLElement;
+      })) as HTMLElement;
+    try {
+      const view = renderPdf({ page: 1, zoom: "fit" });
+      const placeholder = await placeholderOf(view.container);
+      // fitWidth = 624 - 24 = 600 => the placeholder follows the measured container width.
+      await waitFor(() => expect(placeholder.style.width).toBe("600px"));
+      expect(placeholder.style.maxWidth).toBe("");
+      const column = view.container.querySelector('[data-page-number="1"]')?.parentElement;
+      expect(column?.className).toContain("w-fit");
+      view.unmount();
+
+      // Wide viewport: capped at PLACEHOLDER_MAX_WIDTH (640).
+      clientWidth = 2000;
+      const wideView = renderPdf({ page: 1, zoom: "fit" });
+      const widePlaceholder = await placeholderOf(wideView.container);
+      await waitFor(() => expect(widePlaceholder.style.width).toBe("640px"));
+      wideView.unmount();
+    } finally {
+      if (originalClientWidth) {
+        Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
+      } else {
+        delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientWidth;
+      }
+    }
+  });
+
   it("shows an error state on document load failure and recovers on retry", async () => {
     const destroySpy = vi.fn(async () => {});
     pdfMock.getDocument.mockImplementationOnce(() => ({
