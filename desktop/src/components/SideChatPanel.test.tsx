@@ -293,4 +293,80 @@ describe("SideChatPanel", () => {
     resolveSubmit!(true);
     await waitFor(() => expect(input.value).toBe("next draft"));
   });
+
+  it("does not clear a newly attached quote when an in-flight submitted quote resolves", async () => {
+    let resolveSubmit: ((value: boolean) => void) | null = null;
+    const onSubmit = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveSubmit = resolve;
+        }),
+    );
+    const onClearQuote = vi.fn();
+    const quoteA: PendingSideQuote = { itemId: "a1", text: "first excerpt" };
+    const quoteB: PendingSideQuote = { itemId: "a2", text: "second excerpt" };
+    const makePanel = (quote: PendingSideQuote) => (
+      <SideChatPanel
+        side={makeSide()}
+        phase="open"
+        pendingSideQuote={quote}
+        onClearQuote={onClearQuote}
+        onSubmit={onSubmit}
+        supported
+        canControl
+        onStop={vi.fn()}
+        onClose={vi.fn()}
+        draft=""
+        onDraftChange={vi.fn()}
+      />
+    );
+    const { rerender } = render(makePanel(quoteA));
+    const input = screen.getByTestId("side-chat-input") as HTMLTextAreaElement;
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit).toHaveBeenCalledWith("> first excerpt", "");
+
+    // 在途期间用户从主会话重新划词，侧边面板换上新的引用卡片。
+    rerender(makePanel(quoteB));
+    expect(screen.getByTestId("side-quote-card").textContent).toContain("second excerpt");
+
+    resolveSubmit!(true);
+    await waitFor(() => expect(screen.getByTestId("side-quote-card")).toBeTruthy());
+    expect(onClearQuote).not.toHaveBeenCalled();
+  });
+
+  it("clears the submitted quote even if the host re-renders an equal object", async () => {
+    let resolveSubmit: ((value: boolean) => void) | null = null;
+    const onSubmit = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveSubmit = resolve;
+        }),
+    );
+    const onClearQuote = vi.fn();
+    const quoteA: PendingSideQuote = { itemId: "a1", text: "first excerpt" };
+    const makePanel = (quote: PendingSideQuote) => (
+      <SideChatPanel
+        side={makeSide()}
+        phase="open"
+        pendingSideQuote={quote}
+        onClearQuote={onClearQuote}
+        onSubmit={onSubmit}
+        supported
+        canControl
+        onStop={vi.fn()}
+        onClose={vi.fn()}
+        draft=""
+        onDraftChange={vi.fn()}
+      />
+    );
+    const { rerender } = render(makePanel(quoteA));
+    fireEvent.keyDown(screen.getByTestId("side-chat-input"), { key: "Enter" });
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+
+    // 宿主每次渲染重建同值对象：不算换了引用，仍应清掉。
+    rerender(makePanel({ itemId: "a1", text: "first excerpt" }));
+    resolveSubmit!(true);
+    await waitFor(() => expect(onClearQuote).toHaveBeenCalledTimes(1));
+  });
 });

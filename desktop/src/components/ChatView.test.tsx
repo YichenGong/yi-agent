@@ -3483,6 +3483,57 @@ describe("ChatView text selection quotes", () => {
     }
   });
 
+  it("keeps the comment popover anchored to the highlight after the transcript scrolls", async () => {
+    const rects: DOMRect[] = [
+      { left: 10, top: 20, width: 50, height: 16 } as DOMRect,
+    ];
+    const origGetClientRects = Range.prototype.getClientRects;
+    Range.prototype.getClientRects = vi.fn(() => rects as unknown as DOMRectList);
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => setTimeout(() => cb(0), 0));
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => clearTimeout(id));
+    try {
+      const { container } = render(
+        <ChatView
+          items={quoteItems()}
+          pendingQuotes={[{ id: "q1", itemId: "a1", text: "hello world", textOffset: 0 }]}
+          activeQuoteId="q1"
+        />,
+      );
+      await waitFor(() => {
+        expect(screen.getAllByTestId("quote-highlight-rect").length).toBeGreaterThan(0);
+      });
+      const popover = screen.getByTestId("quote-comment-popover");
+      const initialTop = popover.style.top;
+      const initialLeft = popover.style.left;
+
+      // jsdom 没有布局：用可变的 content rect 模拟滚动后正文层在视口中上移。
+      const contentEl = container.querySelector("[data-transcript-content]") as HTMLElement;
+      const scroller = container.querySelector("[data-transcript-scroller]") as HTMLElement;
+      contentEl.getBoundingClientRect = () =>
+        ({
+          left: 100,
+          top: -120,
+          width: 600,
+          height: 2000,
+          right: 700,
+          bottom: 1880,
+          x: 100,
+          y: -120,
+          toJSON() {},
+        }) as DOMRect;
+      fireEvent.scroll(scroller);
+
+      await waitFor(() => {
+        const moved = screen.getByTestId("quote-comment-popover");
+        expect(moved.style.top).not.toBe(initialTop);
+        expect(moved.style.left).not.toBe(initialLeft);
+      });
+    } finally {
+      Range.prototype.getClientRects = origGetClientRects;
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("captures a selection on mouseUp and offers add-to-chat / ask-in-side-chat", () => {
     const onAdd = vi.fn();
     const onAskSide = vi.fn();

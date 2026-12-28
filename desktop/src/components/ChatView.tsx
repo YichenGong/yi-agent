@@ -1966,9 +1966,9 @@ export function ChatView({
     threadId,
   ]);
 
-  // 由高亮矩形生成评论浮层（优先 pendingQuotes+activeQuoteId，其次 editFocus）。
-  // 原文不在视图（未挂载或解析不到矩形）时用视口底部居中的近似锚点，让浮层
-  // 落在输入框上方并展示「原文不在当前视图」提示。
+  // 评论浮层的视口锚点：必须用**视口坐标**（浮层是 `fixed`），且随滚动/尺寸
+  // 变化重量。`highlightRects` 是相对 `[data-transcript-content]` 的坐标，若只
+  // 在 render 期读 `getBoundingClientRect()`，滚动后不会重渲染，浮层会停在旧位置。
   const viewportFallbackAnchor = () => ({
     left: typeof window === "undefined" ? 0 : window.innerWidth / 2 - 1,
     top: typeof window === "undefined" ? 0 : window.innerHeight - 140,
@@ -1987,40 +1987,58 @@ export function ChatView({
     itemId: string;
     excerpt: string;
     initialComment: string;
-    anchorRect: { top: number; bottom: number; left: number; width: number; height: number };
-    sourceUnavailable: boolean;
   } | null = (() => {
     if (activePendingQuote !== null) {
-      const rect = highlightRects.find((h) => h.quoteId === activePendingQuote.id)?.rects[0];
-      const scrollerEl = elRef.current;
-      const contentEl = scrollerEl?.querySelector<HTMLElement>("[data-transcript-content]");
-      const contentRect = contentEl?.getBoundingClientRect();
-      const anchorRect =
-        rect !== undefined && contentRect !== undefined
-          ? {
-              left: contentRect.left + rect.left,
-              top: contentRect.top + rect.top,
-              width: rect.width,
-              height: rect.height,
-              bottom: contentRect.top + rect.top + rect.height,
-            }
-          : viewportFallbackAnchor();
       return {
         quoteId: activePendingQuote.id,
         itemId: activePendingQuote.itemId,
         excerpt: activePendingQuote.text,
         initialComment: activePendingQuote.comment ?? "",
-        anchorRect,
-        sourceUnavailable: rect === undefined,
       };
     }
     if (editFocus !== null) {
+      return {
+        quoteId: editFocus.quoteId,
+        itemId: editFocus.itemId,
+        excerpt: editPendingQuote?.text ?? editFocus.quote.text,
+        initialComment: editPendingQuote?.comment ?? "",
+      };
+    }
+    return null;
+  })();
+  // 锚点几何在 layout effect 里量，滚动 / 窗口 / 容器尺寸变化时重算并 rAF 合并。
+  // `sourceUnavailable` 只在解析不到高亮矩形时为 true（已 `/compact` 或未加载）。
+  const [commentAnchorRect, setCommentAnchorRect] = useState<{
+    top: number;
+    bottom: number;
+    left: number;
+    width: number;
+    height: number;
+  } | null>(null);
+  const [commentSourceUnavailable, setCommentSourceUnavailable] = useState(false);
+  const commentKey = commentTarget?.quoteId ?? null;
+  const commentItemId = commentTarget?.itemId ?? null;
+  const commentActive = commentTarget !== null;
+  useLayoutEffect(() => {
+    if (!commentActive) {
+      setCommentAnchorRect(null);
+      setCommentSourceUnavailable(false);
+      return;
+    }
+    let frame: number | null = null;
+    const measure = () => {
+      frame = null;
       const scrollerEl = elRef.current;
       const contentEl = scrollerEl?.querySelector<HTMLElement>("[data-transcript-content]");
       const contentRect = contentEl?.getBoundingClientRect();
-      const activeId = editFocus.quoteId ?? "__edit__";
-      const rect = highlightRects.find((h) => h.quoteId === activeId)?.rects[0];
-      const anchorRect =
+      let rect: RelativeRect | undefined;
+      if (activePendingQuote !== null) {
+        rect = highlightRects.find((h) => h.quoteId === activePendingQuote.id)?.rects[0];
+      } else if (editFocus !== null) {
+        const activeId = editFocus.quoteId ?? "__edit__";
+        rect = highlightRects.find((h) => h.quoteId === activeId)?.rects[0];
+      }
+      const next =
         rect !== undefined && contentRect !== undefined
           ? {
               left: contentRect.left + rect.left,
@@ -2030,17 +2048,49 @@ export function ChatView({
               bottom: contentRect.top + rect.top + rect.height,
             }
           : viewportFallbackAnchor();
-      return {
-        quoteId: editFocus.quoteId,
-        itemId: editFocus.itemId,
-        excerpt: editPendingQuote?.text ?? editFocus.quote.text,
-        initialComment: editPendingQuote?.comment ?? "",
-        anchorRect,
-        sourceUnavailable: rect === undefined,
-      };
+      const unavailable = rect === undefined;
+      setCommentSourceUnavailable((prev) => (prev === unavailable ? prev : unavailable));
+      setCommentAnchorRect((prev) =>
+        prev !== null &&
+        prev.left === next.left &&
+        prev.top === next.top &&
+        prev.width === next.width &&
+        prev.height === next.height &&
+        prev.bottom === next.bottom
+          ? prev
+          : next,
+      );
+    };
+    const schedule = () => {
+      if (frame !== null) return;
+      frame = requestAnimationFrame(measure);
+    };
+    const scrollerEl = elRef.current;
+    measure();
+    scrollerEl?.addEventListener("scroll", schedule, { passive: true });
+    window.addEventListener("resize", schedule);
+    let observer: ResizeObserver | null = null;
+    const contentEl = scrollerEl?.querySelector<HTMLElement>("[data-transcript-content]");
+    if (contentEl && typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(schedule);
+      observer.observe(contentEl);
     }
-    return null;
-  })();
+    return () => {
+      scrollerEl?.removeEventListener("scroll", schedule);
+      window.removeEventListener("resize", schedule);
+      observer?.disconnect();
+      if (frame !== null) cancelAnimationFrame(frame);
+    };
+    // `highlightRects` 变化（窗口翻页/布局变化）与目标身份变化都要重算；
+    // `commentItemId`/`commentKey` 覆盖了摘录文本变化但 id 不变的情形。
+  }, [
+    commentActive,
+    commentKey,
+    commentItemId,
+    activePendingQuote,
+    editFocus,
+    highlightRects,
+  ]);
 
   // 划词监听：只在启用时挂到滚动容器上。
   const handleTranscriptMouseUp = useCallback(() => {
@@ -2312,16 +2362,16 @@ export function ChatView({
           onDismiss={() => setSelectionPopover(null)}
         />
       )}
-      {commentTarget !== null && (
+      {commentTarget !== null && commentAnchorRect !== null && (
         <QuoteCommentPopover
           key={
             commentTarget.quoteId ??
             `${commentTarget.itemId}:${commentTarget.excerpt}`
           }
-          anchorRect={commentTarget.anchorRect}
+          anchorRect={commentAnchorRect}
           excerpt={commentTarget.excerpt}
           initialComment={commentTarget.initialComment}
-          sourceUnavailable={commentTarget.sourceUnavailable}
+          sourceUnavailable={commentSourceUnavailable}
           onSave={(comment) => {
             if (commentTarget.quoteId) onUpdateQuoteComment?.(commentTarget.quoteId, comment);
             closeEditFocus();

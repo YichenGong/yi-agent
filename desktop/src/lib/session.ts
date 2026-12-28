@@ -612,6 +612,7 @@ export class Session {
       id: item.id,
       text: item.text,
       ...(item.links && item.links.length > 0 ? { links: item.links } : {}),
+      ...(item.quotes && item.quotes.length > 0 ? { quotes: item.quotes } : {}),
     };
   }
 

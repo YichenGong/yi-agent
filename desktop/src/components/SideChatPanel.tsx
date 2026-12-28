@@ -20,6 +20,13 @@ import { isImeEnter, useImeGuard } from "../lib/imeEnter";
 import { ChatView } from "./ChatView";
 import { SessionErrorBanner } from "./SessionErrorBanner";
 
+/** 两条待发引用是否指向同一段原文（宿主每次渲染重建对象也要按内容比较）。 */
+function sameQuote(a: PendingSideQuote | null, b: PendingSideQuote | null): boolean {
+  if (a === b) return true;
+  if (a === null || b === null) return false;
+  return a.itemId === b.itemId && a.text === b.text;
+}
+
 export interface SideChatPanelProps {
   /** 当前旁支会话；`null` 表示 `side/open` 尚在途（`phase === "opening"`）。 */
   side: SideSession | null;
@@ -90,6 +97,9 @@ export function SideChatPanel({
   /** 最新文本的镜像：等待命令/发送回包期间用户继续编辑时不覆盖新内容。 */
   const latestTextRef = useRef(text);
   latestTextRef.current = text;
+  /** 最新待发引用的镜像：在途提交 resolve 时据此判断引用是否已被换掉。 */
+  const latestQuoteRef = useRef(pendingSideQuote);
+  latestQuoteRef.current = pendingSideQuote;
 
   // 草稿由宿主按旁支会话保存（切走/切回都在）：外部值变化或换代时同步回本地。
   useEffect(() => {
@@ -149,9 +159,12 @@ export function SideChatPanel({
       return;
     }
     if (!hasQuote && question.trim() === "") return;
+    // 快照这次提交的引用：在途期间用户可能从主会话重新划词并「在侧边聊天中
+    // 提问」换上一张新引用卡片；旧提交 resolve 时不能把新引用清掉。
+    const submittedQuote = pendingSideQuote;
     const payload =
-      pendingSideQuote !== null
-        ? formatSideQuoteMessage(pendingSideQuote, question)
+      submittedQuote !== null
+        ? formatSideQuoteMessage(submittedQuote, question)
         : question;
     submittingRef.current = true;
     try {
@@ -170,7 +183,11 @@ export function SideChatPanel({
         setText("");
         onDraftChange("");
       }
-      if (hasQuote) onClearQuote();
+      // 引用同理：只有当前待发引用仍是这次提交的那条时才清掉（按内容比较，
+      // 宿主每次渲染重建同值对象也不算换了引用；换了新引用则保留）。
+      if (submittedQuote !== null && sameQuote(latestQuoteRef.current, submittedQuote)) {
+        onClearQuote();
+      }
     } catch {
       if (latestTextRef.current === question) {
         setText(question);
