@@ -1,17 +1,14 @@
 //! 整机共享配额域（G3 §6.2 / §6.3）。
 //!
-//! # 为什么这个文件不能依赖宿主 crate
+//! # 这个模块只管什么
 //!
-//! 插件对主程序保持零依赖（Spec 4 §2）。所以这里自带一份实现，但它读写的是
-//! **同一份磁盘契约**：
+//! 配额域 = `$HOME/.yi-agent/superpowers-kanban/`：
 //!
-//! - 配额域 = `$HOME/.yi-agent/superpowers-kanban/`；
-//! - 配置 = 域内 `quota.json`（`{revision, max_concurrent, max_starts_per_hour}`）；
 //! - 租约 = 域内 `leases/slot-N.lock`（flock 槽位，已有实现）；
 //! - 活动 = 域内 `activity/<owner>.activity`（本模块新增，见下）。
 //!
-//! 契约是 JSON 形状与目录布局，不是代码。宿主侧的配额实现随插件平台于
-//! 2026-11-25 移除，此形状今由本模块独占定义；未来宿主内建配额需按这里对齐。
+//! `quota.json` 配置子系统已随旧插件平台移除：本模块不再读写任何配额配置，
+//! 只负责「谁还活着、此刻有多少会话在跑」的整机观测。
 //!
 //! # 为什么活动要用「活锁 + 计数文件」而不是各实例自报
 //!
@@ -30,19 +27,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
-
-/// 配额域的目录名。配置与租约都必须在它下面。
+/// 配额域的目录名。租约与活动都必须在它下面。
 const DOMAIN: &str = "superpowers-kanban";
-
-/// 一份共享配额配置。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SharedQuotaConfig {
-    pub revision: u64,
-    pub max_concurrent: u32,
-    pub max_starts_per_hour: u32,
-}
 
 /// 一次共享配额域定位的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,71 +53,8 @@ impl QuotaDomain {
         self.root.join("leases")
     }
 
-    pub fn config_path(&self) -> PathBuf {
-        self.root.join("quota.json")
-    }
-
     pub fn activity_dir(&self) -> PathBuf {
         self.root.join("activity")
-    }
-
-    /// 读配置。`Ok(None)` 表示没有配置（没人授权过整机配额）。
-    ///
-    /// 坏文件报 `Err` 而不是当空：当成空表会让调用方以为"还没有人设过"，
-    /// 于是写一份默认值，把另一个实例刚设的限额覆盖掉。
-    pub fn read_config(&self) -> Result<Option<SharedQuotaConfig>, String> {
-        match std::fs::read(self.config_path()) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|error| {
-                format!(
-                    "shared quota config {} is corrupt ({error}); refusing to guess a limit",
-                    self.config_path().display()
-                )
-            }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(format!(
-                "could not read {}: {error}",
-                self.config_path().display()
-            )),
-        }
-    }
-
-    /// 写配置。`expected_revision` 必须等于当前修订，且 `next.revision` 必须
-    /// 正好加一。
-    ///
-    /// 两道检查都是为了同一件事：两个实例同时改设置时，后写的那个不能静默
-    /// 覆盖先写的。调用方拿到 `Err` 应当重读、与用户重新确认，而不是重试。
-    pub fn write_config(
-        &self,
-        expected_revision: u64,
-        next: &SharedQuotaConfig,
-    ) -> Result<(), String> {
-        let current = self
-            .read_config()?
-            .map(|config| config.revision)
-            .unwrap_or(0);
-        if current != expected_revision {
-            return Err(format!(
-                "shared quota config is at revision {current}, not {expected_revision}; \
-                 another instance changed it and overwriting would discard their limit"
-            ));
-        }
-        let want = expected_revision + 1;
-        if next.revision != want {
-            return Err(format!(
-                "a write must advance the revision to {want}, not {}",
-                next.revision
-            ));
-        }
-        std::fs::create_dir_all(&self.root)
-            .map_err(|error| format!("could not create {}: {error}", self.root.display()))?;
-        let bytes = serde_json::to_vec_pretty(next)
-            .map_err(|error| format!("could not serialize the quota config: {error}"))?;
-        let target = self.config_path();
-        let tmp = target.with_extension("json.tmp");
-        std::fs::write(&tmp, bytes)
-            .map_err(|error| format!("could not write {}: {error}", tmp.display()))?;
-        yi_agent_paths::fs_atomic::replace_file_atomic(&tmp, &target)
-            .map_err(|error| format!("could not publish {}: {error}", target.display()))
     }
 }
 
@@ -296,29 +219,6 @@ fn read_count(path: &Path) -> u32 {
         .unwrap_or(0)
 }
 
-/// 本拍还能起几个会话。
-///
-/// `observed` 是整机观测，`own` 是本进程上报的会话数。用
-/// `observed.total().max(own)` 而**不是相加**：
-///
-/// - 本进程的会话本来就已登记在自己的 activity 行里，相加就是双扣；
-/// - 拿不到自己那一行时（活动目录不可写，或老版本只写 sessions），`own`
-///   才是唯一来源；
-/// - 取 `max` 两种情形都对：有登记时二者相等，缺登记时退化为 `own`。
-///
-/// 配置缺失返回 0：没人授权过整机配额，就不该自动起任务。
-pub fn remaining(
-    domain: &QuotaDomain,
-    observed: &MachineActivity,
-    own: u32,
-) -> Result<u32, String> {
-    let Some(config) = domain.read_config()? else {
-        return Ok(0);
-    };
-    let in_use = observed.total().max(own);
-    Ok(config.max_concurrent.saturating_sub(in_use))
-}
-
 /// 文件名投影：可读前缀 + 摘要。
 ///
 /// 只保留可读前缀会让 `a-b` 与 `a_b`、`p/a` 与 `p_a` 撞到同一个文件——两个
@@ -374,96 +274,6 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_config_grants_no_new_automatic_work() {
-        // 没有配置 = 没人授权过整机配额。默认拒绝，而不是"没有上限"。
-        let (_dir, domain) = domain();
-        assert!(domain.read_config().unwrap().is_none());
-        assert_eq!(
-            remaining(&domain, &MachineActivity::default(), 0).unwrap(),
-            0
-        );
-    }
-
-    #[test]
-    fn a_corrupt_config_is_reported_instead_of_treated_as_absent() {
-        let (_dir, domain) = domain();
-        std::fs::create_dir_all(&domain.root).unwrap();
-        std::fs::write(domain.config_path(), b"{ not json").unwrap();
-        assert!(
-            domain.read_config().is_err(),
-            "treating a corrupt file as absent invites overwriting another instance's limit"
-        );
-    }
-
-    #[test]
-    fn a_stale_revision_cannot_overwrite_a_newer_limit() {
-        let (_dir, domain) = domain();
-        domain
-            .write_config(
-                0,
-                &SharedQuotaConfig {
-                    revision: 1,
-                    max_concurrent: 4,
-                    max_starts_per_hour: 40,
-                },
-            )
-            .unwrap();
-        // 另一个实例推进到修订 2。
-        domain
-            .write_config(
-                1,
-                &SharedQuotaConfig {
-                    revision: 2,
-                    max_concurrent: 8,
-                    max_starts_per_hour: 80,
-                },
-            )
-            .unwrap();
-        // 第一个实例还拿着修订 1 想写。
-        assert!(
-            domain
-                .write_config(
-                    1,
-                    &SharedQuotaConfig {
-                        revision: 2,
-                        max_concurrent: 1,
-                        max_starts_per_hour: 1,
-                    },
-                )
-                .is_err()
-        );
-        assert_eq!(domain.read_config().unwrap().unwrap().max_concurrent, 8);
-    }
-
-    #[test]
-    fn a_write_must_advance_the_revision_by_exactly_one() {
-        let (_dir, domain) = domain();
-        domain
-            .write_config(
-                0,
-                &SharedQuotaConfig {
-                    revision: 1,
-                    max_concurrent: 4,
-                    max_starts_per_hour: 40,
-                },
-            )
-            .unwrap();
-        assert!(
-            domain
-                .write_config(
-                    1,
-                    &SharedQuotaConfig {
-                        revision: 7,
-                        max_concurrent: 4,
-                        max_starts_per_hour: 40,
-                    },
-                )
-                .is_err(),
-            "jumping revisions makes conflict detection meaningless"
-        );
-    }
-
-    #[test]
     fn a_live_instance_contributes_its_session_count() {
         let (_dir, domain) = domain();
         let mut activity = LocalActivity::new(domain.clone(), "instance-a");
@@ -500,81 +310,6 @@ mod tests {
             observe_machine(&domain).unwrap().dead_claims,
             1,
             "the closed instance must be reported as a dead claim, not silently ignored"
-        );
-    }
-
-    #[test]
-    fn two_instances_share_one_budget_instead_of_each_getting_a_full_one() {
-        let (_dir, domain) = domain();
-        domain
-            .write_config(
-                0,
-                &SharedQuotaConfig {
-                    revision: 1,
-                    max_concurrent: 4,
-                    max_starts_per_hour: 40,
-                },
-            )
-            .unwrap();
-
-        let mut a = LocalActivity::new(domain.clone(), "instance-a");
-        let mut b = LocalActivity::new(domain.clone(), "instance-b");
-        a.publish(3).unwrap();
-        b.publish(1).unwrap();
-
-        let observed = observe_machine(&domain).unwrap();
-        assert_eq!(observed.total(), 4);
-        // 两个实例看到同一份"已满"，因此都没有余量。
-        assert_eq!(remaining(&domain, &observed, 3).unwrap(), 0);
-        assert_eq!(remaining(&domain, &observed, 1).unwrap(), 0);
-    }
-
-    #[test]
-    fn own_sessions_are_not_added_on_top_of_the_observation() {
-        let (_dir, domain) = domain();
-        domain
-            .write_config(
-                0,
-                &SharedQuotaConfig {
-                    revision: 1,
-                    max_concurrent: 4,
-                    max_starts_per_hour: 40,
-                },
-            )
-            .unwrap();
-
-        let mut a = LocalActivity::new(domain.clone(), "instance-a");
-        a.publish(3).unwrap();
-
-        let observed = observe_machine(&domain).unwrap();
-        // `own` 已经在观测里：相加会算成 6，把"还有一个名额"变成"一个都没有"。
-        assert_eq!(remaining(&domain, &observed, 3).unwrap(), 1);
-        // 观测不到自己时（老宿主），`own` 是唯一来源。
-        assert_eq!(
-            remaining(&domain, &MachineActivity::default(), 3).unwrap(),
-            1
-        );
-    }
-
-    #[test]
-    fn a_limit_below_usage_saturates_at_zero() {
-        let (_dir, domain) = domain();
-        domain
-            .write_config(
-                0,
-                &SharedQuotaConfig {
-                    revision: 1,
-                    max_concurrent: 2,
-                    max_starts_per_hour: 40,
-                },
-            )
-            .unwrap();
-        let mut a = LocalActivity::new(domain.clone(), "instance-a");
-        a.publish(5).unwrap();
-        assert_eq!(
-            remaining(&domain, &observe_machine(&domain).unwrap(), 0).unwrap(),
-            0,
-            "saturating subtraction, never a wrapped huge remainder"
         );
     }
 

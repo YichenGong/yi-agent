@@ -18,11 +18,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 libc = "0.2"
 sha2 = "0.10"
+# 共享宿主状态：`store::resident`（resident-daemons.json 登记）与
+# `store::paths`（实例根解析）由宿主与看板共用，不再各留一份副本。
+yi-agent-store = { workspace = true }
 
 [dev-dependencies]
-# 只为「resident 落点与宿主逐字一致」的对照测试（tests/resident_parity.rs）。
-# 不参与运行期依赖：插件运行时仍只依赖零依赖的 yi-agent-paths。
-yi-agent-store = { workspace = true }
 tempfile = "3"
 
 # Windows 下 `pid_alive` 用 `OpenProcess` + `WaitForSingleObject` 探测进程。

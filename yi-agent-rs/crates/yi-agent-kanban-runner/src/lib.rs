@@ -21,7 +21,6 @@ pub mod driver_observation;
 pub mod persist;
 pub mod quota;
 pub mod readiness;
-pub mod resident;
 pub mod service;
 pub mod single_instance;
 pub mod worktree;
