@@ -678,36 +678,34 @@ async fn idle_driver_serves_a_set_model_command_without_a_new_turn() {
 }
 
 /// `mcp/set` 改用户的持久配置,必须 Control;只读客户端只能看不能改。
-#[tokio::test(flavor = "multi_thread")]
-async fn an_observe_client_may_not_write_mcp_config() {
-    let mut h = (Harness::with_scope(Scope::Observe)).await;
-    initialize(&mut h).await;
-    h.send(
-        r#"{"jsonrpc":"2.0","id":9,"method":"mcp/set","params":{"scope":"master","enabled":false}}"#,
-    )
-    .await;
-    let v = read_response(&mut h, 9).await;
-    assert_eq!(v["error"]["code"], -32014, "Observe 客户端必须被拒: {v}");
-    h.shutdown().await;
-}
-
 /// 反例:Control 客户端(手机)能改——门禁只挡最低档,不是挡所有人。
 #[tokio::test(flavor = "multi_thread")]
-async fn a_control_client_may_write_mcp_config() {
-    let mut h = Harness::with_scope(Scope::Control).await;
-    initialize(&mut h).await;
-    h.send(
-        r#"{"jsonrpc":"2.0","id":9,"method":"mcp/set","params":{"scope":"master","enabled":false}}"#,
-    )
-    .await;
-    let v = read_response(&mut h, 9).await;
-    // 该 harness 的 workdir 下没有 mcp.json,故这里是业务错误而非权限错误:
-    // 关键是它**没有**被判 -32014。
-    assert_ne!(
-        v["error"]["code"], -32014,
-        "Control 客户端不该被判权限不足: {v}"
-    );
-    h.shutdown().await;
+async fn mcp_set_requires_control_scope() {
+    for may_write in [false, true] {
+        let scope = if may_write {
+            Scope::Control
+        } else {
+            Scope::Observe
+        };
+        let mut h = Harness::with_scope(scope).await;
+        initialize(&mut h).await;
+        h.send(
+            r#"{"jsonrpc":"2.0","id":9,"method":"mcp/set","params":{"scope":"master","enabled":false}}"#,
+        )
+        .await;
+        let v = read_response(&mut h, 9).await;
+        if may_write {
+            // 该 harness 的 workdir 下没有 mcp.json,故这里是业务错误而非权限错误:
+            // 关键是它**没有**被判 -32014。
+            assert_ne!(
+                v["error"]["code"], -32014,
+                "Control 客户端不该被判权限不足: {v}"
+            );
+        } else {
+            assert_eq!(v["error"]["code"], -32014, "Observe 客户端必须被拒: {v}");
+        }
+        h.shutdown().await;
+    }
 }
 
 /// `model/list` 走宿主 dispatch 时也不回传明文 key:证明接线用的是注入的

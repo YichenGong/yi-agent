@@ -1519,18 +1519,42 @@ mod tests {
     }
 
     #[test]
-    fn set_default_to_an_unknown_name_is_rejected() {
-        let (_dir, path) = catalog_path();
-        let err = call(&path, "model/setDefault", json!({ "name": "nope" })).unwrap_err();
-        assert_eq!(err.data.unwrap()["code"], "model_not_found");
-        assert_eq!(err.code, -32025);
-    }
-
-    #[test]
-    fn set_subagent_to_an_unknown_name_is_rejected() {
-        let (_dir, path) = catalog_path();
-        let err = call(&path, "model/setSubagent", json!({ "name": "nope" })).unwrap_err();
-        assert_eq!(err.data.unwrap()["code"], "model_not_found");
+    fn mutating_an_unknown_model_name_is_rejected() {
+        struct Case {
+            name: &'static str,
+            method: &'static str,
+            expect_code: Option<i64>,
+        }
+        let cases = [
+            Case {
+                name: "model/setDefault",
+                method: "model/setDefault",
+                expect_code: Some(-32025),
+            },
+            Case {
+                name: "model/setSubagent",
+                method: "model/setSubagent",
+                expect_code: None,
+            },
+            Case {
+                name: "model/delete",
+                method: "model/delete",
+                expect_code: None,
+            },
+        ];
+        for case in cases {
+            let (_dir, path) = catalog_path();
+            let err = call(&path, case.method, json!({ "name": "nope" })).unwrap_err();
+            assert_eq!(
+                err.data.unwrap()["code"],
+                "model_not_found",
+                "{}: missing model must report model_not_found",
+                case.name
+            );
+            if let Some(code) = case.expect_code {
+                assert_eq!(err.code, code, "{}", case.name);
+            }
+        }
     }
 
     #[test]
@@ -1566,13 +1590,6 @@ mod tests {
         // 悬空引用必须清掉，否则解析会静默回退。
         assert!(list["default_model"].is_null());
         assert!(list["subagent_model"].is_null());
-    }
-
-    #[test]
-    fn delete_of_an_unknown_name_is_rejected() {
-        let (_dir, path) = catalog_path();
-        let err = call(&path, "model/delete", json!({ "name": "nope" })).unwrap_err();
-        assert_eq!(err.data.unwrap()["code"], "model_not_found");
     }
 
     #[test]
@@ -1799,7 +1816,7 @@ mod tests {
     }
 
     #[test]
-    fn upsert_accepts_every_documented_effort_tier() {
+    fn upsert_accepts_every_documented_effort_tier_and_api_style() {
         let (_dir, path) = catalog_path();
         for (i, tier) in ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
             .iter()
@@ -1816,11 +1833,6 @@ mod tests {
             )
             .unwrap_or_else(|e| panic!("tier {tier} must be accepted: {e:?}"));
         }
-    }
-
-    #[test]
-    fn upsert_accepts_the_three_api_styles() {
-        let (_dir, path) = catalog_path();
         for (i, style) in ["auto", "responses", "chat"].iter().enumerate() {
             let name = format!("s{i}");
             call(
@@ -1836,39 +1848,38 @@ mod tests {
     }
 
     #[test]
-    fn upsert_treats_a_null_new_field_as_unset() {
-        let (_dir, path) = catalog_path();
-        call(
-            &path,
-            "model/upsert",
-            json!({
-                "name": "A", "provider": "openai", "api_url": "u", "model": "m",
-                "api_style": null, "reasoning_effort": null,
-            }),
-        )
-        .unwrap();
-        let list = call(&path, "model/list", json!({})).unwrap();
-        assert!(list["models"][0]["api_style"].is_null());
-        assert!(list["models"][0]["reasoning_effort"].is_null());
-    }
-
-    #[test]
-    fn upsert_treats_a_non_string_new_field_as_unset() {
-        let (_dir, path) = catalog_path();
+    fn upsert_treats_a_null_or_non_string_new_field_as_unset() {
         // 非字符串既不是合法值也不是拒绝理由：按「未声明」处理（契约见
         // `optional_string_field`）。
-        call(
-            &path,
-            "model/upsert",
-            json!({
-                "name": "A", "provider": "openai", "api_url": "u", "model": "m",
-                "api_style": 42, "reasoning_effort": ["low"],
-            }),
-        )
-        .unwrap();
-        let list = call(&path, "model/list", json!({})).unwrap();
-        assert!(list["models"][0]["api_style"].is_null());
-        assert!(list["models"][0]["reasoning_effort"].is_null());
+        let payloads = [
+            (
+                "null new fields",
+                json!({
+                    "name": "A", "provider": "openai", "api_url": "u", "model": "m",
+                    "api_style": null, "reasoning_effort": null,
+                }),
+            ),
+            (
+                "non-string new fields",
+                json!({
+                    "name": "A", "provider": "openai", "api_url": "u", "model": "m",
+                    "api_style": 42, "reasoning_effort": ["low"],
+                }),
+            ),
+        ];
+        for (label, payload) in payloads {
+            let (_dir, path) = catalog_path();
+            call(&path, "model/upsert", payload).unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            let list = call(&path, "model/list", json!({})).unwrap();
+            assert!(
+                list["models"][0]["api_style"].is_null(),
+                "{label}: api_style must stay unset"
+            );
+            assert!(
+                list["models"][0]["reasoning_effort"].is_null(),
+                "{label}: reasoning_effort must stay unset"
+            );
+        }
     }
 
     /// 显式给出 api_key 时用它——新增模型/改过 key 的场景。

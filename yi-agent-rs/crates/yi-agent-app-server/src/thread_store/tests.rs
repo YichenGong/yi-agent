@@ -1150,7 +1150,8 @@ fn turn_usage_serde_defaults_and_round_trips() {
 }
 
 #[test]
-fn totals_sum_usage_total_across_turns() {
+fn totals_aggregation_semantics() {
+    // 1) 两轮都带 `usage_total`：按 `usage_total` 求和；`usage` 仍是最后一轮快照。
     let (_dir, s) = store();
     s.create(&meta("t1")).unwrap();
     let with_totals = |totals: u32, last: u32| TurnLine::Turn {
@@ -1186,11 +1187,8 @@ fn totals_sum_usage_total_across_turns() {
     assert_eq!(loaded.totals.cache_read_input_tokens, 8);
     // `usage` 语义不变：仍是最后一轮的最后一次快照。
     assert_eq!(loaded.usage.unwrap().input_tokens, 60);
-}
 
-#[test]
-fn totals_fall_back_to_last_snapshot_when_usage_total_missing() {
-    // 老日志没有 `usage_total`：只能拿该行的 `usage` 近似。
+    // 2) 老日志没有 `usage_total`：只能拿该行的 `usage` 近似。
     let (dir, s) = store();
     s.create(&meta("t2")).unwrap();
     let line = r#"{"type":"turn","items":[],"usage":{"model":"m","input_tokens":7,"output_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":0},"messages":[]}"#;
@@ -1202,10 +1200,8 @@ fn totals_fall_back_to_last_snapshot_when_usage_total_missing() {
     let loaded = s.load("t2").unwrap().unwrap();
     assert_eq!(loaded.totals.input_tokens, 7);
     assert_eq!(loaded.totals.output_tokens, 2);
-}
 
-#[test]
-fn totals_ignore_rows_without_usage() {
+    // 3) 无 usage 的行不参与合计。
     let (_dir, s) = store();
     s.create(&meta("t3")).unwrap();
     s.append_turn(
@@ -1280,45 +1276,50 @@ fn new_meta_is_not_pinned() {
 }
 
 #[test]
-fn set_pin_seq_sets_value_without_bumping_updated_at() {
-    let (_d, s) = store();
-    let mut m = meta("thread-a");
-    m.updated_at = 7;
-    s.create(&m).unwrap();
-    assert!(s.set_pin_seq("thread-a", Some(42)).unwrap());
-    let got = s.load("thread-a").unwrap().unwrap().meta;
-    assert_eq!(got.pin_seq, Some(42));
-    assert_eq!(got.updated_at, 7, "置顶不得刷新 updated_at");
-}
+fn set_and_clear_pin_seq_and_tag_preserve_updated_at() {
+    #[derive(Clone, Copy)]
+    enum Field {
+        PinSeq,
+        Tag,
+    }
+    for field in [Field::PinSeq, Field::Tag] {
+        match field {
+            Field::PinSeq => {
+                // 置顶：设置值且不刷新 updated_at，随后 None 清掉。
+                let (_d, s) = store();
+                let mut m = meta("thread-a");
+                m.updated_at = 7;
+                s.create(&m).unwrap();
+                assert!(s.set_pin_seq("thread-a", Some(42)).unwrap());
+                let got = s.load("thread-a").unwrap().unwrap().meta;
+                assert_eq!(got.pin_seq, Some(42));
+                assert_eq!(got.updated_at, 7, "置顶不得刷新 updated_at");
 
-#[test]
-fn set_pin_seq_none_clears_it() {
-    let (_d, s) = store();
-    s.create(&meta("thread-a")).unwrap();
-    s.set_pin_seq("thread-a", Some(1)).unwrap();
-    assert!(s.set_pin_seq("thread-a", None).unwrap());
-    assert_eq!(s.load("thread-a").unwrap().unwrap().meta.pin_seq, None);
-}
+                let (_d, s) = store();
+                s.create(&meta("thread-a")).unwrap();
+                s.set_pin_seq("thread-a", Some(1)).unwrap();
+                assert!(s.set_pin_seq("thread-a", None).unwrap());
+                assert_eq!(s.load("thread-a").unwrap().unwrap().meta.pin_seq, None);
+            }
+            Field::Tag => {
+                // 打标签：设置值且不刷新 updated_at，随后 None 清掉。
+                let (_d, s) = store();
+                let mut m = meta("thread-a");
+                m.updated_at = 7;
+                s.create(&m).unwrap();
+                assert!(s.set_tag("thread-a", Some("red")).unwrap());
+                let got = s.load("thread-a").unwrap().unwrap().meta;
+                assert_eq!(got.tag.as_deref(), Some("red"));
+                assert_eq!(got.updated_at, 7, "打标签不得刷新 updated_at");
 
-#[test]
-fn set_tag_sets_value_without_bumping_updated_at() {
-    let (_d, s) = store();
-    let mut m = meta("thread-a");
-    m.updated_at = 7;
-    s.create(&m).unwrap();
-    assert!(s.set_tag("thread-a", Some("red")).unwrap());
-    let got = s.load("thread-a").unwrap().unwrap().meta;
-    assert_eq!(got.tag.as_deref(), Some("red"));
-    assert_eq!(got.updated_at, 7, "打标签不得刷新 updated_at");
-}
-
-#[test]
-fn set_tag_none_clears_it() {
-    let (_d, s) = store();
-    s.create(&meta("thread-a")).unwrap();
-    s.set_tag("thread-a", Some("blue")).unwrap();
-    assert!(s.set_tag("thread-a", None).unwrap());
-    assert_eq!(s.load("thread-a").unwrap().unwrap().meta.tag, None);
+                let (_d, s) = store();
+                s.create(&meta("thread-a")).unwrap();
+                s.set_tag("thread-a", Some("blue")).unwrap();
+                assert!(s.set_tag("thread-a", None).unwrap());
+                assert_eq!(s.load("thread-a").unwrap().unwrap().meta.tag, None);
+            }
+        }
+    }
 }
 
 #[test]
@@ -1380,7 +1381,7 @@ fn set_avatar_persists_clears_and_validates() {
 }
 
 #[test]
-fn legacy_meta_without_tag_deserializes_to_none() {
+fn legacy_meta_without_new_fields_deserializes_to_defaults() {
     // 严格解析：直接对 **类型** `ThreadMeta` 断言，**绕过** `load()`。
     //
     // 为什么不能只靠下方的盘上往返断言：`load()` 反序列化失败时会回落
@@ -1390,11 +1391,26 @@ fn legacy_meta_without_tag_deserializes_to_none() {
     // 严格解析报错，而 `load(...).meta.tag` 仍为 `None`。
     //
     // 这份 JSON 省略**全部** `#[serde(default)]` 字段，即最严苛的「旧 meta」形状。
+    // 同一份 JSON 同时钉住 tag / last_read_at / last_completed_at / model_ref /
+    // extra_roots / content_epoch / last_item_id 诸字段的零迁移默认值。
     let legacy_json =
         r#"{"thread_id":"t","cwd":"/w","model":"m","created_at":1,"updated_at":2,"title":null}"#;
     let legacy: ThreadMeta = serde_json::from_str(legacy_json)
         .expect("旧 meta（缺所有后加字段）必须能被 ThreadMeta 直接反序列化");
+    // tag / last_read_at / last_completed_at：缺字段回 None / 0，且不得凭空造出未读。
     assert_eq!(legacy.tag, None, "旧 meta 缺 tag 字段必须回 None（零迁移）");
+    assert_eq!(
+        legacy.last_read_at, 0,
+        "missing last_read_at must read as 0"
+    );
+    assert_eq!(
+        legacy.last_completed_at, 0,
+        "missing last_completed_at must read as 0"
+    );
+    assert!(
+        !legacy.is_unread(),
+        "a legacy thread must not sprout an unread dot"
+    );
 
     // 对照断言：下面两个字段**没有** serde 对 `Option` 的隐式兜底，其
     // `#[serde(default)]` 是真能失败的 ——
@@ -1414,6 +1430,23 @@ fn legacy_meta_without_tag_deserializes_to_none() {
         legacy.preserve_thinking,
         "旧 meta 缺 preserve_thinking 必须回 true（零迁移）"
     );
+
+    // 同一份旧 meta 也没有 `model_ref` / `extra_roots`：缺字段必须读成 None /
+    // 空集（= 单根会话，与关联能力上线前逐字节等价的运行语义）。
+    assert_eq!(legacy.model_ref, None);
+    assert!(legacy.extra_roots.is_empty());
+
+    // 同样缺失的最老 meta 形状还缺 content_epoch / last_item_id：这条路径**不会**
+    // 回退到 `rebuild_meta`，因此只有 `#[serde(default)]` 在位时才能通过。
+    assert_eq!(
+        legacy.content_epoch, 0,
+        "missing content_epoch must read as 0"
+    );
+    assert_eq!(
+        legacy.last_item_id, None,
+        "missing last_item_id must read as None"
+    );
+    assert_eq!(legacy.thread_id, "t", "other fields must survive");
 
     // 互补属性（保留）：同一份旧 JSON 落盘后经 `load()` 读回仍为 None。
     let (_d, s) = store();
@@ -1436,14 +1469,102 @@ fn is_valid_tag_accepts_the_six_ids_only() {
 }
 
 #[test]
-fn legacy_meta_without_pin_seq_deserializes_unpinned() {
-    let (_d, s) = store();
-    std::fs::create_dir_all(&s.root).unwrap();
-    // 旧格式：没有 pin_seq 字段。
-    let legacy = r#"{"thread_id":"thread-a","cwd":"/tmp","model":"m",
-            "created_at":1,"updated_at":1,"title":null,"permission_mode":"normal"}"#;
-    std::fs::write(s.meta_path("thread-a"), legacy).unwrap();
-    assert_eq!(s.load("thread-a").unwrap().unwrap().meta.pin_seq, None);
+fn legacy_meta_on_disk_loads_with_defaults() {
+    /// Each row: a legacy on-disk meta JSON written verbatim under its own thread
+    /// id, then read back through the row's load path and checked for the
+    /// preserved "zero-migration" defaults (and, where relevant, that `cwd` did
+    /// not fall back to `rebuild_meta`).
+    #[derive(Clone, Copy)]
+    enum LoadPath {
+        Load,
+        LoadForActivation,
+    }
+    #[derive(Clone, Copy)]
+    enum Expect {
+        PinSeqNone,
+        ForkedFromNoneWithCwd,
+        BaselineNoneWithCwd,
+        ThreadIdOld,
+    }
+    struct Case {
+        id: &'static str,
+        json: &'static str,
+        load: LoadPath,
+        expect: Expect,
+    }
+    let cases = [
+        Case {
+            id: "thread-a",
+            // 旧格式：没有 pin_seq 字段。
+            json: r#"{"thread_id":"thread-a","cwd":"/tmp","model":"m",
+            "created_at":1,"updated_at":1,"title":null,"permission_mode":"normal"}"#,
+            load: LoadPath::Load,
+            expect: Expect::PinSeqNone,
+        },
+        Case {
+            id: "thread-nofork",
+            // 既有 meta 文件全都没有 forked_from。缺 #[serde(default)] 时反序列化
+            // 会失败，load 走 rebuild_meta 兜底并把 cwd 冲成空串——这里同时断言 cwd。
+            json: r#"{"thread_id":"thread-nofork","cwd":"/tmp/keep-me","model":"m","created_at":1,
+                "updated_at":1,"title":null,"permission_mode":"normal"}"#,
+            load: LoadPath::Load,
+            expect: Expect::ForkedFromNoneWithCwd,
+        },
+        Case {
+            id: "thread-legacy-baseline",
+            // A meta written before baselines existed must read as "no record", not as
+            // a parse failure: those conversations are still openable, and activation
+            // decides what floor to give them.
+            json: r#"{"thread_id":"thread-legacy-baseline","cwd":"/tmp/keep-me","model":"m",
+                "created_at":1,"updated_at":1,"title":null,"permission_mode":"normal"}"#,
+            load: LoadPath::LoadForActivation,
+            expect: Expect::BaselineNoneWithCwd,
+        },
+        Case {
+            id: "thread-old",
+            // `anchor_sha` 字段已从 `ThreadMeta` 删除，但盘上旧 meta 仍带着它。
+            // 必须零迁移、不报错地读进来（`ThreadMeta` 没有 `deny_unknown_fields`）。
+            json: r#"{"thread_id":"thread-old","cwd":"/tmp","model":"m","created_at":1,"updated_at":1,
+                "title":null,"permission_mode":"normal","pin_seq":null,"board_project":null,
+                "card_id":null,"model_ref":null,"reasoning_effort":null,"tag":null,
+                "preserve_thinking":true,"extra_roots":[],"role":null,
+                "anchor_sha":"deadbeef"}"#,
+            load: LoadPath::Load,
+            expect: Expect::ThreadIdOld,
+        },
+    ];
+    for case in cases {
+        let (_d, s) = store();
+        std::fs::create_dir_all(&s.root).unwrap();
+        std::fs::write(s.meta_path(case.id), case.json).unwrap();
+        let loaded = match case.load {
+            LoadPath::Load => s.load(case.id).unwrap().expect("meta must parse"),
+            LoadPath::LoadForActivation => s
+                .load_for_activation(case.id)
+                .unwrap()
+                .expect("legacy meta must still be readable"),
+        };
+        match case.expect {
+            Expect::PinSeqNone => assert_eq!(loaded.meta.pin_seq, None, "{}", case.id),
+            Expect::ForkedFromNoneWithCwd => {
+                assert_eq!(loaded.meta.forked_from, None, "{}", case.id);
+                assert_eq!(
+                    loaded.meta.cwd, "/tmp/keep-me",
+                    "{}: cwd 被冲成空串说明反序列化失败了，走了 rebuild_meta 兜底",
+                    case.id
+                );
+            }
+            Expect::BaselineNoneWithCwd => {
+                assert_eq!(loaded.meta.sandbox_baseline, None, "{}", case.id);
+                assert_eq!(
+                    loaded.meta.cwd, "/tmp/keep-me",
+                    "{}: cwd reset to empty means the meta failed to parse and was rebuilt",
+                    case.id
+                );
+            }
+            Expect::ThreadIdOld => assert_eq!(loaded.meta.thread_id, "thread-old", "{}", case.id),
+        }
+    }
 }
 
 #[test]
@@ -2583,22 +2704,6 @@ fn the_new_keys_are_the_only_ones_written() {
     );
 }
 
-#[test]
-fn a_legacy_meta_without_model_ref_loads_as_none() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let store = ThreadStore::new(dir.path());
-    std::fs::create_dir_all(dir.path().join(".yi-agent").join("threads")).unwrap();
-    // 沿用既有测试里写 meta 的方式；这里断言缺字段反序列化为 None。
-    let json =
-        r#"{"thread_id":"t","cwd":"/w","model":"m","created_at":1,"updated_at":2,"title":null}"#;
-    let meta: ThreadMeta = serde_json::from_str(json).unwrap();
-    assert_eq!(meta.model_ref, None);
-    // 同一行的旧 meta 也没有 `extra_roots`：缺字段必须读成空集（= 单根会话，
-    // 与关联能力上线前逐字节等价的运行语义）。
-    assert!(meta.extra_roots.is_empty());
-    let _ = store;
-}
-
 /// `extra_roots` 落盘后必须原样读回，且**不**写进旧 meta 时也当空集——
 /// 后者即「旧库零迁移」。
 #[test]
@@ -2953,26 +3058,6 @@ fn a_kanban_worktree_never_hosts_a_lead() {
     );
 }
 
-/// 旧 meta（本字段出现前落盘的文件）必须读成 epoch 0 / last_item_id None，
-/// 而不是解析失败——这是零迁移的硬要求（与 `pin_seq` / `reasoning_effort` 同款）。
-#[test]
-fn a_legacy_meta_without_the_new_fields_reads_as_epoch_zero() {
-    // 直接反序列化最老的 meta 形状：这条路径**不会**回退到 `rebuild_meta`，
-    // 因此只有 `#[serde(default)]` 在位时才能通过。
-    let legacy_json =
-        r#"{"thread_id":"t","cwd":"/w","model":"m","created_at":1,"updated_at":2,"title":null}"#;
-    let legacy: ThreadMeta = serde_json::from_str(legacy_json).unwrap();
-    assert_eq!(
-        legacy.content_epoch, 0,
-        "missing content_epoch must read as 0"
-    );
-    assert_eq!(
-        legacy.last_item_id, None,
-        "missing last_item_id must read as None"
-    );
-    assert_eq!(legacy.thread_id, "t", "other fields must survive");
-}
-
 /// 未读由两个时间戳派生：`last_completed_at > last_read_at`。
 ///
 /// 这条测试钉住判定式本身：新建的会话两个水位都是 0 ⇒ 不未读（旧数据零迁移
@@ -3106,29 +3191,6 @@ fn recording_the_same_completion_twice_writes_once() {
         .unwrap()
         .expect("thread exists");
     assert_eq!(third, at, "the completion watermark only moves forward");
-}
-
-/// 旧 meta 缺 `last_read_at`/`last_completed_at` 两个新字段：读成 0，且不得凭空造出未读。
-#[test]
-fn legacy_meta_without_read_watermarks_reads_as_zero() {
-    // 严格解析（绕过 `load()` 的 `rebuild_meta` 兜底），理由同
-    // `legacy_meta_without_tag_deserializes_to_none`。
-    let legacy_json =
-        r#"{"thread_id":"t","cwd":"/w","model":"m","created_at":1,"updated_at":2,"title":null}"#;
-    let legacy: ThreadMeta = serde_json::from_str(legacy_json)
-        .expect("old metas must deserialize into the current ThreadMeta");
-    assert_eq!(
-        legacy.last_read_at, 0,
-        "missing last_read_at must read as 0"
-    );
-    assert_eq!(
-        legacy.last_completed_at, 0,
-        "missing last_completed_at must read as 0"
-    );
-    assert!(
-        !legacy.is_unread(),
-        "a legacy thread must not sprout an unread dot"
-    );
 }
 
 #[test]
@@ -3651,50 +3713,6 @@ fn thread_lock_reports_io_failure_not_busy() {
     }
 }
 
-#[test]
-fn old_meta_without_forked_from_reads_as_none() {
-    let (_dir, s) = store();
-    // 既有 meta 文件全都没有 forked_from。缺 #[serde(default)] 时反序列化
-    // 会失败，load 走 rebuild_meta 兜底并把 cwd 冲成空串——这里同时断言 cwd。
-    std::fs::create_dir_all(&s.root).unwrap();
-    std::fs::write(
-        s.meta_path("thread-nofork"),
-        r#"{"thread_id":"thread-nofork","cwd":"/tmp/keep-me","model":"m","created_at":1,
-                "updated_at":1,"title":null,"permission_mode":"normal"}"#,
-    )
-    .unwrap();
-    let loaded = s.load("thread-nofork").unwrap().expect("meta must parse");
-    assert_eq!(loaded.meta.forked_from, None);
-    assert_eq!(
-        loaded.meta.cwd, "/tmp/keep-me",
-        "cwd 被冲成空串说明反序列化失败了，走了 rebuild_meta 兜底"
-    );
-}
-
-/// A meta written before baselines existed must read as "no record", not as
-/// a parse failure: those conversations are still openable, and activation
-/// decides what floor to give them.
-#[test]
-fn a_meta_without_a_baseline_reads_as_none() {
-    let (_dir, s) = store();
-    std::fs::create_dir_all(&s.root).unwrap();
-    std::fs::write(
-        s.meta_path("thread-legacy-baseline"),
-        r#"{"thread_id":"thread-legacy-baseline","cwd":"/tmp/keep-me","model":"m",
-                "created_at":1,"updated_at":1,"title":null,"permission_mode":"normal"}"#,
-    )
-    .unwrap();
-    let active = s
-        .load_for_activation("thread-legacy-baseline")
-        .unwrap()
-        .expect("legacy meta must still be readable");
-    assert_eq!(active.meta.sandbox_baseline, None);
-    assert_eq!(
-        active.meta.cwd, "/tmp/keep-me",
-        "cwd reset to empty means the meta failed to parse and was rebuilt"
-    );
-}
-
 /// Absent (compatible history) and present-but-null (a claim that cannot be
 /// honored) must not collapse into the same answer.
 #[test]
@@ -3804,25 +3822,6 @@ fn a_fork_inherits_the_source_baseline() {
         forked.meta.sandbox_baseline, meta.sandbox_baseline,
         "a fork must not adopt today's default instead of the source's sandbox"
     );
-}
-
-#[test]
-fn legacy_meta_with_removed_anchor_sha_still_deserializes() {
-    let (_dir, s) = store();
-    // `anchor_sha` 字段已从 `ThreadMeta` 删除，但盘上旧 meta 仍带着它。
-    // 必须零迁移、不报错地读进来（`ThreadMeta` 没有 `deny_unknown_fields`）。
-    std::fs::create_dir_all(&s.root).unwrap();
-    std::fs::write(
-        s.meta_path("thread-old"),
-        r#"{"thread_id":"thread-old","cwd":"/tmp","model":"m","created_at":1,"updated_at":1,
-                "title":null,"permission_mode":"normal","pin_seq":null,"board_project":null,
-                "card_id":null,"model_ref":null,"reasoning_effort":null,"tag":null,
-                "preserve_thinking":true,"extra_roots":[],"role":null,
-                "anchor_sha":"deadbeef"}"#,
-    )
-    .unwrap();
-    let loaded = s.load("thread-old").unwrap().expect("meta must parse");
-    assert_eq!(loaded.meta.thread_id, "thread-old");
 }
 
 // --- 跨进程会话写锁（Task 1）---

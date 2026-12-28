@@ -868,13 +868,12 @@ mod tests {
     /// 名（默认名唯一持有者是前端 `threadTags.ts`）；`save_tag_names` 是**按键合并**
     /// 而非整体替换，且与 `theme`/`relay_url` 共处同一文件时互不覆盖。
     #[test]
-    fn load_tag_names_returns_empty_map_when_absent() {
+    fn load_tag_names_empty_absent_stored_and_corrupt() {
+        // 缺席 → 空映射。
         let dir = tempfile::TempDir::new().unwrap();
-        assert!(load_tag_names(dir.path()).is_empty());
-    }
+        assert!(load_tag_names(dir.path()).is_empty(), "absent → empty map");
 
-    #[test]
-    fn load_tag_names_returns_only_stored_overrides() {
+        // 只回磁盘上实际存过的覆盖项。
         let dir = tempfile::TempDir::new().unwrap();
         let mut updates = std::collections::BTreeMap::new();
         updates.insert("red".to_string(), "紧急".to_string());
@@ -882,6 +881,16 @@ mod tests {
         let got = load_tag_names(dir.path());
         assert_eq!(got.len(), 1, "只存了 1 个键就只该回 1 个: {got:?}");
         assert_eq!(got.get("red").map(String::as_str), Some("紧急"));
+
+        // 坏形状当空映射。
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".yi-agent")).unwrap();
+        std::fs::write(
+            preferences_path(dir.path()),
+            r#"{"tag_names": "not-an-object"}"#,
+        )
+        .unwrap();
+        assert!(load_tag_names(dir.path()).is_empty(), "坏形状当空映射");
     }
 
     #[test]
@@ -1006,18 +1015,6 @@ mod tests {
         std::fs::write(&path, "not json").unwrap();
         assert!(!load_ces_demo_enabled(dir.path()));
     }
-
-    #[test]
-    fn load_tag_names_is_empty_on_corrupt_value_shape() {
-        let dir = tempfile::TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join(".yi-agent")).unwrap();
-        std::fs::write(
-            preferences_path(dir.path()),
-            r#"{"tag_names": "not-an-object"}"#,
-        )
-        .unwrap();
-        assert!(load_tag_names(dir.path()).is_empty(), "坏形状当空映射");
-    }
 }
 
 /// `load` 的日志回归测试。
@@ -1059,119 +1056,106 @@ mod warning_tests {
         (out, logged)
     }
 
-    /// 缺文件是正常的首次运行,不能告警(否则日志被噪声淹没)。
+    /// 缺文件是正常的首次运行,不能告警(否则日志被噪声淹没)。存在却读不出来
+    /// (这里把 `preferences.json` 造成目录)必须 warn 且指明路径;存在但损坏
+    /// (非法 JSON)必须 warn 且与「读失败」措辞可区分——同时覆盖 `load` 与
+    /// `load_tag_names` 两条路径。
     #[test]
-    fn a_missing_file_is_not_logged() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let (theme, logged) = capture_logs(|| load(dir.path()));
-        assert_eq!(theme, Theme::Auto);
-        assert!(
-            logged.is_empty(),
-            "a genuinely missing file must not warn: {logged}"
-        );
-    }
-
-    /// 存在却读不出来(这里把 `preferences.json` 造成目录):必须 warn 且指明路径。
-    #[test]
-    fn an_unreadable_file_is_logged_and_falls_back_to_auto() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let prefs = dir.path().join(".yi-agent").join("preferences.json");
-        std::fs::create_dir_all(&prefs).unwrap(); // 目录 → read_to_string 失败且非 NotFound
-        let (theme, logged) = capture_logs(|| load(dir.path()));
-        assert_eq!(theme, Theme::Auto);
-        assert!(logged.contains("WARN"), "must be a warning: {logged}");
-        assert!(
-            logged.contains("preferences.json"),
-            "must name the file: {logged}"
-        );
-        assert!(
-            logged.contains("could not read"),
-            "must distinguish the read failure: {logged}"
-        );
-        assert!(
-            !logged.contains("invalid"),
-            "a read failure is not a parse failure: {logged}"
-        );
-    }
-
-    /// 存在但损坏(非法 JSON):必须 warn 且与「读失败」措辞可区分。
-    #[test]
-    fn a_corrupt_file_is_logged_and_falls_back_to_auto() {
-        let dir = tempfile::TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join(".yi-agent")).unwrap();
-        std::fs::write(preferences_path(dir.path()), "not json at all").unwrap();
-        let (theme, logged) = capture_logs(|| load(dir.path()));
-        assert_eq!(theme, Theme::Auto);
-        assert!(logged.contains("WARN"), "must be a warning: {logged}");
-        assert!(
-            logged.contains("preferences.json"),
-            "must name the file: {logged}"
-        );
-        assert!(
-            logged.contains("invalid"),
-            "must distinguish the parse failure: {logged}"
-        );
-        assert!(
-            !logged.contains("could not read"),
-            "a parse failure is not a read failure: {logged}"
-        );
-    }
-
-    /// 缺文件是正常的首次运行,不能告警。
-    #[test]
-    fn a_missing_tag_names_file_is_not_logged() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let (_names, logged) = capture_logs(|| load_tag_names(dir.path()));
-        assert!(
-            logged.is_empty(),
-            "a genuinely missing file must not warn: {logged}"
-        );
-    }
-
-    /// 存在却读不出来:必须 warn 且指明路径,与「解析失败」措辞可区分。
-    #[test]
-    fn an_unreadable_tag_names_file_is_logged_and_falls_back_to_empty() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let prefs = dir.path().join(".yi-agent").join("preferences.json");
-        std::fs::create_dir_all(&prefs).unwrap(); // 目录 → read_to_string 失败且非 NotFound
-        let (names, logged) = capture_logs(|| load_tag_names(dir.path()));
-        assert!(names.is_empty());
-        assert!(logged.contains("WARN"), "must be a warning: {logged}");
-        assert!(
-            logged.contains("preferences.json"),
-            "must name the file: {logged}"
-        );
-        assert!(
-            logged.contains("could not read"),
-            "must distinguish the read failure: {logged}"
-        );
-        assert!(
-            !logged.contains("invalid"),
-            "a read failure is not a parse failure: {logged}"
-        );
-    }
-
-    /// 存在但损坏(非法 JSON):必须 warn 且与「读失败」措辞可区分。
-    #[test]
-    fn a_corrupt_tag_names_file_is_logged_and_falls_back_to_empty() {
-        let dir = tempfile::TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join(".yi-agent")).unwrap();
-        std::fs::write(preferences_path(dir.path()), "not json at all").unwrap();
-        let (names, logged) = capture_logs(|| load_tag_names(dir.path()));
-        assert!(names.is_empty());
-        assert!(logged.contains("WARN"), "must be a warning: {logged}");
-        assert!(
-            logged.contains("preferences.json"),
-            "must name the file: {logged}"
-        );
-        assert!(
-            logged.contains("invalid"),
-            "must distinguish the parse failure: {logged}"
-        );
-        assert!(
-            !logged.contains("could not read"),
-            "a parse failure is not a read failure: {logged}"
-        );
+    fn load_logging_matrix() {
+        #[derive(Clone, Copy)]
+        enum Loader {
+            Theme,
+            TagNames,
+        }
+        #[derive(Clone, Copy)]
+        enum State {
+            Missing,
+            Unreadable,
+            Corrupt,
+        }
+        fn assert_logging(label: &str, state: State, logged: &str) {
+            match state {
+                State::Missing => assert!(
+                    logged.is_empty(),
+                    "{label}: a genuinely missing file must not warn: {logged}"
+                ),
+                State::Unreadable => {
+                    assert!(
+                        logged.contains("WARN"),
+                        "{label}: must be a warning: {logged}"
+                    );
+                    assert!(
+                        logged.contains("preferences.json"),
+                        "{label}: must name the file: {logged}"
+                    );
+                    assert!(
+                        logged.contains("could not read"),
+                        "{label}: must distinguish the read failure: {logged}"
+                    );
+                    assert!(
+                        !logged.contains("invalid"),
+                        "{label}: a read failure is not a parse failure: {logged}"
+                    );
+                }
+                State::Corrupt => {
+                    assert!(
+                        logged.contains("WARN"),
+                        "{label}: must be a warning: {logged}"
+                    );
+                    assert!(
+                        logged.contains("preferences.json"),
+                        "{label}: must name the file: {logged}"
+                    );
+                    assert!(
+                        logged.contains("invalid"),
+                        "{label}: must distinguish the parse failure: {logged}"
+                    );
+                    assert!(
+                        !logged.contains("could not read"),
+                        "{label}: a parse failure is not a read failure: {logged}"
+                    );
+                }
+            }
+        }
+        let loaders = [Loader::Theme, Loader::TagNames];
+        let states = [State::Missing, State::Unreadable, State::Corrupt];
+        for loader in loaders {
+            for state in states {
+                let label = match (loader, state) {
+                    (Loader::Theme, State::Missing) => "theme/missing",
+                    (Loader::Theme, State::Unreadable) => "theme/unreadable",
+                    (Loader::Theme, State::Corrupt) => "theme/corrupt",
+                    (Loader::TagNames, State::Missing) => "tag_names/missing",
+                    (Loader::TagNames, State::Unreadable) => "tag_names/unreadable",
+                    (Loader::TagNames, State::Corrupt) => "tag_names/corrupt",
+                };
+                let dir = tempfile::TempDir::new().unwrap();
+                match state {
+                    State::Missing => {}
+                    State::Unreadable => {
+                        let prefs = dir.path().join(".yi-agent").join("preferences.json");
+                        std::fs::create_dir_all(&prefs).unwrap();
+                        // 目录 → read_to_string 失败且非 NotFound
+                    }
+                    State::Corrupt => {
+                        std::fs::create_dir_all(dir.path().join(".yi-agent")).unwrap();
+                        std::fs::write(preferences_path(dir.path()), "not json at all").unwrap();
+                    }
+                }
+                match loader {
+                    Loader::Theme => {
+                        let (theme, logged) = capture_logs(|| load(dir.path()));
+                        assert_eq!(theme, Theme::Auto, "{label}: fallback theme");
+                        assert_logging(label, state, &logged);
+                    }
+                    Loader::TagNames => {
+                        let (names, logged) = capture_logs(|| load_tag_names(dir.path()));
+                        assert!(names.is_empty(), "{label}: fallback tag names");
+                        assert_logging(label, state, &logged);
+                    }
+                }
+            }
+        }
     }
 }
 
