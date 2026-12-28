@@ -87,30 +87,19 @@ describe("slash command catalog", () => {
 });
 
 describe("parseSlashInput", () => {
-  it("parses a bare command with no args", () => {
-    expect(parseSlashInput("/usage")).toEqual({ kind: "command", name: "usage", args: null });
-  });
-
-  it("parses a command with args, trimmed", () => {
-    expect(parseSlashInput("/help   usage  ")).toEqual({
-      kind: "command",
-      name: "help",
-      args: "usage",
-    });
-  });
-
-  it("leaves plain text alone", () => {
-    expect(parseSlashInput("hello")).toEqual({ kind: "none" });
-  });
-
-  it("treats a first token with two or more slashes as a path", () => {
+  it("parses slash input into command, path, and none kinds", () => {
     // TUI parity: /Users/me/src is a path, not the /Users command.
-    expect(parseSlashInput("/Users/me/src")).toEqual({ kind: "path" });
-    expect(parseSlashInput("/tmp/some/dir explain this")).toEqual({ kind: "path" });
-  });
-
-  it("still treats a single-slash token as a command", () => {
-    expect(parseSlashInput("/tmp")).toEqual({ kind: "command", name: "tmp", args: null });
+    const cases: Array<[string, unknown]> = [
+      ["/usage", { kind: "command", name: "usage", args: null }],
+      ["/help   usage  ", { kind: "command", name: "help", args: "usage" }],
+      ["hello", { kind: "none" }],
+      ["/Users/me/src", { kind: "path" }],
+      ["/tmp/some/dir explain this", { kind: "path" }],
+      ["/tmp", { kind: "command", name: "tmp", args: null }],
+    ];
+    for (const [input, expected] of cases) {
+      expect(parseSlashInput(input), input).toEqual(expected);
+    }
   });
 });
 
@@ -135,12 +124,15 @@ describe("help groups", () => {
 
 // 去掉安全白名单或把未知命令默认放行时，这组测试必须失败。
 describe("mid-turn slash policy", () => {
-  it.each([
-    ["help", true], ["usage", true], ["config", true], ["context", true],
-    ["persistent", true],
-    ["clear", false], ["compact", false], ["fork", false], ["nope", false],
-  ])("classifies %s as available=%s", (name, available) => {
-    expect(canRunSlashDuringTurn(name)).toBe(available);
+  it("classifies commands as available or blocked during a turn", () => {
+    const cases: Array<[string, boolean]> = [
+      ["help", true], ["usage", true], ["config", true], ["context", true],
+      ["persistent", true],
+      ["clear", false], ["compact", false], ["fork", false], ["nope", false],
+    ];
+    for (const [name, available] of cases) {
+      expect(canRunSlashDuringTurn(name), name).toBe(available);
+    }
   });
 });
 

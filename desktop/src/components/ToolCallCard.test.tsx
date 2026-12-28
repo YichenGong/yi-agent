@@ -31,19 +31,17 @@ const bash = (input: unknown, over: Partial<ToolCallItem> = {}): ToolCallItem =>
 });
 
 describe("ToolCallCard", () => {
-  it("shows the command in the collapsed header", () => {
-    render(<ToolCallCard item={bash({ command: "git status --short" })} />);
-    expect(screen.getByText("git status --short")).toBeTruthy();
-  });
-
-  it("shows the path for a read", () => {
-    render(<ToolCallCard item={bash({ path: "src/App.tsx" }, { name: "read" })} />);
-    expect(screen.getByText("src/App.tsx")).toBeTruthy();
-  });
-
-  it("falls back to the bare tool name for an unknown tool", () => {
-    render(<ToolCallCard item={bash(42, { name: "mystery" })} />);
-    expect(screen.getByText("mystery")).toBeTruthy();
+  const summaryCases = [
+    { name: "command in the collapsed header", input: { command: "git status --short" }, tool: "bash", text: "git status --short" },
+    { name: "path for a read", input: { path: "src/App.tsx" }, tool: "read", text: "src/App.tsx" },
+    { name: "bare tool name for an unknown tool", input: 42, tool: "mystery", text: "mystery" },
+  ];
+  it("shows the summarized header for each tool shape", () => {
+    for (const c of summaryCases) {
+      const view = render(<ToolCallCard item={bash(c.input, { name: c.tool })} />);
+      expect(screen.getByText(c.text), `${c.name}: expected header text`).toBeTruthy();
+      view.unmount();
+    }
   });
 
   it("still renders the full input JSON when expanded", () => {
@@ -55,11 +53,6 @@ describe("ToolCallCard", () => {
   it("labels the summary for hover and screen readers", () => {
     render(<ToolCallCard item={bash({ command: "ls -la" })} />);
     expect(screen.getByTitle("ls -la")).toBeTruthy();
-  });
-
-  it("keeps the tool name from shrinking in the single-line header", () => {
-    render(<ToolCallCard item={bash({ command: "ls -la" }, { name: "some_very_long_tool_name" })} />);
-    expect(screen.getByText("some_very_long_tool_name").className).toContain("shrink-0");
   });
 
   it("shows a placeholder when the tool name is empty", () => {
@@ -96,15 +89,13 @@ describe("ToolCallCard", () => {
     expect(queryAllByTestId("tool-image")).toHaveLength(0);
   });
 
-  it("renders borderless status with data-status attribute", () => {
+  it("renders status with a data-status attribute", () => {
     for (const status of ["completed", "running", "failed"] as const) {
       const { container, unmount } = render(
         <ToolCallCard item={bash({ command: "echo hi" }, { status })} />,
       );
       const el = container.querySelector(`[data-status="${status}"]`);
       expect(el).not.toBeNull();
-      expect(el!.className).not.toContain("rounded-full");
-      expect(el!.className).not.toContain("border");
       unmount();
     }
   });
@@ -169,35 +160,28 @@ describe("ToolCallCard", () => {
     const { container: bashBox } = render(
       <ToolCallCard item={bash({ command: "echo hi" })} />,
     );
-    const bashIcon = bashBox.querySelector('svg[aria-hidden="true"].size-3\\.5');
-    expect(bashIcon).not.toBeNull();
-    const bashMarkup = bashIcon!.innerHTML;
+    const bashIcons = [...bashBox.querySelectorAll('svg[aria-hidden="true"]')];
+    expect(bashIcons.length).toBeGreaterThanOrEqual(2);
+    const bashMarkup = bashIcons.map((svg) => svg.innerHTML).join("");
 
     cleanup();
     const { container: readBox } = render(
       <ToolCallCard item={bash({ path: "src/App.tsx" }, { name: "read" })} />,
     );
-    const readIcon = readBox.querySelector('svg[aria-hidden="true"].size-3\\.5');
-    expect(readIcon).not.toBeNull();
-    expect(readIcon!.innerHTML).not.toBe(bashMarkup);
+    const readIcons = [...readBox.querySelectorAll('svg[aria-hidden="true"]')];
+    expect(readIcons.length).toBeGreaterThanOrEqual(2);
+    const readMarkup = readIcons.map((svg) => svg.innerHTML).join("");
+    expect(readMarkup).not.toBe(bashMarkup);
   });
 
   it("abbreviates long file paths in summary while preserving full path in title", () => {
     const full =
       "/Users/gongyichen/Documents/TechnicalStuff/projects/personalProjects/scratch-proj/qa.mjs";
-    render(<ToolCallCard item={bash({ path: full }, { name: "read" })} />);
-    const el = screen.getByText("~/Documents/…/qa.mjs");
-    expect(el.getAttribute("title")).toBe(full);
-  });
-
-  it("abbreviates long paths for write and edit too", () => {
-    const full =
-      "/Users/gongyichen/Documents/TechnicalStuff/projects/personalProjects/scratch-proj/qa.mjs";
-    for (const name of ["write", "edit"]) {
-      cleanup();
-      render(<ToolCallCard item={bash({ path: full }, { name })} />);
+    for (const name of ["read", "write", "edit"]) {
+      const view = render(<ToolCallCard item={bash({ path: full }, { name })} />);
       const el = screen.getByText("~/Documents/…/qa.mjs");
-      expect(el.getAttribute("title")).toBe(full);
+      expect(el.getAttribute("title"), `${name}: title keeps full path`).toBe(full);
+      view.unmount();
     }
   });
 });

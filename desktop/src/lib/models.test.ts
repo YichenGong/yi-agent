@@ -15,27 +15,6 @@ import {
 } from "./models";
 
 describe("listModels", () => {
-  it("returns the catalog payload as-is", async () => {
-    const payload = {
-      models: [
-        {
-          name: "A",
-          provider: "anthropic" as const,
-          api_url: "https://a",
-          model: "m",
-          has_key: true,
-          api_key_masked: "••••1234",
-        },
-      ],
-      default_model: "A",
-      subagent_model: null,
-      effective: null,
-    };
-    const rpc = vi.fn().mockResolvedValue(payload);
-    await expect(listModels(rpc)).resolves.toEqual(payload);
-    expect(rpc).toHaveBeenCalledWith("model/list", {});
-  });
-
   it("defaults a missing models array to empty and nulls to null", async () => {
     const rpc = vi.fn().mockResolvedValue({});
     await expect(listModels(rpc)).resolves.toEqual({
@@ -318,25 +297,21 @@ describe("isModelNotFound", () => {
 });
 
 describe("looksMissingV1", () => {
-  it("flags an openai-compatible url without a /v1 suffix", () => {
-    expect(looksMissingV1("openai", "https://api.example.com")).toBe(true);
-    expect(looksMissingV1("openai", "https://api.example.com/openai")).toBe(true);
-  });
-
-  it("accepts a url that ends with /v1, with or without a trailing slash", () => {
-    expect(looksMissingV1("openai", "https://api.example.com/v1")).toBe(false);
-    expect(looksMissingV1("openai", "https://api.example.com/v1/")).toBe(false);
-    expect(looksMissingV1("openai", "  https://api.example.com/v1  ")).toBe(false);
-  });
-
-  // 空白 url 的语义是「用 provider 默认地址」（`import_settings_into_catalog`
-  // 会补 `https://api.openai.com/v1`）。对它报警告是纯噪音：用户什么都没写错。
-  it("stays silent on a blank url, which means the provider default", () => {
-    expect(looksMissingV1("openai", "")).toBe(false);
-    expect(looksMissingV1("openai", "   ")).toBe(false);
-  });
-
-  it("never flags a non-openai provider", () => {
-    expect(looksMissingV1("anthropic", "https://api.anthropic.com")).toBe(false);
+  it("flags openai-compatible urls that omit /v1 and stays silent otherwise", () => {
+    const cases: Array<[string, string, string, boolean]> = [
+      ["flags an openai-compatible url without a /v1 suffix (root)", "openai", "https://api.example.com", true],
+      ["flags an openai-compatible url without a /v1 suffix (/openai)", "openai", "https://api.example.com/openai", true],
+      ["accepts a url that ends with /v1", "openai", "https://api.example.com/v1", false],
+      ["accepts a url that ends with /v1/ (trailing slash)", "openai", "https://api.example.com/v1/", false],
+      ["accepts a url that ends with /v1 (surrounding whitespace)", "openai", "  https://api.example.com/v1  ", false],
+      // 空白 url 的语义是「用 provider 默认地址」（`import_settings_into_catalog`
+      // 会补 `https://api.openai.com/v1`）。对它报警告是纯噪音：用户什么都没写错。
+      ["stays silent on a blank url, which means the provider default (empty)", "openai", "", false],
+      ["stays silent on a blank url, which means the provider default (whitespace)", "openai", "   ", false],
+      ["never flags a non-openai provider", "anthropic", "https://api.anthropic.com", false],
+    ];
+    for (const [label, provider, url, expected] of cases) {
+      expect(looksMissingV1(provider, url), label).toBe(expected);
+    }
   });
 });

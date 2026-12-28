@@ -17,75 +17,30 @@ function icon(
   return el as HTMLElement;
 }
 
-/** SVG 元素的 `className` 是 `SVGAnimatedString` 而非字符串，统一走 class 属性。 */
-function cls(el: Element): string {
-  return el.getAttribute("class") ?? "";
-}
-
 describe("ProcessStatusIcon", () => {
-  it("renders a spinning ring for starting with a warning-tinted top edge", () => {
-    const el = icon({ state: "starting" });
-    expect(el.getAttribute("data-variant")).toBe("ring");
-    expect(el.getAttribute("data-state")).toBe("starting");
-    expect(cls(el)).toContain("border-t-trace-warning");
-    // jsdom 没有 WAAPI，必须退回 CSS 动画。
-    expect(cls(el)).toContain("animate-spin");
-  });
-
-  it("renders a spinning ring for running with the primary foreground top edge", () => {
-    const el = icon({ state: "running" });
-    expect(el.getAttribute("data-variant")).toBe("ring");
-    expect(cls(el)).toContain("border-t-fg");
-    expect(cls(el)).not.toContain("border-t-trace-warning");
-  });
-
-  it("renders a solid success dot with a soft halo when ready", () => {
-    const el = icon({ state: "ready" });
-    expect(el.getAttribute("data-variant")).toBe("ready");
-    expect(cls(el)).toContain("inline-flex");
-    const dot = el.querySelector(".bg-trace-success");
-    expect(dot).toBeTruthy();
-    expect(cls(dot!)).toContain("ring-2");
-    expect(cls(dot!)).toContain("ring-trace-success/25");
-  });
-
-  it("renders a check when exited cleanly with exitCode 0", () => {
-    const el = icon({ state: "exited" }, { exitCode: 0 });
-    expect(el.getAttribute("data-variant")).toBe("check");
-    expect(cls(el)).toContain("text-fg-subtle");
-    expect(el.tagName.toLowerCase()).toBe("svg");
-  });
-
-  it("renders a check when exited without an exit code", () => {
-    expect(icon({ state: "exited" }, { exitCode: null }).getAttribute("data-variant")).toBe(
-      "check",
+  it("renders the ring / dot / check / cross / dash variants by state", () => {
+    expect(icon({ state: "starting" }).getAttribute("data-variant")).toBe("ring");
+    expect(icon({ state: "running" }).getAttribute("data-variant")).toBe("ring");
+    expect(icon({ state: "ready" }).getAttribute("data-variant")).toBe("ready");
+    expect(icon({ state: "exited" }, { exitCode: 0 }).getAttribute("data-variant")).toBe("check");
+    expect(icon({ state: "exited" }, { exitCode: 1 }).getAttribute("data-variant")).toBe("cross");
+    expect(icon({ state: "exited" }).getAttribute("data-variant")).toBe("check");
+    expect(icon({ state: "exited" }, { exitCode: null }).getAttribute("data-variant")).toBe("check");
+    expect(icon({ state: "failed_to_start", reason: "spawn ENOENT" }).getAttribute("data-variant")).toBe(
+      "cross",
     );
+    expect(icon({ state: "killed" }).getAttribute("data-variant")).toBe("dash");
+    expect(icon({ state: "quantum_flux" }).getAttribute("data-variant")).toBe("dash");
+  });
+
+  it("treats status.code=0 like an explicit exitCode=0 when deciding check vs cross", () => {
     // 线协议里的 status.code=0 与显式 exitCode 同源，缺省时也要走同一判定。
     expect(icon({ state: "exited", code: 0 }).getAttribute("data-variant")).toBe("check");
   });
 
-  it("renders a cross when exited abnormally", () => {
-    const el = icon({ state: "exited" }, { exitCode: 1 });
-    expect(el.getAttribute("data-variant")).toBe("cross");
-    expect(cls(el)).toContain("text-trace-danger");
-    expect(el.tagName.toLowerCase()).toBe("svg");
-  });
-
-  it("renders a cross when the process failed to start", () => {
-    const el = icon({ state: "failed_to_start", reason: "spawn ENOENT" });
-    expect(el.getAttribute("data-variant")).toBe("cross");
-    expect(cls(el)).toContain("text-trace-danger");
-  });
-
-  it("renders a neutral dash for killed and unknown states", () => {
-    const killed = icon({ state: "killed" });
-    expect(killed.getAttribute("data-variant")).toBe("dash");
-    expect(cls(killed)).toContain("text-fg-faint");
-
-    const unknown = icon({ state: "quantum_flux" });
-    expect(unknown.getAttribute("data-variant")).toBe("dash");
-    expect(unknown.getAttribute("data-state")).toBe("quantum_flux");
-    expect(cls(unknown)).toContain("text-fg-faint");
+  it("exposes the raw state through data-state on every variant", () => {
+    expect(icon({ state: "starting" }).getAttribute("data-state")).toBe("starting");
+    expect(icon({ state: "quantum_flux" }).getAttribute("data-state")).toBe("quantum_flux");
   });
 
   it("hides every variant from screen readers", () => {

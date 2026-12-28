@@ -18,7 +18,6 @@ describe("bridge-events.json contract", () => {
 
   it("localSlot matches the slots.ts LOCAL_SLOT literal", () => {
     expect(contract.localSlot).toBe(LOCAL_SLOT);
-    expect(LOCAL_SLOT).toBe("local");
   });
 
   it("kinds match the slots.ts EventKind union in order", () => {

@@ -6,25 +6,22 @@ import { CacheNotice } from "./CacheNotice";
 afterEach(cleanup);
 
 describe("CacheNotice", () => {
-  it("says it is syncing while the catch-up is in flight", () => {
+  it("shows the syncing, failure, and offline wording and prefers failure over syncing", () => {
     render(<CacheNotice syncing />);
     expect(screen.getByRole("status").textContent).toBe("正在同步…");
-  });
+    cleanup();
 
-  it("names the failure instead of blaming the connection", () => {
     render(<CacheNotice failed />);
-    const text = screen.getByRole("status").textContent ?? "";
-    expect(text).toContain("内容加载失败");
+    const failedText = screen.getByRole("status").textContent ?? "";
+    expect(failedText).toContain("内容加载失败");
     // 反向断言：失败态不许再说「断开」——连接可能明明是通的。
-    expect(text).not.toContain("断开");
-  });
+    expect(failedText).not.toContain("断开");
+    cleanup();
 
-  it("prefers the failure wording over the syncing wording", () => {
     render(<CacheNotice syncing failed />);
     expect(screen.getByRole("status").textContent).toContain("内容加载失败");
-  });
+    cleanup();
 
-  it("keeps the offline wording when nothing is cached", () => {
     render(<CacheNotice savedAt={null} />);
     expect(screen.getByRole("status").textContent).toBe("内容未缓存 · 连接断开");
   });

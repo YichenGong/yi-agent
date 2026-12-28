@@ -21,66 +21,26 @@ function base(over: Partial<SideInputPolicyInput> = {}): SideInputPolicyInput {
 
 import { setActiveLocale } from "./i18n";
 describe("parseSideCommand", () => {
-  it("parses /side with a question, trimming only the command boundary", () => {
-    expect(parseSideCommand("/side why is this slow?")).toEqual({
-      kind: "open",
-      question: "why is this slow?",
-    });
-  });
-
-  it("keeps inner whitespace of the question intact", () => {
+  it("parses side commands, invalid forms, and ordinary text", () => {
     // 问题正文是用户要发给模型的内容，不是命令的一部分：只 trim 边界。
-    expect(parseSideCommand("/btw   a  b  ")).toEqual({
-      kind: "open",
-      question: "a  b",
-    });
-  });
-
-  it("allows an empty question", () => {
-    expect(parseSideCommand("/side")).toEqual({ kind: "open", question: "" });
-    expect(parseSideCommand("/btw   ")).toEqual({ kind: "open", question: "" });
-  });
-
-  it("treats a newline right after the command as an empty question", () => {
-    expect(parseSideCommand("/side\nwhy?")).toEqual({
-      kind: "open",
-      question: "why?",
-    });
-  });
-
-  it("does not treat /sidebar as /side", () => {
-    expect(parseSideCommand("/sidebar")).toBeNull();
-  });
-
-  it("reports /back with arguments as invalid rather than ignoring them", () => {
-    expect(parseSideCommand("/back now")).toEqual({
-      kind: "invalid",
-      message: "/back 不接受参数",
-    });
-  });
-
-  it("reports /side-close with arguments as invalid", () => {
-    expect(parseSideCommand("/side-close please")).toEqual({
-      kind: "invalid",
-      message: "/side-close 不接受参数",
-    });
-  });
-
-  it("parses bare /back and /side-close", () => {
-    expect(parseSideCommand("/back")).toEqual({ kind: "back" });
-    expect(parseSideCommand("/side-close")).toEqual({ kind: "close" });
-  });
-
-  it("leaves ordinary text and absolute paths alone", () => {
-    expect(parseSideCommand("why is it slow")).toBeNull();
-    expect(parseSideCommand("/Users/me/src")).toBeNull();
-  });
-
-  it("does not confuse /btw with a close command", () => {
-    expect(parseSideCommand("/btw what about tests")).toEqual({
-      kind: "open",
-      question: "what about tests",
-    });
+    const cases: Array<[string, unknown]> = [
+      ["/side why is this slow?", { kind: "open", question: "why is this slow?" }],
+      ["/btw   a  b  ", { kind: "open", question: "a  b" }],
+      ["/side", { kind: "open", question: "" }],
+      ["/btw   ", { kind: "open", question: "" }],
+      ["/side\nwhy?", { kind: "open", question: "why?" }],
+      ["/sidebar", null],
+      ["/back now", { kind: "invalid", message: "/back 不接受参数" }],
+      ["/side-close please", { kind: "invalid", message: "/side-close 不接受参数" }],
+      ["/back", { kind: "back" }],
+      ["/side-close", { kind: "close" }],
+      ["why is it slow", null],
+      ["/Users/me/src", null],
+      ["/btw what about tests", { kind: "open", question: "what about tests" }],
+    ];
+    for (const [input, expected] of cases) {
+      expect(parseSideCommand(input), input).toEqual(expected);
+    }
   });
 });
 

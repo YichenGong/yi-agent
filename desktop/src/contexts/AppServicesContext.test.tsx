@@ -75,33 +75,14 @@ describe("AppServicesContext", () => {
     spy.mockRestore();
   });
 
-  it("hands the very same object to both hooks under a provider", () => {
-    const services = makeServices();
-    let seenRequired: AppServices | null = null;
-    let seenOptional: AppServices | null = null;
-
-    function Capture() {
-      seenRequired = useAppServices();
-      seenOptional = useOptionalAppServices();
-      return null;
-    }
-
-    render(
-      <AppServicesProvider value={services}>
-        <Capture />
-      </AppServicesProvider>,
-    );
-
-    expect(seenRequired).toBe(services);
-    expect(seenOptional).toBe(services);
-  });
-
-  it("keeps the value reference stable across unrelated parent re-renders", () => {
+  it("hands the same object to both hooks and keeps it stable across parent re-renders", () => {
     const services = makeServices();
     const seen: AppServices[] = [];
+    let optionalSeen: AppServices | null = null;
 
     function Capture() {
       seen.push(useAppServices());
+      optionalSeen = useOptionalAppServices();
       return null;
     }
 
@@ -124,8 +105,10 @@ describe("AppServicesContext", () => {
     fireEvent.click(screen.getByText("bump"));
 
     expect(screen.getByTestId("bumps").textContent).toBe("1");
+    expect(optionalSeen).toBe(services);
     expect(seen.length).toBeGreaterThanOrEqual(2);
     // 同一个对象身份，否则每次父重渲染都会让全部消费方级联重渲染。
     expect(new Set(seen).size).toBe(1);
+    expect(seen[0]).toBe(services);
   });
 });

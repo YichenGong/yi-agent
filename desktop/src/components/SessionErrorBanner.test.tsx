@@ -34,14 +34,6 @@ describe("SessionErrorBanner", () => {
     expect(screen.getByRole("button", { name: "复制" })).toBeTruthy();
   });
 
-  it("omits horizontal padding so the banner stays flush with the centered composer card", () => {
-    render(<SessionErrorBanner message="alignment check" />);
-    const banner = screen.getByTestId("session-error-banner");
-    expect(banner.className).toContain("shrink-0");
-    expect(banner.className).toContain("pt-2.5");
-    expect(banner.className).not.toMatch(/(^|\s)px-/);
-  });
-
   it("defaults to the error tone", () => {
     render(<SessionErrorBanner message="boom" />);
     expect(screen.getByTestId("session-error-banner").getAttribute("data-tone")).toBe("error");

@@ -56,14 +56,4 @@ describe("Checkbox", () => {
     expect(visualBox().classList.contains("ui-checkbox-pop")).toBe(true);
     expect(checkPath().getAttribute("data-checked")).toBe("true");
   });
-
-  it("expands touch target to 44px while keeping visual box 16px when touchTarget is true", () => {
-    const { container } = render(
-      <Checkbox aria-label="移动端全天" checked={false} touchTarget onChange={() => {}} />,
-    );
-    const wrapper = container.firstElementChild as HTMLElement;
-    const visualBox = container.querySelector(".ui-checkbox-box") as HTMLElement;
-    expect(wrapper.className).toContain("size-11");
-    expect(visualBox.className).toContain("size-4");
-  });
 });

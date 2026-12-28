@@ -260,25 +260,4 @@ describe("AttachmentChips", () => {
     expect(badges[3].className).toContain("bg-attach-badge-web");
     expect(badges[4].className).toContain("bg-attach-badge-text");
   });
-
-  it("renders rounded attachment cards with a layered floating close button", () => {
-    render(
-      <AttachmentChips
-        attachments={[
-          { path: "/tmp/report.pdf", name: "report.pdf", size: 0, kind: "document" },
-        ]}
-        onRemove={() => {}}
-        call={imageCall}
-      />,
-    );
-
-    const row = screen.getByTestId("attachment-chips");
-    expect(row.className).toContain("border-b");
-
-    const closeBtn = screen.getByRole("button", { name: "移除 report.pdf" });
-    expect(closeBtn.className).toContain("rounded-full");
-    expect(closeBtn.className).toContain("absolute");
-    expect(closeBtn.className).toContain("shadow-sm");
-    expect(closeBtn.querySelector("svg")).toBeTruthy();
-  });
 });

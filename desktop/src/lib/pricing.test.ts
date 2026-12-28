@@ -42,13 +42,14 @@ describe("estimateCost", () => {
 });
 
 describe("formatCost", () => {
-  it("shows em dash for null", () => {
-    expect(formatCost(null)).toBe("—");
-  });
-  it("shows < $0.01 for tiny non-zero costs", () => {
-    expect(formatCost(0.0001)).toBe("< $0.01");
-  });
-  it("shows four decimals otherwise", () => {
-    expect(formatCost(0.0123)).toBe("$0.0123");
+  it("formats null, tiny, and normal costs", () => {
+    const cases: Array<[string, number | null, string]> = [
+      ["shows em dash for null", null, "—"],
+      ["shows < $0.01 for tiny non-zero costs", 0.0001, "< $0.01"],
+      ["shows four decimals otherwise", 0.0123, "$0.0123"],
+    ];
+    for (const [label, cost, expected] of cases) {
+      expect(formatCost(cost), label).toBe(expected);
+    }
   });
 });

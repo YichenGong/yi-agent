@@ -127,19 +127,22 @@ describe("SettingsFlagsTab lead_max_auto_exchanges", () => {
     );
   });
 
-  it.each(["0", "99", "1.5", ""])(
-    "shows a range error for %j and sends no write",
-    async (value) => {
+  it("shows a range error and sends no write for each invalid value", async () => {
+    for (const value of ["0", "99", "1.5", ""]) {
       const call = makeCall({ lead_max_auto_exchanges: 10 });
-      render(<SettingsFlagsTab call={call} />);
+      const view = render(<SettingsFlagsTab call={call} />);
       const input = await screen.findByRole("spinbutton", { name: "双向自动交互上限" });
       fireEvent.change(input, { target: { value } });
       fireEvent.blur(input);
       const alert = await screen.findByRole("alert");
-      expect(alert.textContent).toMatch(/1–50/);
-      expect(call).not.toHaveBeenCalledWith("ui/settings/write", expect.anything());
-    },
-  );
+      expect(alert.textContent, `${JSON.stringify(value)}: range error`).toMatch(/1–50/);
+      expect(call, `${JSON.stringify(value)}: no write sent`).not.toHaveBeenCalledWith(
+        "ui/settings/write",
+        expect.anything(),
+      );
+      view.unmount();
+    }
+  });
 
   it("does not render the limit input for other flag rows", async () => {
     const call = makeCall({ lead_max_auto_exchanges: 10 });

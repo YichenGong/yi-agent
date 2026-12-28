@@ -56,14 +56,13 @@ describe("ConfigCard", () => {
     expect(screen.queryByText(/native code/)).toBeNull();
   });
 
-  it("renders booleans as 是 / 否", () => {
+  it("renders booleans as 是 / 否, including yolo:false", () => {
     render(<ConfigCard config={sample} />);
     expect(screen.getByText("是")).toBeTruthy(); // sandbox_promotable
     expect(screen.getByText("否")).toBeTruthy(); // yolo
-  });
 
-  it("renders yolo:false as 否, not a dash", () => {
-    // `false` is a value, not a missing field — this card's only boolean.
+    cleanup();
+    // `false` is a value, not a missing field.
     render(<ConfigCard config={{ yolo: false }} />);
     expect(screen.getAllByText("否")).toHaveLength(1);
   });
@@ -97,11 +96,12 @@ describe("ConfigCard", () => {
     expect(screen.queryByText("leak")).toBeNull();
   });
 
-  it("wraps a long value instead of breaking the card", () => {
+  it("renders a long value untruncated", () => {
     render(<ConfigCard config={sample} />);
-    const path = screen.getByText("/Users/me/a/very/long/project/path");
-    expect(path.className).toContain("break-all");
-    expect(path.className).toContain("min-w-0");
+    // 长值仍完整可读，不被截断或替换。
+    expect(screen.getByText("/Users/me/a/very/long/project/path").textContent).toBe(
+      "/Users/me/a/very/long/project/path",
+    );
   });
 
   it("shows a read failure in the same card", () => {

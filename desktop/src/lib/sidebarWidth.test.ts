@@ -13,22 +13,18 @@ import {
 afterEach(() => localStorage.clear());
 
 describe("clampSidebarWidth", () => {
-  it("returns an in-range value unchanged", () => {
-    expect(clampSidebarWidth(300)).toBe(300);
-  });
-
-  it("clamps below MIN up to MIN", () => {
-    expect(clampSidebarWidth(10)).toBe(MIN_SIDEBAR_WIDTH);
-  });
-
-  it("clamps above MAX down to MAX", () => {
-    expect(clampSidebarWidth(9999)).toBe(MAX_SIDEBAR_WIDTH);
-  });
-
-  it("falls back to the default for non-finite input", () => {
-    expect(clampSidebarWidth(NaN)).toBe(DEFAULT_SIDEBAR_WIDTH);
-    expect(clampSidebarWidth(Infinity)).toBe(DEFAULT_SIDEBAR_WIDTH);
-    expect(clampSidebarWidth(-Infinity)).toBe(DEFAULT_SIDEBAR_WIDTH);
+  it("clamps and falls back for non-finite input", () => {
+    const cases: Array<[string, number, number]> = [
+      ["returns an in-range value unchanged", 300, 300],
+      ["clamps below MIN up to MIN", 10, MIN_SIDEBAR_WIDTH],
+      ["clamps above MAX down to MAX", 9999, MAX_SIDEBAR_WIDTH],
+      ["falls back to the default for NaN", NaN, DEFAULT_SIDEBAR_WIDTH],
+      ["falls back to the default for Infinity", Infinity, DEFAULT_SIDEBAR_WIDTH],
+      ["falls back to the default for -Infinity", -Infinity, DEFAULT_SIDEBAR_WIDTH],
+    ];
+    for (const [label, input, expected] of cases) {
+      expect(clampSidebarWidth(input), label).toBe(expected);
+    }
   });
 });
 

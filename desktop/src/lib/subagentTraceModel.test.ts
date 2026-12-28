@@ -217,29 +217,41 @@ describe("mergeTraceSnapshot", () => {
     expect(rows.map((r) => r.eventId)).toEqual([1, 2]);
   });
 
-  it("accepts every buffered row above a zero watermark", () => {
-    const rows = mergeTraceSnapshot("task-a", { rows: [], highWaterId: 0 }, [
-      traceRow(2, "assistant_text", { text: "b" }),
-      traceRow(1, "assistant_text", { text: "a" }),
-    ]);
-    expect(rows.map((r) => r.eventId)).toEqual([1, 2]);
-  });
-
-  it("drops buffered rows at or below the watermark", () => {
-    const rows = mergeTraceSnapshot("task-a", { rows: [], highWaterId: 5 }, [
-      traceRow(5, "assistant_text", { text: "at" }),
-      traceRow(4, "assistant_text", { text: "below" }),
-      traceRow(6, "assistant_text", { text: "above" }),
-    ]);
-    expect(rows.map((r) => r.eventId)).toEqual([6]);
-  });
-
-  it("sorts numerically, not lexicographically", () => {
-    const rows = mergeTraceSnapshot("task-a", { rows: [], highWaterId: 0 }, [
-      traceRow(10, "assistant_text", { text: "ten" }),
-      traceRow(9, "assistant_text", { text: "nine" }),
-    ]);
-    expect(rows.map((r) => r.eventId)).toEqual([9, 10]);
+  it("merges buffered rows against the high-water mark and sorts numerically", () => {
+    const cases: Array<[string, number, ReturnType<typeof traceRow>[], number[]]> = [
+      [
+        "accepts every buffered row above a zero watermark",
+        0,
+        [
+          traceRow(2, "assistant_text", { text: "b" }),
+          traceRow(1, "assistant_text", { text: "a" }),
+        ],
+        [1, 2],
+      ],
+      [
+        "drops buffered rows at or below the watermark",
+        5,
+        [
+          traceRow(5, "assistant_text", { text: "at" }),
+          traceRow(4, "assistant_text", { text: "below" }),
+          traceRow(6, "assistant_text", { text: "above" }),
+        ],
+        [6],
+      ],
+      [
+        "sorts numerically, not lexicographically",
+        0,
+        [
+          traceRow(10, "assistant_text", { text: "ten" }),
+          traceRow(9, "assistant_text", { text: "nine" }),
+        ],
+        [9, 10],
+      ],
+    ];
+    for (const [label, highWaterId, buffered, expected] of cases) {
+      const rows = mergeTraceSnapshot("task-a", { rows: [], highWaterId }, buffered);
+      expect(rows.map((r) => r.eventId), label).toEqual(expected);
+    }
   });
 });
 
@@ -306,29 +318,22 @@ describe("summarizeTrace", () => {
 });
 
 describe("cancelDeadline", () => {
-  it("adds the TTL in milliseconds", () => {
-    expect(cancelDeadline(1000, 30)).toBe(31_000);
-    expect(cancelDeadline(1000, 0.5)).toBe(1500);
-  });
-
-  it("returns null for a non-positive TTL", () => {
-    expect(cancelDeadline(1000, 0)).toBeNull();
-    expect(cancelDeadline(1000, -1)).toBeNull();
-  });
-
-  it("returns null for non-finite inputs", () => {
-    expect(cancelDeadline(Number.NaN, 30)).toBeNull();
-    expect(cancelDeadline(Number.POSITIVE_INFINITY, 30)).toBeNull();
-    expect(cancelDeadline(1000, Number.NaN)).toBeNull();
-    expect(cancelDeadline(1000, Number.POSITIVE_INFINITY)).toBeNull();
-  });
-
-  it("returns null when the addition overflows to a non-finite deadline", () => {
+  it("computes deadlines from TTL and rejects invalid or overflow inputs", () => {
     // 1e308 + 1e305 * 1000 = 2e308, i.e. Infinity.
-    expect(cancelDeadline(1e308, 1e305)).toBeNull();
-  });
-
-  it("returns an already-past deadline as a number rather than hiding it", () => {
-    expect(cancelDeadline(1, 1)).toBe(1001);
+    const cases: Array<[string, number, number, number | null]> = [
+      ["adds the TTL in milliseconds", 1000, 30, 31_000],
+      ["adds a fractional TTL in milliseconds", 1000, 0.5, 1500],
+      ["returns null for a non-positive TTL (zero)", 1000, 0, null],
+      ["returns null for a non-positive TTL (negative)", 1000, -1, null],
+      ["returns null for non-finite now (NaN)", Number.NaN, 30, null],
+      ["returns null for non-finite now (Infinity)", Number.POSITIVE_INFINITY, 30, null],
+      ["returns null for non-finite TTL (NaN)", 1000, Number.NaN, null],
+      ["returns null for non-finite TTL (Infinity)", 1000, Number.POSITIVE_INFINITY, null],
+      ["returns null when the addition overflows to a non-finite deadline", 1e308, 1e305, null],
+      ["returns an already-past deadline as a number rather than hiding it", 1, 1, 1001],
+    ];
+    for (const [label, now, ttl, expected] of cases) {
+      expect(cancelDeadline(now, ttl), label).toBe(expected);
+    }
   });
 });

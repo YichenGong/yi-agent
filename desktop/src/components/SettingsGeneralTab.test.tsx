@@ -17,28 +17,24 @@ afterEach(() => {
 describe("SettingsGeneralTab", () => {
   const theme = { theme: "dark" as const, onThemeChange: () => {} };
 
-  it("keeps the theme choice", () => {
+  it("offers the theme choices in order and reports the chosen one", () => {
+    // 顺序是产品决定：默认档排最前，用户第一眼看到的就是自己现在的状态。
     const onThemeChange = vi.fn();
     render(<SettingsGeneralTab theme="dark" onThemeChange={onThemeChange} />);
-    fireEvent.click(screen.getByRole("button", { name: "浅色" }));
-    expect(onThemeChange).toHaveBeenCalledWith("light");
-  });
-
-  it("offers follow-system first, then dark, then light", () => {
-    // 顺序是产品决定：默认档排最前，用户第一眼看到的就是自己现在的状态。
-    render(<SettingsGeneralTab theme="auto" onThemeChange={() => {}} />);
     const labels = screen
       .getAllByRole("button")
       .map((button) => button.textContent)
       .filter((text) => ["跟随系统", "深色", "浅色"].includes(text ?? ""));
     expect(labels).toEqual(["跟随系统", "深色", "浅色"]);
-  });
 
-  it("reports auto when the user picks follow-system", () => {
-    const onThemeChange = vi.fn();
-    render(<SettingsGeneralTab theme="dark" onThemeChange={onThemeChange} />);
-    fireEvent.click(screen.getByRole("button", { name: "跟随系统" }));
-    expect(onThemeChange).toHaveBeenCalledWith("auto");
+    for (const [label, value] of [
+      ["浅色", "light"],
+      ["跟随系统", "auto"],
+      ["深色", "dark"],
+    ] as const) {
+      fireEvent.click(screen.getByRole("button", { name: label }));
+      expect(onThemeChange).toHaveBeenLastCalledWith(value);
+    }
   });
 
   it("mentions following the system in the conversational hint", () => {
@@ -79,40 +75,36 @@ describe("SettingsGeneralTab font size", () => {
     onThemeChange: () => {},
   };
 
-  it("renders the three tiers and marks the current one", () => {
-    render(
-      <SettingsGeneralTab {...base} fontScale="small" onFontScaleChange={() => {}} />,
-    );
-    const small = screen.getByRole("button", { name: "小" });
-    expect(small.getAttribute("aria-pressed")).toBe("true");
-    expect(
-      screen.getByRole("button", { name: "标准" }).getAttribute("aria-pressed"),
-    ).toBe("false");
-    expect(
-      screen.getByRole("button", { name: "大" }).getAttribute("aria-pressed"),
-    ).toBe("false");
-  });
-
-  it("reports the chosen tier", () => {
-    const onFontScaleChange = vi.fn();
-    render(
-      <SettingsGeneralTab
-        {...base}
-        fontScale="standard"
-        onFontScaleChange={onFontScaleChange}
-      />,
-    );
-    fireEvent.click(screen.getByRole("button", { name: "大" }));
-    expect(onFontScaleChange).toHaveBeenCalledWith("large");
-  });
-
-  it("says the choice only affects this device", () => {
+  it("renders the three tiers, marks the current one, reports the chosen tier, and says the choice only affects this device", () => {
     // 档位按平台各存一份，用户在桌面上选了「大」不会改变手机上的观感。
     // 不写清楚会让用户以为这是全局设置。
-    render(
-      <SettingsGeneralTab {...base} fontScale="standard" onFontScaleChange={() => {}} />,
-    );
-    expect(screen.getByText(/只影响这台设备/)).toBeTruthy();
+    const tiers = [
+      ["小", "small"],
+      ["标准", "standard"],
+      ["大", "large"],
+    ] as const;
+
+    for (const [, current] of tiers) {
+      cleanup();
+      const onFontScaleChange = vi.fn();
+      render(
+        <SettingsGeneralTab
+          {...base}
+          fontScale={current}
+          onFontScaleChange={onFontScaleChange}
+        />,
+      );
+      for (const [label, value] of tiers) {
+        expect(
+          screen.getByRole("button", { name: label }).getAttribute("aria-pressed"),
+        ).toBe(String(value === current));
+      }
+      expect(screen.getByText(/只影响这台设备/)).toBeTruthy();
+      for (const [label, value] of tiers) {
+        fireEvent.click(screen.getByRole("button", { name: label }));
+        expect(onFontScaleChange).toHaveBeenLastCalledWith(value);
+      }
+    }
   });
 
   it("hides the font section when the host does not offer it", () => {
@@ -143,12 +135,13 @@ describe("SettingsGeneralTab language", () => {
     return within(el);
   };
 
-  it("renders the three choices and marks the active preference", () => {
+  it("renders the three choices, marks the active preference, and reports the chosen language", () => {
+    const onLanguageChange = vi.fn();
     render(
       <SettingsGeneralTab
         {...base}
         language="zh-CN"
-        onLanguageChange={() => {}}
+        onLanguageChange={onLanguageChange}
       />,
     );
     const section = languageSection();
@@ -157,26 +150,19 @@ describe("SettingsGeneralTab language", () => {
       ["跟随系统", "false"],
       ["简体中文", "true"],
       ["English", "false"],
-    ]) {
+    ] as const) {
       expect(
         section.getByRole("button", { name: label }).getAttribute("aria-pressed"),
       ).toBe(pressed);
     }
-  });
-
-  it("reports the chosen language", () => {
-    const onLanguageChange = vi.fn();
-    render(
-      <SettingsGeneralTab
-        {...base}
-        language="auto"
-        onLanguageChange={onLanguageChange}
-      />,
-    );
-    fireEvent.click(languageSection().getByRole("button", { name: "English" }));
-    expect(onLanguageChange).toHaveBeenCalledWith("en");
-    fireEvent.click(languageSection().getByRole("button", { name: "简体中文" }));
-    expect(onLanguageChange).toHaveBeenCalledWith("zh-CN");
+    for (const [label, value] of [
+      ["English", "en"],
+      ["简体中文", "zh-CN"],
+      ["跟随系统", "auto"],
+    ] as const) {
+      fireEvent.click(section.getByRole("button", { name: label }));
+      expect(onLanguageChange).toHaveBeenLastCalledWith(value);
+    }
   });
 
   it("explains that the system option follows the OS language", () => {

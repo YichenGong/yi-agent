@@ -74,24 +74,45 @@ describe("applyTrim", () => {
 describe("selectEvictions", () => {
   const meta = (threadId: string, savedAt: number, bytes: number) => ({ threadId, savedAt, bytes });
 
-  it("evicts nothing when under both bounds", () => {
-    const metas = [meta("a", 1, 100), meta("b", 2, 100)];
-    expect(selectEvictions(metas, { maxCount: 10, maxBytes: 1000 })).toEqual([]);
-  });
-
-  it("evicts the oldest first to satisfy the count bound", () => {
-    const metas = [meta("old", 1, 10), meta("mid", 2, 10), meta("new", 3, 10)];
-    expect(selectEvictions(metas, { maxCount: 2, maxBytes: 10_000 })).toEqual(["old"]);
-  });
-
-  it("evicts oldest until the byte bound is met too", () => {
-    const metas = [meta("old", 1, 600), meta("mid", 2, 600), meta("new", 3, 600)];
-    expect(selectEvictions(metas, { maxCount: 10, maxBytes: 1000 })).toEqual(["old", "mid"]);
-  });
-
-  it("stops as soon as both bounds hold (no over-eviction)", () => {
-    const metas = [meta("old", 1, 10), meta("mid", 2, 10), meta("new", 3, 10)];
-    expect(selectEvictions(metas, { maxCount: 2, maxBytes: 1000 })).toHaveLength(1);
+  it("evicts oldest entries until count and byte bounds hold", () => {
+    const cases: Array<{
+      label: string;
+      metas: ReturnType<typeof meta>[];
+      bounds: { maxCount: number; maxBytes: number };
+      expected: string[];
+      length?: number;
+    }> = [
+      {
+        label: "evicts nothing when under both bounds",
+        metas: [meta("a", 1, 100), meta("b", 2, 100)],
+        bounds: { maxCount: 10, maxBytes: 1000 },
+        expected: [],
+      },
+      {
+        label: "evicts the oldest first to satisfy the count bound",
+        metas: [meta("old", 1, 10), meta("mid", 2, 10), meta("new", 3, 10)],
+        bounds: { maxCount: 2, maxBytes: 10_000 },
+        expected: ["old"],
+      },
+      {
+        label: "evicts oldest until the byte bound is met too",
+        metas: [meta("old", 1, 600), meta("mid", 2, 600), meta("new", 3, 600)],
+        bounds: { maxCount: 10, maxBytes: 1000 },
+        expected: ["old", "mid"],
+      },
+      {
+        label: "stops as soon as both bounds hold (no over-eviction)",
+        metas: [meta("old", 1, 10), meta("mid", 2, 10), meta("new", 3, 10)],
+        bounds: { maxCount: 2, maxBytes: 1000 },
+        expected: ["old"],
+        length: 1,
+      },
+    ];
+    for (const { label, metas, bounds, expected, length } of cases) {
+      const out = selectEvictions(metas, bounds);
+      expect(out, label).toEqual(expected);
+      if (length !== undefined) expect(out, label).toHaveLength(length);
+    }
   });
 });
 

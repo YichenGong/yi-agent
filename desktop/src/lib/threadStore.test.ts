@@ -950,33 +950,24 @@ describe("draft inline links", () => {
     expect(store.view("t1").draftLinks).toEqual([]);
   });
 
-  it("setDraft reconciles link offsets when text is inserted before them", () => {
-    const store = new ThreadStore();
-    store.setDraftState("t1", "请看 @文档 吧", [link("l1", 3, 6, "文档")]);
-    store.setDraft("t1", "a请看 @文档 吧");
-    expect(store.view("t1").draft).toBe("a请看 @文档 吧");
-    expect(store.view("t1").draftLinks).toEqual([link("l1", 4, 7, "文档")]);
-  });
-
-  it("setDraft shifts links backward when text before them is removed", () => {
-    const store = new ThreadStore();
-    store.setDraftState("t1", "请看 @文档 吧", [link("l1", 3, 6, "文档")]);
-    store.setDraft("t1", "请 @文档 吧");
-    expect(store.view("t1").draftLinks).toEqual([link("l1", 2, 5, "文档")]);
-  });
-
-  it("setDraft drops links whose token was edited away", () => {
-    const store = new ThreadStore();
-    store.setDraftState("t1", "请看 @文档 吧", [link("l1", 3, 6, "文档")]);
-    store.setDraft("t1", "请看 @文X档 吧");
-    expect(store.view("t1").draftLinks).toEqual([]);
-  });
-
-  it("setDraft with empty text clears draft links", () => {
-    const store = new ThreadStore();
-    store.setDraftState("t1", "请看 @文档 吧", [link("l1", 3, 6, "文档")]);
-    store.setDraft("t1", "");
-    expect(store.view("t1").draftLinks).toEqual([]);
+  it("setDraft reconciles link offsets and drops edited links", () => {
+    const cases: Array<[string, string, ReturnType<typeof link>[]]> = [
+      [
+        "setDraft reconciles link offsets when text is inserted before them",
+        "a请看 @文档 吧",
+        [link("l1", 4, 7, "文档")],
+      ],
+      ["setDraft shifts links backward when text before them is removed", "请 @文档 吧", [link("l1", 2, 5, "文档")]],
+      ["setDraft drops links whose token was edited away", "请看 @文X档 吧", []],
+      ["setDraft with empty text clears draft links", "", []],
+    ];
+    for (const [label, next, expected] of cases) {
+      const store = new ThreadStore();
+      store.setDraftState("t1", "请看 @文档 吧", [link("l1", 3, 6, "文档")]);
+      store.setDraft("t1", next);
+      expect(store.view("t1").draft, label).toBe(next);
+      expect(store.view("t1").draftLinks, label).toEqual(expected);
+    }
   });
 
   it("setDraft still emits once and skips unchanged writes with links present", () => {
@@ -1075,76 +1066,63 @@ describe("persistent mode session state", () => {
     expect("reason" in bare!).toBe(false);
   });
 
-  it("clears sleeping on turn/sleepEnded", () => {
-    const s = new ThreadStore();
-    s.applyNotification({
-      method: "turn/sleepStarted",
-      params: { threadId: "a", turnId: "u1", seconds: 30 },
-    });
-    expect(s.view("a").sleeping).not.toBeNull();
-    s.applyNotification({
-      method: "turn/sleepEnded",
-      params: { threadId: "a", turnId: "u1", elapsedSeconds: 12, wokenByUser: true },
-    });
-    expect(s.view("a").sleeping).toBeNull();
-  });
-
-  it("clears sleeping when persistent mode is turned off", () => {
-    const s = new ThreadStore();
-    s.applyNotification({
-      method: "thread/persistentModeChanged",
-      params: { threadId: "a", enabled: true },
-    });
-    s.applyNotification({
-      method: "turn/sleepStarted",
-      params: { threadId: "a", turnId: "u1", seconds: 30 },
-    });
-    expect(s.view("a").sleeping).not.toBeNull();
-    // 关掉持久模式就不可能还在睡：休眠展示一并清掉，否则徽章会指向一个
-    // 已经不存在的状态。
-    s.applyNotification({
-      method: "thread/persistentModeChanged",
-      params: { threadId: "a", enabled: false },
-    });
-    expect(s.view("a").sleeping).toBeNull();
-  });
-
-  it("clears sleeping when the thread goes idle", () => {
-    const s = new ThreadStore();
-    s.applyNotification({
-      method: "thread/persistentModeChanged",
-      params: { threadId: "a", enabled: true },
-    });
-    s.applyNotification({
-      method: "turn/sleepStarted",
-      params: { threadId: "a", turnId: "u1", seconds: 30 },
-    });
-    s.applyNotification({
-      method: "thread/status/updated",
-      params: { thread_id: "a", status: "idle" },
-    });
-    // `turn/sleepEnded` 可能被丢弃：idle 是「已经不在睡」的更强证据。
-    expect(s.view("a").sleeping).toBeNull();
-    // 持久模式本身仍是会话态，不因 idle 清掉。
-    expect(s.view("a").persistentMode).toBe(true);
-  });
-
-  it("clears sleeping on turn/completed", () => {
-    const s = new ThreadStore();
-    s.applyNotification({
-      method: "thread/persistentModeChanged",
-      params: { threadId: "a", enabled: true },
-    });
-    s.applyNotification({
-      method: "turn/sleepStarted",
-      params: { threadId: "a", turnId: "u1", seconds: 30 },
-    });
-    s.applyNotification({
-      method: "turn/completed",
-      params: { thread_id: "a", turn_id: "u1", status: "completed" },
-    });
-    expect(s.view("a").sleeping).toBeNull();
-    expect(s.view("a").persistentMode).toBe(true);
+  it("clears sleeping on sleep end, persistent off, idle, or completion", () => {
+    type Setup = { label: string; persistent: boolean; end?: Notification; alsoAssertPersistent?: boolean };
+    const cases: Setup[] = [
+      {
+        label: "clears sleeping on turn/sleepEnded",
+        persistent: false,
+        end: {
+          method: "turn/sleepEnded",
+          params: { threadId: "a", turnId: "u1", elapsedSeconds: 12, wokenByUser: true },
+        } as Notification,
+      },
+      {
+        label: "clears sleeping when persistent mode is turned off",
+        persistent: true,
+        end: {
+          method: "thread/persistentModeChanged",
+          params: { threadId: "a", enabled: false },
+        } as Notification,
+      },
+      {
+        label: "clears sleeping when the thread goes idle",
+        persistent: true,
+        end: {
+          method: "thread/status/updated",
+          params: { thread_id: "a", status: "idle" },
+        } as Notification,
+        // `turn/sleepEnded` 可能被丢弃：idle 是「已经不在睡」的更强证据。
+        // 持久模式本身仍是会话态，不因 idle 清掉。
+        alsoAssertPersistent: true,
+      },
+      {
+        label: "clears sleeping on turn/completed",
+        persistent: true,
+        end: {
+          method: "turn/completed",
+          params: { thread_id: "a", turn_id: "u1", status: "completed" },
+        } as Notification,
+        alsoAssertPersistent: true,
+      },
+    ];
+    for (const { label, persistent, end, alsoAssertPersistent } of cases) {
+      const s = new ThreadStore();
+      if (persistent) {
+        s.applyNotification({
+          method: "thread/persistentModeChanged",
+          params: { threadId: "a", enabled: true },
+        });
+      }
+      s.applyNotification({
+        method: "turn/sleepStarted",
+        params: { threadId: "a", turnId: "u1", seconds: 30 },
+      });
+      expect(s.view("a").sleeping, label).not.toBeNull();
+      s.applyNotification(end!);
+      expect(s.view("a").sleeping, label).toBeNull();
+      if (alsoAssertPersistent) expect(s.view("a").persistentMode, label).toBe(true);
+    }
   });
 
   it("keeps sleeping while the thread is still running or awaiting approval", () => {

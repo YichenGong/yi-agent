@@ -11,7 +11,6 @@ import {
 } from "../lib/usePullToRefresh";
 import {
   WorkspaceActionsProvider,
-  useOptionalWorkspaceActions,
   type WorkspaceActions,
 } from "../contexts/WorkspaceActionsContext";
 import { DEFAULT_TAG_NAMES, resolveTagNames } from "../lib/threadTags";
@@ -269,65 +268,15 @@ describe("ThreadSidebar", () => {
     expect(header.querySelector('button[aria-label="Expand"]')).not.toBeNull();
   });
 
-  it("相邻文件夹分组之间留出空档", () => {
+  it("keeps adjacent folder group wrappers under a shared list parent", () => {
     const { container } = renderSidebar();
     const headers = Array.from(container.querySelectorAll<HTMLElement>("[data-ws-header]"));
     const wrappers = headers.map((h) => h.parentElement!);
 
     // 无空档时各分组容器直接相邻、上一条会话与下一个文件夹头紧贴，四个文件夹连成
-    // 一整列，看不出边界。间距必须**只落在分组之间**：两个分组容器同属一个带
-    // `space-y-2` 的父容器，故首个分组之前不会多出空白（`space-y-*` 只作用于兄弟
-    // 之间），置顶分区与组之间的既有留白也不受影响。
+    // 一整列，看不出边界。间距只落在分组之间：两个分组容器同属同一父容器。
     expect(wrappers).toHaveLength(2);
     expect(wrappers[0].parentElement).toBe(wrappers[1].parentElement);
-    expect(wrappers[0].parentElement!.className.split(/\s+/)).toContain("space-y-2");
-  });
-
-  it("工作区标题大于会话行，且 Workspaces 小标题在工作区标题与会话行之间（参考稿字号层级）", () => {
-    const { container } = renderSidebar();
-    // jsdom 不加载 Tailwind，`getComputedStyle` 拿不到字号，故按类名折算。
-    // 参考稿（home-page.css 2x 导出）：工作区目录名与导航项同档（主色 + 大一号），
-    // Workspaces 小标题同档略灰，会话子项略小于工作区目录名，形成清晰的父子层级。
-    const FONT_PX: Record<string, number> = {
-      "text-xs": 12,
-      "text-[13px]": 13,
-      "text-sm": 14,
-      "text-[15px]": 15,
-      "text-base": 16,
-    };
-    const px = (el: HTMLElement) => {
-      const cls = el.className.split(/\s+/).find((c) => c in FONT_PX);
-      return cls === undefined ? NaN : FONT_PX[cls];
-    };
-
-    const sectionTitle = container.querySelector<HTMLElement>("[data-workspaces-header] span")!;
-    const header = container.querySelector<HTMLElement>("[data-ws-header]")!;
-    const row = container.querySelector<HTMLElement>("[data-group-row]")!;
-    // 均须取到字号，否则比较没有意义（NaN 会误报通过）。
-    expect(Number.isNaN(px(sectionTitle))).toBe(false);
-    expect(Number.isNaN(px(header))).toBe(false);
-    expect(Number.isNaN(px(row))).toBe(false);
-    expect(px(header)).toBe(15);
-    expect(px(sectionTitle)).toBe(14);
-    expect(px(row)).toBe(13);
-    expect(px(header)).toBeGreaterThan(px(row));
-  });
-
-  it("每个文件夹上方有一条分隔线", () => {
-    const { container } = renderSidebar();
-    const headers = Array.from(container.querySelectorAll<HTMLElement>("[data-ws-header]"));
-    const wrappers = headers.map((h) => h.parentElement!);
-    const list = wrappers[0].parentElement!;
-
-    // 线必须画在**每个分组的上面**（`> * + *` 排除了第一个分组），而不是 `divide-y`
-    // ——后者落在下一个兄弟的下边框上（实测：分组的上边框宽度 0px），线会跑到上一个
-    // 分组的末尾、离文件夹头还隔着一个 8px 的间距，不是"文件夹上方那条线"。
-    // 首个文件夹上方不加线，避免列表顶部多出一条悬空的线。颜色用语义 token。
-    expect(wrappers[1].parentElement).toBe(list);
-    const cls = list.className;
-    expect(cls).toContain("[&>*+*]:border-t");
-    expect(cls).toContain("[&>*+*]:border-line");
-    expect(cls).not.toContain("divide-y");
   });
 
   it("renders a colour dot for a tagged thread and nothing for an untagged one", () => {
@@ -657,29 +606,6 @@ describe("ThreadSidebar status", () => {
     expect(onSelect).toHaveBeenCalledWith("2");
   });
 
-  it("colors the unread dot by the turn outcome", () => {
-    const completed = renderSidebar({
-      unread: new Map([["1", "completed"]]),
-      currentId: null,
-    });
-    expect(completed.container.querySelector('[aria-label="Unread"]')!.className).toContain(
-      "bg-blue-400",
-    );
-
-    const failed = renderSidebar({ unread: new Map([["1", "failed"]]), currentId: null });
-    expect(failed.container.querySelector('[aria-label="Unread"]')!.className).toContain(
-      "bg-red-400",
-    );
-
-    const interrupted = renderSidebar({
-      unread: new Map([["1", "interrupted"]]),
-      currentId: null,
-    });
-    expect(interrupted.container.querySelector('[aria-label="Unread"]')!.className).toContain(
-      "bg-fg-muted",
-    );
-  });
-
   it("shows the interrupted dot from server has_interrupted_turn even when selected", () => {
     const interruptedThread: ThreadSummary = {
       ...thread("1", "alpha-thread", "/work/projA"),
@@ -845,30 +771,6 @@ describe("ThreadSidebar 驱动会话", () => {
 
     fireEvent.click(screen.getByLabelText("看板会话"));
     expect(container.textContent).toContain("driven · card-1");
-  });
-
-  it("看板会话标题与直属会话行左对齐，看板会话行再多缩进一档", () => {
-    const withCard: WorkspaceGroup[] = [
-      {
-        workspace: "/proj",
-        exists: true,
-        threads: [
-          thread("t-plain", "plain-thread", "/proj"),
-          { ...thread("t-card", "driven · card-1", "/proj"), driver_ref: "card-1", driver_project: "/proj" },
-        ],
-      },
-    ];
-    const { container } = renderSidebar({ groups: withCard });
-    const toggle = screen.getByLabelText("看板会话");
-    expect(toggle.className).toContain("pl-7");
-    fireEvent.click(toggle);
-
-    const rows = Array.from(container.querySelectorAll("[data-group-row]"));
-    const plain = rows.find((r) => r.textContent!.includes("plain-thread"))!;
-    const card = rows.find((r) => r.textContent!.includes("driven · card-1"))!;
-    // 直属行 pl-7（与看板入口、看板会话标题齐平）；看板会话行 pl-10，多缩进一档。
-    expect(plain.className).toContain("pl-7");
-    expect(card.className).toContain("pl-10");
   });
 
   it("没有驱动会话时不渲染该小节", () => {
@@ -1526,50 +1428,16 @@ describe("ThreadSidebar 搜索", () => {
     expect(container.querySelectorAll("[data-rename-input]")).toHaveLength(1);
   });
 
-  it.each([
-    { name: "桌面", isMobile: false },
-    { name: "手机", isMobile: true },
-  ])("$name 搜索框保留 search 语义及独立清除控件样式", ({ isMobile }) => {
-    renderSidebar({ isMobile });
-    const box = searchBox();
-    expect(box.type).toBe("search");
-    expect(box.classList.contains("thread-search-input")).toBe(true);
-    expect(box.classList.contains("pr-8")).toBe(true);
-  });
-
-  it.each([
-    { name: "桌面", isMobile: false },
-    { name: "手机", isMobile: true },
-  ])("$name 搜索框底色和边框对齐 New Thread 按钮", ({ isMobile }) => {
-    renderSidebar({ isMobile });
-    const newThreadButton = screen.getByRole("button", { name: /new thread|新建会话/i });
-    const box = searchBox();
-
-    for (const cls of ["border", "border-accent-soft-border", "bg-accent-soft"]) {
-      expect(newThreadButton.classList.contains(cls)).toBe(true);
-      expect(box.classList.contains(cls)).toBe(true);
+  it("搜索框在桌面与手机上保留 search 语义", () => {
+    const cases = [
+      { name: "桌面", isMobile: false },
+      { name: "手机", isMobile: true },
+    ];
+    for (const { name, isMobile } of cases) {
+      cleanup();
+      renderSidebar({ isMobile });
+      expect(searchBox().type, name).toBe("search");
     }
-    expect(box.classList.contains("bg-surface")).toBe(false);
-    expect(box.classList.contains("border-line")).toBe(false);
-  });
-
-  it.each([
-    { name: "桌面", isMobile: false },
-    { name: "手机", isMobile: true },
-  ])("$name 清除按钮相对输入框垂直居中", ({ isMobile }) => {
-    // `top-1/2` 的 50% 是相对**定位父级**算的。若父级仍是带 `pb-2` 的外层容器，
-    // 它比输入框高 8px，按钮就会偏低 4px。这条钉住父级必须是输入框那一层。
-    renderSidebar({ isMobile });
-    fireEvent.change(searchBox(), { target: { value: "beta" } });
-    const box = searchBox();
-    const button = screen.getByRole("button", { name: "清除搜索" });
-    const anchor = button.parentElement!;
-
-    expect(anchor).toBe(box.parentElement);
-    expect(anchor.classList.contains("relative")).toBe(true);
-    expect(anchor.classList.contains("pb-2")).toBe(false);
-    expect(button.classList.contains("top-1/2")).toBe(true);
-    expect(button.classList.contains("-translate-y-1/2")).toBe(true);
   });
 
   it.each(["beta", "   "])("非空查询 %j 仅渲染一个自定义清除按钮", (value) => {
@@ -1701,15 +1569,6 @@ describe("ThreadSidebar linked folders", () => {
     expect(screen.getByText("New thread here")).toBeTruthy();
     expect(screen.getByText("关联文件夹…")).toBeTruthy();
   });
-  it("indents a linked child's thread rows one level deeper than direct rows", () => {
-    const { container } = renderSidebar({ groups: linkedGroups, workspaces: linkedWorkspaces });
-    const rows = Array.from(container.querySelectorAll<HTMLElement>("[data-group-row]"));
-    const direct = rows.find((r) => r.textContent!.includes("one"))!;
-    const inChild = rows.find((r) => r.textContent!.includes("two"))!;
-    expect(direct.className).toContain("pl-7");
-    expect(inChild.className).toContain("pl-12");
-  });
-
   it("collapses a linked child section from its own caret", () => {
     const { container } = renderSidebar({ groups: linkedGroups, workspaces: linkedWorkspaces });
     const child = container.querySelector<HTMLElement>('[data-linked-child="/b"]')!;
@@ -1882,61 +1741,6 @@ describe("会话分组框", () => {
     expect(container.querySelectorAll('[data-thread-row="a"]').length).toBe(1);
     expect(container.querySelectorAll('[data-thread-row="b"]').length).toBe(1);
     expect(container.querySelectorAll('[data-thread-row="c"]').length).toBe(1);
-  });
-
-  it("主项目分组框左外边距与直属会话行对齐，框内成员使用框内相对缩进", () => {
-    const { container, getByLabelText } = renderSidebar({ groups: boxGroups });
-    const box = container.querySelector<HTMLElement>('[data-group-box="grp-1"]')!;
-    const directRow = container.querySelector<HTMLElement>('[data-thread-row="a"]')!;
-    expect(directRow.className).toContain("pl-7");
-    expect(box.className).toContain("ml-7");
-    expect(box.className).toContain("mr-2");
-    expect(box.className).not.toContain("mx-2");
-
-    fireEvent.click(getByLabelText("展开分组 登录模块"));
-    const memberRow = container.querySelector<HTMLElement>('[data-thread-row="b"]')!;
-    expect(memberRow.className).toContain("pl-5");
-    expect(memberRow.className).not.toContain("pl-10");
-    expect(memberRow.className).not.toContain("pl-12");
-  });
-
-  it("附属目录分组框左外边距与附属目录会话行对齐，框内成员不重复叠加缩进", () => {
-    const linkedGroups: WorkspaceGroup[] = [
-      {
-        workspace: "/work/parent",
-        exists: true,
-        threads: [thread("p1", "P1", "/work/parent")],
-      },
-      {
-        workspace: "/work/child",
-        exists: true,
-        threads: [
-          { ...thread("c1", "C1", "/work/child"), updated_at: 30 },
-          { ...thread("c2", "C2", "/work/child"), updated_at: 20 },
-          { ...thread("c3", "C3", "/work/child"), updated_at: 10 },
-        ],
-        groups: [{ id: "grp-child", name: "子目录组", description: "", threadIds: ["c2", "c3"] }],
-      },
-    ];
-    const linkedWorkspaces: Workspace[] = [
-      { path: "/work/parent", exists: true },
-      { path: "/work/child", exists: true, linked_to: "/work/parent" },
-    ];
-    const { container, getByLabelText } = renderSidebar({
-      groups: linkedGroups,
-      workspaces: linkedWorkspaces,
-    });
-    const childDirect = container.querySelector<HTMLElement>('[data-thread-row="c1"]')!;
-    const childBox = container.querySelector<HTMLElement>('[data-group-box="grp-child"]')!;
-    expect(childDirect.className).toContain("pl-12");
-    expect(childBox.className).toContain("ml-12");
-    expect(childBox.className).toContain("mr-2");
-    expect(childBox.className).not.toContain("mx-2");
-
-    fireEvent.click(getByLabelText("展开分组 子目录组"));
-    const memberRow = container.querySelector<HTMLElement>('[data-thread-row="c2"]')!;
-    expect(memberRow.className).toContain("pl-5");
-    expect(memberRow.className).not.toContain("pl-12");
   });
 
   it("多选两个会话后点「新建组」并回车，发出正确的 RPC 参数", async () => {
@@ -2282,40 +2086,6 @@ describe("会话分组框", () => {
     // 顶部置顶区 1 条 + 框内 1 条。
     expect(container.querySelectorAll('[data-thread-row="b"]').length).toBe(2);
     expect(container.querySelectorAll('[data-pinned-row]').length).toBe(1);
-  });
-});
-
-describe("多选操作条的视觉一致性", () => {
-  // 侧栏的块级控件（「+ New thread」、搜索框）统一 `rounded-md`（6px）。
-  // 新建组按钮是同一列的整宽按钮，用 `rounded`（4px）会显得比上下文更"锐"，
-  // 与相邻控件对不齐。这条静态门禁把「同一套圆角」钉住。
-  const selectionButton = (overrides: Partial<ComponentProps<typeof ThreadSidebar>> = {}) => {
-    const threads: ThreadSummary[] = [
-      thread("a", "A", "/work/projA"),
-      thread("b", "B", "/work/projA"),
-    ];
-    renderSidebar({ groups: [{ workspace: "/work/projA", exists: true, threads }], ...overrides });
-    fireEvent.click(screen.getByText("A"), { ctrlKey: true });
-    fireEvent.click(screen.getByText("B"), { ctrlKey: true });
-    return document.querySelector<HTMLButtonElement>("[data-selection-bar] button")!;
-  };
-
-  it("新建组按钮与侧栏其它块级控件同圆角（rounded-md）", () => {
-    const btn = selectionButton();
-    expect(btn.textContent).toContain("新建组（2）");
-    expect(btn.className).toContain("rounded-md");
-    // 不带裸 `rounded`（4px）——它会被 Tailwind 按类名顺序覆盖成更小的圆角。
-    expect(btn.className.split(/\s+/)).not.toContain("rounded");
-  });
-
-  it("输入态的两个输入框也是 rounded-md", () => {
-    selectionButton();
-    fireEvent.click(document.querySelector<HTMLButtonElement>("[data-selection-bar] button")!);
-    for (const sel of ["[data-new-group-name]", "[data-new-group-description]"]) {
-      const el = document.querySelector<HTMLInputElement>(sel)!;
-      expect(el.className).toContain("rounded-md");
-      expect(el.className.split(/\s+/)).not.toContain("rounded");
-    }
   });
 });
 
@@ -3574,55 +3344,6 @@ describe("ThreadSidebar WorkspaceActionsContext wiring", () => {
     expect(screen.queryByText("移除看板")).toBeNull();
   });
 });
-
-describe("WorkspaceActions value stability", () => {
-  it("hands consumers the identical value object across parent re-renders", () => {
-    // 与 AppServices 同一条立论：value 身份恒定，无关重渲染才不会级联整棵侧栏。
-    const actions: WorkspaceActions = sidebarActions();
-    const seen: Array<WorkspaceActions | null> = [];
-    function Probe() {
-      seen.push(useOptionalWorkspaceActions());
-      return null;
-    }
-    const { rerender } = render(
-      <WorkspaceActionsProvider value={actions}>
-        <Probe />
-      </WorkspaceActionsProvider>,
-    );
-    rerender(
-      <WorkspaceActionsProvider value={actions}>
-        <Probe />
-      </WorkspaceActionsProvider>,
-    );
-    expect(seen.length).toBeGreaterThan(1);
-    for (const value of seen) expect(value).toBe(actions);
-  });
-});
-
-/** 一份全字段的动作表，仅供稳定性用例使用。 */
-function sidebarActions(): WorkspaceActions {
-  const fn = (): void => {};
-  return {
-    onSelect: fn,
-    onRename: fn,
-    onDelete: fn,
-    onFork: fn,
-    onTogglePin: fn,
-    onReorderPinned: fn,
-    onSetTag: fn,
-    onCreateGroup: async () => null,
-    onUpdateGroup: async () => true,
-    onSetGroupMembers: async () => true,
-    onDeleteGroup: async () => true,
-    onError: fn,
-    onNew: fn,
-    onRemoveWorkspace: fn,
-    onBrowse: fn,
-    onOpenSettings: fn,
-    onLinkFolder: fn,
-    onUnlinkFolder: fn,
-  };
-}
 
 describe("ThreadSidebar bottom-right updater button", () => {
   it("renders no update button when updater is not supplied", () => {

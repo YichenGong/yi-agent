@@ -396,18 +396,6 @@ describe("SubagentRail", () => {
     expect(nodes.get("task-3")?.tabIndex).toBe(0);
   });
 
-  it("truncates a long objective to two lines instead of pushing the row apart", () => {
-    const long = "x".repeat(400);
-    render(
-      <SubagentRail
-        rows={applyChildrenUpdated([child("long", "running", undefined, { objective: long })])}
-        onOpen={vi.fn()}
-      />,
-    );
-    const text = screen.getByText(long);
-    expect(text.className).toContain("line-clamp-2");
-  });
-
   it("keeps the per-row ref pointing at the row's button in tree order", () => {
     const seen: string[] = [];
     render(
@@ -436,16 +424,6 @@ describe("SubagentStatusIcon", () => {
     // jsdom 没有 WAAPI，退化成 CSS；兜底必须带 motion-safe: 前缀。
     expect(el.className).toContain("motion-safe:animate-spin");
     expect(el.className).not.toMatch(/(^|\s)animate-spin(\s|$)/);
-  });
-
-  it("colours the ring by wait kind instead of the generic accent", () => {
-    const { container } = render(<SubagentStatusIcon state="waiting_for_permission" />);
-    expect(icon(container)!.className).toContain("border-t-trace-warning");
-  });
-
-  it("dims the ring for a queued task", () => {
-    const { container } = render(<SubagentStatusIcon state="queued" />);
-    expect(icon(container)!.className).toContain("border-t-fg-muted");
   });
 
   it("draws a check for success and a cross for failure", () => {

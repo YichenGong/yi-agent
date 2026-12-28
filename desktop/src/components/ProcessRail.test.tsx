@@ -160,71 +160,70 @@ describe("ProcessRail", () => {
     expect(row("dev").textContent).toContain("npm run dev -- --port 3000");
   });
 
-  it("prefixes the command with 启动中 for starting processes", () => {
-    render(
-      <ProcessRail
-        processes={[p("proc_1", "starting", { name: "dev", command: "npm run dev" })]}
-        onOpen={vi.fn()}
-      />,
-    );
-    expect(row("dev").textContent).toContain("启动中 · npm run dev");
-    expect(within(row("dev")).getByText("npm run dev").className).toContain("font-mono");
-  });
+  it("shows the status subline for starting, exited, failed, and killed processes", () => {
+    const cases: Array<{
+      name: string;
+      proc: ReturnType<typeof p>;
+      contains: string;
+      danger?: boolean;
+    }> = [
+      {
+        name: "starting",
+        proc: p("proc_1", "starting", { name: "dev", command: "npm run dev" }),
+        contains: "启动中 · npm run dev",
+      },
+      {
+        name: "clean exit",
+        proc: p("proc_1", "exited", {
+          name: "build-assets",
+          status: { state: "exited", code: 0 },
+          exit_code: 0,
+        }),
+        contains: "已退出 · 退出码 0",
+      },
+      {
+        name: "non-zero exit",
+        proc: p("proc_1", "exited", {
+          name: "db-migrate",
+          status: { state: "exited", code: 1 },
+          exit_code: 1,
+        }),
+        contains: "异常退出 · 退出码 1",
+        danger: true,
+      },
+      {
+        name: "failed to start",
+        proc: p("proc_1", "failed_to_start", {
+          name: "db-migrate",
+          status: { state: "failed_to_start", reason: "permission denied" },
+        }),
+        contains: "启动失败 · permission denied",
+        danger: true,
+      },
+      {
+        name: "killed",
+        proc: p("proc_1", "killed", { name: "old-job" }),
+        contains: "已终止",
+      },
+    ];
 
-  it("shows 已退出 · 退出码 0 for a clean exit", () => {
-    render(
-      <ProcessRail
-        processes={[
-          p("proc_1", "exited", {
-            name: "build-assets",
-            status: { state: "exited", code: 0 },
-            exit_code: 0,
-          }),
-        ]}
-        onOpen={vi.fn()}
-      />,
-    );
-    expect(row("build-assets").textContent).toContain("已退出 · 退出码 0");
-  });
-
-  it("shows 异常退出 · 退出码 1 in the danger tone for a non-zero exit", () => {
-    render(
-      <ProcessRail
-        processes={[
-          p("proc_1", "exited", {
-            name: "db-migrate",
-            status: { state: "exited", code: 1 },
-            exit_code: 1,
-          }),
-        ]}
-        onOpen={vi.fn()}
-      />,
-    );
-    const subline = within(row("db-migrate")).getByText(/异常退出 · 退出码 1/);
-    expect(subline.className).toContain("text-trace-danger");
-  });
-
-  it("shows 启动失败 · reason for a process that failed to start", () => {
-    render(
-      <ProcessRail
-        processes={[
-          p("proc_1", "failed_to_start", {
-            name: "db-migrate",
-            status: { state: "failed_to_start", reason: "permission denied" },
-          }),
-        ]}
-        onOpen={vi.fn()}
-      />,
-    );
-    const subline = within(row("db-migrate")).getByText(/启动失败 · permission denied/);
-    expect(subline.className).toContain("text-trace-danger");
-  });
-
-  it("shows 已终止 for a killed process", () => {
-    render(
-      <ProcessRail processes={[p("proc_1", "killed", { name: "old-job" })]} onOpen={vi.fn()} />,
-    );
-    expect(row("old-job").textContent).toContain("已终止");
+    for (const { name, proc, contains, danger } of cases) {
+      cleanup();
+      render(<ProcessRail processes={[proc]} onOpen={vi.fn()} />);
+      const target = row(proc.name!);
+      expect(target.textContent, name).toContain(contains);
+      if (danger) {
+        const subline = within(target).getByText(new RegExp(contains));
+        expect(subline.className, name).toContain("text-trace-danger");
+      }
+      if (name === "starting") {
+        expect(
+          Array.from(target.querySelectorAll("span")).some(
+            (el) => el.textContent === "npm run dev" && el.className.includes("font-mono"),
+          ),
+        ).toBe(true);
+      }
+    }
   });
 
   it("shows a 防休眠 badge only for an active process that requested it", () => {

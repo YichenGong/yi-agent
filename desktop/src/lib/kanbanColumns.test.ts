@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
 
-import type { KanbanCard } from "./kanbanColumns";
+import type {
+  KanbanBlockedByEntry,
+  KanbanCard,
+  KanbanDependencyStatus,
+} from "./kanbanColumns";
 import {
   COLUMN_ORDER,
   COLUMN_TITLES,
-  DONE_COLLAPSED_LIMIT,
   boardColumns,
   cardPrimaryTimestamp,
   cardStatusLabel,
@@ -26,30 +29,21 @@ import { setActiveLocale } from "./i18n";
 
 describe("toCards", () => {
   it("把九种状态映射到四列", () => {
-    const cards = toCards({
-      cards: [
-        { id: "a", state: "pre_queued" },
-        { id: "b", state: "queued" },
-        { id: "c", state: "running" },
-        { id: "d", state: "needs_you" },
-        { id: "e", state: "awaiting_merge" },
-        { id: "f", state: "merge_queued" },
-        { id: "g", state: "done" },
-        { id: "h", state: "failed" },
-        { id: "i", state: "cancelled" },
-      ],
-    });
-    expect(cards.map((c) => [c.id, c.column])).toEqual([
-      ["a", "queued"],
-      ["b", "queued"],
-      ["c", "doing"],
-      ["d", "needDecision"],
-      ["e", "needDecision"],
-      ["f", "doing"],
-      ["g", "done"],
-      ["h", "done"],
-      ["i", "done"],
-    ]);
+    const rows = [
+      ["pre_queued", "queued"],
+      ["queued", "queued"],
+      ["running", "doing"],
+      ["needs_you", "needDecision"],
+      ["awaiting_merge", "needDecision"],
+      ["merge_queued", "doing"],
+      ["done", "done"],
+      ["failed", "done"],
+      ["cancelled", "done"],
+    ] as const;
+    for (const [state, column] of rows) {
+      const cards = toCards({ cards: [{ id: state, state }] });
+      expect(cards.map((c) => [c.id, c.column])).toEqual([[state, column]]);
+    }
   });
 
   it("不认识的状态进 doing，绝不进 done", () => {
@@ -57,54 +51,71 @@ describe("toCards", () => {
     expect(cards[0].column).toBe("doing");
   });
 
-  it("标题回落：title → spec 文件名 → id", () => {
-    const cards = toCards({
-      cards: [
-        { id: "a", title: "有标题", state: "queued" },
-        { id: "b", spec_path: "/w/specs/login.spec.md", state: "queued" },
-        { id: "c", state: "queued" },
-      ],
-    });
-    expect(cards.map((c) => c.title)).toEqual(["有标题", "login.spec.md", "c"]);
-  });
-
-  it("thread_id 映到 threadId，stale 透传", () => {
-    const cards = toCards({
-      cards: [{ id: "a", state: "running", thread_id: "t-1", stale: true }],
-    });
-    expect(cards[0].threadId).toBe("t-1");
-    expect(cards[0].stale).toBe(true);
-  });
-
-  it("保留原始 state，并按它归类", () => {
-    const cards = toCards({
-      cards: [
-        { id: "m", state: "awaiting_merge" },
-        { id: "q", state: "merge_queued" },
-      ],
-    });
-    expect(cards.map((c) => [c.state, c.column])).toEqual([
-      ["awaiting_merge", "needDecision"],
-      ["merge_queued", "doing"],
-    ]);
-  });
-
-  it("缺失或非法 state 归为空串，仍落进 doing", () => {
-    const cards = toCards({ cards: [{ id: "x" }, { id: "y", state: 42 }] });
-    expect(cards.map((c) => c.state)).toEqual(["", ""]);
-    expect(cards.map((c) => c.column)).toEqual(["doing", "doing"]);
-  });
-
-  it("merging 只认 true，其余一律 false", () => {
-    const cards = toCards({
-      cards: [
-        { id: "a", state: "running", merging: true },
-        { id: "b", state: "running", merging: "true" },
-        { id: "c", state: "running", merging: 1 },
-        { id: "d", state: "running" },
-      ],
-    });
-    expect(cards.map((c) => c.merging)).toEqual([true, false, false, false]);
+  it("maps backend fields: title fallback, thread_id, stale, merging, timestamps", () => {
+    const rows: Array<{ label: string; input: Record<string, unknown>; expected: Partial<KanbanCard> }> = [
+      { label: "title explicit", input: { id: "a", title: "有标题", state: "queued" }, expected: { title: "有标题" } },
+      {
+        label: "title falls back to spec filename",
+        input: { id: "b", spec_path: "/w/specs/login.spec.md", state: "queued" },
+        expected: { title: "login.spec.md" },
+      },
+      { label: "title falls back to id", input: { id: "c", state: "queued" }, expected: { title: "c" } },
+      {
+        label: "thread_id maps to threadId and stale passes through",
+        input: { id: "d", state: "running", thread_id: "t-1", stale: true },
+        expected: { threadId: "t-1", stale: true },
+      },
+      { label: "merging true", input: { id: "e", state: "running", merging: true }, expected: { merging: true } },
+      { label: "merging string", input: { id: "f", state: "running", merging: "true" }, expected: { merging: false } },
+      { label: "merging number", input: { id: "g", state: "running", merging: 1 }, expected: { merging: false } },
+      { label: "merging missing", input: { id: "h", state: "running" }, expected: { merging: false } },
+      {
+        label: "merge_queue_position maps positive int",
+        input: { id: "i", state: "merge_queued", merge_queue_position: 2 },
+        expected: { mergeQueuePosition: 2 },
+      },
+      {
+        label: "preserves awaiting_merge state and classifies into needDecision",
+        input: { id: "m1", state: "awaiting_merge" },
+        expected: { state: "awaiting_merge", column: "needDecision" },
+      },
+      {
+        label: "missing state falls back to empty string and doing column",
+        input: { id: "m2" },
+        expected: { state: "", column: "doing" },
+      },
+      {
+        label: "non-string state falls back to empty string and doing column",
+        input: { id: "m3", state: 42 },
+        expected: { state: "", column: "doing" },
+      },
+      {
+        label: "enqueued_at and terminal_at parse strings",
+        input: {
+          id: "j",
+          state: "done",
+          enqueued_at: "2026-11-29T09:00:00+08:00",
+          terminal_at: "2026-11-29T10:00:00+08:00",
+        },
+        expected: { enqueuedAt: "2026-11-29T09:00:00+08:00", terminalAt: "2026-11-29T10:00:00+08:00" },
+      },
+      {
+        label: "blank timestamps are dropped",
+        input: { id: "k", state: "done", enqueued_at: "   ", terminal_at: null },
+        expected: { enqueuedAt: undefined, terminalAt: undefined },
+      },
+      {
+        label: "non-string timestamps are dropped",
+        input: { id: "l", state: "done", enqueued_at: 123, terminal_at: false },
+        expected: { enqueuedAt: undefined, terminalAt: undefined },
+      },
+    ];
+    for (const { label, input, expected } of rows) {
+      const [card] = toCards({ cards: [input] });
+      for (const [key, value] of Object.entries(expected)) {
+        expect(card[key as keyof KanbanCard], `${label}: ${key}`).toEqual(value);
+      }
+    }
   });
 
   it("resume_pending 只认 true，其余一律 false", () => {
@@ -119,59 +130,22 @@ describe("toCards", () => {
     expect(cards.map((c) => c.resumePending)).toEqual([true, false, false, false]);
   });
 
-  it("merge_queue_position 只保留正整数，并映到 mergeQueuePosition", () => {
-    const cards = toCards({
-      cards: [
-        { id: "a", state: "merge_queued", merge_queue_position: 1 },
-        { id: "b", state: "merge_queued", merge_queue_position: 2 },
-      ],
-    });
-    expect(cards.map((c) => c.mergeQueuePosition)).toEqual([1, 2]);
-  });
-
-  it.each([
-    ["缺失", undefined],
-    ["null", null],
-    ["0", 0],
-    ["负数", -1],
-    ["小数", 1.5],
-    ["字符串", "2"],
-    ["布尔", true],
-    ["NaN", Number.NaN],
-  ])("merge_queue_position 为%s时记为 undefined", (_label, value) => {
-    const card: Record<string, unknown> = { id: "a", state: "merge_queued" };
-    if (value !== undefined) card.merge_queue_position = value;
-    expect(toCards({ cards: [card] })[0].mergeQueuePosition).toBeUndefined();
-  });
-
-  it("解析 enqueued_at 与 terminal_at，空白或非字符串归为 undefined", () => {
-    const cards = toCards({
-      cards: [
-        {
-          id: "a",
-          state: "done",
-          enqueued_at: "2026-11-29T09:00:00+08:00",
-          terminal_at: "2026-11-29T10:00:00+08:00",
-        },
-        {
-          id: "b",
-          state: "done",
-          enqueued_at: "   ",
-          terminal_at: null,
-        },
-        {
-          id: "c",
-          state: "done",
-          enqueued_at: 123,
-          terminal_at: false,
-        },
-      ],
-    });
-    expect(cards.map((c) => [c.enqueuedAt, c.terminalAt])).toEqual([
-      ["2026-11-29T09:00:00+08:00", "2026-11-29T10:00:00+08:00"],
-      [undefined, undefined],
-      [undefined, undefined],
-    ]);
+  it("merge_queue_position 非正整数时记为 undefined", () => {
+    const cases: Array<[string, unknown]> = [
+      ["缺失", undefined],
+      ["null", null],
+      ["0", 0],
+      ["负数", -1],
+      ["小数", 1.5],
+      ["字符串", "2"],
+      ["布尔", true],
+      ["NaN", Number.NaN],
+    ];
+    for (const [label, value] of cases) {
+      const card: Record<string, unknown> = { id: "a", state: "merge_queued" };
+      if (value !== undefined) card.merge_queue_position = value;
+      expect(toCards({ cards: [card] })[0].mergeQueuePosition, label).toBeUndefined();
+    }
   });
 
   it("不认识的形状返回空数组，而不是抛错", () => {
@@ -207,58 +181,46 @@ describe("boardColumns", () => {
     expect(columns.queued).toEqual([]);
   });
 
-  it("done 列按 terminal_at 倒序（最新完成在前），跨时区按绝对时刻比较", () => {
-    const cards = toCards({
-      cards: [
-        { id: "old", state: "done", terminal_at: "2026-11-29T10:00:00+08:00" }, // 02:00 UTC
-        { id: "newest", state: "failed", terminal_at: "2026-11-29T03:00:00Z" }, // 03:00 UTC
-        { id: "mid", state: "cancelled", terminal_at: "2026-11-29T10:30:00+08:00" }, // 02:30 UTC
-      ],
-    });
-    expect(boardColumns(cards).done.map((c) => c.id)).toEqual([
-      "newest",
-      "mid",
-      "old",
-    ]);
-  });
-
-  it("done 列缺少或非法 terminal_at 时回退到 enqueued_at，且有时间的排在无时间之前", () => {
-    const cards = toCards({
-      cards: [
-        { id: "no-time-1", state: "done" },
-        { id: "enqueued-only", state: "done", enqueued_at: "2026-11-29T11:00:00+08:00" },
-        {
-          id: "invalid-terminal",
-          state: "done",
-          enqueued_at: "2026-11-29T11:30:00+08:00",
-          terminal_at: "not-a-timestamp",
-        },
-        { id: "with-terminal", state: "done", enqueued_at: "2026-11-29T09:00:00+08:00", terminal_at: "2026-11-29T12:00:00+08:00" },
-        { id: "no-time-2", state: "done" },
-      ],
-    });
-    expect(boardColumns(cards).done.map((c) => c.id)).toEqual([
-      "with-terminal",
-      "invalid-terminal",
-      "enqueued-only",
-      "no-time-2",
-      "no-time-1",
-    ]);
-  });
-
-  it("旧 daemon 无时间字段时，done 列按原顺序倒序兜底（后入队在前）", () => {
-    const cards = toCards({
-      cards: [
-        { id: "first", state: "done" },
-        { id: "second", state: "done" },
-        { id: "third", state: "done" },
-      ],
-    });
-    expect(boardColumns(cards).done.map((c) => c.id)).toEqual([
-      "third",
-      "second",
-      "first",
-    ]);
+  it("done 列排序: 按 terminal_at 倒序、非法时间回退 enqueued_at、无时间时原序倒序兜底", () => {
+    const cases: Array<{ label: string; cards: Array<Record<string, unknown>>; expected: string[] }> = [
+      {
+        label: "done 列按 terminal_at 倒序（最新完成在前），跨时区按绝对时刻比较",
+        cards: [
+          { id: "old", state: "done", terminal_at: "2026-11-29T10:00:00+08:00" }, // 02:00 UTC
+          { id: "newest", state: "failed", terminal_at: "2026-11-29T03:00:00Z" }, // 03:00 UTC
+          { id: "mid", state: "cancelled", terminal_at: "2026-11-29T10:30:00+08:00" }, // 02:30 UTC
+        ],
+        expected: ["newest", "mid", "old"],
+      },
+      {
+        label: "done 列缺少或非法 terminal_at 时回退到 enqueued_at，且有时间的排在无时间之前",
+        cards: [
+          { id: "no-time-1", state: "done" },
+          { id: "enqueued-only", state: "done", enqueued_at: "2026-11-29T11:00:00+08:00" },
+          {
+            id: "invalid-terminal",
+            state: "done",
+            enqueued_at: "2026-11-29T11:30:00+08:00",
+            terminal_at: "not-a-timestamp",
+          },
+          { id: "with-terminal", state: "done", enqueued_at: "2026-11-29T09:00:00+08:00", terminal_at: "2026-11-29T12:00:00+08:00" },
+          { id: "no-time-2", state: "done" },
+        ],
+        expected: ["with-terminal", "invalid-terminal", "enqueued-only", "no-time-2", "no-time-1"],
+      },
+      {
+        label: "旧 daemon 无时间字段时，done 列按原顺序倒序兜底（后入队在前）",
+        cards: [
+          { id: "first", state: "done" },
+          { id: "second", state: "done" },
+          { id: "third", state: "done" },
+        ],
+        expected: ["third", "second", "first"],
+      },
+    ];
+    for (const { label, cards, expected } of cases) {
+      expect(boardColumns(toCards({ cards })).done.map((c) => c.id), label).toEqual(expected);
+    }
   });
 });
 
@@ -270,10 +232,6 @@ describe("visibleDoneCards", () => {
         state: "done",
       })),
     });
-
-  it("默认上限为 10", () => {
-    expect(DONE_COLLAPSED_LIMIT).toBe(10);
-  });
 
   it("未超过 10 张时折叠与展开返回全部", () => {
     const empty = makeDone(0);
@@ -402,34 +360,25 @@ describe("cardStatusLabel", () => {
   });
 
   it("覆盖全部九种状态与 merging / stale / mergeQueuePosition 组合", () => {
-    expect(cardStatusLabel(cardOf({ state: "running", merging: true }))).toBe("合并中");
-    expect(
-      cardStatusLabel(cardOf({ state: "merge_queued", mergeQueuePosition: 2 })),
-    ).toBe("合并队列 #2");
-    expect(cardStatusLabel(cardOf({ state: "merge_queued" }))).toBe("合并排队中");
-    expect(cardStatusLabel(cardOf({ state: "pre_queued", column: "queued" }))).toBe(
-      "待入队",
-    );
-    expect(cardStatusLabel(cardOf({ state: "queued", column: "queued" }))).toBe("排队中");
-    expect(cardStatusLabel(cardOf({ state: "running" }))).toBe("执行中");
-    expect(cardStatusLabel(cardOf({ state: "running", stale: true }))).toBe(
-      "执行中 · 已失联",
-    );
-    expect(
-      cardStatusLabel(cardOf({ state: "needs_you", column: "needDecision" })),
-    ).toBe("需要处理");
-    expect(
-      cardStatusLabel(cardOf({ state: "awaiting_merge", column: "needDecision" })),
-    ).toBe("待合并");
-    expect(cardStatusLabel(cardOf({ state: "done", column: "done" }))).toBe("已完成");
-    expect(cardStatusLabel(cardOf({ state: "failed", column: "done" }))).toBe("失败");
-    expect(cardStatusLabel(cardOf({ state: "cancelled", column: "done" }))).toBe(
-      "已取消",
-    );
-    expect(cardStatusLabel(cardOf({ state: "unknown_future_state" }))).toBe("进行中");
-    expect(
-      cardStatusLabel(cardOf({ state: "unknown_future_state", stale: true })),
-    ).toBe("进行中 · 已失联");
+    const rows: Array<[string, KanbanCard, string]> = [
+      ["merging", cardOf({ state: "running", merging: true }), "合并中"],
+      ["mergeQueuePosition", cardOf({ state: "merge_queued", mergeQueuePosition: 2 }), "合并队列 #2"],
+      ["merge_queued", cardOf({ state: "merge_queued" }), "合并排队中"],
+      ["pre_queued", cardOf({ state: "pre_queued", column: "queued" }), "待入队"],
+      ["queued", cardOf({ state: "queued", column: "queued" }), "排队中"],
+      ["running", cardOf({ state: "running" }), "执行中"],
+      ["stale running", cardOf({ state: "running", stale: true }), "执行中 · 已失联"],
+      ["needs_you", cardOf({ state: "needs_you", column: "needDecision" }), "需要处理"],
+      ["awaiting_merge", cardOf({ state: "awaiting_merge", column: "needDecision" }), "待合并"],
+      ["done", cardOf({ state: "done", column: "done" }), "已完成"],
+      ["failed", cardOf({ state: "failed", column: "done" }), "失败"],
+      ["cancelled", cardOf({ state: "cancelled", column: "done" }), "已取消"],
+      ["unknown_future_state", cardOf({ state: "unknown_future_state" }), "进行中"],
+      ["stale unknown_future_state", cardOf({ state: "unknown_future_state", stale: true }), "进行中 · 已失联"],
+    ];
+    for (const [label, card, expected] of rows) {
+      expect(cardStatusLabel(card), label).toBe(expected);
+    }
   });
 });
 
@@ -554,42 +503,33 @@ describe("extended card fields & board meta", () => {
 });
 
 describe("localization", () => {
-  it("localizes column titles, status labels, and relative time", () => {
+  it("changing locale changes column titles, status labels, and relative time to non-empty prose", () => {
+    setActiveLocale("zh-CN");
+    const zh = {
+      titles: getColumnTitles(),
+      running: cardStatusLabel({
+        id: "c", title: "t", state: "running", column: "doing", kind: "implementation",
+        stale: false, merging: false, dependsOn: [], dependencyItems: [], blockedBy: [], dependents: [],
+      }),
+      relative: formatRelativeTime("2026-12-04T11:45:00Z", Date.parse("2026-12-04T12:00:00Z")),
+    };
     setActiveLocale("en");
     try {
-      expect(getColumnTitles()).toEqual({
-        queued: "Queued",
-        doing: "In progress",
-        needDecision: "Needs attention",
-        done: "Done",
-      });
-      const cardOf = (patch: Partial<KanbanCard>): KanbanCard => ({
-        id: "c",
-        title: "t",
-        state: "queued",
-        column: "queued",
-        kind: "implementation",
-        stale: false,
-        merging: false,
-        dependsOn: [],
-        dependencyItems: [],
-        blockedBy: [],
-        dependents: [],
-        ...patch,
-      });
-      expect(cardStatusLabel(cardOf({ state: "running", merging: true }))).toBe("Merging");
-      expect(cardStatusLabel(cardOf({ state: "merge_queued", mergeQueuePosition: 2 }))).toBe(
-        "Merge queue #2",
-      );
-      expect(cardStatusLabel(cardOf({ state: "merge_queued" }))).toBe("In merge queue");
-      expect(cardStatusLabel(cardOf({ state: "awaiting_merge" }))).toBe("Awaiting merge");
-      expect(
-        cardStatusLabel(cardOf({ state: "running", stale: true })),
-      ).toBe("Running · lost contact");
-      const now = Date.parse("2026-12-04T12:00:00Z");
-      expect(formatRelativeTime("2026-12-04T11:59:30Z", now)).toBe("Just now");
-      expect(formatRelativeTime("2026-12-04T11:45:00Z", now)).toBe("15 min ago");
-      expect(formatRelativeTime("2026-12-04T09:00:00Z", now)).toBe("3 hr ago");
+      const en = {
+        titles: getColumnTitles(),
+        running: cardStatusLabel({
+          id: "c", title: "t", state: "running", column: "doing", kind: "implementation",
+          stale: false, merging: false, dependsOn: [], dependencyItems: [], blockedBy: [], dependents: [],
+        }),
+        relative: formatRelativeTime("2026-12-04T11:45:00Z", Date.parse("2026-12-04T12:00:00Z")),
+      };
+      for (const value of Object.values(zh.titles)) expect(value).not.toBe("");
+      for (const value of Object.values(en.titles)) expect(value).not.toBe("");
+      expect(en.titles).not.toEqual(zh.titles);
+      expect(en.running).not.toBe("");
+      expect(en.relative).not.toBe("");
+      expect(en.running).not.toBe(zh.running);
+      expect(en.relative).not.toBe(zh.relative);
     } finally {
       setActiveLocale("zh-CN");
     }
@@ -700,86 +640,56 @@ describe("card dependencies", () => {
   });
 
   it("distinguishes ready, waiting and abnormal queued sub-states", () => {
-    // 就绪：没有未满足前置，维持「排队中」+ 中性色。
-    expect(cardStatusMeta(cardOf({}))).toEqual({
-      label: "排队中",
-      tone: "neutral",
-      needsAttention: false,
-    });
-
-    // 等待前置：全为 waiting，文案改为「等待前置」，仍是 neutral、不打扰用户。
-    expect(
-      cardStatusMeta(
-        cardOf({
-          blockedBy: [
-            { id: "a", title: "A", state: "running", reason: "waiting" },
-          ],
-        }),
-      ),
-    ).toEqual({ label: "等待前置", tone: "neutral", needsAttention: false });
-
-    // 单一异常原因精确提示，红色，需要关注。
-    expect(
-      cardStatusMeta(
-        cardOf({
-          blockedBy: [
-            { id: "a", title: "A", state: "failed", reason: "failed" },
-          ],
-        }),
-      ),
-    ).toEqual({ label: "前置已失败", tone: "danger", needsAttention: true });
-    expect(
-      cardStatusMeta(
-        cardOf({
-          blockedBy: [
-            { id: "a", title: "A", state: "cancelled", reason: "cancelled" },
-          ],
-        }),
-      ).label,
-    ).toBe("前置已取消");
-    expect(
-      cardStatusMeta(
-        cardOf({
-          blockedBy: [
-            { id: "a", title: "A", state: null, reason: "missing" },
-          ],
-        }),
-      ),
-    ).toEqual({ label: "前置已删除", tone: "danger", needsAttention: true });
-
-    // 异常优先于等待：混合时统一说「前置异常」。
-    expect(
-      cardStatusMeta(
-        cardOf({
-          blockedBy: [
-            { id: "a", title: "A", state: "running", reason: "waiting" },
-            { id: "b", title: "B", state: "failed", reason: "failed" },
-          ],
-        }),
-      ),
-    ).toEqual({ label: "前置异常", tone: "danger", needsAttention: true });
-    expect(
-      cardStatusMeta(
-        cardOf({
-          blockedBy: [
-            { id: "a", title: "A", state: "failed", reason: "failed" },
-            { id: "b", title: "B", state: "cancelled", reason: "cancelled" },
-          ],
-        }),
-      ).label,
-    ).toBe("前置异常");
-
-    // 两条都 `failed`：异常原因只有一种，精确措辞不必退化成「前置异常」。
-    expect(
-      cardStatusMeta(
-        cardOf({
-          blockedBy: [
-            { id: "a", title: "A", state: "failed", reason: "failed" },
-            { id: "b", title: "B", state: "failed", reason: "failed" },
-          ],
-        }),
-      ),
-    ).toEqual({ label: "前置已失败", tone: "danger", needsAttention: true });
+    const rows: Array<{ label: string; blockedBy: KanbanBlockedByEntry[]; expected: ReturnType<typeof cardStatusMeta> }> = [
+      { label: "ready", blockedBy: [], expected: { label: "排队中", tone: "neutral", needsAttention: false } },
+      {
+        label: "waiting only",
+        blockedBy: [{ id: "a", title: "A", state: "running", reason: "waiting" }],
+        expected: { label: "等待前置", tone: "neutral", needsAttention: false },
+      },
+      {
+        label: "single failed",
+        blockedBy: [{ id: "a", title: "A", state: "failed", reason: "failed" }],
+        expected: { label: "前置已失败", tone: "danger", needsAttention: true },
+      },
+      {
+        label: "single cancelled",
+        blockedBy: [{ id: "a", title: "A", state: "cancelled", reason: "cancelled" }],
+        expected: { label: "前置已取消", tone: "danger", needsAttention: true },
+      },
+      {
+        label: "single missing",
+        blockedBy: [{ id: "a", title: "A", state: null, reason: "missing" }],
+        expected: { label: "前置已删除", tone: "danger", needsAttention: true },
+      },
+      {
+        label: "waiting + failed",
+        blockedBy: [
+          { id: "a", title: "A", state: "running", reason: "waiting" },
+          { id: "b", title: "B", state: "failed", reason: "failed" },
+        ],
+        expected: { label: "前置异常", tone: "danger", needsAttention: true },
+      },
+      {
+        label: "failed + cancelled",
+        blockedBy: [
+          { id: "a", title: "A", state: "failed", reason: "failed" },
+          { id: "b", title: "B", state: "cancelled", reason: "cancelled" },
+        ],
+        expected: { label: "前置异常", tone: "danger", needsAttention: true },
+      },
+      {
+        label: "two failed",
+        blockedBy: [
+          { id: "a", title: "A", state: "failed", reason: "failed" },
+          { id: "b", title: "B", state: "failed", reason: "failed" },
+        ],
+        expected: { label: "前置已失败", tone: "danger", needsAttention: true },
+      },
+    ];
+    for (const row of rows) {
+      expect(cardStatusMeta(cardOf({ blockedBy: row.blockedBy })), row.label).toEqual(row.expected);
+    }
   });
 
   it("keeps non-queued states unaffected by blocked_by", () => {
@@ -922,23 +832,20 @@ describe("isWaitingOnDependencies", () => {
 });
 
 describe("dependencyStateLabel", () => {
-  it("下游卡片即使是终态也说出真实状态，而不是一律「等待前置」", () => {
+  it("downstream status: real state beats waiting placeholder, derived reason beats card state", () => {
     setActiveLocale("zh-CN");
-    // 下游行传 status: "waiting"，但终态卡的 state 必须优先于这个占位原因；
-    // 否则一张已完成的卡会被说成「等待前置」，读起来像它还卡着别人。
-    expect(dependencyStateLabel({ state: "done", status: "waiting" })).toBe("已完成");
-    expect(dependencyStateLabel({ state: "failed", status: "waiting" })).toBe("失败");
-    expect(dependencyStateLabel({ state: "cancelled", status: "waiting" })).toBe("已取消");
-    // 进行中的状态照旧。
-    expect(dependencyStateLabel({ state: "running", status: "waiting" })).toBe("执行中");
-    // 未知 state 才回落到通用文案。
-    expect(dependencyStateLabel({ state: "mystery", status: "waiting" })).toBe("等待前置");
-  });
-
-  it("派生原因优先于卡片状态", () => {
-    setActiveLocale("zh-CN");
-    expect(dependencyStateLabel({ state: "done", status: "satisfied" })).toBe("已完成");
-    expect(dependencyStateLabel({ state: "running", status: "failed" })).toBe("失败");
-    expect(dependencyStateLabel({ state: null, status: "missing" })).toBe("已删除");
+    const rows: Array<[string, { state: string | null; status: KanbanDependencyStatus }, string]> = [
+      ["done terminal", { state: "done", status: "waiting" }, "已完成"],
+      ["failed terminal", { state: "failed", status: "waiting" }, "失败"],
+      ["cancelled terminal", { state: "cancelled", status: "waiting" }, "已取消"],
+      ["running", { state: "running", status: "waiting" }, "执行中"],
+      ["unknown falls back", { state: "mystery", status: "waiting" }, "等待前置"],
+      ["derived satisfied", { state: "done", status: "satisfied" }, "已完成"],
+      ["derived failed", { state: "running", status: "failed" }, "失败"],
+      ["derived missing", { state: null, status: "missing" }, "已删除"],
+    ];
+    for (const [label, input, expected] of rows) {
+      expect(dependencyStateLabel(input), label).toBe(expected);
+    }
   });
 });

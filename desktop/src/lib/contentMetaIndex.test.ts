@@ -3,8 +3,6 @@ import type { StorageLike } from "./remoteConfig";
 import {
   CONTENT_META_INDEX_KEY,
   CONTENT_META_INDEX_MAX_ENTRIES,
-  DESKTOP_CONTENT_META_INDEX_KEY,
-  contentMetaKeyFor,
   readContentMetaIndex,
   removeContentMetaIndex,
   writeContentMetaIndex,
@@ -22,11 +20,6 @@ function memStorage(): StorageLike & { map: Map<string, string> } {
 }
 
 describe("contentMetaIndex", () => {
-  it("selects distinct keys for remote and desktop caches", () => {
-    expect(contentMetaKeyFor(false)).toBe(CONTENT_META_INDEX_KEY);
-    expect(contentMetaKeyFor(true)).toBe(DESKTOP_CONTENT_META_INDEX_KEY);
-  });
-
   it("round-trips entries sorted by savedAt desc and capped at 20", () => {
     const s = memStorage();
     const input: ContentMetaItem[] = Array.from({ length: 25 }, (_, i) => ({

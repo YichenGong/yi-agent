@@ -33,48 +33,39 @@ function tree(): {
 }
 
 describe("resolveSidebarPressTarget", () => {
-  it("resolves a press inside a thread row to that row", () => {
-    const { row } = tree();
-    expect(resolveSidebarPressTarget(document.querySelector("#r-text"))).toBe(row);
-  });
-
-  it("still resolves a press inside a normal thread row to that row", () => {
-    tree();
-    expect(resolveSidebarPressTarget(document.querySelector("#r-text"))).toBe(
-      document.querySelector("[data-thread-row]:not([data-lead-row])"),
-    );
-  });
-
-  it("returns null for a press on the lead row (no session menu)", () => {
-    const { leadText } = tree();
-    expect(resolveSidebarPressTarget(leadText)).toBeNull();
-  });
-
-  it("resolves a press inside a workspace header to that header", () => {
-    tree();
-    expect(resolveSidebarPressTarget(document.querySelector("#h-text"))).toBe(
-      document.querySelector("[data-ws-header]"),
-    );
-  });
-
-  it("resolves a press inside a linked-child section header to that header", () => {
-    tree();
-    expect(resolveSidebarPressTarget(document.querySelector("#c-text"))).toBe(
-      document.querySelector("[data-linked-child]"),
-    );
-  });
-
-  it("returns null for a press on an interactive child (pin / delete button)", () => {
-    tree();
-    expect(resolveSidebarPressTarget(document.querySelector("#pin"))).toBeNull();
-  });
-
-  it("returns null for a press outside any row or header", () => {
-    tree();
-    expect(resolveSidebarPressTarget(document.querySelector("#blank"))).toBeNull();
-  });
-
-  it("returns null for a null target", () => {
-    expect(resolveSidebarPressTarget(null)).toBeNull();
+  it("resolves presses to their owning row, header, or null", () => {
+    const cases: Array<{
+      label: string;
+      target: string | null;
+      expected: string | null;
+    }> = [
+      {
+        label: "resolves a press inside a thread row to that row",
+        target: "#r-text",
+        expected: "[data-thread-row]:not([data-lead-row])",
+      },
+      {
+        label: "still resolves a press inside a normal thread row to that row",
+        target: "#r-text",
+        expected: "[data-thread-row]:not([data-lead-row])",
+      },
+      { label: "returns null for a press on the lead row (no session menu)", target: "#lead-text", expected: null },
+      { label: "resolves a press inside a workspace header to that header", target: "#h-text", expected: "[data-ws-header]" },
+      {
+        label: "resolves a press inside a linked-child section header to that header",
+        target: "#c-text",
+        expected: "[data-linked-child]",
+      },
+      { label: "returns null for a press on an interactive child (pin / delete button)", target: "#pin", expected: null },
+      { label: "returns null for a press outside any row or header", target: "#blank", expected: null },
+    ];
+    for (const { label, target, expected } of cases) {
+      tree();
+      expect(
+        resolveSidebarPressTarget(target === null ? null : document.querySelector(target)),
+        label,
+      ).toBe(expected === null ? null : document.querySelector(expected));
+    }
+    expect(resolveSidebarPressTarget(null), "returns null for a null target").toBeNull();
   });
 });

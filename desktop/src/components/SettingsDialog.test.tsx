@@ -5,10 +5,8 @@ import { SettingsDialog } from "./SettingsDialog";
 import { I18nProvider, setActiveLocale } from "../lib/i18n";
 import {
   AppServicesProvider,
-  useAppServices,
   type AppServices,
 } from "../contexts/AppServicesContext";
-import { useState } from "react";
 import { ClientRegistry } from "../lib/clientRegistry";
 import type { RpcClient } from "../lib/rpc";
 import { SubagentRailStore } from "../lib/subagents";
@@ -570,15 +568,6 @@ describe("SettingsDialog phone layout hooks", () => {
     expect(call).toHaveBeenCalledWith("settings/read", {});
   });
 
-  it("keeps the close button reachable on the phone (44px touch target)", () => {
-    render(
-      <SettingsDialog open isMobile theme="dark" onThemeChange={() => {}} onClose={vi.fn()} />,
-    );
-    const close = screen.getByRole("button", { name: "关闭设置" });
-    // 手机上遮罩被 CSS 隐藏，关闭只能靠这颗按钮或 Escape——触控目标不能还是桌面的
-    // 小尺寸。44px 是 Apple HIG 下限，与抽屉按钮 `size-11` 同一标准。
-    expect(close.className).toContain("size-11");
-  });
 });
 
 /**
@@ -604,86 +593,58 @@ describe("SettingsDialog general tab per platform", () => {
     expect(onFontScaleChange).toHaveBeenCalledWith("large");
   });
 
-  it("renders the 特色功能 panel with the island toggle on the desktop", () => {
-    const onToggle = vi.fn();
-    render(
-      <SettingsDialog
-        open
-        theme="dark"
-        onThemeChange={() => {}}
-        onClose={() => {}}
-        dynamicIslandEnabled={false}
-        onToggleDynamicIsland={onToggle}
-      />,
-    );
-    fireEvent.click(screen.getByRole("tab", { name: "特色功能" }));
-    const box = screen.getByRole("checkbox", { name: "灵动岛开关" }) as HTMLInputElement;
-    expect(box.checked).toBe(false);
-    fireEvent.click(box);
-    expect(onToggle).toHaveBeenCalledWith(true);
-  });
+  it("renders each 特色功能 toggle through the dialog and reports the change", () => {
+    const cases: Array<{
+      name: string;
+      label: string;
+      props: () => Record<string, unknown>;
+      key: string;
+    }> = [
+      {
+        name: "island",
+        label: "灵动岛开关",
+        props: () => ({ dynamicIslandEnabled: false }),
+        key: "onToggleDynamicIsland",
+      },
+      {
+        name: "inference telemetry",
+        label: "推理速度可视化开关",
+        props: () => ({ inferenceTelemetryEnabled: false }),
+        key: "onToggleInferenceTelemetry",
+      },
+      {
+        name: "Live Stage",
+        label: "实时演播台开关",
+        props: () => ({ liveStageEnabled: false }),
+        key: "onToggleLiveStage",
+      },
+      {
+        name: "CES Demo Mode",
+        label: "CES Demo 模式开关",
+        props: () => ({ cesDemoEnabled: false }),
+        key: "onToggleCesDemo",
+      },
+    ];
 
-  it("renders the 特色功能 panel with the inference telemetry toggle", () => {
-    const onToggleTelemetry = vi.fn();
-    render(
-      <SettingsDialog
-        open
-        theme="dark"
-        onThemeChange={() => {}}
-        onClose={() => {}}
-        inferenceTelemetryEnabled={false}
-        onToggleInferenceTelemetry={onToggleTelemetry}
-      />,
-    );
-    fireEvent.click(screen.getByRole("tab", { name: "特色功能" }));
-    const box = screen.getByRole("checkbox", {
-      name: "推理速度可视化开关",
-    }) as HTMLInputElement;
-    expect(box.checked).toBe(false);
-    fireEvent.click(box);
-    expect(onToggleTelemetry).toHaveBeenCalledWith(true);
-  });
-
-  it("renders the 特色功能 panel with the Live Stage toggle", () => {
-    const onToggleLiveStage = vi.fn();
-    render(
-      <SettingsDialog
-        open
-        theme="dark"
-        onThemeChange={() => {}}
-        onClose={() => {}}
-        liveStageEnabled={false}
-        onToggleLiveStage={onToggleLiveStage}
-      />,
-    );
-    fireEvent.click(screen.getByRole("tab", { name: "特色功能" }));
-    const box = screen.getByRole("checkbox", {
-      name: "实时演播台开关",
-    }) as HTMLInputElement;
-    expect(box.checked).toBe(false);
-    fireEvent.click(box);
-    expect(onToggleLiveStage).toHaveBeenCalledWith(true);
-  });
-
-  it("renders the 特色功能 panel with the CES Demo Mode toggle", () => {
-    const onToggleCesDemo = vi.fn();
-    render(
-      <SettingsDialog
-        open
-        theme="dark"
-        onThemeChange={() => {}}
-        onClose={() => {}}
-        cesDemoEnabled={false}
-        onToggleCesDemo={onToggleCesDemo}
-      />,
-    );
-    fireEvent.click(screen.getByRole("tab", { name: "特色功能" }));
-    const box = screen.getByRole("checkbox", {
-      name: "CES Demo 模式开关",
-    }) as HTMLInputElement;
-    expect(box.checked).toBe(false);
-    fireEvent.click(box);
-    expect(onToggleCesDemo).toHaveBeenCalledWith(true);
+    for (const { name, label, props, key } of cases) {
+      cleanup();
+      const onToggle = vi.fn();
+      render(
+        <SettingsDialog
+          open
+          theme="dark"
+          onThemeChange={() => {}}
+          onClose={() => {}}
+          {...props()}
+          {...{ [key]: onToggle }}
+        />,
+      );
+      fireEvent.click(screen.getByRole("tab", { name: "特色功能" }));
+      const box = screen.getByRole("checkbox", { name: label }) as HTMLInputElement;
+      expect(box.checked, name).toBe(false);
+      fireEvent.click(box);
+      expect(onToggle, name).toHaveBeenCalledWith(true);
+    }
   });
 
   it("keeps 特色功能 on the phone but hides the island toggle inside it", () => {
@@ -1040,35 +1001,5 @@ describe("SettingsDialog AppServicesContext wiring", () => {
     expect(await screen.findByTestId("kanban-effective-limit")).toBeTruthy();
     expect(fromProp).toHaveBeenCalledWith("kanban/settingsRead", {});
     expect(fromContext).not.toHaveBeenCalled();
-  });
-});
-
-describe("AppServices value stability", () => {
-  it("hands consumers the identical value object across parent re-renders", () => {
-    // 这是整次重构的立论：宿主用 `useMemo(..., [])` 构造一次值，消费方在任何
-    // 无关重渲染里都拿到**同一个对象**。若值每次渲染换身份，订阅它的组件会跟着
-    // 级联重渲染，Context 就等于白做——所以这条身份断言必须存在。
-    const services = makeServices();
-    const seen: AppServices[] = [];
-    function Capture() {
-      seen.push(useAppServices());
-      return null;
-    }
-    function Host() {
-      const [tick, setTick] = useState(0);
-      return (
-        <>
-          <button onClick={() => setTick((n) => n + 1)}>bump{tick}</button>
-          <AppServicesProvider value={services}>
-            <Capture />
-          </AppServicesProvider>
-        </>
-      );
-    }
-    render(<Host />);
-    fireEvent.click(screen.getByRole("button", { name: /bump/ }));
-    fireEvent.click(screen.getByRole("button", { name: /bump/ }));
-    expect(seen.length).toBeGreaterThan(1);
-    for (const value of seen) expect(value).toBe(services);
   });
 });

@@ -205,58 +205,62 @@ describe("startCameraScan", () => {
     expect(error).not.toHaveBeenCalled();
   });
 
-  it.each([
-    ["get-stop-reject", 0],
-    ["play-stop-reject", 0],
-    ["play-accept-reject", 0],
-    ["get-current-reject", 1],
-    ["play-current-reject", 1],
-    ["play-sync-throw", 1],
-    ["result-sync-throw", 1],
-  ] as const)("A10/A17 %s errors=%s", async (scenario, expectedErrors) => {
-    const pendingStream = deferred<MediaStream>();
-    const pendingPlay = deferred<void>();
-    const trackStop = vi.fn();
-    const stream = { getTracks: () => [{ stop: trackStop }] } as unknown as MediaStream;
-    const error = vi.fn();
-    const decode = vi.fn(() => "hit");
-    const result = vi.fn(() => {
-      if (scenario === "result-sync-throw") throw new Error("result failed");
-      return scenario === "play-accept-reject";
-    });
-    const video = fakeVideo();
-    video.play = vi.fn(() => {
-      if (scenario === "play-sync-throw") throw new Error("play failed");
-      return pendingPlay.promise;
-    });
-    const usesPendingStream = scenario.startsWith("get-");
-    const stop = startCameraScan(video, result, error, {
-      getUserMedia: () => (usesPendingStream ? pendingStream.promise : Promise.resolve(stream)),
-      grabFrame: () => frame,
-      decode,
-    });
-    await vi.advanceTimersByTimeAsync(0);
-    if (scenario === "get-stop-reject") {
+  it("A10/A17 fixed error scenarios stop cleanly", async () => {
+    const scenarios: Array<[string, number]> = [
+      ["get-stop-reject", 0],
+      ["play-stop-reject", 0],
+      ["play-accept-reject", 0],
+      ["get-current-reject", 1],
+      ["play-current-reject", 1],
+      ["play-sync-throw", 1],
+      ["result-sync-throw", 1],
+    ];
+    for (const [scenario, expectedErrors] of scenarios) {
+      vi.clearAllTimers();
+      const pendingStream = deferred<MediaStream>();
+      const pendingPlay = deferred<void>();
+      const trackStop = vi.fn();
+      const stream = { getTracks: () => [{ stop: trackStop }] } as unknown as MediaStream;
+      const error = vi.fn();
+      const decode = vi.fn(() => "hit");
+      const result = vi.fn(() => {
+        if (scenario === "result-sync-throw") throw new Error("result failed");
+        return scenario === "play-accept-reject";
+      });
+      const video = fakeVideo();
+      video.play = vi.fn(() => {
+        if (scenario === "play-sync-throw") throw new Error("play failed");
+        return pendingPlay.promise;
+      });
+      const usesPendingStream = scenario.startsWith("get-");
+      const stop = startCameraScan(video, result, error, {
+        getUserMedia: () => (usesPendingStream ? pendingStream.promise : Promise.resolve(stream)),
+        grabFrame: () => frame,
+        decode,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      if (scenario === "get-stop-reject") {
+        stop();
+        pendingStream.reject(new Error("old get"));
+      }
+      if (scenario === "get-current-reject") pendingStream.reject(new Error("current get"));
+      if (scenario === "play-stop-reject") {
+        stop();
+        pendingPlay.reject(new Error("old play"));
+      }
+      if (scenario === "play-current-reject") pendingPlay.reject(new Error("current play"));
+      if (scenario === "play-accept-reject") {
+        await vi.advanceTimersByTimeAsync(200);
+        expect(result, scenario).toHaveBeenCalledTimes(1);
+        pendingPlay.reject(new Error("accepted scan play"));
+      }
+      await vi.advanceTimersByTimeAsync(400);
+      expect(error, scenario).toHaveBeenCalledTimes(expectedErrors);
+      expect(trackStop, scenario).toHaveBeenCalledTimes(usesPendingStream ? 0 : 1);
+      const calls = decode.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(600);
+      expect(decode, scenario).toHaveBeenCalledTimes(calls);
       stop();
-      pendingStream.reject(new Error("old get"));
     }
-    if (scenario === "get-current-reject") pendingStream.reject(new Error("current get"));
-    if (scenario === "play-stop-reject") {
-      stop();
-      pendingPlay.reject(new Error("old play"));
-    }
-    if (scenario === "play-current-reject") pendingPlay.reject(new Error("current play"));
-    if (scenario === "play-accept-reject") {
-      await vi.advanceTimersByTimeAsync(200);
-      expect(result).toHaveBeenCalledTimes(1);
-      pendingPlay.reject(new Error("accepted scan play"));
-    }
-    await vi.advanceTimersByTimeAsync(400);
-    expect(error).toHaveBeenCalledTimes(expectedErrors);
-    expect(trackStop).toHaveBeenCalledTimes(usesPendingStream ? 0 : 1);
-    const calls = decode.mock.calls.length;
-    await vi.advanceTimersByTimeAsync(600);
-    expect(decode).toHaveBeenCalledTimes(calls);
-    stop();
   });
 });

@@ -781,88 +781,54 @@ describe("SettingsModelsTab per-role subagent models", () => {
     expect(screen.getByText("日常运维、清理与机械性整理")).toBeTruthy();
   });
 
-  it("writes a role override and reloads the catalog", async () => {
-    const call = vi.fn(async (method: string, _params: unknown) =>
-      method === "model/list" ? rolePayload() : { ok: true },
-    );
-    render(<SettingsModelsTab call={call} />);
-    await screen.findByText("m");
+  it("writes and clears explore/chore role overrides and reloads the catalog", async () => {
+    const roles: Array<{ role: "explore" | "chore"; label: string }> = [
+      { role: "explore", label: "Explore" },
+      { role: "chore", label: "Chore" },
+    ];
 
-    fireEvent.click(screen.getByRole("button", { name: /按角色分配（高级）/ }));
-    fireEvent.change(screen.getByLabelText("Explore"), { target: { value: "fast" } });
+    for (const { role, label } of roles) {
+      cleanup();
+      const writeCall = vi.fn(async (method: string, _params: unknown) =>
+        method === "model/list" ? rolePayload() : { ok: true },
+      );
+      render(<SettingsModelsTab call={writeCall} />);
+      await screen.findByText("m");
 
-    await waitFor(() =>
-      expect(call).toHaveBeenCalledWith("model/setSubagentRole", {
-        role: "explore",
-        name: "fast",
-      }),
-    );
-    // 写后重读，与页面其它写入保持同一条规则。
-    await waitFor(() => expect(callsTo(call, "model/list").length).toBe(2));
-  });
+      fireEvent.click(screen.getByRole("button", { name: /按角色分配（高级）/ }));
+      fireEvent.change(screen.getByLabelText(label), { target: { value: "fast" } });
 
-  it("clears a role override back to following the subagent default", async () => {
-    const call = vi.fn(async (method: string, _params: unknown) =>
-      method === "model/list"
-        ? rolePayload({ subagent_role_models: { explore: "fast" } })
-        : { ok: true },
-    );
-    render(<SettingsModelsTab call={call} />);
-    await screen.findByText("m");
+      await waitFor(() =>
+        expect(writeCall).toHaveBeenCalledWith("model/setSubagentRole", {
+          role,
+          name: "fast",
+        }),
+      );
+      // 写后重读，与页面其它写入保持同一条规则。
+      await waitFor(() => expect(callsTo(writeCall, "model/list").length).toBe(2));
 
-    fireEvent.click(screen.getByRole("button", { name: /按角色分配（高级）/ }));
-    const explore = screen.getByLabelText("Explore") as HTMLSelectElement;
-    expect(explore.value).toBe("fast");
+      cleanup();
+      const clearCall = vi.fn(async (method: string, _params: unknown) =>
+        method === "model/list"
+          ? rolePayload({ subagent_role_models: { [role]: "fast" } })
+          : { ok: true },
+      );
+      render(<SettingsModelsTab call={clearCall} />);
+      await screen.findByText("m");
 
-    // 「跟随子 agent 默认」= 清除覆写（null）。
-    fireEvent.change(explore, { target: { value: "" } });
-    await waitFor(() =>
-      expect(call).toHaveBeenCalledWith("model/setSubagentRole", {
-        role: "explore",
-        name: null,
-      }),
-    );
-  });
+      fireEvent.click(screen.getByRole("button", { name: /按角色分配（高级）/ }));
+      const select = screen.getByLabelText(label) as HTMLSelectElement;
+      expect(select.value).toBe("fast");
 
-  it("writes a chore role override and reloads the catalog", async () => {
-    const call = vi.fn(async (method: string, _params: unknown) =>
-      method === "model/list" ? rolePayload() : { ok: true },
-    );
-    render(<SettingsModelsTab call={call} />);
-    await screen.findByText("m");
-
-    fireEvent.click(screen.getByRole("button", { name: /按角色分配（高级）/ }));
-    fireEvent.change(screen.getByLabelText("Chore"), { target: { value: "fast" } });
-
-    await waitFor(() =>
-      expect(call).toHaveBeenCalledWith("model/setSubagentRole", {
-        role: "chore",
-        name: "fast",
-      }),
-    );
-    await waitFor(() => expect(callsTo(call, "model/list").length).toBe(2));
-  });
-
-  it("clears a chore role override back to following the subagent default", async () => {
-    const call = vi.fn(async (method: string, _params: unknown) =>
-      method === "model/list"
-        ? rolePayload({ subagent_role_models: { chore: "fast" } })
-        : { ok: true },
-    );
-    render(<SettingsModelsTab call={call} />);
-    await screen.findByText("m");
-
-    fireEvent.click(screen.getByRole("button", { name: /按角色分配（高级）/ }));
-    const chore = screen.getByLabelText("Chore") as HTMLSelectElement;
-    expect(chore.value).toBe("fast");
-
-    fireEvent.change(chore, { target: { value: "" } });
-    await waitFor(() =>
-      expect(call).toHaveBeenCalledWith("model/setSubagentRole", {
-        role: "chore",
-        name: null,
-      }),
-    );
+      // 「跟随子 agent 默认」= 清除覆写（null）。
+      fireEvent.change(select, { target: { value: "" } });
+      await waitFor(() =>
+        expect(clearCall).toHaveBeenCalledWith("model/setSubagentRole", {
+          role,
+          name: null,
+        }),
+      );
+    }
   });
 
   it("falls back to no overrides when an old backend omits subagent_role_models", async () => {
