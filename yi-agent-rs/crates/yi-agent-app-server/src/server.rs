@@ -468,6 +468,8 @@ mod resident_rpc_tests;
 
 mod driver_resume;
 
+pub(crate) mod auto_resume;
+
 #[cfg(test)]
 mod session_driver_tests;
 

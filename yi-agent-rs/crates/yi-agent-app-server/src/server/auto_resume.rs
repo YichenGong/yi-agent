@@ -1,0 +1,290 @@
+//! 启动自动续跑调度器（Boot Auto-Resume）。
+//!
+//! 进程意外重启后，[`ActiveSessionLedger`] 里仍记录着上次处于 `Running` 的会话。
+//! `serve()` 在所有共享状态就绪、进入 `select!` 主循环与首次 `driver_tick` 之前
+//! 调用 [`run_boot_auto_resume`]，把可续跑的会话冷装配回 `threads` 并投递一条
+//! 恢复提示词。受 `auto_resume_on_restart` 开关门控：开关关闭时不读盘、不删账本、
+//! 不产生任何副作用。
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::time::Duration;
+
+use tokio::sync::{Mutex, mpsc, oneshot};
+
+use yi_agent_core::permission::Decision;
+use yi_agent_runtime::config::RuntimeConfig;
+use yi_agent_subagent::thread_root::ThreadRoot;
+
+use crate::active_session_ledger::{
+    ActiveSessionEntry, ActiveSessionLedger, resolve_stale_ttl_secs, select_resumable_entries,
+};
+use crate::auto_resume_gate::AutoResumeGate;
+use crate::server::{
+    BuiltAgent, ChildrenWatch, ProcessWatch, ProjectRuntimes, ServeLauncher,
+    SessionAssembleContext, ThreadRoots, TurnEvent,
+};
+use crate::session::{RecoveryContext, ThreadSession};
+use crate::theme_tool::ThemeHandle;
+use crate::workspace_index::WorkspaceIndex;
+
+/// 普通会话 / 组长会话的续跑提示词（Spec §3.3.3 逐字一致）。
+const NORMAL_RECOVERY_PROMPT: &str = "[系统自动恢复] 上一轮执行因进程意外重启而中断。请先查看当前对话历史与工作区文件状态，核对中断前已完成的步骤（避免重复已生效的修改或副作用），然后直接继续完成未完成的任务。";
+
+/// 看板实现卡的续跑提示词（Spec §3.3.3 逐字一致）。
+const KANBAN_RECOVERY_PROMPT: &str = "[系统自动恢复] 上一轮看板卡片执行因进程意外重启而中断。请先查看对话历史、当前 git/工作区状态以及原任务要求，核对中断前已完成的步骤，继续完成实现与验证，并按原看板契约汇报最终结果。";
+
+/// 依账本条目构造续跑提示词：看板实现卡与普通/组长会话分别使用各自的契约文本。
+pub(crate) fn build_recovery_prompt(entry: &ActiveSessionEntry) -> String {
+    if entry.driver_project.is_some() || entry.driver_ref.is_some() {
+        KANBAN_RECOVERY_PROMPT.to_string()
+    } else {
+        NORMAL_RECOVERY_PROMPT.to_string()
+    }
+}
+
+/// 当前墙钟 epoch 秒（与账本 `updated_at` 同单位）。
+fn epoch_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// [`run_boot_auto_resume`] 的汇总结果：便于日志打印与集成测试断言。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BootAutoResumeReport {
+    pub(crate) resumed: usize,
+    pub(crate) skipped: usize,
+    pub(crate) failed: usize,
+}
+
+/// 启动自动续跑所需的全部主循环局部量。
+///
+/// 字段与 [`ServeLauncher`] 一一对应，这样恢复路径构造的 launcher 与 `serve()`
+/// 主循环里的 `driver_tick` / 组长 / 互聊路径完全同源（同一份 `threads`、
+/// `pending_activation`、`hub`、`turn_tx` 等）。
+pub(crate) struct BootAutoResumeCtx<'a, F: ?Sized> {
+    pub(crate) threads: &'a mut HashMap<String, ThreadSession>,
+    pub(crate) pending_activation: &'a mut HashMap<String, Option<Arc<ThreadRoot>>>,
+    pub(crate) process_watches: &'a mut HashMap<String, ProcessWatch>,
+    pub(crate) children_watches: &'a mut HashMap<String, ChildrenWatch>,
+    pub(crate) uploads: &'a mut crate::image_upload::UploadRegistry,
+    pub(crate) runtimes: &'a ProjectRuntimes,
+    pub(crate) thread_roots: &'a ThreadRoots,
+    pub(crate) models_path: &'a Path,
+    pub(crate) live_settings:
+        Option<&'a yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
+    pub(crate) cfg: &'a RuntimeConfig,
+    pub(crate) hub: &'a Arc<crate::broadcast::Broadcaster>,
+    pub(crate) turn_tx: &'a mpsc::Sender<TurnEvent>,
+    pub(crate) pending: &'a Arc<Mutex<HashMap<String, oneshot::Sender<Decision>>>>,
+    pub(crate) permission_timeout: Duration,
+    pub(crate) perm_seq: &'a Arc<AtomicU64>,
+    pub(crate) theme: &'a ThemeHandle,
+    pub(crate) workspaces: &'a Arc<WorkspaceIndex>,
+    pub(crate) live_side_parents: Option<&'a Arc<crate::side_conversation::LiveSideParents>>,
+    pub(crate) live_sessions: Option<&'a Arc<crate::live_sessions::LiveSessions>>,
+    pub(crate) build_agent: &'a F,
+    pub(crate) lead_inbox: &'a crate::lead::LeadInbox,
+    pub(crate) lead_action_inbox: &'a crate::lead::LeadActionInbox,
+    pub(crate) lead_gate: &'a crate::lead_gate::LeadGate,
+    pub(crate) peer_inbox: &'a crate::peer_messaging::PeerInbox,
+    pub(crate) peer_gate: &'a crate::peer_gate::PeerMessagingGate,
+    pub(crate) persistent_gate: &'a crate::persistent_gate::PersistentGate,
+    pub(crate) active_ledger: &'a Arc<ActiveSessionLedger>,
+    pub(crate) auto_resume_gate: &'a AutoResumeGate,
+}
+
+impl<'a, F: ?Sized> BootAutoResumeCtx<'a, F> {
+    /// 按主循环同款参数构造一条 launcher（reborrow 全部 `&mut` 局部量）。
+    fn launcher(&mut self) -> ServeLauncher<'_, F> {
+        ServeLauncher {
+            threads: &mut *self.threads,
+            pending_activation: &mut *self.pending_activation,
+            process_watches: &mut *self.process_watches,
+            children_watches: &mut *self.children_watches,
+            uploads: &mut *self.uploads,
+            runtimes: self.runtimes,
+            thread_roots: self.thread_roots,
+            models_path: self.models_path,
+            live_settings: self.live_settings,
+            cfg: self.cfg,
+            hub: self.hub,
+            turn_tx: self.turn_tx,
+            pending: self.pending,
+            permission_timeout: self.permission_timeout,
+            perm_seq: self.perm_seq,
+            theme: self.theme,
+            workspaces: self.workspaces,
+            live_side_parents: self.live_side_parents,
+            live_sessions: self.live_sessions,
+            build_agent: self.build_agent,
+            lead_inbox: self.lead_inbox,
+            lead_action_inbox: self.lead_action_inbox,
+            lead_gate: self.lead_gate,
+            peer_inbox: self.peer_inbox,
+            peer_gate: self.peer_gate,
+            persistent_gate: self.persistent_gate,
+            active_ledger: Some(self.active_ledger),
+            lead_target: None,
+            #[cfg(test)]
+            before_prompt_send: None,
+        }
+    }
+}
+
+/// 启动自动续跑调度器（Spec §3.3）。
+///
+/// 门控检查在最前：开关关闭时直接返回空报告（不读盘、不删账本、不建 launcher）。
+pub(crate) async fn run_boot_auto_resume<F>(
+    mut ctx: BootAutoResumeCtx<'_, F>,
+) -> BootAutoResumeReport
+where
+    F: Fn(
+        Option<yi_agent_core::Session>,
+        &Path,
+        crate::thread_store::ThreadMode,
+        &SessionAssembleContext,
+    ) -> anyhow::Result<BuiltAgent>,
+{
+    if !(ctx.auto_resume_gate)() {
+        return BootAutoResumeReport::default();
+    }
+    let entries = ctx.active_ledger.load_from_disk();
+    if entries.is_empty() {
+        return BootAutoResumeReport::default();
+    }
+    let selection = select_resumable_entries(entries, epoch_secs(), resolve_stale_ttl_secs());
+
+    let mut report = BootAutoResumeReport::default();
+    let mut to_remove: Vec<String> = Vec::new();
+    // 提前取出 Copy 引用，避免在 launcher 的 `&mut ctx` 借用期间再读 ctx 字段。
+    let persistent_gate = ctx.persistent_gate;
+    let active_ledger = ctx.active_ledger;
+
+    for (entry, reason) in selection.dropped {
+        eprintln!(
+            "[app-server] auto-resume dropped {}: {:?}",
+            entry.thread_id, reason
+        );
+        to_remove.push(entry.thread_id);
+        report.skipped += 1;
+    }
+
+    for entry in selection.resumable {
+        if ctx.threads.contains_key(&entry.thread_id) {
+            report.skipped += 1;
+            continue;
+        }
+        if !crate::thread_store::is_valid_thread_id(&entry.thread_id) {
+            eprintln!(
+                "[app-server] auto-resume skipped for {}: invalid thread id",
+                entry.thread_id
+            );
+            to_remove.push(entry.thread_id);
+            report.skipped += 1;
+            continue;
+        }
+
+        // launcher 借用了 ctx 的 `&mut` 局部量，故把「冷装配 + 持久模式 + 投递」
+        // 整个收敛在一个作用域里，出作用域后再访问 ctx（下一条目 / remove_many）。
+        let outcome: anyhow::Result<()> = {
+            let mut launcher = ctx.launcher();
+            match launcher
+                .restore_driver_thread(
+                    &entry.thread_id,
+                    &entry.cwd,
+                    entry.extra_session_env.clone(),
+                )
+                .await
+            {
+                Ok(()) => {
+                    if entry.persistent_mode && (persistent_gate)() {
+                        if let Some(session) = launcher.threads.get(&entry.thread_id) {
+                            session.persistent_mode.set_enabled(true);
+                        }
+                    }
+                    let prompt = build_recovery_prompt(&entry);
+                    let recovery = RecoveryContext {
+                        root_turn_id: entry.root_turn_id.clone(),
+                        attempt: entry.recovery_attempts.saturating_add(1),
+                    };
+                    launcher
+                        .prepare_and_deliver_with_recovery(
+                            &entry.thread_id,
+                            &prompt,
+                            Some(recovery),
+                        )
+                        .await
+                        .map(|_| ())
+                }
+                Err(error) => Err(error),
+            }
+        };
+
+        match outcome {
+            Ok(()) => report.resumed += 1,
+            Err(error) => {
+                eprintln!(
+                    "[app-server] auto-resume skipped for {}: {error}",
+                    entry.thread_id
+                );
+                to_remove.push(entry.thread_id);
+                report.failed += 1;
+            }
+        }
+    }
+
+    active_ledger.remove_many(&to_remove);
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::active_session_ledger::LedgerSessionStatus;
+
+    fn sample_entry(driver_project: Option<&str>, driver_ref: Option<&str>) -> ActiveSessionEntry {
+        ActiveSessionEntry {
+            thread_id: "thread-1".to_string(),
+            cwd: "/tmp/work".to_string(),
+            turn_id: "turn-1".to_string(),
+            root_turn_id: "turn-1".to_string(),
+            recovery_attempts: 0,
+            status: LedgerSessionStatus::Running,
+            started_at: 1_000,
+            updated_at: 1_000,
+            driver_project: driver_project.map(str::to_string),
+            driver_ref: driver_ref.map(str::to_string),
+            extra_session_env: Vec::new(),
+            persistent_mode: false,
+        }
+    }
+
+    #[test]
+    fn recovery_prompt_is_normal_for_plain_session() {
+        assert_eq!(
+            build_recovery_prompt(&sample_entry(None, None)),
+            NORMAL_RECOVERY_PROMPT
+        );
+    }
+
+    #[test]
+    fn recovery_prompt_is_kanban_when_driver_project_or_ref_present() {
+        assert_eq!(
+            build_recovery_prompt(&sample_entry(Some("proj"), None)),
+            KANBAN_RECOVERY_PROMPT
+        );
+        assert_eq!(
+            build_recovery_prompt(&sample_entry(None, Some("card-7"))),
+            KANBAN_RECOVERY_PROMPT
+        );
+        assert_eq!(
+            build_recovery_prompt(&sample_entry(Some("proj"), Some("card-7"))),
+            KANBAN_RECOVERY_PROMPT
+        );
+    }
+}

@@ -496,6 +496,50 @@ where
         }
     }
 
+    // 启动自动续跑（Spec §3.3.1）：在所有共享状态就绪后、进入 `select!` 主循环与
+    // 首次 `driver_tick` 之前执行。看板实现卡在 `driver_tick` 观测前就已进入
+    // `threads` 并处于 `Running`，不会被误判为 stale；手工会话也立刻可被
+    // `thread/listAll` 看到 `status: "running"`。开关关闭时该调用零副作用。
+    let boot_report = crate::server::auto_resume::run_boot_auto_resume(
+        crate::server::auto_resume::BootAutoResumeCtx {
+            threads: &mut threads,
+            pending_activation: &mut pending_activation,
+            process_watches: &mut process_watches,
+            children_watches: &mut children_watches,
+            uploads: &mut uploads,
+            runtimes: &runtimes,
+            thread_roots: &thread_roots,
+            models_path: &models_path,
+            live_settings: live_settings.as_ref(),
+            cfg: &cfg,
+            hub: &hub,
+            turn_tx: &turn_tx,
+            pending: &pending,
+            permission_timeout,
+            perm_seq: &perm_seq,
+            theme: &theme_handle,
+            workspaces: &workspaces,
+            live_side_parents: Some(&live_parents),
+            live_sessions: Some(&live_sessions),
+            build_agent: &build_agent,
+            lead_inbox: &lead_inbox,
+            lead_action_inbox: &lead_action_inbox,
+            lead_gate: &lead_gate,
+            peer_inbox: &peer_inbox,
+            peer_gate: &peer_gate,
+            persistent_gate: &persistent_gate,
+            active_ledger: &active_ledger,
+            auto_resume_gate: &auto_resume_gate,
+        },
+    )
+    .await;
+    if boot_report.resumed > 0 || boot_report.failed > 0 {
+        eprintln!(
+            "[app-server] auto-resume on restart: resumed={}, skipped={}, failed={}",
+            boot_report.resumed, boot_report.skipped, boot_report.failed
+        );
+    }
+
     let local_required = hub.is_connected(&crate::broadcast::ClientId::local());
     let mut local_health = tokio::time::interval(Duration::from_millis(200));
     loop {

@@ -377,6 +377,19 @@ where
         thread_id: &str,
         objective: &str,
     ) -> anyhow::Result<String> {
+        self.prepare_and_deliver_with_recovery(thread_id, objective, None)
+            .await
+    }
+
+    /// 与 [`Self::prepare_and_deliver`] 同一条投递路径，但允许携带恢复上下文
+    /// （启动自动续跑用）。`recovery` 会原样进入 `TurnPrompt.recovery`，让 driver
+    /// 在 record_running 时延续 `root_turn_id` / `recovery_attempts`。
+    pub(crate) async fn prepare_and_deliver_with_recovery(
+        &mut self,
+        thread_id: &str,
+        objective: &str,
+        recovery: Option<crate::session::RecoveryContext>,
+    ) -> anyhow::Result<String> {
         let hub = Arc::clone(self.hub);
         let params = json!({
             "threadId": thread_id,
@@ -504,7 +517,7 @@ where
                 started_at: Some(prepared.started_at),
                 started_instant: Some(prepared.started_instant),
 
-                recovery: None,
+                recovery,
             })
             .await
         {
