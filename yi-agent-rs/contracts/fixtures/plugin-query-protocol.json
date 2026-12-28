@@ -1,0 +1,6 @@
+{
+  "maxFrameBytes": 1048576,
+  "request": { "type": "plugin.query", "method": "board.list", "params": { "project": "/tmp/demo" } },
+  "result": { "type": "plugin.result", "value": { "cards": [] } },
+  "error": { "type": "plugin.error", "error": "board locked" }
+}

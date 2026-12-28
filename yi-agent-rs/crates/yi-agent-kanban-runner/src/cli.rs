@@ -1392,8 +1392,13 @@ fn query_live_daemon(
     // 有界应答：daemon 卡住时不该让 CLI 永远挂着。
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
-    let request = serde_json::json!({ "type": "plugin.query", "method": method, "params": params });
-    if let Err(error) = writeln!(stream, "{request}") {
+    let request = match yi_agent_plugin_wire::encode_request(method, params.clone()) {
+        Ok(bytes) => bytes,
+        // 帧本身编不出来（例如参数深到序列化失败）：此时「有没有发出去」是确定的
+        // ——没发——但这是配置/参数问题，不是「daemon 恰好不在」，所以照旧报错。
+        Err(error) => return Some(Err(format!("could not encode the query: {error}"))),
+    };
+    if let Err(error) = stream.write_all(&request) {
         return Some(Err(format!("could not send the query: {error}")));
     }
     if let Err(error) = stream.flush() {
@@ -1410,20 +1415,16 @@ fn query_live_daemon(
 }
 
 /// 把一行 `plugin.result` / `plugin.error` 解成 `Result<Value, String>`。
+///
+/// 信封形状由 `yi_agent_plugin_wire` 统一判定：`plugin.result` 取 `value`，
+/// `plugin.error` 取 `error`（原样回传，不再包装），其余一律报错。
 fn decode_query_reply(line: &str) -> Result<serde_json::Value, String> {
-    let reply: serde_json::Value = serde_json::from_str(line.trim())
-        .map_err(|error| format!("malformed reply from the plugin: {error}"))?;
-    match reply.get("type").and_then(serde_json::Value::as_str) {
-        Some("plugin.result") => Ok(reply
-            .get("value")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null)),
-        Some("plugin.error") => Err(reply
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("the plugin reported an error")
-            .to_string()),
-        other => Err(format!("unexpected reply type from the plugin: {other:?}")),
+    match yi_agent_plugin_wire::decode_reply(line.as_bytes()) {
+        Ok(yi_agent_plugin_wire::PluginQueryReply::Result { value }) => Ok(value),
+        Ok(yi_agent_plugin_wire::PluginQueryReply::Error { error }) => Err(error),
+        Err(error) => Err(format!(
+            "unexpected or malformed reply from the plugin: {error}"
+        )),
     }
 }
 

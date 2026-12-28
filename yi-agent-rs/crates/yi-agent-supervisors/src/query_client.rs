@@ -40,7 +40,7 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// 一帧的上限。与插件侧 `MAX_FRAME_BYTES`（1 MiB）同值：
 /// 超过它说明对面不是这套协议（或已损坏），不能无限读。
-pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+pub const MAX_FRAME_BYTES: usize = yi_agent_plugin_wire::MAX_FRAME_BYTES;
 
 /// 查询失败的原因。刻意分成几类：调用方要能把"连不上"与"连上了但拒绝"
 /// 写进不同的日志——把它们压成一句话会让排障时看不出断在哪一环。
@@ -100,14 +100,8 @@ pub fn query(
         .set_write_timeout(Some(timeout))
         .map_err(|error| QueryError::Io(format!("cannot set write timeout: {error}")))?;
 
-    let request = serde_json::json!({
-        "type": "plugin.query",
-        "method": method,
-        "params": params,
-    });
-    let mut bytes = serde_json::to_vec(&request)
+    let bytes = yi_agent_plugin_wire::encode_request(method, params.clone())
         .map_err(|error| QueryError::Protocol(format!("cannot encode the request: {error}")))?;
-    bytes.push(b'\n');
 
     stream
         .write_all(&bytes)
@@ -132,25 +126,15 @@ pub fn query(
         )));
     }
 
-    let body = line.strip_suffix(b"\n").unwrap_or(&line);
-    let reply: Value = serde_json::from_slice(body)
-        .map_err(|error| QueryError::Protocol(format!("reply is not JSON: {error}")))?;
-
-    match reply.get("type").and_then(Value::as_str) {
-        Some("plugin.result") => Ok(reply.get("value").cloned().unwrap_or(Value::Null)),
-        Some("plugin.error") => Err(QueryError::Refused(
-            reply
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("<no reason given>")
-                .to_string(),
-        )),
-        Some(other) => Err(QueryError::Protocol(format!(
-            "expected `plugin.result` or `plugin.error`, got `{other}`"
+    // 长度与信封形状的判断都交给 `yi_agent_plugin_wire`（与插件侧同一份实现）。
+    match yi_agent_plugin_wire::decode_reply(&line) {
+        Ok(yi_agent_plugin_wire::PluginQueryReply::Result { value }) => Ok(value),
+        Ok(yi_agent_plugin_wire::PluginQueryReply::Error { error }) => {
+            Err(QueryError::Refused(error))
+        }
+        Err(error) => Err(QueryError::Protocol(format!(
+            "reply is not usable: {error}"
         ))),
-        None => Err(QueryError::Protocol(
-            "reply has no `type` field".to_string(),
-        )),
     }
 }
 

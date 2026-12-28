@@ -11,3 +11,4 @@
 | `fixtures/daemon-socket.json` | `yi-agent-store`、`yi-agent-kanban-ipc` |
 | `fixtures/driver-protocol.json` | `yi-agent-app-server`、`yi-agent-kanban-runner` |
 | `fixtures/lifecycle-v1.schema.json` | `yi-agent-kanban-runner` |
+| `fixtures/plugin-query-protocol.json` | `yi-agent-plugin-wire` |

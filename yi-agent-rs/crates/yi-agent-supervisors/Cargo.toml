@@ -21,6 +21,8 @@ yi-agent-store = { workspace = true }
 # 全局开关来自 flags.json。supervisor 每 500ms 对账一次，必须自己读得到
 # 当前值：由上层传一次性结论会漏掉"进程跑着时用户改了开关"。
 yi-agent-flags = { workspace = true }
+# `plugin.query` 线格式信封的唯一真相源（只有 serde/serde_json 两个依赖）。
+yi-agent-plugin-wire = { workspace = true }
 # `daemon` 用 setsid 让子进程脱离会话；`watchman` 读 uid 拼 launchd 域名。
 libc = "0.2"
 

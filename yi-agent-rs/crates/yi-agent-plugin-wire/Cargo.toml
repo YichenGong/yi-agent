@@ -1,0 +1,19 @@
+[package]
+name = "yi-agent-plugin-wire"
+description = "Zero-business-dep wire envelope for the plugin.query protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# 仅 `serde` + `serde_json`：本 crate 是 `plugin.query` 线格式的唯一真相源，
+# 被 `yi-agent-supervisors` / `yi-agent-kanban-ipc` / `yi-agent-kanban-runner`
+# 三处共用；任何重依赖落在这里都会被它们连带链进产物。
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
