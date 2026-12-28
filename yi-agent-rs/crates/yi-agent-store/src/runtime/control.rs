@@ -221,59 +221,6 @@ impl RuntimeCoordinator {
         Ok(())
     }
 
-    /// Applies a daemon-owned local-user decision. The request itself resolves
-    /// its task and session, so an IPC caller cannot impersonate a task actor.
-    pub async fn resolve_permission(
-        &self,
-        request: &PermissionRequestId,
-        decision: PermissionDecision,
-    ) -> Result<(), RuntimeCoordinatorError> {
-        let (task, session) = {
-            let repository = lock_unpoisoned(&self.repository);
-            let task = repository.pending_permission_task(request)?;
-            let session = repository
-                .task_detail(&task)?
-                .session_id
-                .parse()
-                .map_err(|_| {
-                    RuntimeCoordinatorError::Supervisor(
-                        "persisted task has an invalid session ID".into(),
-                    )
-                })?;
-            (task, session)
-        };
-        let supervisor = self.supervisor(&session)?;
-        let mut supervisor = supervisor.lock().await;
-        if !matches!(
-            supervisor.task(&task).map(|task| task.state()),
-            Some(TaskState::WaitingForPermission(expected)) if expected == request
-        ) {
-            return Err(RuntimeCoordinatorError::Supervisor(
-                "permission request does not match the active task wait".into(),
-            ));
-        }
-        // Unix-domain IPC peer authentication establishes this local principal;
-        // control clients never get to choose an arbitrary task identity.
-        lock_unpoisoned(&self.repository).resolve_permission(
-            request,
-            decision.clone(),
-            r#"{"kind":"local_user","source":"daemon"}"#,
-        )?;
-        supervisor
-            .resolve_permission(&task, request.clone(), decision.clone())
-            .map_err(|error| RuntimeCoordinatorError::Supervisor(error.to_string()))?;
-        if matches!(decision, PermissionDecision::Deny)
-            && !matches!(
-                supervisor.task(&task).expect("task was checked").depth,
-                yi_agent_core::TaskDepth::Root
-            )
-        {
-            drop(supervisor);
-            self.release_resident_lease(&task);
-        }
-        Ok(())
-    }
-
     /// The change a delivered child introduced, as a unified diff.
     ///
     /// Recomputes the diff from the child's delivered commit rather than

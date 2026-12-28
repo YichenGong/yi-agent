@@ -104,10 +104,6 @@ pub enum IpcRequest {
         cron: String,
         objective: String,
     },
-    ListSchedules,
-    DeleteSchedule {
-        schedule_id: String,
-    },
     SpawnChild {
         session_id: String,
         parent_task_id: String,
@@ -181,22 +177,6 @@ pub enum IpcRequest {
     AbortForkUpload {
         fork_token: String,
     },
-    StartWorker {
-        session_id: String,
-        task_id: String,
-    },
-    /// Creates a root session that runs `objective` autonomously in `workdir`
-    /// and starts its worker. Generic: the daemon does not interpret the
-    /// objective, and `workdir` must already exist as a git worktree.
-    CreateAutonomousSession {
-        objective: String,
-        workdir: String,
-    },
-    CancelTask {
-        session_id: String,
-        task_id: String,
-        recursive: bool,
-    },
     /// Cancels every live child a conversation owns.
     ///
     /// A conversation shares one attached root with its directory siblings, so
@@ -205,7 +185,7 @@ pub enum IpcRequest {
     /// separates their children, so this request takes the marker, not a task
     /// id, and the daemon resolves the set itself. Confirmation is the caller's
     /// own decision to delete: no preview token is required, unlike
-    /// `CancelTask`/`ConfirmCancel`.
+    /// `PreviewCancel`/`ConfirmCancel`.
     CancelThreadTasks {
         session_id: String,
         thread_id: String,
@@ -237,10 +217,6 @@ pub enum IpcRequest {
     ResumeTask {
         session_id: String,
         task_id: String,
-    },
-    ResolvePermission {
-        request_id: String,
-        decision: IpcPermissionDecision,
     },
     SendMessage {
         session_id: String,
@@ -370,10 +346,6 @@ pub enum IpcResponse {
         session_id: String,
         root_task_id: String,
     },
-    AutonomousSessionCreated {
-        session_id: String,
-        root_task_id: String,
-    },
     ApplicationRootAttached {
         session_id: String,
         root_task_id: String,
@@ -385,10 +357,6 @@ pub enum IpcResponse {
     ScheduleCreated {
         schedule_id: String,
     },
-    Schedules {
-        schedules: Vec<IpcSchedule>,
-    },
-    ScheduleDeleted,
     TaskSpawned {
         task_id: String,
     },
@@ -401,7 +369,6 @@ pub enum IpcResponse {
         received: u64,
     },
     ForkUploadAborted,
-    TaskStarted,
     TaskCancelled,
     /// The children a conversation-scoped cancellation actually cancelled.
     ///
@@ -429,7 +396,6 @@ pub enum IpcResponse {
     TaskRetried,
     TaskPaused,
     TaskResumed,
-    PermissionResolved,
     MessageQueued,
     WaitCompleted {
         status: String,
@@ -493,23 +459,6 @@ pub struct IpcCancelDelivery {
     pub delivery_id: String,
     pub task_id: String,
     pub payload_json: String,
-}
-
-/// Stable, actor-free decision vocabulary for local daemon controls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum IpcPermissionDecision {
-    Allow,
-    Deny,
-}
-
-impl From<IpcPermissionDecision> for PermissionDecision {
-    fn from(decision: IpcPermissionDecision) -> Self {
-        match decision {
-            IpcPermissionDecision::Allow => Self::Allow,
-            IpcPermissionDecision::Deny => Self::Deny,
-        }
-    }
 }
 
 /// Stable public error categories for IPC consumers. Error responses never
@@ -628,14 +577,6 @@ fn default_task_role() -> String {
 
 fn default_container_activity() -> String {
     "unknown".to_string()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IpcSchedule {
-    pub schedule_id: String,
-    pub cron: String,
-    pub objective: String,
-    pub next_run_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
