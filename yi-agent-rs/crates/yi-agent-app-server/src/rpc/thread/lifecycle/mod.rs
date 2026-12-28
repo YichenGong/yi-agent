@@ -175,7 +175,8 @@ pub(crate) async fn handle(
                 .with_extra_roots(extra_roots.clone())
                 .with_reasoning_effort(reasoning_effort_override.clone())
                 .with_preserve_thinking(Some(true))
-                .with_is_lead(false);
+                .with_is_lead(false)
+                .with_defer_tool_setup(state.live_settings.is_some());
             let built = match (state.build_agent)(None, Path::new(&cwd), mode, &ctx) {
                 Ok(a) => a,
                 Err(e) => {

@@ -507,7 +507,129 @@ pub(crate) fn attach_persistent_mode(
     )
 }
 
-/// 把 thread 的工具集与权限根换成 attached runtime 的,其余部件沿用。
+/// 一次「委派装配失败」后的兜底工具装配所需的全部输入。
+///
+/// 开启 `defer_tool_setup` 的 agent 在工厂阶段只登记了空注册表(+主题工具)与占位
+/// 权限检查器；若随后的 `attach_delegation_async` 因 daemon 起不来或工具装配失败
+/// 没能执行 `wrap_for_delegation`，必须用本结构描述的会话事实补跑一次
+/// [`build_tool_setup_owned`]，否则空/占位工具集就会泄漏到运行期。
+///
+/// 字段全部是 owned/可克隆值，调用方在 `tokio::task::spawn_blocking` 中把它整个
+/// 移入闭包（装配是阻塞 I/O）。
+#[derive(Clone)]
+pub(crate) struct FallbackToolingInput {
+    /// 进程级默认配置；`workdir` 会被 `cwd` 覆盖，沙箱按 `sandbox_baseline` 覆盖。
+    pub(crate) cfg: RuntimeConfig,
+    /// 本会话的 cwd（`thread_cfg.workdir`，也是兜底工具集的主根）。
+    pub(crate) cwd: String,
+    /// 本会话的 thread id（写进 `YI_AGENT_THREAD_ID`）。
+    pub(crate) thread_id: String,
+    /// 本会话的关联根（主根之外），与委派工具集同一根集。
+    pub(crate) extra_roots: Vec<PathBuf>,
+    /// 主题工具句柄：兜底注册表也必须带 `set_theme`。
+    pub(crate) theme: crate::theme_tool::ThemeHandle,
+    /// 本会话恢复/创建时解析出的沙箱基线（不是 `cfg.sandbox`）。
+    pub(crate) sandbox_baseline: Option<crate::session_sandbox::SandboxBaseline>,
+    /// 进程级运行期设置绑定（`view_image` 长边解析器跟随设置保存）。
+    pub(crate) live_settings:
+        Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
+}
+
+/// 委派装配失败后，为 `defer_tool_setup` 建出的 agent 补回完整内置工具与真实权限
+/// 检查器。
+///
+/// 只在 `attach_delegation_async` 未执行 `wrap_for_delegation` 时调用：它等价于
+/// 走一遍「无委派」的工具装配——`build_tool_setup_owned`（内置工具 + 进程工具 +
+/// MCP + skills）+ `load_permission_checker_with_roots`（读 `.yi-agent/permissions.toml`
+/// 的真实检查器）+ 主题工具——再用 `Agent::rebuild()` 换到现有 agent 上，并同步
+/// 更新 [`BuiltAgent`] 的 `process_manager` / `mcp`。
+///
+/// 注意：
+/// - 兜底**不**重新注入调用方的 `extra_session_env`（驱动侧注入的卡片句柄）：
+///   冷装配带了 env 时 `driver_resume` 的硬失败守卫必须先于本函数触发，把「拿不到
+///   注入 env」的结论留给调用方；本函数只恢复内置工具面与 `YI_AGENT_THREAD_ID`。
+/// - 主根取 `cwd`（无 daemon 时拿不到 git toplevel）；关联根照常加入根集。
+/// - 权限检查器用 `.permission(checker, rx)` 显式重装（不依赖 `.permission_checker`
+///   的 decision_rx 守卫），确保占位检查器一定被替换。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ensure_fallback_tools_attached(
+    built: BuiltAgent,
+    input: &FallbackToolingInput,
+) -> Result<BuiltAgent, String> {
+    let mut thread_cfg = input.cfg.clone();
+    thread_cfg.workdir = PathBuf::from(&input.cwd);
+    // Overwrite the per-call copy only: `input.cfg` may be shared by every
+    // conversation, so this conversation's baseline must not leak into it.
+    if let Some(baseline) = input.sandbox_baseline {
+        thread_cfg.sandbox = baseline.mode;
+        thread_cfg.sandbox_promotable = baseline.promotable;
+    }
+    // 根集 = cwd + 关联根，与 `build_runtime_tooling` 同一口径（那里主根是
+    // daemon 回传的 workspace_root；无 daemon 时用会话 cwd）。
+    let mut roots = vec![thread_cfg.workdir.clone()];
+    roots.extend(input.extra_roots.iter().cloned());
+    let BuiltAgent {
+        agent,
+        provider,
+        config,
+        decision_tx,
+        decision_rx,
+        catalog,
+        yolo,
+        ..
+    } = built;
+    let controller = yi_agent_tools::SandboxController::new(
+        yolo.clone(),
+        thread_cfg.sandbox,
+        thread_cfg.sandbox_promotable,
+    )
+    .with_windows_allow_unsandboxed(
+        yi_agent_runtime::config::windows_default_allow_unsandboxed()
+            && !thread_cfg.windows_strict_sandbox,
+    );
+    let image_max_dim =
+        yi_agent_runtime::bootstrap::image_dim_resolver(&thread_cfg, input.live_settings.as_ref());
+    // `YI_AGENT_THREAD_ID` 与 `build_runtime_tooling` 一致：shell 子进程据此知道
+    // 自己属于哪个会话；调用方注入的 `extra_session_env` 刻意不带（见函数文档）。
+    let session_env = vec![("YI_AGENT_THREAD_ID".to_string(), input.thread_id.clone())];
+    let setup = yi_agent_runtime::bootstrap::build_tool_setup_owned(
+        &thread_cfg,
+        false,
+        &roots,
+        controller,
+        session_env,
+        Some(image_max_dim),
+    )
+    .map_err(|error| error.to_string())?;
+    let permission =
+        yi_agent_runtime::bootstrap::load_permission_checker_with_roots(&roots, yolo.clone())
+            .map_err(|error| error.to_string())?;
+    let mut registry = (*setup.tools).clone();
+    register_theme_tool(&mut registry, input.theme.clone());
+    let mut rebuild = agent.rebuild().tools(Arc::new(registry));
+    // 显式 `permission(checker, rx)` 而不是 `permission_checker(...)`：后者在
+    // decision_rx 为 None 时会静默保留占位检查器，这里要求「必须换成真实检查器」。
+    rebuild = match decision_rx.clone() {
+        Some(rx) => rebuild.permission(permission, rx),
+        None => rebuild.permission_checker(permission),
+    };
+    let rebuilt = rebuild.build();
+    Ok(BuiltAgent {
+        agent: rebuilt,
+        provider,
+        config,
+        decision_tx,
+        decision_rx,
+        catalog,
+        yolo,
+        // 注册表换了，manager 必须跟着换：否则面板查的是被丢弃的那一份。
+        process_manager: setup.process_manager,
+        // MCP 管理器跟着 registry 走，与 `wrap_for_delegation` 同一理由。
+        mcp: setup.mcp,
+    })
+}
+
+/// 把一个 thread 的工具集与权限根换成 attached runtime 的,其余部件沿用。
 pub(crate) fn wrap_for_delegation(built: BuiltAgent, tooling: RuntimeTooling) -> BuiltAgent {
     let BuiltAgent {
         agent,
@@ -570,6 +692,10 @@ pub(crate) struct SessionAssembleContext {
     pub is_lead: bool,
     /// 本次装配所属会话的运行期设置绑定（`view_image` 长边解析器跟随设置保存）。
     pub live_settings: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
+    /// 是否跳过初始工具集装配（只应在本会话即将经 `attach_delegation_async`
+    /// 换上真实工具集时置 `true`；`production_factory_with_binding` 仅在同时持有
+    /// 运行期设置绑定时才走延迟路径）。默认 `false` = 历史行为。
+    pub(crate) defer_tool_setup: bool,
 }
 
 impl SessionAssembleContext {
@@ -609,6 +735,12 @@ impl SessionAssembleContext {
         live_settings: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
     ) -> Self {
         self.live_settings = live_settings;
+        self
+    }
+
+    /// 声明本次装配是否跳过初始工具集（由后续委派装配换上真实工具集）。
+    pub(crate) fn with_defer_tool_setup(mut self, defer_tool_setup: bool) -> Self {
+        self.defer_tool_setup = defer_tool_setup;
         self
     }
 }

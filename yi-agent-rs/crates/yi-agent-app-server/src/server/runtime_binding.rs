@@ -144,13 +144,25 @@ pub(crate) fn production_factory_with_binding(
         // Each session gets its own clone of the process-wide binding: the
         // shared source is the same `Arc`, so one save is visible to every live
         // thread, while the frozen source table is read-only and cheap to clone.
-        let built = match &binding {
-            Some(binding) => yi_agent_runtime::bootstrap::bootstrap_agent_with_binding(
+        //
+        // `ctx.defer_tool_setup` 只应在**有绑定**时走延迟工具装配：延迟出口
+        // (`bootstrap_agent_with_binding_deferred_tools`) 是带绑定变体，且生产宿主
+        // 只有进程级绑定存在时才承诺随后会 `attach_delegation_async` 换上真实工具集。
+        // 无绑定而置了 defer 时安全回退到普通 bootstrap（完整工具集，绝不空表）。
+        let built = match (&binding, ctx.defer_tool_setup) {
+            (Some(binding), true) => {
+                yi_agent_runtime::bootstrap::bootstrap_agent_with_binding_deferred_tools(
+                    &thread_cfg,
+                    yi_agent_runtime::bootstrap::PermissionMode::Interactive,
+                    binding.clone(),
+                )?
+            }
+            (Some(binding), false) => yi_agent_runtime::bootstrap::bootstrap_agent_with_binding(
                 &thread_cfg,
                 yi_agent_runtime::bootstrap::PermissionMode::Interactive,
                 binding.clone(),
             )?,
-            None => yi_agent_runtime::bootstrap::bootstrap_agent(
+            (None, _) => yi_agent_runtime::bootstrap::bootstrap_agent(
                 &thread_cfg,
                 yi_agent_runtime::bootstrap::PermissionMode::Interactive,
             )?,

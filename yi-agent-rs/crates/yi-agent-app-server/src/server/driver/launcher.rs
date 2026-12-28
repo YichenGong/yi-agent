@@ -285,7 +285,9 @@ where
             None,
             Path::new(workdir),
             crate::thread_store::ThreadMode::Yolo,
-            &SessionAssembleContext::default().with_is_lead(false),
+            &SessionAssembleContext::default()
+                .with_is_lead(false)
+                .with_defer_tool_setup(self.live_settings.is_some()),
         )?;
         // 生效串取自实际建出的 agent,与 `thread/start`/`thread/resume` 同口径,避免
         // 工厂快照与另读磁盘不一致而上报一个未真正采用的模型。
@@ -624,7 +626,9 @@ where
         //
         // 关联根是**会话属性**(建会话时快照),这里取该会话自己 meta 里的那份,
         // 而**不**现读索引——与 `thread/resume` 同源。
-        let ctx = SessionAssembleContext::default().with_is_lead(inject_lead_prompt);
+        let ctx = SessionAssembleContext::default()
+            .with_is_lead(inject_lead_prompt)
+            .with_defer_tool_setup(self.live_settings.is_some());
         let mut built = (build_agent)(None, cwd, crate::thread_store::ThreadMode::Normal, &ctx)?;
         let model = built.agent.config().model.clone();
         let store = crate::thread_store::ThreadStore::new(cwd);

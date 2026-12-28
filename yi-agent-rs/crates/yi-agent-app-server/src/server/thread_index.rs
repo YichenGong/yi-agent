@@ -267,8 +267,22 @@ impl DelegationReattacher {
 /// 调用方必须已拿到 `build_agent` 的产物,且**不得**在 `threads` 的可变借用内调用:
 /// 本函数只经 `runtimes` 的 `Mutex` 访问,不触碰 `threads`,所以先调用、再
 /// `threads.insert(..)` 是安全的。
+///
+/// 阻塞部分(`attach_thread_root` 的 daemon 探活/拉起与 `build_runtime_tooling`
+/// 的工具/权限装配)整体移入 `tokio::task::spawn_blocking`,主循环只在 await
+/// 返回后做纯内存操作(`thread_roots` 登记 + `wrap_for_delegation`)。
+///
+/// `defer_tool_setup` 声明本 agent 是否由生产工厂按延迟工具装配建出(空注册表 +
+/// 占位权限检查器)。开启时若委派装配降级,这里立刻走兜底重建
+/// ([`ensure_fallback_tools_attached`])补回完整内置工具与真实权限检查器,再返回;
+/// 兜底本身失败则返回 `Err`——调用方不得把占位工具集的 agent 登记进 `threads`。
+///
+/// `spawn_blocking` 任务 panic(`JoinError`)时按降级处理并返回兜底结果:若 panic
+/// 发生在 root 已 attach 之后,该 root 未登记进 `thread_roots`、这里也无法拿到它
+/// 去 detach(daemon 侧由自身的空闲回收兜底);发生在 attach 之前的 panic 不留
+/// 任何残留。日志会记录 `JoinError` 便于排查。
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn attach_delegation(
+pub(crate) async fn attach_delegation_async(
     runtimes: &ProjectRuntimes,
     thread_roots: &ThreadRoots,
     runtime_dir: &Path,
@@ -306,101 +320,174 @@ pub(crate) fn attach_delegation(
     peer_inbox: &crate::peer_messaging::PeerInbox,
     peer_gate: &crate::peer_gate::PeerMessagingGate,
     live_sessions: Option<&Arc<crate::live_sessions::LiveSessions>>,
+    // 本 agent 是否由 `defer_tool_setup` 建出（工厂跳过了工具/权限装配）。
+    defer_tool_setup: bool,
     built: BuiltAgent,
-) -> Activation {
-    let mut thread_cfg = cfg.clone();
-    thread_cfg.workdir = PathBuf::from(cwd);
-    // Overwrite the per-call copy only. `cfg` is the process-wide default shared
-    // by every conversation, so writing this conversation's baseline into it
-    // would leak one conversation's sandbox into the next one built.
-    if let Some(baseline) = sandbox_baseline {
-        thread_cfg.sandbox = baseline.mode;
-        thread_cfg.sandbox_promotable = baseline.promotable;
-    }
-    // The runtime and the root in one step, shared with the per-turn retry of a
-    // degraded conversation: a retry that built the root differently would look
-    // healthy while presenting an identity the daemon never authorized. The error
-    // is already shaped for the wire, so a degraded activation carries the failing
-    // stage rather than re-deriving it here.
-    let root = match attach_thread_root(
-        runtimes,
-        runtime_dir,
-        models_path,
-        &thread_cfg,
-        cwd,
-        thread_id,
-        &extra_roots,
-        live_settings,
-    ) {
-        Ok(root) => root,
-        Err(tooling_error) => {
-            return Activation {
-                built,
-                runtime: None,
-                tooling_error: Some(tooling_error),
-            };
-        }
-    };
+) -> Result<Activation, String> {
     // Do not publish a root until its tooling is ready. A failed reassembly must
-    // leave the previous conversation's root registered and usable.
+    // leave the previous conversation's root registered and usable. Probed
+    // before the offload so the closure can roll back a root it created without
+    // touching `thread_roots` from a blocking thread.
     let had_root = thread_roots
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .contains_key(thread_id);
-    // `build_runtime_tooling` 会换掉工具集，`view_image` 的长边解析器要跟着
-    // 本次会话的绑定走；关联根与运行期设置绑定都经显式装配上下文传入。
-    let tooling_ctx = SessionAssembleContext::default()
-        .with_extra_roots(extra_roots.clone())
-        .with_live_settings(live_settings.cloned());
-    match build_runtime_tooling(
-        &thread_cfg,
-        &root,
-        thread_id,
-        built.yolo.clone(),
-        theme.clone(),
-        &tooling_ctx,
-        // 项目键从本次会话的 cwd 求得(与 `ask_lead` 的投递路由同一来源):
-        // 会话给组长留言时,消息必须落到「本目录」的组长信箱。
-        crate::thread_store::ThreadStore::new(Path::new(cwd)).project_key(),
-        lead_inbox.clone(),
-        lead_action_inbox.clone(),
-        workspaces,
-        lead_gate,
-        extra_session_env,
-        peer_inbox.clone(),
-        Some(peer_gate),
-        live_sessions.cloned(),
-    ) {
-        Ok(tooling) => {
+
+    // The fallback inputs stay on this side: only built when the factory
+    // actually deferred, and only consumed if the attach degrades.
+    let fallback_input = defer_tool_setup.then(|| crate::server::FallbackToolingInput {
+        cfg: cfg.clone(),
+        cwd: cwd.to_string(),
+        thread_id: thread_id.to_string(),
+        extra_roots: extra_roots.clone(),
+        theme: theme.clone(),
+        sandbox_baseline,
+        live_settings: live_settings.cloned(),
+    });
+
+    // Every argument crossing into the blocking task is owned Send + 'static.
+    let runtimes_for_task = Arc::clone(runtimes);
+    let runtime_dir_for_task = runtime_dir.to_path_buf();
+    let models_path_for_task = models_path.to_path_buf();
+    let cfg_for_task = cfg.clone();
+    let cwd_for_task = cwd.to_string();
+    let thread_id_for_task = thread_id.to_string();
+    let theme_for_task = theme.clone();
+    let extra_roots_for_task = extra_roots;
+    let lead_inbox_for_task = lead_inbox.clone();
+    let lead_action_inbox_for_task = lead_action_inbox.clone();
+    let lead_gate_for_task = lead_gate.cloned();
+    let workspaces_for_task = Arc::clone(workspaces);
+    let live_settings_for_task = live_settings.cloned();
+    let peer_inbox_for_task = peer_inbox.clone();
+    let peer_gate_for_task = Arc::clone(peer_gate);
+    let live_sessions_for_task = live_sessions.cloned();
+    let yolo_for_task = built.yolo.clone();
+
+    let outcome = tokio::task::spawn_blocking(
+        move || -> Result<(Arc<ThreadRoot>, crate::server::RuntimeTooling), String> {
+            let mut thread_cfg = cfg_for_task;
+            thread_cfg.workdir = PathBuf::from(&cwd_for_task);
+            // Overwrite the per-call copy only. `cfg` is the process-wide default
+            // shared by every conversation, so writing this conversation's
+            // baseline into it would leak one conversation's sandbox into the
+            // next one built.
+            if let Some(baseline) = sandbox_baseline {
+                thread_cfg.sandbox = baseline.mode;
+                thread_cfg.sandbox_promotable = baseline.promotable;
+            }
+            // The runtime and the root in one step, shared with the per-turn
+            // retry of a degraded conversation: a retry that built the root
+            // differently would look healthy while presenting an identity the
+            // daemon never authorized. The error is already shaped for the
+            // wire, so a degraded activation carries the failing stage rather
+            // than re-deriving it here.
+            let root = attach_thread_root(
+                &runtimes_for_task,
+                &runtime_dir_for_task,
+                &models_path_for_task,
+                &thread_cfg,
+                &cwd_for_task,
+                &thread_id_for_task,
+                &extra_roots_for_task,
+                live_settings_for_task.as_ref(),
+            )?;
+            // `build_runtime_tooling` 会换掉工具集，`view_image` 的长边解析器
+            // 要跟着本次会话的绑定走；关联根与运行期设置绑定都经显式装配上下文
+            // 传入。
+            let tooling_ctx = SessionAssembleContext::default()
+                .with_extra_roots(extra_roots_for_task.clone())
+                .with_live_settings(live_settings_for_task.clone());
+            match build_runtime_tooling(
+                &thread_cfg,
+                &root,
+                &thread_id_for_task,
+                yolo_for_task,
+                theme_for_task,
+                &tooling_ctx,
+                // 项目键从本次会话的 cwd 求得(与 `ask_lead` 的投递路由同一来源):
+                // 会话给组长留言时,消息必须落到「本目录」的组长信箱。
+                crate::thread_store::ThreadStore::new(Path::new(&cwd_for_task)).project_key(),
+                lead_inbox_for_task,
+                lead_action_inbox_for_task,
+                &workspaces_for_task,
+                lead_gate_for_task.as_ref(),
+                extra_session_env,
+                peer_inbox_for_task,
+                Some(&peer_gate_for_task),
+                live_sessions_for_task,
+            ) {
+                Ok(tooling) => Ok((root, tooling)),
+                Err(cause) => {
+                    // A stable root may already belong to the previous session.
+                    // Only detach a root created solely for this failed assembly.
+                    if !had_root {
+                        root.detach();
+                    }
+                    tracing::warn!(
+                        stage = "tooling",
+                        %cause,
+                        cwd = %cwd_for_task,
+                        "subagent delegation unavailable for this thread"
+                    );
+                    Err(format!("runtime tooling could not be built: {cause}"))
+                }
+            }
+        },
+    )
+    .await;
+
+    let reason = match outcome {
+        Ok(Ok((root, tooling))) => {
             thread_roots
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(thread_id.to_string(), Arc::clone(&root));
-            Activation {
+            return Ok(Activation {
                 built: wrap_for_delegation(built, tooling),
                 runtime: Some(root),
                 tooling_error: None,
-            }
+            });
         }
-        Err(cause) => {
-            // A stable root may already belong to the previous session. Only
-            // detach a root created solely for this failed assembly.
-            if !had_root {
-                root.detach();
-            }
+        Ok(Err(reason)) => reason,
+        Err(join) => {
             tracing::warn!(
-                stage = "tooling",
-                %cause,
+                %join,
                 cwd,
-                "subagent delegation unavailable for this thread"
+                thread_id,
+                "delegation attach task aborted; degrading without delegation"
             );
-            Activation {
-                built,
-                runtime: None,
-                tooling_error: Some(format!("runtime tooling could not be built: {cause}")),
-            }
+            format!("subagent runtime unavailable: {join}")
         }
-    }
+    };
+
+    // Safety invariant: a deferred agent carries an empty/placeholder tool
+    // registry and placeholder permission checker. It must never be handed back
+    // for registration; rebuild the real tooling off the main loop first.
+    let built = match fallback_input {
+        Some(input) => {
+            let reason_for_error = reason.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::server::ensure_fallback_tools_attached(built, &input)
+            })
+            .await
+            .map_err(|join| {
+                format!("fallback tooling task failed after delegation degraded: {join}")
+            })?
+            .map_err(|cause| {
+                format!(
+                    "fallback tooling assembly failed after delegation degraded \
+                         ({reason_for_error}): {cause}"
+                )
+            })?
+        }
+        None => built,
+    };
+    Ok(Activation {
+        built,
+        runtime: None,
+        tooling_error: Some(reason),
+    })
 }
 /// Reject an `agent/*` request for a conversation the server does not host.
 ///

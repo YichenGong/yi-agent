@@ -100,7 +100,7 @@ pub(crate) mod thread_index;
 
 #[allow(unused_imports)]
 pub(crate) use thread_index::{
-    Activation, SyncAction, SyncHint, TAG_NAME_MAX_LEN, attach_delegation, collect_pinned,
+    Activation, SyncAction, SyncHint, TAG_NAME_MAX_LEN, attach_delegation_async, collect_pinned,
     decision_label, find_thread_dir, image_media_type, is_load_bearing, item_id,
     notify_delegation_unavailable, parse_client_decision, parse_resume_hints, plan_sync,
     plan_sync_lazy, record_last_item_id, require_known_thread, require_thread_id,
@@ -180,10 +180,10 @@ pub(crate) use turn::{
 pub(crate) use assembly::attach_cwd_runtime;
 #[allow(unused_imports)]
 pub(crate) use assembly::{
-    RuntimeTooling, SessionAssembleContext, attach_cwd_runtime_with, attach_persistent_mode,
-    attached_runtimes, build_runtime_tooling, detach_unused_runtimes,
-    rebuild_thread_agent_with_theme, register_theme_tool, registry_with_theme_tool,
-    wrap_for_delegation,
+    FallbackToolingInput, RuntimeTooling, SessionAssembleContext, attach_cwd_runtime_with,
+    attach_persistent_mode, attached_runtimes, build_runtime_tooling, detach_unused_runtimes,
+    ensure_fallback_tools_attached, rebuild_thread_agent_with_theme, register_theme_tool,
+    registry_with_theme_tool, wrap_for_delegation,
 };
 
 /// 决定「这个项目的 runtime 现在能不能回收」所需的全部事实。

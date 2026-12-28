@@ -13,7 +13,7 @@ use std::time::Duration;
 use crate::protocol::SubagentTotals;
 use crate::server::{
     BuiltAgent, DriverChannels, DriverRuntime, DriverServices, ProcessWatch, ProjectRuntimes,
-    SessionDriverCtx, ThreadRoots, TurnEvent, attach_delegation, ensure_children_watch,
+    SessionDriverCtx, ThreadRoots, TurnEvent, attach_delegation_async, ensure_children_watch,
     run_thread_driver, watch_processes,
 };
 use crate::session::{InterjectionRequest, SessionCommand, ThreadSession, TurnPrompt};
@@ -111,7 +111,11 @@ pub(crate) async fn start_thread_core(
     // 委派是可选能力:项目 runtime 起不来就保留原 agent,只记 trace。
     // 接线刻意放在这里(而非 `threads` 守卫之内),避免与其可变借用冲突。
     let runtime_dir = yi_agent_subagent::attach::project_runtime_directory(Path::new(cwd));
-    let activation = attach_delegation(
+    // 生产工厂只有在持有进程级运行期设置绑定时才走延迟工具装配（与
+    // `production_factory_with_binding` 的判据一致）；此时若委派降级，
+    // `attach_delegation_async` 会在返回前补回完整工具集。
+    let defer_tool_setup = live_settings.is_some();
+    let activation = attach_delegation_async(
         runtimes,
         thread_roots,
         &runtime_dir,
@@ -133,8 +137,11 @@ pub(crate) async fn start_thread_core(
         peer_inbox,
         peer_gate,
         live_sessions,
+        defer_tool_setup,
         built,
-    );
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!(error))?;
     // A degraded attach is no longer fatal: the conversation opens, and the
     // caller announces the missing capability. Only the cold driver path can
     // still refuse (when it was promised an injected environment).
