@@ -359,10 +359,14 @@ mod tests {
     /// 写回磁盘的形状必须与历史文件一致：`active_engine: "bocha"` + `engines.bocha.*`。
     #[test]
     fn serializes_to_the_legacy_on_disk_shape() {
-        let mut c = WebSearchConfig::default();
-        c.enabled = false;
-        c.bocha.api_key = "k".to_string();
-        c.bocha.count = 7;
+        let c = WebSearchConfig {
+            enabled: false,
+            bocha: EngineConfig {
+                api_key: "k".to_string(),
+                count: 7,
+                ..Default::default()
+            },
+        };
         let value = serde_json::to_value(&c).unwrap();
         assert_eq!(value["enabled"], false);
         assert_eq!(value["active_engine"], "bocha");
