@@ -1103,3 +1103,39 @@ describe("status-driven Session.turnActive sync", () => {
     expect(store.view("t1").session.turnActive).toBe(true);
   });
 });
+
+describe("live turn notifications protect status from stale snapshots", () => {
+  it("keeps turnActive and running status across a stale idle list snapshot after turn/started", () => {
+    const store = new ThreadStore();
+    store.seed([summary("t1", "idle")]);
+    store.applyNotification({
+      method: "turn/started",
+      params: { thread_id: "t1", turn_id: "u1" },
+    });
+    expect(store.view("t1").session.turnActive).toBe(true);
+    expect(store.view("t1").status).toBe("running");
+
+    // A listAll issued while the turn was starting can still report idle.
+    store.seed([summary("t1", "idle")]);
+    expect(store.view("t1").session.turnActive).toBe(true);
+    expect(store.view("t1").status).toBe("running");
+  });
+
+  it("marks the thread idle on a matching turn/completed and ignores a stale running snapshot", () => {
+    const store = new ThreadStore();
+    store.seed([summary("t1", "idle")]);
+    store.applyNotification({
+      method: "turn/started",
+      params: { thread_id: "t1", turn_id: "u1" },
+    });
+    store.applyNotification({
+      method: "turn/completed",
+      params: { thread_id: "t1", turn_id: "u1", status: "completed" },
+    });
+    expect(store.view("t1").session.turnActive).toBe(false);
+    expect(store.view("t1").status).toBe("idle");
+
+    store.seed([summary("t1", "running")]);
+    expect(store.view("t1").status).toBe("idle");
+  });
+});

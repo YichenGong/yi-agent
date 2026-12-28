@@ -660,11 +660,28 @@ export class ThreadStore {
     const v = this.view(id);
     const visible = v.session.apply(n);
     let changed = visible;
+    if (n.method === "turn/started") {
+      // `turn/started` is a live push: it is at least as authoritative as
+      // `thread/status/updated` for "a turn is running". Record it as a live
+      // status source so a `thread/listAll` snapshot issued around the same
+      // moment (still reporting `idle`) cannot roll the Stop button away.
+      v.status = "running";
+      this.statusSource.set(id, "live");
+      changed = true;
+    }
     if (n.method === "thread/started") {
       v.info = { cwd: n.params.cwd, model: n.params.model, model_ref: n.params.model_ref ?? null };
       changed = true;
     }
     if (n.method === "turn/completed") {
+      // A matching completion ends the turn (Session already guarded stale
+      // completions for an older turn: `turnActive` stays true in that case).
+      // Mark idle as a live status so a late `running` snapshot cannot revive
+      // a stale Stop button.
+      if (!v.session.turnActive) {
+        v.status = "idle";
+        this.statusSource.set(id, "live");
+      }
       // 广播发生在服务端落盘**之前**，随后的 `thread/listAll` 可能还读到旧的
       // `last_completed_at`。故通知自带 `completed_at`（旧服务端没有：退回本地
       // 时钟），按 max 合入即可收敛，不必另造一套「哪个来源更权威」的机制。
