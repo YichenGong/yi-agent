@@ -508,7 +508,7 @@ mod tests {
     async fn parses_usage_token_shapes() {
         // Each shape carries the exact `input/output/cache_create/cache_read`
         // tuple so cache conventions cannot collapse into one another.
-        // "none" is a sentinel for an absent `Usage` field; failure names the
+        // `Option<u32>::None` marks an absent cache field; failure names the
         // shape and shows the full behavior.
         struct Expected {
             input: u32,
@@ -567,6 +567,7 @@ mod tests {
             );
             let events = collect_events(vec![body.as_bytes()]).await;
             let events: Vec<ProviderEvent> = events.into_iter().filter_map(|r| r.ok()).collect();
+            assert_eq!(events.len(), 3, "{label}: expected 3 events");
             match &events[1] {
                 ProviderEvent::Usage(u) => {
                     assert_eq!(u.input_tokens, expected.input, "{label}: input tokens");

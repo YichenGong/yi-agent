@@ -151,7 +151,7 @@ mod tests {
         make_skill(single.path(), "foo", "A foo skill.");
         let skills = discover_skills(&root(single.path().to_path_buf()));
         assert_eq!(skills.len(), 1, "single root single skill");
-        assert_eq!(skills[0].name, "foo");
+        assert_eq!(skills[0].name, "foo", "single root single skill");
 
         // Multiple skills.
         let multi = TempDir::new().unwrap();
@@ -175,7 +175,7 @@ mod tests {
             source: SkillSource::Local,
         }]);
         assert_eq!(skills.len(), 1, "nested subdir skill");
-        assert_eq!(skills[0].name, "nested");
+        assert_eq!(skills[0].name, "nested", "nested subdir skill");
 
         // Hidden dir skipped.
         let hidden_root = TempDir::new().unwrap();
@@ -201,6 +201,9 @@ mod tests {
         make_skill(mixed.path(), "good", "Good.");
         let skills = discover_skills(&root(mixed.path().to_path_buf()));
         assert_eq!(skills.len(), 1, "invalid skill skipped valid returned");
-        assert_eq!(skills[0].name, "good");
+        assert_eq!(
+            skills[0].name, "good",
+            "invalid skill skipped valid returned"
+        );
     }
 }
