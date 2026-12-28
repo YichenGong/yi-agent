@@ -54,16 +54,18 @@ const GROUPS: Array<{
 ];
 
 describe("relativeTime", () => {
-  it.each(GROUPS)("$label", ({ items }) => {
+  it("formats relative time in zh and en across bucket groups", () => {
     setActiveLocale("zh-CN");
-    for (const { age, zh, en } of items) {
-      if (zh !== undefined) expect(relativeTime(NOW - age, NOW)).toBe(zh);
-      if (en !== undefined) {
-        setActiveLocale("en");
-        try {
-          expect(relativeTime(NOW - age, NOW)).toBe(en);
-        } finally {
-          setActiveLocale("zh-CN");
+    for (const { label, items } of GROUPS) {
+      for (const { age, zh, en } of items) {
+        if (zh !== undefined) expect(relativeTime(NOW - age, NOW), `${label}: zh ${age}`).toBe(zh);
+        if (en !== undefined) {
+          setActiveLocale("en");
+          try {
+            expect(relativeTime(NOW - age, NOW), `${label}: en ${age}`).toBe(en);
+          } finally {
+            setActiveLocale("zh-CN");
+          }
         }
       }
     }

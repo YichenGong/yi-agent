@@ -131,12 +131,8 @@ describe("islandModelsEqual", () => {
     expect(islandModelsEqual({ ...withOneRunning }, withOneRunning)).toBe(true);
   });
 
-  it.each([
-    { group: "running", rows: CHANGED_FIELDS.filter((r) => r.group === "running") },
-    { group: "finished", rows: CHANGED_FIELDS.filter((r) => r.group === "finished") },
-    { group: "awaiting", rows: CHANGED_FIELDS.filter((r) => r.group === "awaiting") },
-  ])("detects a changed $group field", ({ rows }) => {
-    for (const { label, a, b } of rows) {
+  it("detects a changed running, finished, or awaiting field", () => {
+    for (const { label, a, b } of CHANGED_FIELDS) {
       expect(islandModelsEqual(a, b), label).toBe(false);
     }
   });

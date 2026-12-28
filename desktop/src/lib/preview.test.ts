@@ -63,133 +63,75 @@ describe("live stage preference helpers", () => {
 });
 
 describe("validatePreviewUrl", () => {
-  it("accepts localhost and 127.0.0.1 over http", () => {
-    expect(validatePreviewUrl("http://localhost:5173")).toEqual({
-      ok: true,
-      url: "http://localhost:5173",
-    });
-    expect(validatePreviewUrl("http://127.0.0.1:3000/game")).toEqual({
-      ok: true,
-      url: "http://127.0.0.1:3000/game",
-    });
-  });
-
-  it("auto-prepends http:// for a bare host:port", () => {
-    expect(validatePreviewUrl("localhost:5173")).toEqual({
-      ok: true,
-      url: "http://localhost:5173",
-    });
-    expect(validatePreviewUrl("127.0.0.1:3000/game")).toEqual({
-      ok: true,
-      url: "http://127.0.0.1:3000/game",
-    });
-  });
-
-  it("trims surrounding whitespace before validating", () => {
-    expect(validatePreviewUrl("  http://localhost:5173  ")).toEqual({
-      ok: true,
-      url: "http://localhost:5173",
-    });
-  });
-
-  it("rejects the empty string", () => {
-    expect(validatePreviewUrl("")).toEqual({ ok: false, reason: "empty" });
-    expect(validatePreviewUrl("   ")).toEqual({ ok: false, reason: "empty" });
-  });
-
-  it("rejects non-http protocols that could execute or expose local files", () => {
-    for (const raw of [
-      "https://example.com",
-      "file:///etc/passwd",
-      "javascript:alert(1)",
-      "data:text/html,<h1>x</h1>",
-    ]) {
-      const result = validatePreviewUrl(raw);
-      expect(result.ok).toBe(false);
-      if (!result.ok) expect(result.reason).toBe("disallowed_origin");
+  it("normalizes and accepts local URLs", () => {
+    const cases: Array<[string, string, string]> = [
+      ["accepts localhost over http", "http://localhost:5173", "http://localhost:5173"],
+      ["accepts 127.0.0.1 over http", "http://127.0.0.1:3000/game", "http://127.0.0.1:3000/game"],
+      ["auto-prepends http:// for a bare host:port (localhost)", "localhost:5173", "http://localhost:5173"],
+      ["auto-prepends http:// for a bare host:port (127.0.0.1)", "127.0.0.1:3000/game", "http://127.0.0.1:3000/game"],
+      ["trims surrounding whitespace before validating", "  http://localhost:5173  ", "http://localhost:5173"],
+      // 主机名大小写不敏感，但路径/查询串/片段大小写有意义：只把主机名归一化为
+      // 小写，其余部分逐字保留（包括「没有尾斜杠」这一既有约定）。
+      ["lowercases the hostname while preserving path case", "http://LOCALHOST:5173/App", "http://localhost:5173/App"],
+      ["lowercases the hostname while preserving query case", "HTTP://127.0.0.1:3000/Game?Level=2", "http://127.0.0.1:3000/Game?Level=2"],
+      // 显式写出的 80 端口在 `new URL` 里会被当成默认端口抹掉，但它仍是用户
+      // 明确给出的真实端口，不能因此被判成「没有端口」。
+      ["accepts an explicitly written default port", "http://localhost:80", "http://localhost:80"],
+    ];
+    for (const [label, raw, expected] of cases) {
+      expect(validatePreviewUrl(raw), label).toEqual({ ok: true, url: expected });
     }
   });
 
-  it("rejects http on a non-local host (public or LAN)", () => {
-    for (const raw of [
-      "http://192.168.1.2:5173",
-      "http://example.com:8080",
-      "http://10.0.0.5:3000",
-    ]) {
-      const result = validatePreviewUrl(raw);
-      expect(result.ok).toBe(false);
-      if (!result.ok) expect(result.reason).toBe("disallowed_origin");
+  it("rejects empty and malformed local URLs", () => {
+    const cases: Array<[string, string, "empty" | "invalid_url"]> = [
+      ["empty string", "", "empty"],
+      ["whitespace-only string", "   ", "empty"],
+      ["malformed input", "http://", "invalid_url"],
+      ["local URL without explicit port (localhost)", "http://localhost", "invalid_url"],
+      ["local URL without explicit port (localhost bare)", "localhost", "invalid_url"],
+      ["local URL without explicit port (127.0.0.1)", "http://127.0.0.1", "invalid_url"],
+      ["local URL without explicit port (127.0.0.1 bare)", "127.0.0.1", "invalid_url"],
+    ];
+    // 端口是地址的一部分：没有端口的本地地址无法确定 dev server 监听在哪，
+    // 放行后只会在预览台里塞一条永远打不开的候选。`http://localhost` 被 `new URL`
+    // 解析成「默认 80 端口」，故必须显式拒绝而不是靠解析失败兜底。
+    for (const [label, raw, reason] of cases) {
+      expect(validatePreviewUrl(raw), label).toEqual({ ok: false, reason });
     }
   });
 
-  it("rejects hosts that only look local (suffix, trailing dot, userinfo prefix)", () => {
-    for (const raw of [
-      "https://localhost:5173",
-      "http://localhost.evil.com:5173",
-      "http://127.0.0.1@evil.com",
-      "http://localhost.:5173",
-    ]) {
-      const result = validatePreviewUrl(raw);
-      expect(result.ok).toBe(false);
-      if (!result.ok) expect(result.reason).toBe("disallowed_origin");
+  it("rejects non-local or userinfo URLs as disallowed origins", () => {
+    const cases: Array<[string, string[]]> = [
+      [
+        "non-http protocols that could execute or expose local files",
+        ["https://example.com", "file:///etc/passwd", "javascript:alert(1)", "data:text/html,<h1>x</h1>"],
+      ],
+      [
+        "http on a non-local host (public or LAN)",
+        ["http://192.168.1.2:5173", "http://example.com:8080", "http://10.0.0.5:3000"],
+      ],
+      [
+        "hosts that only look local (suffix, trailing dot, userinfo prefix)",
+        [
+          "https://localhost:5173",
+          "http://localhost.evil.com:5173",
+          "http://127.0.0.1@evil.com",
+          "http://localhost.:5173",
+        ],
+      ],
+      [
+        "embedded userinfo even when the real host is local",
+        ["http://evil.com@localhost:5173", "http://user:pass@127.0.0.1:3000"],
+      ],
+    ];
+    for (const [group, raws] of cases) {
+      for (const raw of raws) {
+        const result = validatePreviewUrl(raw);
+        expect(result.ok, `${group}: ${raw}`).toBe(false);
+        if (!result.ok) expect(result.reason, `${group}: ${raw}`).toBe("disallowed_origin");
+      }
     }
-  });
-
-  it("rejects embedded userinfo even when the real host is local", () => {
-    for (const raw of [
-      "http://evil.com@localhost:5173",
-      "http://user:pass@127.0.0.1:3000",
-    ]) {
-      const result = validatePreviewUrl(raw);
-      expect(result.ok).toBe(false);
-      if (!result.ok) expect(result.reason).toBe("disallowed_origin");
-    }
-  });
-
-  it("reports malformed input distinctly from a disallowed origin", () => {
-    expect(validatePreviewUrl("http://")).toEqual({
-      ok: false,
-      reason: "invalid_url",
-    });
-  });
-
-  // 端口是地址的一部分：没有端口的本地地址无法确定 dev server 监听在哪，
-  // 放行后只会在预览台里塞一条永远打不开的候选。`http://localhost` 被 `new URL`
-  // 解析成「默认 80 端口」，故必须显式拒绝而不是靠解析失败兜底。
-  it("rejects local URLs that carry no explicit port", () => {
-    for (const raw of [
-      "http://localhost",
-      "localhost",
-      "http://127.0.0.1",
-      "127.0.0.1",
-    ]) {
-      expect(validatePreviewUrl(raw)).toEqual({
-        ok: false,
-        reason: "invalid_url",
-      });
-    }
-  });
-
-  // 主机名大小写不敏感，但路径/查询串/片段大小写有意义：只把主机名归一化为
-  // 小写，其余部分逐字保留（包括「没有尾斜杠」这一既有约定）。
-  it("lowercases the hostname while preserving path case and trailing-slash shape", () => {
-    expect(validatePreviewUrl("http://LOCALHOST:5173/App")).toEqual({
-      ok: true,
-      url: "http://localhost:5173/App",
-    });
-    expect(validatePreviewUrl("HTTP://127.0.0.1:3000/Game?Level=2")).toEqual({
-      ok: true,
-      url: "http://127.0.0.1:3000/Game?Level=2",
-    });
-  });
-
-  // 显式写出的 80 端口在 `new URL` 里会被当成默认端口抹掉，但它仍是用户
-  // 明确给出的真实端口，不能因此被判成「没有端口」。
-  it("accepts an explicitly written default port", () => {
-    expect(validatePreviewUrl("http://localhost:80")).toEqual({
-      ok: true,
-      url: "http://localhost:80",
-    });
   });
 });
 
@@ -224,46 +166,31 @@ describe("buildIframeSrc", () => {
 });
 
 describe("activeSteps", () => {
-  it("drops skipped steps and keeps chronological order", () => {
-    const steps = [step(1), step(2, true), step(3), step(4)];
-    expect(activeSteps(steps).map((s) => s.step)).toEqual([1, 3, 4]);
-  });
-
-  it("sorts by step number even if the input is unordered", () => {
-    const steps = [step(3), step(1), step(2)];
-    expect(activeSteps(steps).map((s) => s.step)).toEqual([1, 2, 3]);
-  });
-
-  it("returns an empty array when everything is skipped", () => {
-    expect(activeSteps([step(1, true), step(2, true)])).toEqual([]);
+  it("filters and orders playable steps", () => {
+    const cases: Array<[string, PreviewStep[], number[]]> = [
+      ["drops skipped steps and keeps chronological order", [step(1), step(2, true), step(3), step(4)], [1, 3, 4]],
+      ["sorts by step number even if the input is unordered", [step(3), step(1), step(2)], [1, 2, 3]],
+    ];
+    for (const [label, steps, expected] of cases) {
+      expect(activeSteps(steps).map((s) => s.step), label).toEqual(expected);
+    }
+    expect(activeSteps([step(1, true), step(2, true)]), "returns an empty array when everything is skipped").toEqual([]);
   });
 });
 
 describe("nextPlayableStep", () => {
-  it("returns the first playable step when nothing is selected yet", () => {
-    expect(nextPlayableStep([step(1), step(2)], null)).toBe(1);
-  });
-
-  it("skips steps marked skipped", () => {
-    const steps = [step(1), step(2, true), step(3, true), step(4)];
-    expect(nextPlayableStep(steps, 1)).toBe(4);
-  });
-
-  it("starts from the first playable when the current head is skipped", () => {
-    const steps = [step(1, true), step(2), step(3)];
-    expect(nextPlayableStep(steps, 1)).toBe(2);
-  });
-
-  it("returns null at the end of the timeline", () => {
-    expect(nextPlayableStep([step(1), step(2), step(3)], 3)).toBeNull();
-  });
-
-  it("returns null when every remaining step is skipped", () => {
-    expect(nextPlayableStep([step(1), step(2, true), step(3, true)], 1)).toBeNull();
-  });
-
-  it("returns null for an empty timeline", () => {
-    expect(nextPlayableStep([], null)).toBeNull();
+  it("picks the next playable step across timeline states", () => {
+    const cases: Array<[string, PreviewStep[], number | null, number | null]> = [
+      ["returns the first playable step when nothing is selected yet", [step(1), step(2)], null, 1],
+      ["skips steps marked skipped", [step(1), step(2, true), step(3, true), step(4)], 1, 4],
+      ["starts from the first playable when the current head is skipped", [step(1, true), step(2), step(3)], 1, 2],
+      ["returns null at the end of the timeline", [step(1), step(2), step(3)], 3, null],
+      ["returns null when every remaining step is skipped", [step(1), step(2, true), step(3, true)], 1, null],
+      ["returns null for an empty timeline", [], null, null],
+    ];
+    for (const [label, steps, current, expected] of cases) {
+      expect(nextPlayableStep(steps, current), label).toBe(expected);
+    }
   });
 });
 

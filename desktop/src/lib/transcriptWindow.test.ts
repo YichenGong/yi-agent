@@ -33,22 +33,15 @@ const atWindowBottom = (w: WindowState): VisibleRange => ({
 });
 
 describe("nextWindow / 冷启动", () => {
-  it("只挂 initialSize 条，并处在跟随状态", () => {
-    const w = nextWindow({ current: null, itemCount: 3000, limits: L, visible: null });
-    expect(w).toEqual({ start: 2940, end: 3000, following: true });
-  });
-
-  it("会话比首屏短时全挂，不越界", () => {
-    const w = nextWindow({ current: null, itemCount: 7, limits: L, visible: null });
-    expect(w).toEqual({ start: 0, end: 7, following: true });
-  });
-
-  it("空会话返回空窗口", () => {
-    expect(nextWindow({ current: null, itemCount: 0, limits: L, visible: null })).toEqual({
-      start: 0,
-      end: 0,
-      following: true,
-    });
+  it("initial window covers initialSize entries within bounds", () => {
+    const cases: Array<[string, number, WindowState]> = [
+      ["只挂 initialSize 条，并处在跟随状态", 3000, { start: 2940, end: 3000, following: true }],
+      ["会话比首屏短时全挂，不越界", 7, { start: 0, end: 7, following: true }],
+      ["空会话返回空窗口", 0, { start: 0, end: 0, following: true }],
+    ];
+    for (const [label, itemCount, expected] of cases) {
+      expect(nextWindow({ current: null, itemCount, limits: L, visible: null }), label).toEqual(expected);
+    }
   });
 
   it("冷启动不翻页：用户在底部，顶边在视口上方（gapTopPx 为负）", () => {
@@ -118,76 +111,80 @@ describe("nextWindow / 卸载", () => {
     expect(w.start).toBeLessThan(before.start);
   });
 
-  it("decideTrimStart: following 为真 -> 截 start", () => {
-    expect(
-      decideTrimStart({
-        following: true,
-        visible: { first: 100, last: 110, gapTopPx: -5000, gapBottomPx: -5000 },
-        start: 0,
-        end: 500,
-        limits: L,
-      }),
-    ).toBe(true);
-  });
-
-  it("decideTrimStart: 未测量 -> 保守截 start", () => {
-    expect(decideTrimStart({ following: false, visible: null, start: 0, end: 500, limits: L })).toBe(
-      true,
-    );
-  });
-
-  it("decideTrimStart: 刚向下分页（底边贴住）-> 截 start", () => {
+  it("decideTrimStart picks the side to trim across viewport and pagination states", () => {
     // 覆盖 `gapBottomPx` 分支：底边贴住视口底，说明用户刚往下翻，
     // 上方那批旧内容才是该让位的。
-    expect(
-      decideTrimStart({
-        following: false,
-        visible: { first: 2500, last: 2510, gapTopPx: -5000, gapBottomPx: 0 },
-        start: 0,
-        end: 3000,
-        limits: L,
-      }),
-    ).toBe(true);
-  });
-
-  it("decideTrimStart: 两端都远离 -> 截掉离视口更远的一侧", () => {
     // 覆盖距离比较分支（gapTopPx / gapBottomPx 都超阈值的路径）。
-    // 视口在 2500：上方 2500 条、下方 490 条 -> 上方更远 -> 截 start。
-    expect(
-      decideTrimStart({
-        following: false,
-        visible: { first: 2500, last: 2510, gapTopPx: -5000, gapBottomPx: -5000 },
-        start: 0,
-        end: 3000,
-        limits: L,
-      }),
-    ).toBe(true);
-  });
-
-  it("decideTrimStart: 视口靠近 start -> 截 end（方向必须反过来）", () => {
     // 同一分支的反向用例。缺了这条，比较符号写反也测不出来。
-    // 视口在 200：上方 200 条、下方 2790 条 -> 下方更远 -> 截 end。
-    expect(
-      decideTrimStart({
-        following: false,
-        visible: { first: 200, last: 210, gapTopPx: -5000, gapBottomPx: -5000 },
-        start: 0,
-        end: 3000,
-        limits: L,
-      }),
-    ).toBe(false);
-  });
-
-  it("decideTrimStart: 刚向上分页 -> 截 end（即使视口离 start 更近）", () => {
-    expect(
-      decideTrimStart({
-        following: false,
-        visible: { first: 5, last: 15, gapTopPx: 0, gapBottomPx: -9000 },
-        start: 0,
-        end: 500,
-        limits: L,
-      }),
-    ).toBe(false);
+    const cases: Array<{
+      label: string;
+      input: { following: boolean; visible: VisibleRange | null; start: number; end: number; limits: WindowLimits };
+      expected: boolean;
+    }> = [
+      {
+        label: "following 为真 -> 截 start",
+        input: {
+          following: true,
+          visible: { first: 100, last: 110, gapTopPx: -5000, gapBottomPx: -5000 },
+          start: 0,
+          end: 500,
+          limits: L,
+        },
+        expected: true,
+      },
+      {
+        label: "未测量 -> 保守截 start",
+        input: { following: false, visible: null, start: 0, end: 500, limits: L },
+        expected: true,
+      },
+      {
+        label: "刚向下分页（底边贴住）-> 截 start",
+        input: {
+          following: false,
+          visible: { first: 2500, last: 2510, gapTopPx: -5000, gapBottomPx: 0 },
+          start: 0,
+          end: 3000,
+          limits: L,
+        },
+        expected: true,
+      },
+      {
+        label: "两端都远离 -> 截掉离视口更远的一侧 (上方更远 -> 截 start)",
+        input: {
+          following: false,
+          visible: { first: 2500, last: 2510, gapTopPx: -5000, gapBottomPx: -5000 },
+          start: 0,
+          end: 3000,
+          limits: L,
+        },
+        expected: true,
+      },
+      {
+        label: "视口靠近 start -> 截 end（方向必须反过来）",
+        input: {
+          following: false,
+          visible: { first: 200, last: 210, gapTopPx: -5000, gapBottomPx: -5000 },
+          start: 0,
+          end: 3000,
+          limits: L,
+        },
+        expected: false,
+      },
+      {
+        label: "刚向上分页 -> 截 end（即使视口离 start 更近）",
+        input: {
+          following: false,
+          visible: { first: 5, last: 15, gapTopPx: 0, gapBottomPx: -9000 },
+          start: 0,
+          end: 500,
+          limits: L,
+        },
+        expected: false,
+      },
+    ];
+    for (const { label, input, expected } of cases) {
+      expect(decideTrimStart(input), label).toBe(expected);
+    }
   });
 });
 

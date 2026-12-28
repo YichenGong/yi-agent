@@ -59,10 +59,12 @@ const CASES: Array<{
 ];
 
 describe("formatWorkDuration", () => {
-  it.each(CASES)("$label", ({ items }) => {
-    for (const { ms, zh, en } of items) {
-      expect(formatWorkDuration(ms, "zh")).toBe(zh);
-      expect(formatWorkDuration(ms, "en")).toBe(en);
+  it("renders durations across every locale and bucket", () => {
+    for (const { label, items } of CASES) {
+      for (const { ms, zh, en } of items) {
+        expect(formatWorkDuration(ms, "zh"), `${label}: zh ${ms}`).toBe(zh);
+        expect(formatWorkDuration(ms, "en"), `${label}: en ${ms}`).toBe(en);
+      }
     }
   });
 

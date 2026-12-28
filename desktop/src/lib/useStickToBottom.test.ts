@@ -133,14 +133,15 @@ const fireResize = (height: number) => {
 };
 
 describe("isAtBottom", () => {
-  it("is true when scrolled to the bottom", () => {
-    expect(isAtBottom({ scrollHeight: 1000, clientHeight: 400, scrollTop: 600 })).toBe(true);
-  });
-  it("is false when not at the bottom", () => {
-    expect(isAtBottom({ scrollHeight: 1000, clientHeight: 400, scrollTop: 100 })).toBe(false);
-  });
-  it("is true when the content fits (no overflow)", () => {
-    expect(isAtBottom({ scrollHeight: 300, clientHeight: 400, scrollTop: 0 })).toBe(true);
+  it("detects bottom, not-bottom, and fits states", () => {
+    const cases: Array<[string, { scrollHeight: number; clientHeight: number; scrollTop: number }, boolean]> = [
+      ["is true when scrolled to the bottom", { scrollHeight: 1000, clientHeight: 400, scrollTop: 600 }, true],
+      ["is false when not at the bottom", { scrollHeight: 1000, clientHeight: 400, scrollTop: 100 }, false],
+      ["is true when the content fits (no overflow)", { scrollHeight: 300, clientHeight: 400, scrollTop: 0 }, true],
+    ];
+    for (const [label, metrics, expected] of cases) {
+      expect(isAtBottom(metrics), label).toBe(expected);
+    }
   });
   it("tolerates sub-pixel gaps within the threshold", () => {
     const at =
