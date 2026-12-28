@@ -243,28 +243,40 @@ mod tests {
         assert_eq!(clock.since(future), std::time::Duration::ZERO);
     }
 
+    /// `is_suspicious`：只有「睡过 5 分钟以上、且单调钟几乎没动」才算可疑
+    /// （睡眠期间单调钟照常前进，所以差值 `dt_wall - dt_mono` 就是睡眠时长）。
     #[test]
-    fn a_stalled_monotonic_clock_is_suspicious_even_when_not_frozen_solid() {
-        assert!(is_suspicious(
-            std::time::Duration::from_secs(20),
-            std::time::Duration::from_secs(8 * 3600)
-        ));
-    }
-
-    #[test]
-    fn normal_sleep_is_not_suspicious() {
-        assert!(!is_suspicious(
-            std::time::Duration::from_secs(8 * 3600),
-            std::time::Duration::from_secs(8 * 3600)
-        ));
-    }
-
-    #[test]
-    fn a_late_tick_is_not_suspicious() {
-        assert!(!is_suspicious(
-            std::time::Duration::from_secs(50),
-            std::time::Duration::from_secs(50)
-        ));
+    fn is_suspicious_is_table_driven() {
+        // (case, mono, wall, expected)
+        let cases: [(&str, Duration, Duration, bool); 4] = [
+            (
+                "stalled monotonic clock is suspicious even when not frozen solid",
+                Duration::from_secs(20),
+                Duration::from_secs(8 * 3600),
+                true,
+            ),
+            (
+                "normal sleep (both clocks advance) is not suspicious",
+                Duration::from_secs(8 * 3600),
+                Duration::from_secs(8 * 3600),
+                false,
+            ),
+            (
+                "a late tick (both clocks advance) is not suspicious",
+                Duration::from_secs(50),
+                Duration::from_secs(50),
+                false,
+            ),
+            (
+                "slept less than five minutes is not suspicious",
+                Duration::from_secs(1),
+                Duration::from_secs(300),
+                false,
+            ),
+        ];
+        for (case, mono, wall, expected) in cases {
+            assert_eq!(is_suspicious(mono, wall), expected, "case: {case}");
+        }
     }
 
     #[test]

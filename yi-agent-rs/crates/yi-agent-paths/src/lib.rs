@@ -170,157 +170,185 @@ pub mod process_util;
 mod tests {
     use super::*;
 
+    /// 实例目录来源优先级：`YI_AGENT_INSTANCE_HOME`（逐字采用）→
+    /// `YI_AGENT_HOME`（无后缀时补 `.yi-agent`）→ `HOME`（补 `.yi-agent`）。
+    /// 空串与纯空白一律视作未设置。
     #[test]
-    fn none_when_no_env_or_home() {
-        assert_eq!(instance_home_from_env(None, None), None);
-        assert_eq!(instance_home_from_values(None, None, None), None);
-    }
-
-    #[test]
-    fn home_only_appends_dot_yi_agent() {
-        assert_eq!(
-            instance_home_from_env(None, Some(Path::new("/Users/me"))),
-            Some(PathBuf::from("/Users/me/.yi-agent"))
+    fn instance_home_source_precedence_is_table_driven() {
+        // (case, YI_AGENT_INSTANCE_HOME, YI_AGENT_HOME, HOME, expected)
+        type InstanceCase<'a> = (
+            &'a str,
+            Option<&'a OsStr>,
+            Option<&'a OsStr>,
+            Option<&'a Path>,
+            Option<PathBuf>,
         );
-    }
-
-    #[test]
-    fn override_without_suffix_appends_dot_yi_agent() {
-        assert_eq!(
-            instance_home_from_env(Some(OsStr::new("/tmp/dev-a")), Some(Path::new("/Users/me"))),
-            Some(PathBuf::from("/tmp/dev-a/.yi-agent"))
-        );
-    }
-
-    #[test]
-    fn override_with_suffix_is_kept_as_is() {
-        assert_eq!(
-            instance_home_from_env(Some(OsStr::new("/tmp/dev-a/.yi-agent")), None),
-            Some(PathBuf::from("/tmp/dev-a/.yi-agent"))
-        );
-    }
-
-    #[test]
-    fn empty_or_whitespace_override_falls_back_to_home() {
-        for value in ["", "   \t\n"] {
-            assert_eq!(
-                instance_home_from_env(Some(OsStr::new(value)), Some(Path::new("/Users/me"))),
+        let cases: [InstanceCase; 9] = [
+            ("nothing set", None, None, None, None),
+            (
+                "home only appends .yi-agent",
+                None,
+                None,
+                Some(Path::new("/Users/me")),
                 Some(PathBuf::from("/Users/me/.yi-agent")),
-                "override {value:?} must be treated as unset"
+            ),
+            (
+                "override without suffix appends .yi-agent",
+                None,
+                Some(OsStr::new("/tmp/dev-a")),
+                Some(Path::new("/Users/me")),
+                Some(PathBuf::from("/tmp/dev-a/.yi-agent")),
+            ),
+            (
+                "override with suffix is kept as is",
+                None,
+                Some(OsStr::new("/tmp/dev-a/.yi-agent")),
+                None,
+                Some(PathBuf::from("/tmp/dev-a/.yi-agent")),
+            ),
+            (
+                "empty override falls back to home",
+                None,
+                Some(OsStr::new("")),
+                Some(Path::new("/Users/me")),
+                Some(PathBuf::from("/Users/me/.yi-agent")),
+            ),
+            (
+                "whitespace override falls back to home",
+                None,
+                Some(OsStr::new("  \t\n")),
+                Some(Path::new("/Users/me")),
+                Some(PathBuf::from("/Users/me/.yi-agent")),
+            ),
+            (
+                "instance home wins verbatim without suffix",
+                Some(OsStr::new("/tmp/instance")),
+                Some(OsStr::new("/tmp/dev-a")),
+                Some(Path::new("/Users/me")),
+                Some(PathBuf::from("/tmp/instance")),
+            ),
+            (
+                "whitespace instance home falls back to override",
+                Some(OsStr::new("  \t")),
+                Some(OsStr::new("/tmp/dev-a")),
+                Some(Path::new("/Users/me")),
+                Some(PathBuf::from("/tmp/dev-a/.yi-agent")),
+            ),
+            (
+                "whitespace everywhere falls back to home",
+                Some(OsStr::new("   ")),
+                Some(OsStr::new("\t\n")),
+                Some(Path::new("/Users/me")),
+                Some(PathBuf::from("/Users/me/.yi-agent")),
+            ),
+        ];
+        for (case, instance_home, override_value, home, expected) in cases {
+            assert_eq!(
+                instance_home_from_values(instance_home, override_value, home),
+                expected,
+                "case: {case}"
             );
         }
     }
 
+    /// `os_home` 的来源优先级与平台差异：`HOME` → `USERPROFILE` →
+    /// `HOMEDRIVE + HOMEPATH`。Windows 上必须忽略 Git Bash 注入的 POSIX 形式
+    /// `HOME`（`/c/Users/...`），只认 Win32 绝对路径（盘符或 UNC）。
     #[test]
-    fn three_source_instance_home_wins_verbatim_without_suffix() {
-        assert_eq!(
-            instance_home_from_values(
-                Some(OsStr::new("/tmp/instance")),
-                Some(OsStr::new("/tmp/dev-a")),
-                Some(Path::new("/Users/me")),
-            ),
-            Some(PathBuf::from("/tmp/instance"))
+    fn os_home_platform_precedence_is_table_driven() {
+        let alice = OsStr::new(r"C:\Users\alice");
+        let posix_alice = OsStr::new("/home/alice");
+        // (case, is_windows, HOME, USERPROFILE, HOMEDRIVE, HOMEPATH, expected)
+        type PlatformCase<'a> = (
+            &'a str,
+            bool,
+            Option<&'a OsStr>,
+            Option<&'a OsStr>,
+            Option<&'a OsStr>,
+            Option<&'a OsStr>,
+            Option<PathBuf>,
         );
-    }
-
-    #[test]
-    fn three_source_whitespace_instance_home_falls_back_to_override() {
-        assert_eq!(
-            instance_home_from_values(
-                Some(OsStr::new("  \t")),
-                Some(OsStr::new("/tmp/dev-a")),
-                Some(Path::new("/Users/me")),
-            ),
-            Some(PathBuf::from("/tmp/dev-a/.yi-agent"))
-        );
-    }
-
-    #[test]
-    fn os_home_falls_back_to_userprofile_then_homedrive_homepath() {
-        assert_eq!(
-            os_home_from_for_platform(
+        let cases: [PlatformCase; 8] = [
+            (
+                "unix: HOME wins over USERPROFILE",
                 false,
-                Some(OsStr::new("/home/alice")),
-                Some(OsStr::new(r"C:\Users\alice")),
+                Some(posix_alice),
+                Some(alice),
                 None,
                 None,
+                Some(PathBuf::from("/home/alice")),
             ),
-            Some(PathBuf::from("/home/alice"))
-        );
-        assert_eq!(
-            os_home_from_for_platform(false, None, Some(OsStr::new(r"C:\Users\alice")), None, None),
-            Some(PathBuf::from(r"C:\Users\alice"))
-        );
-        assert_eq!(
-            os_home_from_for_platform(
+            (
+                "unix: USERPROFILE alone is used",
+                false,
+                None,
+                Some(alice),
+                None,
+                None,
+                Some(PathBuf::from(r"C:\Users\alice")),
+            ),
+            (
+                "unix: whitespace HOME falls through to HOMEDRIVE + HOMEPATH",
                 false,
                 Some(OsStr::new("   ")),
                 None,
                 Some(OsStr::new("C:")),
                 Some(OsStr::new(r"\Users\alice")),
+                Some(PathBuf::from(r"C:\Users\alice")),
             ),
-            Some(PathBuf::from(r"C:\Users\alice"))
-        );
-        assert_eq!(
-            os_home_from_for_platform(false, None, None, Some(OsStr::new("C:")), None),
-            None
-        );
-    }
-
-    #[test]
-    fn os_home_on_windows_ignores_git_bash_posix_home() {
-        assert_eq!(
-            os_home_from_for_platform(
+            (
+                "HOMEDRIVE alone is not enough",
+                false,
+                None,
+                None,
+                Some(OsStr::new("C:")),
+                None,
+                None,
+            ),
+            (
+                "windows ignores git-bash posix HOME",
                 true,
                 Some(OsStr::new("/c/Users/alice")),
-                Some(OsStr::new(r"C:\Users\alice")),
+                Some(alice),
                 None,
                 None,
+                Some(PathBuf::from(r"C:\Users\alice")),
             ),
-            Some(PathBuf::from(r"C:\Users\alice"))
-        );
-    }
-
-    #[test]
-    fn os_home_on_windows_keeps_windows_absolute_home() {
-        assert_eq!(
-            os_home_from_for_platform(
+            (
+                "windows keeps an absolute drive-letter HOME",
                 true,
                 Some(OsStr::new(r"D:\custom-home")),
-                Some(OsStr::new(r"C:\Users\alice")),
+                Some(alice),
                 None,
                 None,
+                Some(PathBuf::from(r"D:\custom-home")),
             ),
-            Some(PathBuf::from(r"D:\custom-home"))
-        );
-    }
-
-    #[test]
-    fn os_home_on_windows_keeps_unc_home() {
-        assert_eq!(
-            os_home_from_for_platform(
+            (
+                "windows keeps a UNC HOME",
                 true,
                 Some(OsStr::new(r"\\server\share\alice")),
-                Some(OsStr::new(r"C:\Users\alice")),
+                Some(alice),
                 None,
                 None,
+                Some(PathBuf::from(r"\\server\share\alice")),
             ),
-            Some(PathBuf::from(r"\\server\share\alice"))
-        );
-    }
-
-    #[test]
-    fn os_home_on_unix_keeps_posix_home() {
-        assert_eq!(
-            os_home_from_for_platform(
-                false,
-                Some(OsStr::new("/home/alice")),
-                Some(OsStr::new(r"C:\Users\alice")),
+            (
+                "windows falls back to USERPROFILE when HOME is not a win32 absolute path",
+                true,
+                None,
+                Some(alice),
                 None,
                 None,
+                Some(PathBuf::from(r"C:\Users\alice")),
             ),
-            Some(PathBuf::from("/home/alice"))
-        );
+        ];
+        for (case, is_windows, home, userprofile, homedrive, homepath, expected) in cases {
+            assert_eq!(
+                os_home_from_for_platform(is_windows, home, userprofile, homedrive, homepath),
+                expected,
+                "case: {case}"
+            );
+        }
     }
 
     #[test]
@@ -357,17 +385,5 @@ mod tests {
         assert!(cleaned.is_absolute());
         let raw = cleaned.to_string_lossy();
         assert!(!raw.starts_with(r"\\?\"), "verbatim prefix leaked: {raw}");
-    }
-
-    #[test]
-    fn three_source_whitespace_all_falls_back_to_home() {
-        assert_eq!(
-            instance_home_from_values(
-                Some(OsStr::new("   ")),
-                Some(OsStr::new("\t\n")),
-                Some(Path::new("/Users/me")),
-            ),
-            Some(PathBuf::from("/Users/me/.yi-agent"))
-        );
     }
 }

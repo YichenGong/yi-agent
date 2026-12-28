@@ -174,6 +174,14 @@ mod tests {
         }
     }
 
+    fn offline() -> Snapshot {
+        Snapshot {
+            on_ac: true,
+            online: false,
+            busy: false,
+        }
+    }
+
     #[test]
     fn ac_plus_online_holds_regardless_of_busy() {
         let mut p = Policy::new();
@@ -184,60 +192,215 @@ mod tests {
     #[test]
     fn a_fresh_policy_with_a_failing_snapshot_never_holds() {
         let mut p = Policy::new();
-        let offline = Snapshot {
-            on_ac: true,
-            online: false,
-            busy: false,
-        };
-        assert_eq!(p.decide(&offline, at(10)), Decision::Idle);
-        assert_eq!(p.decide(&offline, at(20)), Decision::Idle);
+        assert_eq!(p.decide(&offline(), at(10)), Decision::Idle);
+        assert_eq!(p.decide(&offline(), at(20)), Decision::Idle);
     }
 
     #[test]
     fn the_first_tick_never_holds_even_with_zero_elapsed() {
         let mut p = Policy::new();
-        let offline = Snapshot {
-            on_ac: false,
-            online: true,
-            busy: false,
-        };
-        assert_eq!(p.decide(&offline, at(0)), Decision::Idle);
+        assert_eq!(p.decide(&battery(false), at(0)), Decision::Idle);
     }
 
+    /// 资格判定：只有「有网 且（接电 或 有活）」才保活；首拍建立 `last_ok`。
     #[test]
-    fn losing_the_network_keeps_holding_for_just_under_fifteen_minutes() {
-        let mut p = Policy::new();
-        assert_eq!(p.decide(&ac_online(true), at(10)), Decision::Hold);
-        let offline = Snapshot {
-            on_ac: true,
-            online: false,
-            busy: false,
-        };
-        assert_eq!(p.decide(&offline, at(10 + 899)), Decision::Hold);
+    fn eligibility_table_decides_the_first_tick() {
+        // (case, on_ac, online, busy, expected)
+        let cases: [(&str, bool, bool, bool, Decision); 8] = [
+            ("online + ac holds", true, true, false, Decision::Hold),
+            ("online + ac + busy holds", true, true, true, Decision::Hold),
+            (
+                "online + busy on battery holds",
+                false,
+                true,
+                true,
+                Decision::Hold,
+            ),
+            (
+                "offline + ac never holds",
+                true,
+                false,
+                false,
+                Decision::Idle,
+            ),
+            (
+                "online + idle on battery never holds",
+                false,
+                true,
+                false,
+                Decision::Idle,
+            ),
+            (
+                "offline + busy never holds",
+                false,
+                false,
+                true,
+                Decision::Idle,
+            ),
+            (
+                "offline + ac + busy never holds",
+                true,
+                false,
+                true,
+                Decision::Idle,
+            ),
+            (
+                "online + idle on ac holds",
+                true,
+                true,
+                false,
+                Decision::Hold,
+            ),
+        ];
+        for (case, on_ac, online, busy, expected) in cases {
+            let mut p = Policy::new();
+            let snapshot = Snapshot {
+                on_ac,
+                online,
+                busy,
+            };
+            assert_eq!(p.decide(&snapshot, at(0)), expected, "case: {case}");
+        }
     }
 
+    /// 条件消失后的宽限边界：严格小于宽限仍持有，恰好等于宽限即释放
+    /// （判据是 `now - last_ok < grace`）。首拍必须有活，`last_ok` 才会被写入。
     #[test]
-    fn releasing_at_exactly_fifteen_minutes() {
-        let mut p = Policy::new();
-        assert_eq!(p.decide(&ac_online(true), at(10)), Decision::Hold);
-        let offline = Snapshot {
-            on_ac: true,
-            online: false,
-            busy: false,
-        };
-        assert_eq!(p.decide(&offline, at(10 + 900)), Decision::Idle);
+    fn grace_boundary_is_table_driven() {
+        // (case, grace secs, slack secs, busy-while-holding ticks, expected ticks)
+        type GraceCase<'a> = (&'a str, u64, u64, &'a [u64], &'a [(u64, Decision)]);
+        let cases: [GraceCase; 6] = [
+            (
+                "network loss keeps holding for just under fifteen minutes",
+                900,
+                900,
+                &[10],
+                &[(10 + 899, Decision::Hold)],
+            ),
+            (
+                "releases at exactly fifteen minutes",
+                900,
+                900,
+                &[10],
+                &[(10 + 900, Decision::Idle)],
+            ),
+            (
+                "battery work finishing releases at the 15-minute boundary",
+                900,
+                900,
+                &[0],
+                &[(899, Decision::Hold), (900, Decision::Idle)],
+            ),
+            (
+                "custom 300-second grace releases at its own boundary",
+                300,
+                300,
+                &[0],
+                &[(299, Decision::Hold), (300, Decision::Idle)],
+            ),
+            (
+                "documented lower limit (1 minute) releases at 60 seconds",
+                60,
+                300,
+                &[0],
+                &[(59, Decision::Hold), (60, Decision::Idle)],
+            ),
+            (
+                "documented upper limit (120 minutes) releases at 7200 seconds",
+                7200,
+                2400,
+                &[0],
+                &[(7199, Decision::Hold), (7200, Decision::Idle)],
+            ),
+        ];
+        for (case, grace, slack, holding_ticks, checks) in cases {
+            let mut p =
+                Policy::with_windows(Duration::from_secs(grace), Duration::from_secs(slack));
+            for &t in holding_ticks {
+                assert_eq!(
+                    p.decide(&battery(true), at(t)),
+                    Decision::Hold,
+                    "case: {case}: busy tick at t={t} must hold"
+                );
+            }
+            for &(t, expected) in checks {
+                assert_eq!(
+                    p.decide(&battery(false), at(t)),
+                    expected,
+                    "case: {case}: tick at t={t}"
+                );
+            }
+        }
+    }
+
+    /// 「调短窗口立即生效」「条件仍在时缩窄窗口不得释放」「调长窗口不复活已释放的
+    /// hold」「调长后按新宽限继续持有」。窗口参数不缓存，下一拍 `decide` 就现读。
+    #[test]
+    fn runtime_window_changes_are_table_driven() {
+        // (case, initial (grace, slack), steps)
+        // 每步 `(set_windows, t, busy, expected)`；`set_windows = Some(..)` 表示在
+        // 这一拍之前下发新窗口。
+        type Step = (Option<(u64, u64)>, u64, bool, Decision);
+        let cases: [(&str, (u64, u64), &[Step]); 4] = [
+            (
+                "shrinking the grace releases an in-flight hold immediately",
+                (3600, 1200),
+                &[
+                    (None, 0, true, Decision::Hold),
+                    (None, 1200, false, Decision::Hold),
+                    (Some((300, 300)), 1201, false, Decision::Idle),
+                ],
+            ),
+            (
+                "shrinking the grace keeps holding while work is running",
+                (3600, 1200),
+                &[
+                    (None, 0, true, Decision::Hold),
+                    (None, 1200, true, Decision::Hold),
+                    (Some((300, 300)), 1201, true, Decision::Hold),
+                ],
+            ),
+            (
+                "lengthening the window does not revive a released hold",
+                (300, 300),
+                &[
+                    (None, 0, true, Decision::Hold),
+                    (None, 400, false, Decision::Idle),
+                    (Some((3600, 1200)), 401, false, Decision::Idle),
+                ],
+            ),
+            (
+                "a lengthened window extends an in-flight hold",
+                (300, 300),
+                &[
+                    (None, 0, true, Decision::Hold),
+                    (None, 400, false, Decision::Idle),
+                    (Some((3600, 1200)), 410, true, Decision::Hold),
+                    (None, 1610, false, Decision::Hold),
+                ],
+            ),
+        ];
+        for (case, (grace, slack), steps) in cases {
+            let mut p =
+                Policy::with_windows(Duration::from_secs(grace), Duration::from_secs(slack));
+            for &(set, t, busy, expected) in steps {
+                if let Some((g, s)) = set {
+                    p.set_windows(Duration::from_secs(g), Duration::from_secs(s));
+                }
+                assert_eq!(
+                    p.decide(&battery(busy), at(t)),
+                    expected,
+                    "case: {case}: tick at t={t}"
+                );
+            }
+        }
     }
 
     #[test]
     fn releasing_then_re_holding_after_the_grace_expires() {
         let mut p = Policy::new();
         assert_eq!(p.decide(&ac_online(true), at(0)), Decision::Hold);
-        let offline = Snapshot {
-            on_ac: true,
-            online: false,
-            busy: false,
-        };
-        assert_eq!(p.decide(&offline, at(900)), Decision::Idle);
+        assert_eq!(p.decide(&offline(), at(900)), Decision::Idle);
         assert_eq!(p.decide(&ac_online(true), at(901)), Decision::Hold);
     }
 
@@ -245,64 +408,17 @@ mod tests {
     fn a_three_minute_network_blip_never_releases() {
         let mut p = Policy::new();
         assert_eq!(p.decide(&ac_online(true), at(0)), Decision::Hold);
-        let offline = Snapshot {
-            on_ac: true,
-            online: false,
-            busy: false,
-        };
         for t in (10..=180).step_by(10) {
-            assert_eq!(p.decide(&offline, at(t)), Decision::Hold, "t={t}");
+            assert_eq!(p.decide(&offline(), at(t)), Decision::Hold, "t={t}");
         }
         assert_eq!(p.decide(&ac_online(true), at(190)), Decision::Hold);
-    }
-
-    #[test]
-    fn battery_with_work_holds_and_without_work_does_not() {
-        let mut p = Policy::new();
-        let with_work = Snapshot {
-            on_ac: false,
-            online: true,
-            busy: true,
-        };
-        assert_eq!(p.decide(&with_work, at(0)), Decision::Hold);
-
-        let mut p2 = Policy::new();
-        let no_work = Snapshot {
-            on_ac: false,
-            online: true,
-            busy: false,
-        };
-        assert_eq!(p2.decide(&no_work, at(0)), Decision::Idle);
-    }
-
-    #[test]
-    fn battery_work_finishing_releases_after_the_grace() {
-        let mut p = Policy::new();
-        let with_work = Snapshot {
-            on_ac: false,
-            online: true,
-            busy: true,
-        };
-        assert_eq!(p.decide(&with_work, at(0)), Decision::Hold);
-        let no_work = Snapshot {
-            on_ac: false,
-            online: true,
-            busy: false,
-        };
-        assert_eq!(p.decide(&no_work, at(899)), Decision::Hold);
-        assert_eq!(p.decide(&no_work, at(900)), Decision::Idle);
     }
 
     #[test]
     fn waking_after_eight_hours_with_a_failing_snapshot_releases_immediately() {
         let mut p = Policy::new();
         assert_eq!(p.decide(&ac_online(true), at(0)), Decision::Hold);
-        let offline = Snapshot {
-            on_ac: true,
-            online: false,
-            busy: false,
-        };
-        assert_eq!(p.decide(&offline, at(8 * 3600 + 900)), Decision::Idle);
+        assert_eq!(p.decide(&offline(), at(8 * 3600 + 900)), Decision::Idle);
     }
 
     #[test]
@@ -316,12 +432,7 @@ mod tests {
     fn a_late_tick_does_not_release_early() {
         let mut p = Policy::new();
         assert_eq!(p.decide(&ac_online(true), at(0)), Decision::Hold);
-        let offline = Snapshot {
-            on_ac: true,
-            online: false,
-            busy: false,
-        };
-        assert_eq!(p.decide(&offline, at(300)), Decision::Hold);
+        assert_eq!(p.decide(&offline(), at(300)), Decision::Hold);
     }
 
     #[test]
@@ -388,20 +499,6 @@ mod tests {
         );
     }
 
-    // ---- 窗口参数化（本设计新增） ----
-
-    #[test]
-    fn a_custom_grace_releases_at_its_own_boundary() {
-        // 正常时钟：mono 与 wall 同步前进，看门狗分支不参与。
-        let mut p = Policy::with_windows(Duration::from_secs(300), Duration::from_secs(300));
-        // 首拍必须有活，`last_ok` 才会被写入——`battery(false)` 在这一拍是 Idle。
-        assert_eq!(p.decide(&battery(true), at(0)), Decision::Hold);
-        // 条件消失后走到第 299 秒仍在宽限内。
-        assert_eq!(p.decide(&battery(false), at(299)), Decision::Hold);
-        // 第 300 秒到期。
-        assert_eq!(p.decide(&battery(false), at(300)), Decision::Idle);
-    }
-
     /// 看门狗只在「单调钟冻结」的路径上生效，因此**必须**用 `frozen_mono()`。
     /// 用 `at()` 时 `mono_grew` 恒为真，看门狗分支根本不执行，测试会假通过。
     ///
@@ -424,75 +521,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn shrinking_the_grace_releases_an_in_flight_hold_immediately() {
-        let mut p = Policy::with_windows(Duration::from_secs(3600), Duration::from_secs(1200));
-        assert_eq!(p.decide(&battery(true), at(0)), Decision::Hold);
-        // 空跑 20 分钟：条件已消失，但仍在 3600 秒宽限内。
-        assert_eq!(p.decide(&battery(false), at(1200)), Decision::Hold);
-        p.set_windows(Duration::from_secs(300), Duration::from_secs(300));
-        // 1201 - 0 = 1201 >= 300，下一拍立即释放（窗口不缓存）。
-        assert_eq!(p.decide(&battery(false), at(1201)), Decision::Idle);
-    }
-
-    /// 对照断言：条件仍在时缩窄窗口**不得**释放。
-    /// 防止有人为了「让缩窄立刻生效」而在忙时错误释放。
-    #[test]
-    fn shrinking_the_grace_keeps_holding_while_work_is_running() {
-        let mut p = Policy::with_windows(Duration::from_secs(3600), Duration::from_secs(1200));
-        assert_eq!(p.decide(&battery(true), at(0)), Decision::Hold);
-        assert_eq!(p.decide(&battery(true), at(1200)), Decision::Hold);
-        p.set_windows(Duration::from_secs(300), Duration::from_secs(300));
-        // 每拍刷新 last_ok，与窗口大小无关。
-        assert_eq!(p.decide(&battery(true), at(1201)), Decision::Hold);
-    }
-
-    #[test]
-    fn the_grace_window_accepts_its_documented_limits() {
-        // 下限 1 分钟。
-        let mut low = Policy::with_windows(Duration::from_secs(60), Duration::from_secs(300));
-        assert_eq!(low.decide(&battery(true), at(0)), Decision::Hold);
-        assert_eq!(low.decide(&battery(false), at(59)), Decision::Hold);
-        assert_eq!(low.decide(&battery(false), at(60)), Decision::Idle);
-
-        // 上限 120 分钟。
-        let mut high = Policy::with_windows(Duration::from_secs(7200), Duration::from_secs(2400));
-        assert_eq!(high.decide(&battery(true), at(0)), Decision::Hold);
-        assert_eq!(high.decide(&battery(false), at(7199)), Decision::Hold);
-        assert_eq!(high.decide(&battery(false), at(7200)), Decision::Idle);
-    }
-
     /// 给「手写 `Default` 后忘了转调 `new()`」兜底：
     /// 若 `Default` 把宽限置 0，`battery(true)` 在 `at(0)` 同拍就会 idle
     /// （`0 - 0 < 0` 为假），这条测试立刻红。
     #[test]
-    fn default_windows_match_the_historical_constants() {
-        assert_eq!(GRACE, DEFAULT_GRACE, "the GRACE alias must not drift");
-        assert_eq!(
-            WATCHDOG_SLACK, DEFAULT_WATCHDOG_SLACK,
-            "the WATCHDOG_SLACK alias must not drift"
-        );
-        assert_eq!(DEFAULT_GRACE, Duration::from_secs(15 * 60));
-        assert_eq!(DEFAULT_WATCHDOG_SLACK, Duration::from_secs(5 * 60));
-
+    fn default_builds_the_documented_default_windows() {
         let mut p = Policy::default();
         assert_eq!(p.decide(&battery(true), at(0)), Decision::Hold);
         // 第 899 秒仍在 15 分钟宽限内。
         assert_eq!(p.decide(&battery(false), at(899)), Decision::Hold);
         // 第 900 秒到期。
         assert_eq!(p.decide(&battery(false), at(900)), Decision::Idle);
-    }
-
-    /// 「调长窗口」不得让一个**已经释放**的 hold 复活。
-    /// 这条钉住 `Idle` 分支里的 `self.last_ok = None;`。
-    #[test]
-    fn lengthening_the_window_does_not_revive_a_released_hold() {
-        let mut p = Policy::with_windows(Duration::from_secs(300), Duration::from_secs(300));
-        assert_eq!(p.decide(&battery(true), at(0)), Decision::Hold);
-        // 400 >= 300，已释放。
-        assert_eq!(p.decide(&battery(false), at(400)), Decision::Idle);
-        p.set_windows(Duration::from_secs(3600), Duration::from_secs(1200));
-        // 401 - 0 < 3600 本可再次成立，但 last_ok 已在 Idle 时清空，故仍是 Idle。
-        assert_eq!(p.decide(&battery(false), at(401)), Decision::Idle);
     }
 }

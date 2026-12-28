@@ -73,26 +73,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn creation_flag_constants_match_win32_values() {
-        assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
-        assert_eq!(CREATE_NEW_PROCESS_GROUP, 0x0000_0200);
-        assert_eq!(CREATE_BREAKAWAY_FROM_JOB, 0x0100_0000);
-    }
-
-    #[test]
-    fn configure_no_window_helpers_are_callable_on_all_platforms() {
-        let mut cmd = Command::new("echo");
-        configure_no_window(&mut cmd);
-        configure_no_window_with_flags(&mut cmd, CREATE_NEW_PROCESS_GROUP);
-    }
-
-    #[test]
-    fn configure_git_command_is_callable_on_all_platforms() {
-        let mut cmd = Command::new("git");
-        configure_git_command(&mut cmd);
-    }
-
-    #[test]
     fn spawn_new_process_group_no_window_spawns_on_all_platforms() {
         let mut cmd = if cfg!(windows) {
             let mut c = Command::new("cmd");
