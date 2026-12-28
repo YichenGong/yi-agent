@@ -2,6 +2,14 @@
 
 > 2026-12-13 起 `mcp_rpc` / `websearch_rpc` / `kanban_rpc` 等顶层域已收编进 `yi-agent-app-server` 的 `src/rpc/`（`src/rpc/<domain>.rs` 或 `src/rpc/<domain>/{mod,ops}.rs`），下文出现的 `*_rpc.rs` 路径均为收编前位置。
 
+## 看板年度提交活跃度热力图弹窗（spec 2026-12-28-kanban-activity-heatmap-design）
+
+设计见 [看板年度活跃度热力图设计](../superpowers/specs/2026-12-28-kanban-activity-heatmap-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-28-kanban-activity-heatmap.md)。看板顶栏新增「活跃度」入口，打开 `KanbanActivityModal`，以 53 周 × 7 行网格渲染 `board.activity.days` 的每日提交计数，并展示过去 365 天汇总（总提交数 / 活跃天数 / 最长连续天数）。
+
+- [x] **前端纯逻辑 `kanbanActivity.ts`（Task 3）** — `desktop/src/lib/kanbanActivity.ts:51` `formatLocalDateKey`、`:69` `parseKanbanActivity`（缺失 `activity` 字段的旧 daemon 回退到可见 implementation 卡）、`:109` `activityLevel`（0 → 0；`maxCount <= 4` 时 `min(count, 4)`；否则 `min(4, max(1, ceil(count / maxCount * 4)))`）、`:126` `buildActivityHeatmap`（53 周 × 7 行、未来日 null 填充、work-0 月份标签、3 列内冲突抑制）；判据：`cd desktop && npx vitest run src/lib/kanbanActivity.test.ts`（9 passed）。
+- [x] **主题 token、i18n 与 `KanbanActivityModal`（Task 4）** — `desktop/src/index.css:70-75` 深色与 `:164-169` 浅色 `--heatmap-0..4` + `--heatmap-cell-border`；`desktop/src/lib/i18n/messages/{zh,en}/kanban.ts` 各 29 个 `kanban.activity.*` 键 + `kanban.header.activity`；`desktop/src/components/KanbanActivityModal.tsx:68` `KanbanActivityModal`（`:143` backdrop testid、`:155` `max-w-[860px]` 保证桌面端 53 周网格一屏容纳、顶部 `pt-5` 预留避免周日行 tooltip 被裁切、关闭态 `useMemo` 不重算、Escape / 遮罩 / 关闭按钮关闭）；判据：`cd desktop && npx vitest run src/components/KanbanActivityModal.test.tsx src/lib/i18n/i18n.test.tsx src/lib/i18n/i18nCoverage.test.ts src/themeContrast.test.ts`。
+- [x] **顶栏入口与 `ProjectKanban` 接线（Task 5）** — `desktop/src/components/KanbanHeader.tsx:84` `ActivityIcon`、`:273-287` 仅 `isReadyBoard && onOpenActivity` 时显示入口按钮；`desktop/src/components/ProjectKanban.tsx:140` `activityDays` memo、`:201`/`:214` 切换/重载时关闭、`:491` 板面掉线自动关闭且恢复后不重弹、`:549` `onOpenActivity`、`:763-768` `<KanbanActivityModal ...>`；判据：`cd desktop && npx vitest run src/components/KanbanHeader.test.tsx src/components/ProjectKanban.test.tsx`（含 `ProjectKanban.test.tsx:1417/1440/1457/1465` 四条活跃度用例）。
+
 ## 折叠执行过程底部收起按钮与视口保位（spec 2026-12-28-collapsible-turn-process-bottom-toggle-design）
 
 设计见 [折叠执行过程底部收起按钮与视口保位设计](../superpowers/specs/2026-12-28-collapsible-turn-process-bottom-toggle-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-28-collapsible-turn-process-bottom-toggle.md)。在 `collapsible_turn_process` 实验开关下，`TurnProcessFold` 展开态在过程区底部增加「收起执行过程」按钮，与顶部标题栏共享同一个 `toggleFold` 状态机；底部收起后由 `TranscriptScrollCoordinator` 单一写入路径保位（原本贴底继续贴底，原本在阅读则回到该回合用户消息上方 12px，被窗口化裁出挂载区时先 `requestFocus` 拉回再对位），严格遵守三件行属性唯一来源契约（底部按钮不输出 `data-item-id` / `data-item-index` / `data-transcript-region`）。
