@@ -5,6 +5,7 @@
 use yi_agent_app_server::protocol::{Item, ToolStatus};
 
 use crate::tui::cell::{CallState, HistoryCell};
+use crate::tui::history::REDACTED_THINKING_PLACEHOLDER;
 
 /// 按顺序把 items 摊平成可渲染的 cells。
 ///
@@ -80,12 +81,16 @@ pub fn items_to_cells(items: &[Item]) -> Vec<HistoryCell> {
                 });
             }
             Item::Thinking { text, redacted, .. } => {
-                // redacted 时 text 是空串；硬映射会渲染出一条空白折叠块。
-                if *redacted || text.is_empty() {
-                    continue;
-                }
+                // redacted / omitted 时 text 是空串：与实时路径
+                // （`history.rs` 的 `ThinkingBlock`）一致地落一块折叠态占位，
+                // 而不是让思考块整块消失。
+                let body = if *redacted || text.is_empty() {
+                    REDACTED_THINKING_PLACEHOLDER.to_string()
+                } else {
+                    text.clone()
+                };
                 out.push(HistoryCell::Reasoning {
-                    text: text.clone(),
+                    text: body,
                     expanded: false,
                 });
             }
@@ -230,15 +235,83 @@ mod tests {
     }
 
     #[test]
-    fn redacted_thinking_produces_no_cell() {
+    fn redacted_thinking_replay_matches_live_history_cell_verbatim() {
+        // 同一条加密思考块：实时路径与回放路径必须产出逐字相同的折叠态占位 cell，
+        // 否则同一个会话重开后换了个形态。
+        let mut live = crate::tui::history::HistoryState::new();
+        live.push_event(
+            yi_agent_core::AgentEvent::ThinkingBlock {
+                text: String::new(),
+                token: yi_agent_core::ThinkingToken::Redacted("enc".into()),
+            },
+            80,
+        );
+        let replayed = items_to_cells(&[Item::Thinking {
+            id: "t1".into(),
+            text: String::new(),
+            redacted: true,
+        }]);
+        assert_eq!(live.cells.len(), 1, "实时路径必须先产出占位块");
+        assert_eq!(replayed.len(), 1, "回放路径必须先产出占位块");
+        let (
+            HistoryCell::Reasoning {
+                text: live_text,
+                expanded: live_expanded,
+            },
+            HistoryCell::Reasoning {
+                text: replay_text,
+                expanded: replay_expanded,
+            },
+        ) = (&live.cells[0], &replayed[0])
+        else {
+            panic!(
+                "两条路径都必须产出 Reasoning，实际 live={:?} replay={:?}",
+                live.cells[0], replayed[0]
+            );
+        };
+        assert_eq!(live_text, replay_text, "占位文案必须逐字相同");
+        assert_eq!(live_expanded, replay_expanded, "折叠态必须相同");
+        assert!(!*live_expanded, "占位块默认折叠");
+    }
+
+    #[test]
+    fn redacted_thinking_pushes_collapsed_placeholder() {
         let item = Item::Thinking {
             id: "th".into(),
             text: String::new(),
             redacted: true,
         };
+        let cells = items_to_cells(&[item]);
+        assert_eq!(
+            cells.len(),
+            1,
+            "redacted 思考块必须有占位块，而不是整块消失"
+        );
+        match &cells[0] {
+            HistoryCell::Reasoning { text, expanded } => {
+                assert_eq!(text, "（思考内容已加密或省略）");
+                assert!(!*expanded, "占位块默认折叠");
+            }
+            other => panic!("期望 Reasoning 占位块，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_non_redacted_thinking_also_pushes_placeholder() {
+        // `display: "omitted"` 的块 text 为空但 redacted=false，同样要占位。
+        let item = Item::Thinking {
+            id: "th".into(),
+            text: String::new(),
+            redacted: false,
+        };
+        let cells = items_to_cells(&[item]);
         assert!(
-            items_to_cells(&[item]).is_empty(),
-            "redacted 的 Thinking text 为空，硬映射会渲染出一条空白折叠块"
+            matches!(
+                &cells[0],
+                HistoryCell::Reasoning { text, expanded: false }
+                    if text == "（思考内容已加密或省略）"
+            ),
+            "空文本 Thinking 也必须回放成占位块，实际 {cells:?}"
         );
     }
 
