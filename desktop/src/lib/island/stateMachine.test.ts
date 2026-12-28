@@ -84,28 +84,21 @@ describe("detectPeekTrigger", () => {
 });
 
 describe("nextIslandPhase", () => {
-  it("always returns hidden when model is empty", () => {
+  it("returns hidden when the model is empty", () => {
     expect(nextIslandPhase("expanded", true, true, false)).toBe("hidden");
     expect(nextIslandPhase("collapsing", true, false, false)).toBe("hidden");
   });
 
-  it("moves compact -> expanding when wantExpanded is true with motion", () => {
-    expect(nextIslandPhase("compact", false, true, false)).toBe("expanding");
-  });
-
-  it("jumps directly to expanded when reducedMotion is true", () => {
-    expect(nextIslandPhase("compact", false, true, true)).toBe("expanded");
-  });
-
-  it("moves expanded -> collapsing when wantExpanded becomes false with motion", () => {
-    expect(nextIslandPhase("expanded", false, false, false)).toBe("collapsing");
-  });
-
-  it("jumps directly to compact when reducedMotion is true", () => {
-    expect(nextIslandPhase("expanded", false, false, true)).toBe("compact");
-  });
-
-  it("reverses collapsing back to expanding if user re-hovers mid-collapse", () => {
-    expect(nextIslandPhase("collapsing", false, true, false)).toBe("expanding");
+  it("transitions between phases with and without reduced motion", () => {
+    const cases: Array<[string, Parameters<typeof nextIslandPhase>, string]> = [
+      ["moves compact -> expanding when wantExpanded is true with motion", ["compact", false, true, false], "expanding"],
+      ["jumps directly to expanded when reducedMotion is true", ["compact", false, true, true], "expanded"],
+      ["moves expanded -> collapsing when wantExpanded becomes false with motion", ["expanded", false, false, false], "collapsing"],
+      ["jumps directly to compact when reducedMotion is true", ["expanded", false, false, true], "compact"],
+      ["reverses collapsing back to expanding if user re-hovers mid-collapse", ["collapsing", false, true, false], "expanding"],
+    ];
+    for (const [label, args, expected] of cases) {
+      expect(nextIslandPhase(...args), label).toBe(expected);
+    }
   });
 });

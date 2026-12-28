@@ -283,27 +283,22 @@ describe("reconcileLinksAfterTextChange", () => {
   ];
   const text = "请看 @接口文档 吧";
 
-  it("shifts links after text inserted before them", () => {
-    const next = "前言 请看 @接口文档 吧";
-    const out = reconcileLinksAfterTextChange(text, next, links);
-    expect(out).toHaveLength(1);
-    expect(next.slice(out[0].start, out[0].end)).toBe("@接口文档");
-    expect(out[0].start).toBe(6);
-  });
-
-  it("shifts links left after text deleted before them", () => {
-    const next = "请 @接口文档 吧";
-    const out = reconcileLinksAfterTextChange(text, next, links);
-    expect(out).toHaveLength(1);
-    expect(next.slice(out[0].start, out[0].end)).toBe("@接口文档");
-    expect(out[0].start).toBe(2);
-  });
-
-  it("leaves links untouched when editing to their right", () => {
-    const next = "请看 @接口文档 吧!!";
-    const out = reconcileLinksAfterTextChange(text, next, links);
-    expect(out).toHaveLength(1);
-    expect(out[0]).toEqual(links[0]);
+  it("shifts links with edits before them and leaves links untouched after them", () => {
+    const cases: Array<[string, string, number | null]> = [
+      ["shifts links after text inserted before them", "前言 请看 @接口文档 吧", 6],
+      ["shifts links left after text deleted before them", "请 @接口文档 吧", 2],
+      ["leaves links untouched when editing to their right", "请看 @接口文档 吧!!", null],
+    ];
+    for (const [label, next, expectedStart] of cases) {
+      const out = reconcileLinksAfterTextChange(text, next, links);
+      expect(out, label).toHaveLength(1);
+      expect(next.slice(out[0].start, out[0].end), label).toBe("@接口文档");
+      if (expectedStart === null) {
+        expect(out[0], label).toEqual(links[0]);
+      } else {
+        expect(out[0].start, label).toBe(expectedStart);
+      }
+    }
   });
 
   it("drops a link broken from the inside without disturbing others", () => {

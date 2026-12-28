@@ -59,60 +59,68 @@ describe("buildCompactWings", () => {
     expect(buildCompactWings(EMPTY)).toBeNull();
   });
 
-  it("shows spinner on left and running count on right when only running", () => {
-    const wings = buildCompactWings({
-      ...EMPTY,
-      running: [
-        { slot: "local", threadId: "r1", title: "A" },
-        { slot: "local", threadId: "r2", title: "B" },
+  it("builds compact wings for every state combination", () => {
+    const cases: Array<[string, IslandModel, ReturnType<typeof buildCompactWings>]> = [
+      [
+        "shows spinner on left and running count on right when only running",
+        {
+          ...EMPTY,
+          running: [
+            { slot: "local", threadId: "r1", title: "A" },
+            { slot: "local", threadId: "r2", title: "B" },
+          ],
+        },
+        {
+          left: { kind: "spinner", tone: "neutral" },
+          right: { kind: "icon", label: "2 运行", tone: "neutral" },
+          ariaLabel: "2 个运行中",
+        },
       ],
-    });
-    expect(wings).toEqual({
-      left: { kind: "spinner", tone: "neutral" },
-      right: { kind: "icon", label: "2 运行", tone: "neutral" },
-      ariaLabel: "2 个运行中",
-    });
-  });
-
-  it("shows warning awaiting badge on right when running and awaiting coexist", () => {
-    const wings = buildCompactWings({
-      awaiting: [{ slot: "local", threadId: "a1", title: "Approve", awaitingSince: 1000 }],
-      running: [{ slot: "local", threadId: "r1", title: "Run" }],
-      finished: [],
-      finishedOverflow: 0,
-    });
-    expect(wings).toEqual({
-      left: { kind: "spinner", label: "1", tone: "neutral" },
-      right: { kind: "icon", icon: "⏸", label: "1", tone: "warning" },
-      ariaLabel: "1 个运行中，1 个待审批",
-    });
-  });
-
-  it("shows danger badge when finished contains a failure", () => {
-    const wings = buildCompactWings({
-      awaiting: [],
-      running: [],
-      finished: [{ slot: "local", threadId: "f1", title: "Fail", outcome: "failed", completedAt: 1000 }],
-      finishedOverflow: 2,
-    });
-    expect(wings).toEqual({
-      left: { kind: "icon", icon: "✗", tone: "danger" },
-      right: { kind: "icon", label: "3 完成", tone: "danger" },
-      ariaLabel: "3 个已完成（含失败）",
-    });
-  });
-
-  it("shows success badge when finished has no failures", () => {
-    const wings = buildCompactWings({
-      awaiting: [],
-      running: [],
-      finished: [{ slot: "local", threadId: "f1", title: "Done", outcome: "completed", completedAt: 1000 }],
-      finishedOverflow: 0,
-    });
-    expect(wings).toEqual({
-      left: { kind: "icon", icon: "✓", tone: "success" },
-      right: { kind: "icon", label: "1 完成", tone: "success" },
-      ariaLabel: "1 个已完成",
-    });
+      [
+        "shows warning awaiting badge on right when running and awaiting coexist",
+        {
+          awaiting: [{ slot: "local", threadId: "a1", title: "Approve", awaitingSince: 1000 }],
+          running: [{ slot: "local", threadId: "r1", title: "Run" }],
+          finished: [],
+          finishedOverflow: 0,
+        },
+        {
+          left: { kind: "spinner", label: "1", tone: "neutral" },
+          right: { kind: "icon", icon: "⏸", label: "1", tone: "warning" },
+          ariaLabel: "1 个运行中，1 个待审批",
+        },
+      ],
+      [
+        "shows danger badge when finished contains a failure",
+        {
+          awaiting: [],
+          running: [],
+          finished: [{ slot: "local", threadId: "f1", title: "Fail", outcome: "failed", completedAt: 1000 }],
+          finishedOverflow: 2,
+        },
+        {
+          left: { kind: "icon", icon: "✗", tone: "danger" },
+          right: { kind: "icon", label: "3 完成", tone: "danger" },
+          ariaLabel: "3 个已完成（含失败）",
+        },
+      ],
+      [
+        "shows success badge when finished has no failures",
+        {
+          awaiting: [],
+          running: [],
+          finished: [{ slot: "local", threadId: "f1", title: "Done", outcome: "completed", completedAt: 1000 }],
+          finishedOverflow: 0,
+        },
+        {
+          left: { kind: "icon", icon: "✓", tone: "success" },
+          right: { kind: "icon", label: "1 完成", tone: "success" },
+          ariaLabel: "1 个已完成",
+        },
+      ],
+    ];
+    for (const [label, model, expected] of cases) {
+      expect(buildCompactWings(model), label).toEqual(expected);
+    }
   });
 });

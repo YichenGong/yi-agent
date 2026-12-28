@@ -91,9 +91,14 @@ const THEME_FORCING_ENTRIES: Array<{ label: string; arrange: () => void }> = [
 ];
 
 describe("theme is pinned to dark from every entry point", () => {
-  it.each(THEME_FORCING_ENTRIES)("stays dark via $label", ({ arrange }) => {
-    arrange();
-    expect(theme()).toBe("dark");
+  it("stays dark from every entry point", () => {
+    for (const { label, arrange } of THEME_FORCING_ENTRIES) {
+      localStorage.clear();
+      delete document.documentElement.dataset.theme;
+      delete document.documentElement.dataset.fontScale;
+      arrange();
+      expect(theme(), label).toBe("dark");
+    }
   });
 });
 

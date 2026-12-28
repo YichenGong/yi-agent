@@ -13,35 +13,30 @@ function keyEvent(overrides: Partial<ImeKeyEvent> = {}): ImeKeyEvent {
 }
 
 describe("isImeCompositionKey", () => {
-  it("flags the keydown the IME consumed while a composition is live", () => {
-    expect(isImeCompositionKey(keyEvent({ nativeEvent: { isComposing: true } }), false)).toBe(true);
-  });
-
-  it("flags the WKWebView commit Enter by its keyCode 229", () => {
+  it("flags IME-consumed keydowns and leaves a real Enter alone", () => {
     // macOS WebKit rebuilds the keydown after the IME already confirmed the
     // marked text, so isComposing is false and keyCode is forced to 229.
-    expect(isImeCompositionKey(keyEvent({ keyCode: 229 }), false)).toBe(true);
-  });
-
-  it("flags any keydown that arrives while we still hold a composition", () => {
-    expect(isImeCompositionKey(keyEvent(), true)).toBe(true);
-  });
-
-  it("leaves a real Enter alone", () => {
-    expect(isImeCompositionKey(keyEvent(), false)).toBe(false);
+    const cases: Array<[string, ImeKeyEvent, boolean, boolean]> = [
+      ["flags the keydown the IME consumed while a composition is live", keyEvent({ nativeEvent: { isComposing: true } }), false, true],
+      ["flags the WKWebView commit Enter by its keyCode 229", keyEvent({ keyCode: 229 }), false, true],
+      ["flags any keydown that arrives while we still hold a composition", keyEvent(), true, true],
+      ["leaves a real Enter alone", keyEvent(), false, false],
+    ];
+    for (const [label, ev, composing, expected] of cases) {
+      expect(isImeCompositionKey(ev, composing), label).toBe(expected);
+    }
   });
 });
 
 describe("isImeEnter", () => {
-  it("is true for the IME commit Enter", () => {
-    expect(isImeEnter(keyEvent({ keyCode: 229 }), false)).toBe(true);
-  });
-
-  it("is false for Enter pressed with no composition", () => {
-    expect(isImeEnter(keyEvent(), false)).toBe(false);
-  });
-
-  it("is false for non-Enter keys even during a composition", () => {
-    expect(isImeEnter(keyEvent({ key: "a", nativeEvent: { isComposing: true } }), true)).toBe(false);
+  it("is true only for the IME commit Enter", () => {
+    const cases: Array<[string, ImeKeyEvent, boolean, boolean]> = [
+      ["is true for the IME commit Enter", keyEvent({ keyCode: 229 }), false, true],
+      ["is false for Enter pressed with no composition", keyEvent(), false, false],
+      ["is false for non-Enter keys even during a composition", keyEvent({ key: "a", nativeEvent: { isComposing: true } }), true, false],
+    ];
+    for (const [label, ev, composing, expected] of cases) {
+      expect(isImeEnter(ev, composing), label).toBe(expected);
+    }
   });
 });

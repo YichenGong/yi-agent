@@ -118,19 +118,22 @@ describe("toCards", () => {
     }
   });
 
-  it.each([
-    ["缺失", undefined],
-    ["null", null],
-    ["0", 0],
-    ["负数", -1],
-    ["小数", 1.5],
-    ["字符串", "2"],
-    ["布尔", true],
-    ["NaN", Number.NaN],
-  ])("merge_queue_position 为%s时记为 undefined", (_label, value) => {
-    const card: Record<string, unknown> = { id: "a", state: "merge_queued" };
-    if (value !== undefined) card.merge_queue_position = value;
-    expect(toCards({ cards: [card] })[0].mergeQueuePosition).toBeUndefined();
+  it("merge_queue_position 非正整数时记为 undefined", () => {
+    const cases: Array<[string, unknown]> = [
+      ["缺失", undefined],
+      ["null", null],
+      ["0", 0],
+      ["负数", -1],
+      ["小数", 1.5],
+      ["字符串", "2"],
+      ["布尔", true],
+      ["NaN", Number.NaN],
+    ];
+    for (const [label, value] of cases) {
+      const card: Record<string, unknown> = { id: "a", state: "merge_queued" };
+      if (value !== undefined) card.merge_queue_position = value;
+      expect(toCards({ cards: [card] })[0].mergeQueuePosition, label).toBeUndefined();
+    }
   });
 
   it("不认识的形状返回空数组，而不是抛错", () => {
@@ -166,58 +169,46 @@ describe("boardColumns", () => {
     expect(columns.queued).toEqual([]);
   });
 
-  it("done 列按 terminal_at 倒序（最新完成在前），跨时区按绝对时刻比较", () => {
-    const cards = toCards({
-      cards: [
-        { id: "old", state: "done", terminal_at: "2026-11-29T10:00:00+08:00" }, // 02:00 UTC
-        { id: "newest", state: "failed", terminal_at: "2026-11-29T03:00:00Z" }, // 03:00 UTC
-        { id: "mid", state: "cancelled", terminal_at: "2026-11-29T10:30:00+08:00" }, // 02:30 UTC
-      ],
-    });
-    expect(boardColumns(cards).done.map((c) => c.id)).toEqual([
-      "newest",
-      "mid",
-      "old",
-    ]);
-  });
-
-  it("done 列缺少或非法 terminal_at 时回退到 enqueued_at，且有时间的排在无时间之前", () => {
-    const cards = toCards({
-      cards: [
-        { id: "no-time-1", state: "done" },
-        { id: "enqueued-only", state: "done", enqueued_at: "2026-11-29T11:00:00+08:00" },
-        {
-          id: "invalid-terminal",
-          state: "done",
-          enqueued_at: "2026-11-29T11:30:00+08:00",
-          terminal_at: "not-a-timestamp",
-        },
-        { id: "with-terminal", state: "done", enqueued_at: "2026-11-29T09:00:00+08:00", terminal_at: "2026-11-29T12:00:00+08:00" },
-        { id: "no-time-2", state: "done" },
-      ],
-    });
-    expect(boardColumns(cards).done.map((c) => c.id)).toEqual([
-      "with-terminal",
-      "invalid-terminal",
-      "enqueued-only",
-      "no-time-2",
-      "no-time-1",
-    ]);
-  });
-
-  it("旧 daemon 无时间字段时，done 列按原顺序倒序兜底（后入队在前）", () => {
-    const cards = toCards({
-      cards: [
-        { id: "first", state: "done" },
-        { id: "second", state: "done" },
-        { id: "third", state: "done" },
-      ],
-    });
-    expect(boardColumns(cards).done.map((c) => c.id)).toEqual([
-      "third",
-      "second",
-      "first",
-    ]);
+  it("done 列排序: 按 terminal_at 倒序、非法时间回退 enqueued_at、无时间时原序倒序兜底", () => {
+    const cases: Array<{ label: string; cards: Array<Record<string, unknown>>; expected: string[] }> = [
+      {
+        label: "done 列按 terminal_at 倒序（最新完成在前），跨时区按绝对时刻比较",
+        cards: [
+          { id: "old", state: "done", terminal_at: "2026-11-29T10:00:00+08:00" }, // 02:00 UTC
+          { id: "newest", state: "failed", terminal_at: "2026-11-29T03:00:00Z" }, // 03:00 UTC
+          { id: "mid", state: "cancelled", terminal_at: "2026-11-29T10:30:00+08:00" }, // 02:30 UTC
+        ],
+        expected: ["newest", "mid", "old"],
+      },
+      {
+        label: "done 列缺少或非法 terminal_at 时回退到 enqueued_at，且有时间的排在无时间之前",
+        cards: [
+          { id: "no-time-1", state: "done" },
+          { id: "enqueued-only", state: "done", enqueued_at: "2026-11-29T11:00:00+08:00" },
+          {
+            id: "invalid-terminal",
+            state: "done",
+            enqueued_at: "2026-11-29T11:30:00+08:00",
+            terminal_at: "not-a-timestamp",
+          },
+          { id: "with-terminal", state: "done", enqueued_at: "2026-11-29T09:00:00+08:00", terminal_at: "2026-11-29T12:00:00+08:00" },
+          { id: "no-time-2", state: "done" },
+        ],
+        expected: ["with-terminal", "invalid-terminal", "enqueued-only", "no-time-2", "no-time-1"],
+      },
+      {
+        label: "旧 daemon 无时间字段时，done 列按原顺序倒序兜底（后入队在前）",
+        cards: [
+          { id: "first", state: "done" },
+          { id: "second", state: "done" },
+          { id: "third", state: "done" },
+        ],
+        expected: ["third", "second", "first"],
+      },
+    ];
+    for (const { label, cards, expected } of cases) {
+      expect(boardColumns(toCards({ cards })).done.map((c) => c.id), label).toEqual(expected);
+    }
   });
 });
 

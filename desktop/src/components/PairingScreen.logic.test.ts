@@ -20,29 +20,19 @@ function storages(entries: Record<string, string> = {}): StorageLike {
 const PAIRED = JSON.stringify({ url: "wss://relay.test/ws", token: "yia_tok" });
 
 describe("needsPairing", () => {
-  it("is true on iOS with no persisted config — the dead-end case the screen exists for", () => {
-    expect(needsPairing(true, storages())).toBe(true);
-  });
-
-  it("is true on iOS when the persisted config is unreadable", () => {
-    expect(needsPairing(true, storages({ [REMOTE_STORAGE_KEY]: "{broken" }))).toBe(true);
-  });
-
-  it("is false on iOS once a url+token is persisted", () => {
-    expect(needsPairing(true, storages({ [REMOTE_STORAGE_KEY]: PAIRED }))).toBe(false);
-  });
-
-  it("is false on the desktop regardless of storage — desktop never sees the form", () => {
-    expect(needsPairing(false, storages(), true)).toBe(false);
-    expect(needsPairing(false, storages({ [REMOTE_STORAGE_KEY]: PAIRED }), true)).toBe(false);
-  });
-
-  it("is true in a plain browser with no persisted config", () => {
-    expect(needsPairing(false, storages(), false)).toBe(true);
-  });
-
-  it("is false in a plain browser once a config is persisted", () => {
-    expect(needsPairing(false, storages({ [REMOTE_STORAGE_KEY]: PAIRED }), false)).toBe(false);
+  it("decides pairing from platform, tauri flag, and persisted config", () => {
+    const cases: Array<[string, () => boolean, boolean]> = [
+      ["is true on iOS with no persisted config — the dead-end case the screen exists for", () => needsPairing(true, storages()), true],
+      ["is true on iOS when the persisted config is unreadable", () => needsPairing(true, storages({ [REMOTE_STORAGE_KEY]: "{broken" })), true],
+      ["is false on iOS once a url+token is persisted", () => needsPairing(true, storages({ [REMOTE_STORAGE_KEY]: PAIRED })), false],
+      ["is false on the desktop regardless of storage (empty)", () => needsPairing(false, storages(), true), false],
+      ["is false on the desktop regardless of storage (persisted)", () => needsPairing(false, storages({ [REMOTE_STORAGE_KEY]: PAIRED }), true), false],
+      ["is true in a plain browser with no persisted config", () => needsPairing(false, storages(), false), true],
+      ["is false in a plain browser once a config is persisted", () => needsPairing(false, storages({ [REMOTE_STORAGE_KEY]: PAIRED }), false), false],
+    ];
+    for (const [label, actual, expected] of cases) {
+      expect(actual(), label).toBe(expected);
+    }
   });
 });
 

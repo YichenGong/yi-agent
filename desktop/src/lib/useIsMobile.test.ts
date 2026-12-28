@@ -4,16 +4,15 @@ import { act, renderHook } from "@testing-library/react";
 import { detectMobile, lockZoom, useIsMobile } from "./useIsMobile";
 
 describe("detectMobile", () => {
-  it("is false on a wide desktop browser", () => {
-    expect(detectMobile(false, false)).toBe(false);
-  });
-
-  it("is true on a narrow viewport (drawer layout)", () => {
-    expect(detectMobile(false, true)).toBe(true);
-  });
-
-  it("is true on iOS even on a wide viewport", () => {
-    expect(detectMobile(true, false)).toBe(true);
+  it("decides mobile from iOS flag and viewport narrowness", () => {
+    const cases: Array<[string, boolean, boolean, boolean]> = [
+      ["is false on a wide desktop browser", false, false, false],
+      ["is true on a narrow viewport (drawer layout)", false, true, true],
+      ["is true on iOS even on a wide viewport", true, false, true],
+    ];
+    for (const [label, ios, narrow, expected] of cases) {
+      expect(detectMobile(ios, narrow), label).toBe(expected);
+    }
   });
 });
 
