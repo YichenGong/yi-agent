@@ -836,78 +836,54 @@ mod tests {
     /// not the process cfg's model: a worker running the global default model
     /// would ignore the user's dedicated (often cheaper) subagent choice.
     #[test]
-    fn the_worker_uses_the_subagent_model_entry() {
-        let directory = tempfile::TempDir::new().unwrap();
-        let catalog_path = catalog_file(
-            directory.path(),
-            r#"{"models":[
-                {"name":"A","provider":"anthropic","api_url":"https://a","model":"model-a","api_key":"key-a"},
-                {"name":"S","provider":"openai","api_url":"https://s","model":"model-s","api_key":"key-s"}
-            ],"default_model":"A","subagent_model":"S"}"#,
-        );
-        let cfg = base_config(directory.path());
+    fn worker_config_model_resolves_catalog_entries_in_precedence_order() {
+        // Each case states the catalog JSON (None = no file) and the model the
+        // worker must land on. The failure message names the case, so a
+        // precedence regression points straight at the wrong fallback.
+        let cases: [(&str, Option<&str>, &str); 3] = [
+            (
+                "subagent_model entry wins over the global default",
+                Some(
+                    r#"{"models":[
+                        {"name":"A","provider":"anthropic","api_url":"https://a","model":"model-a","api_key":"key-a"},
+                        {"name":"S","provider":"openai","api_url":"https://s","model":"model-s","api_key":"key-s"}
+                    ],"default_model":"A","subagent_model":"S"}"#,
+                ),
+                "model-s",
+            ),
+            (
+                "without a subagent_model the global default is used",
+                Some(
+                    r#"{"models":[
+                        {"name":"A","provider":"anthropic","api_url":"https://a","model":"model-a","api_key":"key-a"}
+                    ],"default_model":"A"}"#,
+                ),
+                "model-a",
+            ),
+            (
+                "with no catalog file the process cfg stays in force",
+                None,
+                "base-model",
+            ),
+        ];
 
-        let factory = super::worker_factory_with_catalog(
-            &cfg,
-            directory.path().join("runtime.sock"),
-            &catalog_path,
-        )
-        .expect("factory");
+        for (label, catalog, expected) in cases {
+            let directory = tempfile::TempDir::new().unwrap();
+            let catalog_path = match catalog {
+                Some(json) => catalog_file(directory.path(), json),
+                None => directory.path().join("missing-models.json"),
+            };
+            let cfg = base_config(directory.path());
 
-        assert_eq!(
-            factory.worker_config_model("ignored"),
-            "model-s",
-            "the worker must run on the subagent_model entry, not the global default"
-        );
-    }
+            let factory = super::worker_factory_with_catalog(
+                &cfg,
+                directory.path().join("runtime.sock"),
+                &catalog_path,
+            )
+            .expect("factory");
 
-    /// With no `subagent_model`, the global default is the truthful choice, so
-    /// the worker falls back to it rather than the process cfg.
-    #[test]
-    fn the_worker_falls_back_to_the_global_default() {
-        let directory = tempfile::TempDir::new().unwrap();
-        let catalog_path = catalog_file(
-            directory.path(),
-            r#"{"models":[
-                {"name":"A","provider":"anthropic","api_url":"https://a","model":"model-a","api_key":"key-a"}
-            ],"default_model":"A"}"#,
-        );
-        let cfg = base_config(directory.path());
-
-        let factory = super::worker_factory_with_catalog(
-            &cfg,
-            directory.path().join("runtime.sock"),
-            &catalog_path,
-        )
-        .expect("factory");
-
-        assert_eq!(
-            factory.worker_config_model("ignored"),
-            "model-a",
-            "without a subagent_model the global default must be used"
-        );
-    }
-
-    /// An empty catalog (no default, no subagent) leaves the process cfg intact,
-    /// which is the pre-catalog behavior every existing deployment relies on.
-    #[test]
-    fn the_worker_falls_back_to_the_process_cfg_without_a_catalog() {
-        let directory = tempfile::TempDir::new().unwrap();
-        let catalog_path = directory.path().join("missing-models.json");
-        let cfg = base_config(directory.path());
-
-        let factory = super::worker_factory_with_catalog(
-            &cfg,
-            directory.path().join("runtime.sock"),
-            &catalog_path,
-        )
-        .expect("factory");
-
-        assert_eq!(
-            factory.worker_config_model("ignored"),
-            "base-model",
-            "no catalog entry must leave the process cfg's model in place"
-        );
+            assert_eq!(factory.worker_config_model("ignored"), expected, "{label}");
+        }
     }
 
     /// The public `worker_factory` must resolve against the catalog path it is

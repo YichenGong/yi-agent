@@ -776,23 +776,30 @@ mod tests {
 
     /// 线上真实错误体：上限是 10，而模型名 `gemini-4-neon` 里也有数字 4。
     /// 「取 maximum allowed 之后第一个数字」会把 4 当上限——这条钉住它不是这样。
+    /// 没有 `is N` 时兜底取窗口内最后一个数字（前面的数字更可能是模型名编号）；
+    /// 完全没有数字则不给上限。
     #[test]
-    fn an_image_limit_named_in_the_body_is_read() {
-        let body = r#"{"error":{"message":"too many images: maximum allowed for model gemini-4-neon is 10, got 11","type":"upstream_error","code":"invalid_request_body"}}"#;
-        assert_eq!(parse_image_limit(body), Some(10));
-    }
-
-    /// 没有 `is N` 时兜底取窗口内最后一个数字（前面的数字更可能是模型名编号）。
-    #[test]
-    fn an_image_limit_without_the_word_is_is_read_from_the_last_number() {
-        let body = "maximum allowed 5 images per request";
-        assert_eq!(parse_image_limit(body), Some(5));
-    }
-
-    #[test]
-    fn an_image_body_without_a_number_yields_no_limit() {
-        let body = r#"{"error":{"message":"too many images in request","type":"upstream_error","code":"invalid_request_body"}}"#;
-        assert_eq!(parse_image_limit(body), None);
+    fn parse_image_limit_reads_named_and_trailing_numbers() {
+        let cases = [
+            (
+                "named limit wins over the model-name digit",
+                r#"{"error":{"message":"too many images: maximum allowed for model gemini-4-neon is 10, got 11","type":"upstream_error","code":"invalid_request_body"}}"#,
+                Some(10),
+            ),
+            (
+                "no `is N` falls back to the last number",
+                "maximum allowed 5 images per request",
+                Some(5),
+            ),
+            (
+                "no number yields no limit",
+                r#"{"error":{"message":"too many images in request","type":"upstream_error","code":"invalid_request_body"}}"#,
+                None,
+            ),
+        ];
+        for (label, body, expected) in cases {
+            assert_eq!(parse_image_limit(body), expected, "{label}: body {body}");
+        }
     }
 
     #[tokio::test]

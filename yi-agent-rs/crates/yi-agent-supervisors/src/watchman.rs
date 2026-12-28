@@ -184,6 +184,82 @@ mod tests {
         std::fs::write(path, format!("plist for {}", home.display())).unwrap();
     }
 
+    /// 三种落盘形态 + bootout 失败：每例都断言「该删的删干净、该调用的调用到位」。
+    #[test]
+    fn cleanup_removes_present_plists_and_survives_bootout_failure() {
+        let cases = [
+            ("both plists present", [true, true].as_slice(), false),
+            ("only legacy present", [false, true].as_slice(), false),
+            ("only current present", [true, false].as_slice(), false),
+            (
+                "current present, bootout fails",
+                [true, false].as_slice(),
+                true,
+            ),
+        ];
+        for (label, present, bootout_fails) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path();
+            if present[0] {
+                write_plist(home, &plist_path(home));
+            }
+            if present[1] {
+                write_plist(home, &legacy_plist_path(home));
+            }
+
+            let mut calls: Vec<Vec<String>> = Vec::new();
+            let outcome = cleanup_legacy_launch_agents_with(home, &mut |args| {
+                calls.push(args.to_vec());
+                if bootout_fails {
+                    Err("not loaded".to_string())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap();
+
+            assert!(outcome, "{label}: a present plist counts as cleaned");
+            if present[0] {
+                assert!(
+                    !plist_path(home).exists(),
+                    "{label}: the current plist must be removed"
+                );
+            }
+            if present[1] {
+                assert!(
+                    !legacy_plist_path(home).exists(),
+                    "{label}: the legacy plist must be removed"
+                );
+            }
+            let expected_calls = present.iter().filter(|p| **p).count();
+            assert_eq!(
+                calls.len(),
+                expected_calls,
+                "{label}: one bootout per present plist: {calls:?}"
+            );
+            assert!(
+                calls
+                    .iter()
+                    .all(|args| args[0] == "bootout" && args.len() == 2),
+                "{label}: every call must be a bootout with a service target: {calls:?}"
+            );
+            if present[0] {
+                assert!(
+                    calls
+                        .iter()
+                        .any(|args| args[1].ends_with(LABEL) && !args[1].ends_with(LEGACY_LABEL)),
+                    "{label}: the current label must be booted out: {calls:?}"
+                );
+            }
+            if present[1] {
+                assert!(
+                    calls.iter().any(|args| args[1].ends_with(LEGACY_LABEL)),
+                    "{label}: the legacy label must be booted out: {calls:?}"
+                );
+            }
+        }
+    }
+
     /// 常态路径：两个 plist 都不存在时，绝不调用 `launchctl`。
     #[test]
     fn cleanup_is_a_noop_when_no_plists_exist() {
@@ -200,97 +276,6 @@ mod tests {
         assert!(
             calls.is_empty(),
             "a clean machine must never invoke launchctl: {calls:?}"
-        );
-    }
-
-    /// 两个 plist 都在时，两个标签都要 `bootout`，两个文件都要删。
-    #[test]
-    fn cleanup_removes_current_and_legacy_plists() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
-        write_plist(home, &plist_path(home));
-        write_plist(home, &legacy_plist_path(home));
-
-        let mut calls: Vec<Vec<String>> = Vec::new();
-        let outcome = cleanup_legacy_launch_agents_with(home, &mut |args| {
-            calls.push(args.to_vec());
-            Ok(())
-        })
-        .unwrap();
-
-        assert!(outcome, "both plists existed, so cleanup happened");
-        assert!(!plist_path(home).exists(), "the current plist must be gone");
-        assert!(
-            !legacy_plist_path(home).exists(),
-            "the legacy plist must be gone"
-        );
-        assert_eq!(calls.len(), 2, "one bootout per present plist: {calls:?}");
-        assert!(
-            calls
-                .iter()
-                .all(|args| args[0] == "bootout" && args.len() == 2),
-            "every call must be a bootout with a service target: {calls:?}"
-        );
-        assert!(
-            calls
-                .iter()
-                .any(|args| args[1].ends_with(LABEL) && !args[1].ends_with(LEGACY_LABEL)),
-            "the current label must be booted out: {calls:?}"
-        );
-        assert!(
-            calls.iter().any(|args| args[1].ends_with(LEGACY_LABEL)),
-            "the legacy label must be booted out: {calls:?}"
-        );
-    }
-
-    /// 只有旧 plist 存在时，只对旧标签 bootout、只删旧文件。
-    #[test]
-    fn cleanup_removes_only_present_plist() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
-        write_plist(home, &legacy_plist_path(home));
-
-        let mut calls: Vec<Vec<String>> = Vec::new();
-        let outcome = cleanup_legacy_launch_agents_with(home, &mut |args| {
-            calls.push(args.to_vec());
-            Ok(())
-        })
-        .unwrap();
-
-        assert!(outcome, "the legacy plist existed, so cleanup happened");
-        assert!(
-            !legacy_plist_path(home).exists(),
-            "the legacy plist must be gone"
-        );
-        assert_eq!(
-            calls.len(),
-            1,
-            "only the legacy label is touched: {calls:?}"
-        );
-        assert!(
-            calls[0][1].ends_with(LEGACY_LABEL),
-            "the legacy label is booted out: {calls:?}"
-        );
-    }
-
-    /// `bootout` 失败（例如服务本就未加载）不能让 plist 留在磁盘上。
-    #[test]
-    fn cleanup_still_removes_plist_when_bootout_fails() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
-        write_plist(home, &plist_path(home));
-
-        let outcome =
-            cleanup_legacy_launch_agents_with(home, &mut |_args| Err("not loaded".to_string()))
-                .unwrap();
-
-        assert!(
-            outcome,
-            "a present plist counts as cleaned even if bootout failed"
-        );
-        assert!(
-            !plist_path(home).exists(),
-            "the plist must be removed even when bootout fails"
         );
     }
 

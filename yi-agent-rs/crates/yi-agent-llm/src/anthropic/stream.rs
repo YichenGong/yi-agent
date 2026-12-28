@@ -492,43 +492,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn classifies_an_api_error_as_a_server_fault() {
-        let body = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"boom\"}}\n\n";
-        let bytes = body.to_string().into_bytes();
-        let events = collect_events(vec![bytes.as_slice()]).await;
-        assert!(
-            matches!(&events[0], Err(ProviderError::Server(_))),
-            "{events:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn classifies_rate_limit_and_auth_errors() {
-        for (error_type, expected) in [
+    async fn error_type_classification_matrix() {
+        // Each type maps to its exact expected variant AND, for an unknown type,
+        // keeps the structured diagnostics. Disjunctions alone proved nothing,
+        // so the failure carries the full event list.
+        let cases = [
+            ("api_error", "server"),
             ("rate_limit_error", "rate"),
             ("authentication_error", "auth"),
             ("permission_error", "auth"),
             ("invalid_request_error", "invalid"),
-        ] {
+            ("mystery_error", "stream"),
+        ];
+        for (error_type, expected) in cases {
             let body = format!(
                 "event: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"{error_type}\",\"message\":\"m\"}}}}\n\n"
             );
             let events = collect_events(vec![body.as_bytes()]).await;
             let ok = matches!(
                 (expected, &events[0]),
-                ("rate", Err(ProviderError::RateLimited))
+                ("server", Err(ProviderError::Server(_)))
+                    | ("rate", Err(ProviderError::RateLimited))
                     | ("auth", Err(ProviderError::Auth(_)))
                     | ("invalid", Err(ProviderError::InvalidRequest(_)))
+                    | ("stream", Err(ProviderError::Stream(_)))
             );
             assert!(ok, "{error_type} -> {expected}, got {:?}", events[0]);
         }
-    }
 
-    #[tokio::test]
-    async fn an_unknown_error_type_stays_terminal_but_keeps_its_diagnostics() {
+        // The unknown type must also preserve both discriminators.
         let body = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"mystery_error\",\"message\":\"what\"}}\n\n";
-        let bytes = body.to_string().into_bytes();
-        let events = collect_events(vec![bytes.as_slice()]).await;
+        let events = collect_events(vec![body.as_bytes()]).await;
         match &events[0] {
             Err(ProviderError::Stream(msg)) => {
                 assert!(
@@ -578,36 +572,48 @@ mod tests {
 
     #[tokio::test]
     async fn parses_message_start_usage() {
-        let body = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":120,\"cache_creation_input_tokens\":10,\"cache_read_input_tokens\":5}}}\n\n";
-        let bytes = body.to_string().into_bytes();
-        let events = collect_events(vec![bytes.as_slice()]).await;
-        let events: Vec<ProviderEvent> = events.into_iter().filter_map(|r| r.ok()).collect();
-        assert_eq!(events.len(), 1);
-        match &events[0] {
-            ProviderEvent::Usage(u) => {
-                assert_eq!(u.input_tokens, 120);
-                assert_eq!(u.output_tokens, 0);
-                assert_eq!(u.cache_creation_input_tokens, Some(10));
-                assert_eq!(u.cache_read_input_tokens, Some(5));
+        // Two shapes: with cache fields and without. Both assertions
+        // (input/output tokens and exact cache option fields) are preserved per case.
+        let cases = [
+            (
+                "with cache fields",
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":120,\"cache_creation_input_tokens\":10,\"cache_read_input_tokens\":5}}}\n\n",
+                120,
+                Some(0),
+                Some(10),
+                Some(5),
+            ),
+            (
+                "without cache fields",
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":50}}}\n\n",
+                50,
+                None,
+                None,
+                None,
+            ),
+        ];
+        for (label, body, input, output, creation, read) in cases {
+            let bytes = body.to_string().into_bytes();
+            let events = collect_events(vec![bytes.as_slice()]).await;
+            let events: Vec<ProviderEvent> = events.into_iter().filter_map(|r| r.ok()).collect();
+            assert_eq!(events.len(), 1, "{label}");
+            match &events[0] {
+                ProviderEvent::Usage(u) => {
+                    assert_eq!(u.input_tokens, input, "{label}: input tokens");
+                    if let Some(output) = output {
+                        assert_eq!(u.output_tokens, output, "{label}: output tokens");
+                    }
+                    assert_eq!(
+                        u.cache_creation_input_tokens, creation,
+                        "{label}: cache creation tokens"
+                    );
+                    assert_eq!(
+                        u.cache_read_input_tokens, read,
+                        "{label}: cache read tokens"
+                    );
+                }
+                other => panic!("{label}: expected Usage event, got {other:?}"),
             }
-            _ => panic!("expected Usage event"),
-        }
-    }
-
-    #[tokio::test]
-    async fn parses_message_start_usage_no_cache_fields() {
-        let body = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":50}}}\n\n";
-        let bytes = body.to_string().into_bytes();
-        let events = collect_events(vec![bytes.as_slice()]).await;
-        let events: Vec<ProviderEvent> = events.into_iter().filter_map(|r| r.ok()).collect();
-        assert_eq!(events.len(), 1);
-        match &events[0] {
-            ProviderEvent::Usage(u) => {
-                assert_eq!(u.input_tokens, 50);
-                assert_eq!(u.cache_creation_input_tokens, None);
-                assert_eq!(u.cache_read_input_tokens, None);
-            }
-            _ => panic!("expected Usage event"),
         }
     }
 

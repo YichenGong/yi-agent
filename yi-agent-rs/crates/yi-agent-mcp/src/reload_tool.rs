@@ -714,7 +714,7 @@ mod tests {
     }
 
     #[test]
-    fn check_command_rejects_relative_windows_path_forms() {
+    fn check_command_treats_windows_path_forms_as_paths() {
         let dir = TempDir::new().unwrap();
         let tool = McpReloadTool::new(empty_manager(), dir.path());
         // 反斜杠、正斜杠、盘符相对路径都算「路径形态」,必须绝对且存在。
@@ -727,12 +727,7 @@ mod tests {
                 "{cmd} must be rejected as non-absolute, got: {err}"
             );
         }
-    }
 
-    #[test]
-    fn check_command_treats_windows_absolute_path_as_path_and_requires_existence() {
-        let dir = TempDir::new().unwrap();
-        let tool = McpReloadTool::new(empty_manager(), dir.path());
         // 盘符绝对路径与 UNC 路径都不得走「裸命令名」放行通道。
         for cmd in [
             r"C:\nonexistent-yi-agent\mcp.exe",

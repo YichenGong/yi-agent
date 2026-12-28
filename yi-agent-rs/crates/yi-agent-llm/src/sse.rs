@@ -269,54 +269,57 @@ mod tests {
     }
 
     #[test]
-    fn emits_one_frame_for_a_single_data_line() {
-        let frames = feed_all(&[b"data: {\"a\":1}\n\n"]);
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].as_ref().unwrap().data, "{\"a\":1}");
-    }
-
-    #[test]
-    fn buffers_a_partial_trailing_line() {
-        let frames = feed_all(&[b"data: {\"a\"", b":1}\n\n"]);
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].as_ref().unwrap().data, "{\"a\":1}");
-    }
-
-    #[test]
-    fn handles_a_chunk_split_inside_a_utf8_char() {
+    fn parses_single_frame_line_variants() {
+        // One frame in, one exact payload out. Each case names itself in a
+        // failure so a wrong parse cannot hide behind a shared shape.
         // "中" = E4 B8 AD；在第二个字节后切断。
-        let full = "data: 中\n\n".as_bytes();
-        let frames = feed_all(&[&full[..7], &full[7..]]);
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].as_ref().unwrap().data, "中");
-    }
-
-    #[test]
-    fn strips_crlf_line_endings() {
-        let frames = feed_all(&[b"data: {\"a\":1}\r\n\r\n"]);
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].as_ref().unwrap().data, "{\"a\":1}");
-    }
-
-    #[test]
-    fn ignores_comment_lines() {
-        let frames = feed_all(&[b": ping\ndata: {\"a\":1}\n\n"]);
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].as_ref().unwrap().data, "{\"a\":1}");
-    }
-
-    #[test]
-    fn joins_multiple_data_lines_with_newline() {
-        let frames = feed_all(&[b"data: line1\ndata: line2\n\n"]);
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].as_ref().unwrap().data, "line1\nline2");
-    }
-
-    #[test]
-    fn passes_a_done_sentinel_through_as_a_plain_frame() {
-        let frames = feed_all(&[b"data: [DONE]\n\n"]);
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].as_ref().unwrap().data, "[DONE]");
+        let full_utf8 = "data: 中\n\n".as_bytes();
+        let cases: Vec<(&str, Vec<&[u8]>, &str)> = vec![
+            (
+                "single data line",
+                vec![b"data: {\"a\":1}\n\n"],
+                "{\"a\":1}",
+            ),
+            (
+                "partial trailing line",
+                vec![b"data: {\"a\"", b":1}\n\n"],
+                "{\"a\":1}",
+            ),
+            (
+                "chunk split inside a utf8 char",
+                vec![&full_utf8[..7], &full_utf8[7..]],
+                "中",
+            ),
+            (
+                "crlf line endings",
+                vec![b"data: {\"a\":1}\r\n\r\n"],
+                "{\"a\":1}",
+            ),
+            (
+                "comment line ignored",
+                vec![b": ping\ndata: {\"a\":1}\n\n"],
+                "{\"a\":1}",
+            ),
+            (
+                "multiple data lines joined with newline",
+                vec![b"data: line1\ndata: line2\n\n"],
+                "line1\nline2",
+            ),
+            (
+                "done sentinel passed through",
+                vec![b"data: [DONE]\n\n"],
+                "[DONE]",
+            ),
+        ];
+        for (label, chunks, expected) in cases {
+            let frames = feed_all(&chunks);
+            assert_eq!(frames.len(), 1, "{label}: expected exactly one frame");
+            assert_eq!(
+                frames[0].as_ref().unwrap().data,
+                expected,
+                "{label}: wrong frame payload"
+            );
+        }
     }
 
     #[test]

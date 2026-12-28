@@ -299,111 +299,97 @@ mod tests {
     }
 
     #[test]
-    fn the_specific_code_beats_the_broad_type() {
-        // Gateways often send `type: "error"` and put the precise condition in
-        // `code`; classifying by `type` alone would lose the capacity signal.
-        let error = classify_stream_error(&json!({
-            "type": "error",
-            "code": "rate_limit_exceeded",
-            "message": "slow down"
-        }));
-        assert_eq!(error, ProviderError::RateLimited);
-    }
+    fn structured_label_precedence_matrix() {
+        // Each case carries the reason its precedence rule exists; a wrong
+        // variant cannot hide behind a disjunction because the failure names
+        // the case and emits the full error.
+        #[derive(Clone, Copy)]
+        enum Expected {
+            Server,
+            Auth,
+            InvalidRequest,
+            RateLimited,
+        }
+        let cases = [
+            (
+                "specific code beats broad type",
+                json!({"type": "error", "code": "rate_limit_exceeded", "message": "slow down"}),
+                Expected::RateLimited,
+                "gateways often put the precise condition in `code`",
+            ),
+            (
+                "generic code does not mask a specific type",
+                json!({"code": "error", "type": "server_error", "message": "capacity"}),
+                Expected::Server,
+                "a generic code must not shadow a specific type",
+            ),
+            (
+                "generic code falls back to a deterministic type",
+                json!({"code": "error", "type": "invalid_request_error", "message": "bad param"}),
+                Expected::InvalidRequest,
+                "a deterministic type must win over a generic code",
+            ),
+            (
+                "exhausted quota in code is not a retryable rate limit",
+                json!({"type": "rate_limit_exceeded", "code": "insufficient_quota", "message": "no credit"}),
+                Expected::InvalidRequest,
+                "quota exhaustion must not be retried as rate limiting",
+            ),
+            (
+                "exhausted quota in type beats a rate-limit code",
+                json!({"type": "insufficient_quota", "code": "rate_limit_exceeded", "message": "no credit"}),
+                Expected::InvalidRequest,
+                "quota exhaustion in `type` must beat a rate-limit `code`",
+            ),
+            (
+                "exhausted quota in status beats a rate-limit code",
+                json!({"status": "insufficient_quota", "code": "rate_limit_exceeded", "message": "no credit"}),
+                Expected::InvalidRequest,
+                "quota exhaustion in `status` must beat a rate-limit `code`",
+            ),
+            (
+                "rate limit next to an invalid api key resolves to auth",
+                json!({"type": "rate_limit_error", "code": "invalid_api_key", "message": "m"}),
+                Expected::Auth,
+                "a rate limit must not make a credential failure retryable",
+            ),
+            (
+                "server fault next to a parameter error resolves to invalid request",
+                json!({"type": "server_error", "code": "invalid_request_error", "message": "m"}),
+                Expected::InvalidRequest,
+                "the deterministic parameter error must win",
+            ),
+            (
+                "known code beats a broad type",
+                json!({"code": "overloaded_error", "type": "error", "message": "m"}),
+                Expected::Server,
+                "the precise `code` is the real signal",
+            ),
+            (
+                "whitespace and case do not change the classification",
+                json!({"type": "  Overloaded_Error ", "message": "m"}),
+                Expected::Server,
+                "normalisation must be applied to the label",
+            ),
+        ];
 
-    #[test]
-    fn a_generic_code_does_not_mask_a_specific_type() {
-        // OpenAI-style frames carry `code: "invalid_request_error"` next to the
-        // real `type`. Taking `code` blindly would report a parameter error for
-        // an overloaded server and make it terminal.
-        let error = classify_stream_error(&json!({
-            "code": "error",
-            "type": "server_error",
-            "message": "capacity"
-        }));
-        assert!(
-            matches!(error, ProviderError::Server(_)),
-            "a generic code must not shadow a specific type, got {error:?}"
-        );
-    }
-
-    #[test]
-    fn a_generic_code_falls_back_to_a_deterministic_type() {
-        // Review I5: `{code:"error", type:"invalid_request_error"}` used to fall
-        // back to the generic `code`, producing `Stream` — which the subagent
-        // retries — even though the `type` identifies a deterministic failure.
-        let error = classify_stream_error(&json!({
-            "code": "error",
-            "type": "invalid_request_error",
-            "message": "bad param"
-        }));
-        assert!(
-            matches!(error, ProviderError::InvalidRequest(_)),
-            "a deterministic type must win over a generic code, got {error:?}"
-        );
-    }
-
-    #[test]
-    fn an_exhausted_quota_is_not_a_retryable_rate_limit() {
-        // code says quota, type says rate limit.
-        let error = classify_stream_error(&json!({
-            "type": "rate_limit_exceeded",
-            "code": "insufficient_quota",
-            "message": "no credit"
-        }));
-        assert!(
-            matches!(error, ProviderError::InvalidRequest(_)),
-            "got {error:?}"
-        );
-    }
-
-    #[test]
-    fn an_exhausted_quota_beats_a_rate_limit_in_every_field() {
-        // Review C1: the inverse combination. Checking only `code` missed it,
-        // because `code` was the retryable label and the quota lived in `type`.
-        let error = classify_stream_error(&json!({
-            "type": "insufficient_quota",
-            "code": "rate_limit_exceeded",
-            "message": "no credit"
-        }));
-        assert!(
-            matches!(error, ProviderError::InvalidRequest(_)),
-            "quota exhaustion in `type` must beat a rate-limit `code`, got {error:?}"
-        );
-
-        // And when the quota is only in `status`.
-        let error = classify_stream_error(&json!({
-            "status": "insufficient_quota",
-            "code": "rate_limit_exceeded",
-            "message": "no credit"
-        }));
-        assert!(
-            matches!(error, ProviderError::InvalidRequest(_)),
-            "quota exhaustion in `status` must beat a rate-limit `code`, got {error:?}"
-        );
-    }
-
-    #[test]
-    fn contradictory_labels_resolve_to_the_terminal_class() {
-        // A rate limit sitting next to a credential failure must not make the
-        // credential failure retryable.
-        let error = classify_stream_error(&json!({
-            "type": "rate_limit_error",
-            "code": "invalid_api_key",
-            "message": "m"
-        }));
-        assert!(matches!(error, ProviderError::Auth(_)), "got {error:?}");
-
-        // A server fault next to a parameter error: the parameter error is
-        // deterministic, so it wins.
-        let error = classify_stream_error(&json!({
-            "type": "server_error",
-            "code": "invalid_request_error",
-            "message": "m"
-        }));
-        assert!(
-            matches!(error, ProviderError::InvalidRequest(_)),
-            "got {error:?}"
-        );
+        for (label, frame, expected, why) in cases {
+            let error = classify_stream_error(&frame);
+            let matched = match expected {
+                Expected::Server => matches!(error, ProviderError::Server(_)),
+                Expected::Auth => matches!(error, ProviderError::Auth(_)),
+                Expected::InvalidRequest => matches!(error, ProviderError::InvalidRequest(_)),
+                Expected::RateLimited => matches!(error, ProviderError::RateLimited),
+            };
+            assert!(matched, "{label} ({why}), got {error:?}");
+            if matches!(expected, Expected::RateLimited) {
+                assert_eq!(
+                    error,
+                    ProviderError::RateLimited,
+                    "{label} ({why}): must be the exact RateLimited variant"
+                );
+            }
+        }
     }
 
     #[test]
@@ -423,26 +409,6 @@ mod tests {
                 "{label} must stay terminal, got {error:?}"
             );
         }
-    }
-
-    #[test]
-    fn a_known_code_beats_a_broad_type() {
-        // Precise `code`, broad `type`: the code is the real signal.
-        let error = classify_stream_error(&json!({
-            "code": "overloaded_error",
-            "type": "error",
-            "message": "m"
-        }));
-        assert!(matches!(error, ProviderError::Server(_)), "got {error:?}");
-    }
-
-    #[test]
-    fn whitespace_and_case_do_not_change_the_classification() {
-        let error = classify_stream_error(&json!({
-            "type": "  Overloaded_Error ",
-            "message": "m"
-        }));
-        assert!(matches!(error, ProviderError::Server(_)), "got {error:?}");
     }
 
     #[test]

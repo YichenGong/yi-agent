@@ -322,7 +322,9 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_mismatch_invalidates() {
+    fn fingerprint_mismatch_invalidates_and_enabled_toggle_does_not() {
+        // A saved cache only hits for the exact same config fingerprint; an
+        // `enabled` toggle is a runtime switch and must not invalidate it.
         let dir = tempfile::tempdir().unwrap();
         let mut cache = McpCache::default();
         cache.put("fs", &server("npx"), vec![], NOW);
@@ -331,50 +333,41 @@ mod tests {
         assert!(
             loaded
                 .cached_tools_ignoring_freshness("fs", &server("uvx"))
-                .is_none()
+                .is_none(),
+            "a changed command must miss the cache"
         );
-    }
 
-    #[test]
-    fn missing_file_yields_empty_cache() {
-        let dir = tempfile::tempdir().unwrap();
-        let c = McpCache::load(dir.path());
-        assert!(
-            c.cached_tools_ignoring_freshness("fs", &server("npx"))
-                .is_none()
-        );
-    }
-
-    /// 损坏的缓存文件(非法 JSON)不应导致 panic,而是退化为空缓存。
-    #[test]
-    fn corrupt_file_yields_empty_cache() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache_dir = dir.path().join(".yi-agent");
-        std::fs::create_dir_all(&cache_dir).unwrap();
-        std::fs::write(cache_dir.join("mcp-cache.json"), "{ not json").unwrap();
-
-        let c = McpCache::load(dir.path());
-        assert!(
-            c.cached_tools_ignoring_freshness("fs", &server("npx"))
-                .is_none()
-        );
-    }
-
-    /// `enabled` 是运行时开关,切换它不应让 schema 缓存失效。
-    #[test]
-    fn toggling_enabled_does_not_invalidate() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut cache = McpCache::default();
-        cache.put("fs", &server("npx"), vec![], NOW);
-        cache.save(dir.path()).unwrap();
-
-        let loaded = McpCache::load(dir.path());
         let mut disabled = server("npx");
         disabled.enabled = false;
         assert!(
             loaded
                 .cached_tools_ignoring_freshness("fs", &disabled)
-                .is_some()
+                .is_some(),
+            "toggling enabled must keep the cached schema"
+        );
+    }
+
+    /// 缺失或损坏的缓存文件(非法 JSON)不应导致 panic,而是退化为空缓存。
+    #[test]
+    fn missing_or_corrupt_file_yields_empty_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = McpCache::load(dir.path());
+        assert!(
+            missing
+                .cached_tools_ignoring_freshness("fs", &server("npx"))
+                .is_none(),
+            "a missing cache file must yield no hit"
+        );
+
+        let cache_dir = dir.path().join(".yi-agent");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(cache_dir.join("mcp-cache.json"), "{ not json").unwrap();
+        let corrupt = McpCache::load(dir.path());
+        assert!(
+            corrupt
+                .cached_tools_ignoring_freshness("fs", &server("npx"))
+                .is_none(),
+            "a corrupt cache file must degrade to empty, not panic"
         );
     }
 

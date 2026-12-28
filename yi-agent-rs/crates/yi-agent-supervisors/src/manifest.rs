@@ -514,8 +514,8 @@ mod tests {
     }
 
     #[test]
-    fn session_driver_defaults_to_false_for_a_manifest_without_the_field() {
-        let json = r#"{
+    fn session_driver_defaults_to_false_and_is_read_when_present() {
+        let base = r#"{
             "name": "demo",
             "command": "/bin/demo",
             "args": [],
@@ -524,23 +524,20 @@ mod tests {
             "restart_backoff_max_ms": 30000,
             "stop_when_disabled": false
         }"#;
-        let manifest = SupervisorManifest::parse(json).unwrap();
-        assert!(!manifest.session_driver);
-    }
+        let manifest = SupervisorManifest::parse(base).unwrap();
+        assert!(
+            !manifest.session_driver,
+            "a manifest without session_driver must default to false"
+        );
 
-    #[test]
-    fn session_driver_is_read_when_present() {
-        let json = r#"{
-            "name": "demo",
-            "command": "/bin/demo",
-            "args": [],
-            "switch_key": "demo",
-            "restart_backoff_ms": 1000,
-            "restart_backoff_max_ms": 30000,
-            "stop_when_disabled": false,
-            "session_driver": true
-        }"#;
-        let manifest = SupervisorManifest::parse(json).unwrap();
-        assert!(manifest.session_driver);
+        let with_driver = base.replace(
+            r#""stop_when_disabled": false"#,
+            r#""stop_when_disabled": false, "session_driver": true"#,
+        );
+        let manifest = SupervisorManifest::parse(&with_driver).unwrap();
+        assert!(
+            manifest.session_driver,
+            "an explicit session_driver=true must be read"
+        );
     }
 }
