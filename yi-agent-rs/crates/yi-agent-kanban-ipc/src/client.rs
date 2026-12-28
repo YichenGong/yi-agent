@@ -188,109 +188,45 @@ pub fn send(socket: &Path, command: Command) -> Result<Reply, ClientError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::Command;
 
-    /// 旧断言（socket 就在 runtime 目录旁）会把宿主的新布局永久锁死，必须替换。
-    /// 用纯入口而不是读继承的 HOME，断言才是确定的。
+    /// `encode_request` 的换行成帧与帧上限、`decode_response` 的超限拒绝：
+    /// 这两条是 `wire.rs`（纯 serde 形状）与 `status_budget.rs`（真实 socket 预算）
+    /// 都没有直接覆盖的分支。协议版本/请求 id/畸形 JSON 的校验已在 `status_budget.rs` 覆盖。
     #[test]
-    fn the_socket_lives_in_the_instance_socket_directory() {
-        use crate::daemon_socket::daemon_socket_with_home;
-        // macOS's default temp dir is too deep for the 103-byte sun_path limit,
-        // so Unix uses a short root there; Windows has no length limit.
-        #[cfg(unix)]
-        let root = tempfile::Builder::new()
-            .prefix("kd")
-            .tempdir_in("/tmp")
-            .expect("short temp home");
-        #[cfg(not(unix))]
-        let root = tempfile::tempdir().expect("temp home");
-        let home = std::fs::canonicalize(root.path()).expect("canonical home");
-        let resolved =
-            daemon_socket_with_home(std::path::Path::new("/project/.yi-agent/runtime"), &home)
-                .expect("short path resolves");
-        let sockets = home.join("sockets");
-        assert!(resolved.starts_with(&sockets), "{resolved:?}");
-        let relative = resolved.strip_prefix(&sockets).expect("under sockets");
-        // <hash>/runtime.sock: exactly two levels below the sockets directory.
-        assert_eq!(relative.components().count(), 2, "{resolved:?}");
-        assert_eq!(resolved.file_name().unwrap(), "runtime.sock");
-    }
-
-    #[test]
-    fn an_encoded_request_is_one_newline_terminated_json_line() {
-        let frame = encode_request(
-            "7",
-            Command::ListTaskSummaries {
-                session_id: None,
-                active_only: false,
-            },
-        )
-        .unwrap();
-        assert!(frame.ends_with(b"\n"));
-        assert_eq!(frame.iter().filter(|byte| **byte == b'\n').count(), 1);
-        let text = std::str::from_utf8(&frame[..frame.len() - 1]).unwrap();
-        assert_eq!(
-            text,
-            format!(
-                r#"{{"protocol_version":{PROTOCOL_VERSION},"request_id":"7","command":{{"type":"ListTaskSummaries","session_id":null,"active_only":false}}}}"#
-            )
-        );
-    }
-
-    #[test]
-    fn a_matching_response_decodes_to_its_reply() {
-        let line = format!(r#"{{"protocol_version":{PROTOCOL_VERSION},"request_id":"7","result":{{"type":"AutonomousSessionCreated","session_id":"s","root_task_id":"t"}}}}"#).into_bytes();
-        let reply = decode_response(&line, "7").unwrap();
-        assert_eq!(
-            reply,
-            crate::wire::Reply::AutonomousSessionCreated {
-                session_id: "s".into(),
-                root_task_id: "t".into(),
-            }
-        );
-    }
-
-    #[test]
-    fn a_response_for_another_request_is_rejected() {
-        let line = format!(r#"{{"protocol_version":{PROTOCOL_VERSION},"request_id":"8","result":{{"type":"Status","high_water_event_id":0}}}}"#).into_bytes();
-        let error = decode_response(&line, "7").unwrap_err();
+    fn client_frames_are_newline_terminated_and_size_bounded() {
+        let frame = encode_request("7", Command::Status).expect("case `encode`: small frame");
         assert!(
-            matches!(error, ClientError::RequestIdMismatch { .. }),
-            "{error:?}"
+            frame.ends_with(b"\n"),
+            "case `encode`: frame must end with LF"
         );
-    }
-
-    #[test]
-    fn a_different_protocol_version_is_rejected() {
-        // 用一个**确定不等于**当前版本的版本号：写死 2 的话，等版本升到 2 这条测试就失效了。
-        let other = PROTOCOL_VERSION + 1;
-        let line = format!(r#"{{"protocol_version":{other},"request_id":"7","result":{{"type":"Status","high_water_event_id":0}}}}"#).into_bytes();
-        let error = decode_response(&line, "7").unwrap_err();
-        assert!(
-            matches!(
-                error,
-                ClientError::ProtocolVersion {
-                    found,
-                    expected: PROTOCOL_VERSION
-                } if found == other
-            ),
-            "{error:?}"
+        assert_eq!(
+            frame.iter().filter(|byte| **byte == b'\n').count(),
+            1,
+            "case `encode`: exactly one LF"
         );
-    }
+        let envelope: RequestEnvelope = serde_json::from_slice(&frame[..frame.len() - 1])
+            .expect("case `encode`: valid envelope");
+        assert_eq!(envelope.request_id, "7", "case `encode`: request id");
+        assert_eq!(
+            envelope.protocol_version, PROTOCOL_VERSION,
+            "case `encode`: protocol version"
+        );
 
-    #[test]
-    fn an_oversized_frame_is_rejected_before_parsing() {
-        let line = vec![b'x'; crate::wire::MAX_FRAME_BYTES + 1];
-        let error = decode_response(&line, "7").unwrap_err();
+        let oversized_command = Command::CreateAutonomousSession {
+            objective: "x".repeat(MAX_FRAME_BYTES),
+            workdir: "/w".into(),
+        };
+        let error = encode_request("8", oversized_command).expect_err("case `encode_oversized`");
         assert!(
             matches!(error, ClientError::FrameTooLarge { .. }),
-            "{error:?}"
+            "case `encode_oversized`: {error:?}"
         );
-    }
 
-    #[test]
-    fn malformed_json_is_rejected_with_a_readable_error() {
-        let error = decode_response(b"not json", "7").unwrap_err();
-        assert!(matches!(error, ClientError::Malformed(_)), "{error:?}");
+        let oversized_line = vec![b'x'; MAX_FRAME_BYTES + 1];
+        let error = decode_response(&oversized_line, "7").expect_err("case `decode_oversized`");
+        assert!(
+            matches!(error, ClientError::FrameTooLarge { .. }),
+            "case `decode_oversized`: {error:?}"
+        );
     }
 }

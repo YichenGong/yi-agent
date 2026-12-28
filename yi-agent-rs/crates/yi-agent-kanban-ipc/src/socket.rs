@@ -145,23 +145,27 @@ mod tests {
         PathBuf::from(contract_str("expected_direct_path"))
     }
 
+    /// 查询通道（`plugin-` 前缀 + `$TMPDIR` 回退）的完整规则表。
+    /// 业务通道（实例家目录 + 摘要 + 103 字节上限）的规则唯一来源是
+    /// `tests/daemon_socket_contract.rs`，这里不再重复。
     #[test]
-    fn a_short_direct_path_is_returned_unchanged() {
-        let direct = Path::new("/tmp/project/.yi-agent/state/superpowers-kanban.sock");
-        assert_eq!(plugin_socket_for(direct).expect("resolves"), direct);
-    }
-
-    /// `sun_path` 是 Unix 的地址长度上限；Windows 上路径会被哈希映射到 Named
-    /// Pipe，长度不再是约束。限额关闭时，长路径必须原样返回，不能回退。
-    #[test]
-    fn a_long_direct_path_is_not_truncated_when_the_sun_path_limit_is_off() {
+    fn plugin_query_socket_rules_are_stable() {
         let direct = long_query_socket();
         assert!(
             direct.as_os_str().len() > MAX_SOCKET_PATH_BYTES,
             "precondition: 直接路径必须越界"
         );
 
-        let resolved = resolve_for_platform(
+        // 短路径直通。
+        let short = Path::new("/tmp/project/.yi-agent/state/superpowers-kanban.sock");
+        assert_eq!(
+            plugin_socket_for(short).expect("resolves"),
+            short,
+            "case `short_path_returned_unchanged`"
+        );
+
+        // 限额关闭（Windows 的 Named Pipe 不受 sun_path 限制）时长路径原样保留。
+        let without_limit = resolve_for_platform(
             false,
             &direct,
             direct.as_os_str().as_encoded_bytes(),
@@ -169,83 +173,48 @@ mod tests {
             &std::env::temp_dir(),
         )
         .expect("no limit applies off Unix");
-
-        assert_eq!(resolved, direct, "限额关闭时长路径必须原样保留");
-    }
-
-    /// Unix 上深路径必须回退到 `$TMPDIR/plugin-<hash>.sock`。
-    /// Windows 上 Named Pipe 不受 `sun_path` 限制，直接路径原样保留。
-    #[test]
-    fn a_long_direct_path_falls_back_under_the_temp_dir() {
-        let direct = long_query_socket();
-        assert!(
-            direct.as_os_str().len() > MAX_SOCKET_PATH_BYTES,
-            "precondition: 直接路径必须越界"
+        assert_eq!(
+            without_limit, direct,
+            "case `no_unix_limit_keeps_direct_path`"
         );
 
+        // 限额开启（Unix）时回退到 `$TMPDIR/plugin-<hash>.sock`。
         let socket = plugin_socket_for(&direct).expect("falls back");
-
         if cfg!(unix) {
-            assert!(socket.as_os_str().len() <= MAX_SOCKET_PATH_BYTES);
-            assert_eq!(socket.parent().unwrap(), std::env::temp_dir());
+            assert!(
+                socket.as_os_str().len() <= MAX_SOCKET_PATH_BYTES,
+                "case `long_path_falls_back`: length"
+            );
+            assert_eq!(
+                socket.parent().unwrap(),
+                std::env::temp_dir(),
+                "case `long_path_falls_back`: parent is temp dir"
+            );
             assert_eq!(
                 socket.file_name().unwrap().to_string_lossy(),
                 contract_str("expected_fallback_file_name"),
-                "规则漂移了：宿主转发表会指向别的地方"
+                "case `long_path_falls_back`: 规则漂移了，宿主转发表会指向别的地方"
+            );
+            let name = socket.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(
+                name.starts_with("plugin-"),
+                "case `plugin_namespace`: got {name}"
+            );
+            assert!(
+                !name.starts_with("yi-agent-"),
+                "case `plugin_namespace`: 插件通道与 daemon socket 是不同命名空间"
+            );
+            assert_eq!(
+                plugin_socket_for(&direct).expect("resolves"),
+                socket,
+                "case `deterministic_fallback`: 宿主与插件必须解析出同一条路径"
             );
         } else {
-            assert_eq!(socket, direct, "非 Unix 上长路径必须原样保留");
+            assert_eq!(
+                socket, direct,
+                "case `long_path_falls_back`: 非 Unix 上长路径必须原样保留"
+            );
         }
-    }
-
-    /// 只有 Unix 的回退行为才会生成 `plugin-` 前缀；Windows 不截断，前缀规则
-    /// 由 [`resolve_for_platform`] 单测与宿主侧测试覆盖。
-    #[cfg(unix)]
-    #[test]
-    fn the_plugin_channel_never_reuses_the_daemon_namespace() {
-        let socket = plugin_socket_for(&long_query_socket()).expect("falls back");
-        let name = socket.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(name.starts_with("plugin-"), "got {name}");
-        assert!(
-            !name.starts_with("yi-agent-"),
-            "插件通道与 daemon socket 是两个命名空间，撞名会互相覆盖"
-        );
-    }
-
-    #[test]
-    fn the_plugin_fallback_is_deterministic() {
-        let direct = long_query_socket();
-        assert_eq!(
-            plugin_socket_for(&direct).expect("resolves"),
-            plugin_socket_for(&direct).expect("resolves"),
-            "宿主与插件必须解析出同一条路径"
-        );
-    }
-
-    /// 业务地址已不再是 `yi-agent-` + TMPDIR 回退；旧布局的断言全部删除，
-    /// 只保留「兼容入口确实转调新规则」这一条（详细规则在新模块与公共夹具里测）。
-    #[test]
-    fn the_daemon_entry_delegates_to_the_instance_socket_directory() {
-        // macOS's default temp dir is too deep for the 103-byte sun_path limit,
-        // so Unix uses a short root there; Windows has no length limit.
-        #[cfg(unix)]
-        let root = tempfile::Builder::new()
-            .prefix("kd")
-            .tempdir_in("/tmp")
-            .expect("short temp home");
-        #[cfg(not(unix))]
-        let root = tempfile::tempdir().expect("temp home");
-        let home = std::fs::canonicalize(root.path()).expect("canonical home");
-        let socket = crate::daemon_socket::daemon_socket_with_home(
-            Path::new("/tmp/project/.yi-agent/runtime"),
-            &home,
-        )
-        .expect("resolves");
-        let sockets = home.join("sockets");
-        assert!(socket.starts_with(&sockets), "{socket:?}");
-        let relative = socket.strip_prefix(&sockets).expect("under sockets");
-        assert_eq!(relative.components().count(), 2, "{socket:?}");
-        assert_eq!(socket.file_name().unwrap(), "runtime.sock");
     }
 
     #[test]
