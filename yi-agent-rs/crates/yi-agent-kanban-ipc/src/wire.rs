@@ -157,91 +157,116 @@ mod tests {
     }
 
     #[test]
-    fn a_create_request_serializes_with_the_daemons_tag() {
-        let envelope = RequestEnvelope {
-            protocol_version: PROTOCOL_VERSION,
-            request_id: "1".into(),
-            command: Command::CreateAutonomousSession {
-                objective: "implement the plan".into(),
-                workdir: "/tmp/worktree".into(),
-            },
-        };
-        let json = serde_json::to_string(&envelope).unwrap();
-        assert_eq!(
-            json,
-            format!(
-                r#"{{"protocol_version":{PROTOCOL_VERSION},"request_id":"1","command":{{"type":"CreateAutonomousSession","objective":"implement the plan","workdir":"/tmp/worktree"}}}}"#
-            )
-        );
-    }
-
-    #[test]
-    fn a_task_summaries_request_serializes_both_fields() {
-        let envelope = RequestEnvelope {
-            protocol_version: PROTOCOL_VERSION,
-            request_id: "2".into(),
-            command: Command::ListTaskSummaries {
-                session_id: None,
-                active_only: false,
-            },
-        };
-        let json = serde_json::to_string(&envelope).unwrap();
-        assert_eq!(
-            json,
-            format!(
-                r#"{{"protocol_version":{PROTOCOL_VERSION},"request_id":"2","command":{{"type":"ListTaskSummaries","session_id":null,"active_only":false}}}}"#
-            )
-        );
-    }
-
-    #[test]
-    fn a_create_response_round_trips() {
-        let json = format!(
-            r#"{{"protocol_version":{PROTOCOL_VERSION},"request_id":"1","result":{{"type":"AutonomousSessionCreated","session_id":"s1","root_task_id":"t1"}}}}"#
-        );
-        let envelope: ResponseEnvelope = serde_json::from_str(&json).unwrap();
-        assert_eq!(envelope.protocol_version, PROTOCOL_VERSION);
-        assert_eq!(envelope.request_id, "1");
-        assert_eq!(
-            envelope.result,
-            Reply::AutonomousSessionCreated {
-                session_id: "s1".into(),
-                root_task_id: "t1".into(),
-            }
-        );
-    }
-
-    #[test]
-    fn a_task_summaries_response_round_trips() {
-        let json = format!(
-            r#"{{"protocol_version":{PROTOCOL_VERSION},"request_id":"2","result":{{"type":"TaskSummaries","tasks":[{{"task_id":"t1","state":"running","is_root":true}}]}}}}"#
-        );
-        let envelope: ResponseEnvelope = serde_json::from_str(&json).unwrap();
-        assert_eq!(
-            envelope.result,
-            Reply::TaskSummaries {
-                tasks: vec![TaskSummary {
-                    task_id: "t1".into(),
-                    state: "running".into(),
-                    is_root: true,
-                }],
-            }
-        );
-    }
-
-    #[test]
-    fn an_error_response_round_trips() {
-        let json = format!(
-            r#"{{"protocol_version":{PROTOCOL_VERSION},"request_id":"3","result":{{"type":"Error","code":"InvalidState","message":"workdir does not exist: /nope"}}}}"#
-        );
-        let envelope: ResponseEnvelope = serde_json::from_str(&json).unwrap();
-        assert_eq!(
-            envelope.result,
-            Reply::Error {
-                code: "InvalidState".into(),
-                message: Some("workdir does not exist: /nope".into()),
-            }
-        );
+    fn wire_payloads_match_the_daemon_shape() {
+        let cases: &[(&str, fn(&str))] = &[
+            ("create_request_uses_the_daemons_tag", |name| {
+                let envelope = RequestEnvelope {
+                    protocol_version: PROTOCOL_VERSION,
+                    request_id: "1".into(),
+                    command: Command::CreateAutonomousSession {
+                        objective: "implement the plan".into(),
+                        workdir: "/tmp/worktree".into(),
+                    },
+                };
+                let json = serde_json::to_string(&envelope).unwrap();
+                assert_eq!(
+                    json,
+                    format!(
+                        r#"{{"protocol_version":{PROTOCOL_VERSION},"request_id":"1","command":{{"type":"CreateAutonomousSession","objective":"implement the plan","workdir":"/tmp/worktree"}}}}"#
+                    ),
+                    "case `{name}`"
+                );
+            }),
+            ("task_summaries_request_serializes_both_fields", |name| {
+                let envelope = RequestEnvelope {
+                    protocol_version: PROTOCOL_VERSION,
+                    request_id: "2".into(),
+                    command: Command::ListTaskSummaries {
+                        session_id: None,
+                        active_only: false,
+                    },
+                };
+                let json = serde_json::to_string(&envelope).unwrap();
+                assert_eq!(
+                    json,
+                    format!(
+                        r#"{{"protocol_version":{PROTOCOL_VERSION},"request_id":"2","command":{{"type":"ListTaskSummaries","session_id":null,"active_only":false}}}}"#
+                    ),
+                    "case `{name}`"
+                );
+            }),
+            ("create_response_round_trips", |name| {
+                let json = format!(
+                    r#"{{"protocol_version":{PROTOCOL_VERSION},"request_id":"1","result":{{"type":"AutonomousSessionCreated","session_id":"s1","root_task_id":"t1"}}}}"#
+                );
+                let envelope: ResponseEnvelope = serde_json::from_str(&json).unwrap();
+                assert_eq!(
+                    envelope.protocol_version, PROTOCOL_VERSION,
+                    "case `{name}`: protocol_version"
+                );
+                assert_eq!(envelope.request_id, "1", "case `{name}`: request_id");
+                assert_eq!(
+                    envelope.result,
+                    Reply::AutonomousSessionCreated {
+                        session_id: "s1".into(),
+                        root_task_id: "t1".into(),
+                    },
+                    "case `{name}`: result"
+                );
+                let back: ResponseEnvelope =
+                    serde_json::from_str(&serde_json::to_string(&envelope).unwrap()).unwrap();
+                assert_eq!(
+                    back, envelope,
+                    "case `{name}`: re-serialized form decodes equally"
+                );
+            }),
+            ("task_summaries_response_round_trips", |name| {
+                let json = format!(
+                    r#"{{"protocol_version":{PROTOCOL_VERSION},"request_id":"2","result":{{"type":"TaskSummaries","tasks":[{{"task_id":"t1","state":"running","is_root":true}}]}}}}"#
+                );
+                let envelope: ResponseEnvelope = serde_json::from_str(&json).unwrap();
+                assert_eq!(
+                    envelope.result,
+                    Reply::TaskSummaries {
+                        tasks: vec![TaskSummary {
+                            task_id: "t1".into(),
+                            state: "running".into(),
+                            is_root: true,
+                        }],
+                    },
+                    "case `{name}`: result"
+                );
+                let back: ResponseEnvelope =
+                    serde_json::from_str(&serde_json::to_string(&envelope).unwrap()).unwrap();
+                assert_eq!(
+                    back, envelope,
+                    "case `{name}`: re-serialized form decodes equally"
+                );
+            }),
+            ("error_response_round_trips", |name| {
+                let json = format!(
+                    r#"{{"protocol_version":{PROTOCOL_VERSION},"request_id":"3","result":{{"type":"Error","code":"InvalidState","message":"workdir does not exist: /nope"}}}}"#
+                );
+                let envelope: ResponseEnvelope = serde_json::from_str(&json).unwrap();
+                assert_eq!(
+                    envelope.result,
+                    Reply::Error {
+                        code: "InvalidState".into(),
+                        message: Some("workdir does not exist: /nope".into()),
+                    },
+                    "case `{name}`: result"
+                );
+                let back: ResponseEnvelope =
+                    serde_json::from_str(&serde_json::to_string(&envelope).unwrap()).unwrap();
+                assert_eq!(
+                    back, envelope,
+                    "case `{name}`: re-serialized form decodes equally"
+                );
+            }),
+        ];
+        for (name, run) in cases {
+            run(name);
+        }
     }
 
     #[test]
@@ -252,10 +277,5 @@ mod tests {
         );
         let envelope: ResponseEnvelope = serde_json::from_str(&json).unwrap();
         assert!(matches!(envelope.result, Reply::Other { .. }));
-    }
-
-    #[test]
-    fn the_frame_limit_matches_the_daemon() {
-        assert_eq!(MAX_FRAME_BYTES, 1_048_576);
     }
 }

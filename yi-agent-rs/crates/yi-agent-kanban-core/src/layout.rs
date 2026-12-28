@@ -74,19 +74,33 @@ pub fn global_settings_path_in(home: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    /// `project_root` 取 state_dir 的祖父（项目根），不是 `.yi-agent` 配置目录；
+    /// 浅路径不 panic。
     #[test]
-    fn derives_the_project_root_from_the_state_directory() {
-        assert_eq!(
-            project_root(Path::new("/proj/.yi-agent/superpowers-kanban")),
-            PathBuf::from("/proj")
-        );
-    }
-
-    #[test]
-    fn the_project_root_is_not_the_dot_yi_agent_directory() {
-        // 这是曾经写错的地方：父目录是 `.yi-agent`，不是项目根。
-        let state_dir = Path::new("/proj/.yi-agent/superpowers-kanban");
-        assert_ne!(project_root(state_dir), PathBuf::from("/proj/.yi-agent"));
+    fn project_root_is_the_grandparent_of_the_state_directory() {
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "derives_root_from_state_dir",
+                "/proj/.yi-agent/superpowers-kanban",
+                "/proj",
+            ),
+            ("shallow_state_dir_does_not_panic", "state", "state"),
+        ];
+        for (name, state_dir, expected) in cases {
+            let resolved = project_root(Path::new(state_dir));
+            assert_eq!(
+                resolved,
+                PathBuf::from(expected),
+                "case `{name}`: project_root({state_dir:?})"
+            );
+            if let Some(parent) = Path::new(state_dir).parent() {
+                // 这是曾经写错的地方：父目录是 `.yi-agent`，不是项目根。
+                assert_ne!(
+                    resolved, parent,
+                    "case `{name}`: project_root must not be the `.yi-agent` parent"
+                );
+            }
+        }
     }
 
     #[test]
@@ -129,11 +143,5 @@ mod tests {
             Some(instance.join(".yi-agent").join("preferences.json")),
             "the global layer must live under the instance root, not under `$HOME`"
         );
-    }
-
-    #[test]
-    fn a_shallow_state_directory_does_not_panic() {
-        // 兜底分支：不 panic 即可。
-        assert_eq!(project_root(Path::new("state")), PathBuf::from("state"));
     }
 }

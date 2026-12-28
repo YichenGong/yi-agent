@@ -238,15 +238,82 @@ mod tests {
     use chrono::TimeZone;
 
     #[test]
-    fn delivers_one_json_file_per_card() {
+    fn impl_and_merge_deliveries_carry_optional_fields_only_when_given() {
+        // 没有可选字段时不落键：投递文件必须与旧版逐字节同形，消费端也少一条
+        // 「有没有 depends_on / origin_card」的分支歧义。
         let dir = tempfile::tempdir().unwrap();
         deliver_card(dir.path(), "card-1", "a.spec.md", "a.plan.md").unwrap();
-        let path = dir.path().join("inbox/card-1.json");
-        let value: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(value["id"], "card-1");
-        assert_eq!(value["spec_path"], "a.spec.md");
-        assert_eq!(value["plan_path"], "a.plan.md");
+        let value: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("inbox/card-1.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["id"], "card-1", "case `card_file`: id");
+        assert_eq!(
+            value["spec_path"], "a.spec.md",
+            "case `card_file`: spec_path"
+        );
+        assert_eq!(
+            value["plan_path"], "a.plan.md",
+            "case `card_file`: plan_path"
+        );
+        assert!(
+            value.get("depends_on").is_none(),
+            "case `card_file`: empty deps must omit depends_on"
+        );
+
+        deliver_card_with_deps(
+            dir.path(),
+            "b",
+            "b.spec.md",
+            "b.plan.md",
+            &["a".to_string(), "c".to_string()],
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("inbox/b.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            value["depends_on"],
+            serde_json::json!(["a", "c"]),
+            "case `card_with_deps`"
+        );
+
+        deliver_card_with_deps(dir.path(), "c", "c.spec.md", "c.plan.md", &[]).unwrap();
+        let value: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("inbox/c.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            value.get("depends_on").is_none(),
+            "case `card_without_deps_omits_key`"
+        );
+
+        deliver_merge_card(dir.path(), "merge-a-into-main", "kanban/a", "main", None).unwrap();
+        let value: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("inbox/merge-a-into-main.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["kind"], "merge", "case `merge_without_origin`: kind");
+        assert_eq!(
+            value["source"], "kanban/a",
+            "case `merge_without_origin`: source"
+        );
+        assert_eq!(value["base"], "main", "case `merge_without_origin`: base");
+        assert!(
+            value.get("origin_card").is_none(),
+            "case `merge_without_origin`: origin_card must be omitted"
+        );
+
+        deliver_merge_card(dir.path(), "merge-b", "kanban/b", "main", Some("card-1")).unwrap();
+        let value: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("inbox/merge-b.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            value["origin_card"], "card-1",
+            "case `merge_with_origin`: origin_card"
+        );
     }
 
     #[test]
@@ -276,72 +343,92 @@ mod tests {
     }
 
     #[test]
-    fn delivers_a_merge_card_with_its_kind_and_refs() {
-        let dir = tempfile::tempdir().unwrap();
-        deliver_merge_card(dir.path(), "merge-a-into-main", "kanban/a", "main", None).unwrap();
-        let text =
-            std::fs::read_to_string(dir.path().join("inbox/merge-a-into-main.json")).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(value["kind"], "merge");
-        assert_eq!(value["source"], "kanban/a");
-        assert_eq!(value["base"], "main");
-    }
-
-    #[test]
-    fn a_merge_card_carries_its_origin_when_given() {
-        let dir = tempfile::tempdir().unwrap();
-        deliver_merge_card(dir.path(), "merge-a", "kanban/a", "main", Some("card-1")).unwrap();
-        let text = std::fs::read_to_string(dir.path().join("inbox/merge-a.json")).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(value["origin_card"], "card-1");
-    }
-
-    #[test]
-    fn delivers_a_prequeued_card_with_its_discussion_session() {
+    fn prequeued_and_promote_deliveries_carry_optional_fields_only_when_given() {
         let dir = tempfile::tempdir().unwrap();
         deliver_prequeued_card(dir.path(), "idea", "一个想法", Some("thread-abc")).unwrap();
-        let text = std::fs::read_to_string(dir.path().join("inbox/idea.json")).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(value["kind"], "prequeued");
-        assert_eq!(value["id"], "idea");
-        assert_eq!(value["title"], "一个想法");
-        assert_eq!(value["origin_thread_id"], "thread-abc");
-    }
+        let value: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("inbox/idea.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            value["kind"], "prequeued",
+            "case `prequeued_with_session`: kind"
+        );
+        assert_eq!(value["id"], "idea", "case `prequeued_with_session`: id");
+        assert_eq!(
+            value["title"], "一个想法",
+            "case `prequeued_with_session`: title"
+        );
+        assert_eq!(
+            value["origin_thread_id"], "thread-abc",
+            "case `prequeued_with_session`: origin_thread_id"
+        );
 
-    #[test]
-    fn a_prequeued_delivery_without_a_session_omits_the_key() {
-        // 没有会话时**不落**该键（与 deliver_promote_card 对 title 的处理同款）。
+        // 没有会话/标题时**不落**该键。
         let dir = tempfile::tempdir().unwrap();
         deliver_prequeued_card(dir.path(), "idea", "一个想法", None).unwrap();
-        let text = std::fs::read_to_string(dir.path().join("inbox/idea.json")).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert!(value.get("origin_thread_id").is_none());
-    }
+        let value: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("inbox/idea.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            value.get("origin_thread_id").is_none(),
+            "case `prequeued_without_session_omits_key`"
+        );
 
-    #[test]
-    fn delivers_a_promote_with_its_own_file_name() {
-        let dir = tempfile::tempdir().unwrap();
         deliver_promote_card(dir.path(), "idea", "a.spec.md", "a.plan.md", Some("新标题")).unwrap();
-        let text = std::fs::read_to_string(dir.path().join("inbox/idea.promote.json")).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(value["kind"], "promote");
-        assert_eq!(value["id"], "idea");
-        assert_eq!(value["spec_path"], "a.spec.md");
-        assert_eq!(value["plan_path"], "a.plan.md");
-        assert_eq!(value["title"], "新标题");
+        let value: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("inbox/idea.promote.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["kind"], "promote", "case `promote_with_title`: kind");
+        assert_eq!(value["id"], "idea", "case `promote_with_title`: id");
+        assert_eq!(
+            value["spec_path"], "a.spec.md",
+            "case `promote_with_title`: spec_path"
+        );
+        assert_eq!(
+            value["plan_path"], "a.plan.md",
+            "case `promote_with_title`: plan_path"
+        );
+        assert_eq!(value["title"], "新标题", "case `promote_with_title`: title");
+
+        deliver_promote_card(dir.path(), "idea2", "s", "p", None).unwrap();
+        let value: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("inbox/idea2.promote.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            value.get("title").is_none(),
+            "case `promote_without_title_omits_key`"
+        );
+
+        deliver_promote_card_with_deps(
+            dir.path(),
+            "idea3",
+            "idea3.spec.md",
+            "idea3.plan.md",
+            None,
+            &["a".to_string()],
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("inbox/idea3.promote.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            value["depends_on"],
+            serde_json::json!(["a"]),
+            "case `promote_with_deps`"
+        );
+        assert!(
+            value.get("title").is_none(),
+            "case `promote_with_deps`: title still omitted"
+        );
     }
 
     #[test]
-    fn a_promote_without_a_title_omits_the_key() {
-        let dir = tempfile::tempdir().unwrap();
-        deliver_promote_card(dir.path(), "idea", "s", "p", None).unwrap();
-        let text = std::fs::read_to_string(dir.path().join("inbox/idea.promote.json")).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert!(value.get("title").is_none());
-    }
-
-    #[test]
-    fn a_pending_delivery_blocks_its_id_so_two_quick_captures_differ() {
+    fn pending_deliveries_block_their_ids_across_quick_captures_and_titles() {
         let dir = tempfile::tempdir().unwrap();
         let board = Board::new();
         let now = Local.with_ymd_and_hms(2026, 10, 18, 17, 7, 29).unwrap();
@@ -349,65 +436,24 @@ mod tests {
         let first = next_free_prequeued_id(&board, dir.path(), "一个想法", now);
         deliver_prequeued_card(dir.path(), &first.0, "一个想法", None).unwrap();
         let second = next_free_prequeued_id(&board, dir.path(), "另一个想法", now);
-        assert_ne!(first, second, "同一窗口的第二次捕获必须换 id");
-        assert!(dir.path().join(format!("inbox/{}.json", first.0)).exists());
-    }
+        assert_ne!(
+            first, second,
+            "case `quick_captures`: 同一窗口第二次捕获必须换 id"
+        );
+        assert!(
+            dir.path().join(format!("inbox/{}.json", first.0)).exists(),
+            "case `quick_captures`: pending file must exist"
+        );
 
-    #[test]
-    fn a_pending_delivery_with_the_same_title_gets_a_suffix_too() {
         let dir = tempfile::tempdir().unwrap();
-        let board = Board::new();
-        let now = Local.with_ymd_and_hms(2026, 10, 18, 17, 7, 29).unwrap();
         let first = next_free_prequeued_id(&board, dir.path(), "idea", now);
-        assert_eq!(first.0, "idea");
+        assert_eq!(first.0, "idea", "case `same_title`: first id");
         deliver_prequeued_card(dir.path(), &first.0, "idea", None).unwrap();
         let second = next_free_prequeued_id(&board, dir.path(), "idea", now);
-        assert_eq!(second.0, "idea-2");
-    }
-
-    #[test]
-    fn a_card_delivery_carries_depends_on_when_given() {
-        let dir = tempfile::tempdir().unwrap();
-        deliver_card_with_deps(
-            dir.path(),
-            "b",
-            "b.spec.md",
-            "b.plan.md",
-            &["a".to_string(), "c".to_string()],
-        )
-        .unwrap();
-        let text = std::fs::read_to_string(dir.path().join("inbox/b.json")).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(value["depends_on"], serde_json::json!(["a", "c"]));
-    }
-
-    #[test]
-    fn a_card_delivery_without_deps_omits_the_key() {
-        // 没有依赖时不落空数组：投递文件必须与旧版逐字节同形，消费端也少一条
-        // 「有没有 depends_on」的分支歧义。
-        let dir = tempfile::tempdir().unwrap();
-        deliver_card_with_deps(dir.path(), "b", "b.spec.md", "b.plan.md", &[]).unwrap();
-        let text = std::fs::read_to_string(dir.path().join("inbox/b.json")).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert!(value.get("depends_on").is_none());
-    }
-
-    #[test]
-    fn a_promote_delivery_carries_depends_on_when_given() {
-        let dir = tempfile::tempdir().unwrap();
-        deliver_promote_card_with_deps(
-            dir.path(),
-            "idea",
-            "idea.spec.md",
-            "idea.plan.md",
-            None,
-            &["a".to_string()],
-        )
-        .unwrap();
-        let text = std::fs::read_to_string(dir.path().join("inbox/idea.promote.json")).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(value["depends_on"], serde_json::json!(["a"]));
-        assert!(value.get("title").is_none(), "没给标题就不落该键");
+        assert_eq!(
+            second.0, "idea-2",
+            "case `same_title`: second id gets suffix"
+        );
     }
 
     #[test]
@@ -440,28 +486,26 @@ mod tests {
     }
 
     #[test]
-    fn a_promote_delivery_does_not_block_a_new_card_id() {
+    fn next_free_prequeued_id_avoids_promote_and_board_ids() {
+        let now = Local.with_ymd_and_hms(2026, 10, 18, 17, 7, 29).unwrap();
         // 提升投递另用 `<id>.promote.json`：它不该把 `<id>.json` 这个建卡位置也占掉。
         let dir = tempfile::tempdir().unwrap();
         let board = Board::new();
-        let now = Local.with_ymd_and_hms(2026, 10, 18, 17, 7, 29).unwrap();
         deliver_promote_card(dir.path(), "idea", "a.spec.md", "a.plan.md", None).unwrap();
         assert_eq!(
             next_free_prequeued_id(&board, dir.path(), "idea", now).0,
-            "idea"
+            "idea",
+            "case `promote_file_does_not_block`"
         );
-    }
 
-    #[test]
-    fn a_card_already_on_the_board_still_blocks_its_id() {
         // 看板那一半判据不能被 inbox 判据顶掉。
         let dir = tempfile::tempdir().unwrap();
         let mut board = Board::new();
-        let now = Local.with_ymd_and_hms(2026, 10, 18, 17, 7, 29).unwrap();
         board.enqueue_prequeued(crate::card::CardId::new("idea"), "idea".into(), None, now);
         assert_eq!(
             next_free_prequeued_id(&board, dir.path(), "idea", now).0,
-            "idea-2"
+            "idea-2",
+            "case `board_card_still_blocks`"
         );
     }
 }

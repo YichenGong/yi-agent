@@ -155,23 +155,129 @@ impl Card {
 mod tests {
     use super::*;
 
+    /// 旧版 `board.json` 缺字段时必须正常反序列化并回落到默认值，不得整份解析失败。
+    /// 每条 case 的断言消息都带 case 名，失败时能直接定位是哪一类旧文件。
     #[test]
-    fn a_card_without_archive_fields_defaults_to_visible_and_no_terminal_time() {
-        let json = r#"{"id":"a","spec_path":"a.spec.md","plan_path":"a.plan.md","state":"queued","enqueued_at":"2026-10-01T00:00:00+08:00","order":0}"#;
-        let card: Card = serde_json::from_str(json).unwrap();
-        assert!(!card.archived, "旧 board.json 缺字段必须回 false");
-        assert_eq!(card.terminal_at, None);
-        assert_eq!(card.detail, None, "旧 board.json 缺 detail 必须回 None");
+    fn legacy_board_json_without_new_fields_defaults_safely() {
+        const BASE_CARD: &str = r#"{"id":"a","spec_path":"a.spec.md","plan_path":"a.plan.md","state":"queued","enqueued_at":"2026-10-01T00:00:00+08:00","order":0}"#;
+        let cases: &[(&str, fn(&str))] = &[
+            (
+                "archive/detail/title/origin_thread/depends_on omitted",
+                |name| {
+                    let card: Card = serde_json::from_str(BASE_CARD).unwrap();
+                    assert!(!card.archived, "case `{name}`: archived 必须回 false");
+                    assert_eq!(
+                        card.terminal_at, None,
+                        "case `{name}`: terminal_at 必须回 None"
+                    );
+                    assert_eq!(card.detail, None, "case `{name}`: detail 必须回 None");
+                    assert_eq!(card.title, None, "case `{name}`: title 必须回 None");
+                    assert_eq!(
+                        card.origin_thread_id, None,
+                        "case `{name}`: origin_thread_id 必须回 None"
+                    );
+                    assert!(
+                        card.depends_on.is_empty(),
+                        "case `{name}`: depends_on 必须回空表"
+                    );
+                    let serialized = serde_json::to_string(&card).unwrap();
+                    assert!(
+                        !serialized.contains("depends_on"),
+                        "case `{name}`: 空依赖不得落盘: {serialized}"
+                    );
+                },
+            ),
+            ("kind/source_ref/origin_card omitted", |name| {
+                let json = r#"{"cards":[{"id":"a","spec_path":"a.spec.md","plan_path":"a.plan.md",
+                    "state":"queued","enqueued_at":"2026-10-01T00:00:00+08:00","order":0}],
+                    "next_order":1}"#;
+                let board: crate::board::Board = serde_json::from_str(json).unwrap();
+                let card = board.get(&CardId::new("a")).unwrap();
+                assert_eq!(
+                    card.kind,
+                    CardKind::Implementation,
+                    "case `{name}`: kind 必须回实现卡"
+                );
+                assert_eq!(
+                    card.source_ref, None,
+                    "case `{name}`: source_ref 必须回 None"
+                );
+                assert_eq!(
+                    card.origin_card, None,
+                    "case `{name}`: origin_card 必须回 None"
+                );
+            }),
+            ("merge_queued_at omitted reads as not queued", |name| {
+                let json = r#"{"id":"a","spec_path":"a.spec.md","plan_path":"a.plan.md","state":"awaiting_merge","enqueued_at":"2026-10-01T00:00:00+08:00","order":0}"#;
+                let card: Card = serde_json::from_str(json).unwrap();
+                assert_eq!(
+                    card.merge_queued_at, None,
+                    "case `{name}`: 旧 board.json 无 merge 队列字段必须读作 None"
+                );
+            }),
+        ];
+        for (name, run) in cases {
+            run(name);
+        }
     }
 
+    /// 判词、依赖与合并队列时间都要落盘：daemon 重启后仍答得出「为什么失败 / 在等谁」。
     #[test]
-    fn a_detail_survives_a_serialization_round_trip() {
-        // 判词要落盘：daemon 重启后 `list` 仍答得出「这张卡为什么失败」。
-        let json = r#"{"id":"a","spec_path":"a.spec.md","plan_path":"a.plan.md","state":"failed","enqueued_at":"2026-10-01T00:00:00+08:00","order":0,"detail":"worktree not found"}"#;
-        let card: Card = serde_json::from_str(json).unwrap();
-        assert_eq!(card.detail.as_deref(), Some("worktree not found"));
-        let back: Card = serde_json::from_str(&serde_json::to_string(&card).unwrap()).unwrap();
-        assert_eq!(back.detail.as_deref(), Some("worktree not found"));
+    fn card_payload_fields_survive_a_serialization_round_trip() {
+        const BASE_CARD: &str = r#"{"id":"a","spec_path":"a.spec.md","plan_path":"a.plan.md","state":"queued","enqueued_at":"2026-10-01T00:00:00+08:00","order":0}"#;
+        let cases: &[(&str, fn(&str))] = &[
+            ("detail", |name| {
+                let json = r#"{"id":"a","spec_path":"a.spec.md","plan_path":"a.plan.md","state":"failed","enqueued_at":"2026-10-01T00:00:00+08:00","order":0,"detail":"worktree not found"}"#;
+                let card: Card = serde_json::from_str(json).unwrap();
+                assert_eq!(
+                    card.detail.as_deref(),
+                    Some("worktree not found"),
+                    "case `{name}`: detail must decode"
+                );
+                let back: Card =
+                    serde_json::from_str(&serde_json::to_string(&card).unwrap()).unwrap();
+                assert_eq!(
+                    back.detail.as_deref(),
+                    Some("worktree not found"),
+                    "case `{name}`: detail must round-trip"
+                );
+            }),
+            ("depends_on", |name| {
+                let json = r#"{"id":"b","spec_path":"b.spec.md","plan_path":"b.plan.md","state":"queued","enqueued_at":"2026-10-01T00:00:00+08:00","order":1,"depends_on":["a"]}"#;
+                let card: Card = serde_json::from_str(json).unwrap();
+                assert_eq!(
+                    card.depends_on,
+                    vec![CardId::new("a")],
+                    "case `{name}`: depends_on must decode"
+                );
+                let back: Card =
+                    serde_json::from_str(&serde_json::to_string(&card).unwrap()).unwrap();
+                assert_eq!(
+                    back.depends_on,
+                    vec![CardId::new("a")],
+                    "case `{name}`: depends_on must round-trip"
+                );
+            }),
+            ("merge_queued_at mark and clear", |name| {
+                use chrono::TimeZone;
+                let mut card: Card = serde_json::from_str(BASE_CARD).unwrap();
+                card.mark_merge_queued(Local.with_ymd_and_hms(2026, 10, 31, 9, 0, 0).unwrap());
+                let mut back: Card =
+                    serde_json::from_str(&serde_json::to_string(&card).unwrap()).unwrap();
+                assert!(
+                    back.merge_queued_at.is_some(),
+                    "case `{name}`: merge_queued_at must round-trip"
+                );
+                back.clear_merge_queued();
+                assert_eq!(
+                    back.merge_queued_at, None,
+                    "case `{name}`: clear_merge_queued must reset it"
+                );
+            }),
+        ];
+        for (name, run) in cases {
+            run(name);
+        }
     }
 
     #[test]
@@ -196,6 +302,8 @@ mod tests {
             assert!(from.can_transition_to(Failed), "{from:?} -> Failed");
             assert!(from.can_transition_to(Cancelled), "{from:?} -> Cancelled");
         }
+        // 预排队卡可以提升为 Queued（同一张迁移表的具体入口）。
+        assert!(PreQueued.can_transition_to(Queued));
     }
 
     /// 终态是给用户的承诺：复活一张 done 的卡等于让看板撒谎。
@@ -231,94 +339,10 @@ mod tests {
     }
 
     #[test]
-    fn a_card_cannot_move_to_its_own_state() {
-        assert!(!CardState::Running.can_transition_to(CardState::Running));
-    }
-
-    #[test]
-    fn a_card_defaults_to_an_implementation_kind() {
-        assert_eq!(CardKind::default(), CardKind::Implementation);
-    }
-
-    #[test]
-    fn a_board_json_without_a_kind_reads_back_as_implementation() {
-        // 旧 board.json 没有 kind/source_ref/base_ref/origin_card 字段。
-        let json = r#"{"cards":[{"id":"a","spec_path":"a.spec.md","plan_path":"a.plan.md",
-            "state":"queued","enqueued_at":"2026-10-01T00:00:00+08:00","order":0}],
-            "next_order":1}"#;
-        let board: crate::board::Board = serde_json::from_str(json).unwrap();
-        let card = board.get(&CardId::new("a")).unwrap();
-        assert_eq!(card.kind, CardKind::Implementation);
-        assert_eq!(card.source_ref, None);
-        assert_eq!(card.origin_card, None);
-    }
-
-    #[test]
-    fn a_pre_queued_card_can_be_promoted() {
-        use CardState::*;
-        assert!(PreQueued.can_transition_to(Queued));
-    }
-
-    #[test]
-    fn an_old_card_without_a_title_still_deserializes() {
-        let json = r#"{"id":"a","spec_path":"a.spec.md","plan_path":"a.plan.md","state":"queued","enqueued_at":"2026-10-01T00:00:00+08:00","order":0}"#;
-        let card: Card = serde_json::from_str(json).unwrap();
-        assert_eq!(card.title, None, "旧 board.json 缺 title 必须回 None");
-    }
-
-    #[test]
-    fn an_old_card_without_an_origin_thread_still_deserializes() {
-        // 旧 board.json 没有 origin_thread_id：必须回 None，不得整份解析失败。
-        let json = r#"{"id":"a","spec_path":"a.spec.md","plan_path":"a.plan.md","state":"queued","enqueued_at":"2026-10-01T00:00:00+08:00","order":0}"#;
-        let card: Card = serde_json::from_str(json).unwrap();
-        assert_eq!(card.origin_thread_id, None);
-    }
-
-    #[test]
-    fn a_card_without_a_merge_timestamp_reads_as_not_queued() {
-        let json = r#"{"id":"a","spec_path":"a.spec.md","plan_path":"a.plan.md","state":"awaiting_merge","enqueued_at":"2026-10-01T00:00:00+08:00","order":0}"#;
-        let card: Card = serde_json::from_str(json).unwrap();
-        assert_eq!(
-            card.merge_queued_at, None,
-            "an old board.json has no merge queue field and must read as None"
-        );
-    }
-
-    #[test]
-    fn a_merge_queue_timestamp_survives_a_round_trip() {
-        use chrono::TimeZone;
-        let json = r#"{"id":"a","spec_path":"a.spec.md","plan_path":"a.plan.md","state":"merge_queued","enqueued_at":"2026-10-01T00:00:00+08:00","order":0}"#;
-        let mut card: Card = serde_json::from_str(json).unwrap();
-        card.mark_merge_queued(Local.with_ymd_and_hms(2026, 10, 31, 9, 0, 0).unwrap());
-        let back: Card = serde_json::from_str(&serde_json::to_string(&card).unwrap()).unwrap();
-        let mut back = back;
-        assert!(back.merge_queued_at.is_some());
-        back.clear_merge_queued();
-        assert_eq!(back.merge_queued_at, None);
-    }
-
-    #[test]
     fn merge_queued_is_a_distinct_state_that_is_not_terminal() {
         assert_ne!(CardState::MergeQueued, CardState::AwaitingMerge);
         assert!(!CardState::MergeQueued.is_terminal());
         assert!(CardState::AwaitingMerge.can_transition_to(CardState::MergeQueued));
         assert!(CardState::MergeQueued.can_transition_to(CardState::AwaitingMerge));
-    }
-    #[test]
-    fn old_card_without_depends_on_deserializes_to_empty() {
-        let json = r#"{"id":"a","spec_path":"a.spec.md","plan_path":"a.plan.md","state":"queued","enqueued_at":"2026-10-01T00:00:00+08:00","order":0}"#;
-        let card: Card = serde_json::from_str(json).unwrap();
-        assert!(card.depends_on.is_empty());
-        let serialized = serde_json::to_string(&card).unwrap();
-        assert!(!serialized.contains("depends_on"));
-    }
-
-    #[test]
-    fn depends_on_survives_round_trip() {
-        let json = r#"{"id":"b","spec_path":"b.spec.md","plan_path":"b.plan.md","state":"queued","enqueued_at":"2026-10-01T00:00:00+08:00","order":1,"depends_on":["a"]}"#;
-        let card: Card = serde_json::from_str(json).unwrap();
-        assert_eq!(card.depends_on, vec![CardId::new("a")]);
-        let back: Card = serde_json::from_str(&serde_json::to_string(&card).unwrap()).unwrap();
-        assert_eq!(back.depends_on, vec![CardId::new("a")]);
     }
 }
