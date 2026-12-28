@@ -156,7 +156,6 @@ pub async fn serve_ws(
 ///
 /// 运行期装配走统一的 [`crate::server::build_production_runtime`]（主题、3 个
 /// 设置闸门、`CatalogWatcher`、`RuntimeAttachments`、`production_factory_with_binding`）。
-#[allow(dead_code)] // Test seam; `serve_ws` is the production path.
 pub(crate) async fn serve_ws_body(
     listener: tokio::net::TcpListener,
     cfg: RuntimeConfig,
@@ -165,8 +164,7 @@ pub(crate) async fn serve_ws_body(
     config: WsServerConfig,
 ) -> anyhow::Result<()> {
     let resident_dir = yi_agent_store::resident::default_dir().unwrap_or_default();
-    let runtime =
-        crate::server::build_production_runtime(&cfg, config.binding.clone(), resident_dir);
+    let runtime = crate::server::build_production_runtime(&cfg, config.binding, resident_dir);
     serve_ws_core(
         listener,
         cfg,
