@@ -82,16 +82,17 @@ otherwise to avoid unnecessary protocol translation.
   right tiers immediately without probing. When Magpie reports `efforts: []`,
   the field is omitted (leaving capability unknown) so Yi Agent does not treat
   an uncatalogued model as supporting zero tiers.
-- **Path: a custom `YI_AGENT_HOME` is not supported.** The config paths are
-  fixed at `~/.yi-agent/magpie.models.json` and `~/.yi-agent/models.json`. Yi
-  Agent also reads `YI_AGENT_HOME`, but this plugin does not: it declares the
-  literal `~/.yi-agent/...` paths, so setting `YI_AGENT_HOME` for both programs
-  does not help — a Yi Agent started with it reads `$YI_AGENT_HOME/models.json`
-  and `$YI_AGENT_HOME/magpie.models.json` and never sees what Magpie writes.
-  Declaring `$YI_AGENT_HOME/...` instead is not an option either: Magpie expands
-  a `$VAR` in a declared path, and an unset variable expands to an empty string,
-  which would leave Magpie writing `/magpie.models.json`. Use the default
-  location, or leave this plugin off.
+- **Path: a custom `YI_AGENT_HOME` / `YI_AGENT_SKILLS_DIR` is not supported.**
+  The declared paths are fixed at `~/.yi-agent/magpie.models.json`,
+  `~/.yi-agent/models.json`, and `~/.yi-agent/skills`. Yi Agent also reads
+  `YI_AGENT_HOME` (and `YI_AGENT_SKILLS_DIR` for user skills), but this plugin
+  does not: it declares the literal `~/.yi-agent/...` paths, so setting
+  `YI_AGENT_HOME` or `YI_AGENT_SKILLS_DIR` for both programs does not help — a
+  Yi Agent started with them reads the overridden locations and never sees what
+  Magpie writes. Declaring `$YI_AGENT_HOME/...` instead is not an option either:
+  Magpie expands a `$VAR` in a declared path, and an unset variable expands to
+  an empty string, which would leave Magpie writing `/magpie.models.json`. Use
+  the default location, or leave this plugin off.
 - **Desktop reloads `magpie.models.json` and `models.json` lazily; a running TUI
   does not.** Yi Agent Desktop watches both files and re-reads them
   automatically for new or resumed threads, subagent spawns, and when you open
