@@ -1,7 +1,7 @@
 //! `yi-agent web`：单端口同源托管浏览器 Web UI 静态资源与 `/ws` JSON-RPC 服务。
 //!
 //! 静态资源来自 `--dist <dir>` 或编译期 `embed-web-ui` 内嵌产物（见 [`assets`]）；
-//! 后端传输复用 `yi-agent-app-server` 的 ws 主循环（`serve_ws_with_fallback`），
+//! 后端传输复用 `yi-agent-app-server` 的 ws 主循环（`serve_ws`），
 //! 启动时按监听地址铸造一次性配对码：回环地址铸 `Scope::Admin`（与桌面 App 同权），
 //! 非回环地址铸 `Scope::Control` 并打印安全警告。
 
@@ -11,7 +11,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use yi_agent_app_server::ws::{WsFrontendOptions, serve_ws_with_fallback};
+use yi_agent_app_server::ws::{WsFrontendOptions, WsServerConfig, serve_ws};
 use yi_agent_app_server::{device_store, pairing::PairingState, protocol::Scope, workspace_index};
 
 use crate::config::{self, Cli};
@@ -39,7 +39,7 @@ pub fn scope_for_addr(addr: SocketAddr) -> Scope {
 /// `source` 先于端口绑定解析，失败立即返回（不占端口）；随后绑定、组装与
 /// `run_app_server` 同一套运行时依赖（`WorkspaceIndex` / 共享设备表的
 /// `PairingState` / `RuntimeConfig` + `RuntimeSettingsBinding`）、铸造配对码、
-/// 打印横幅，最后交给 `serve_ws_with_fallback` 挂静态资源 fallback。
+/// 打印横幅，最后交给 `serve_ws` 挂静态资源 fallback。
 pub async fn serve(cli: Cli, opts: WebServeOptions) -> Result<()> {
     let source = assets::resolve_asset_source(opts.dist.clone())?;
 
@@ -79,16 +79,18 @@ pub async fn serve(cli: Cli, opts: WebServeOptions) -> Result<()> {
         open_browser_best_effort(open_target_url(&pair_url, local_pair_url.as_deref()).to_string());
     }
 
-    serve_ws_with_fallback(
+    serve_ws(
         listener,
         cfg,
         workspaces,
         pairing,
-        Some(binding),
-        WsFrontendOptions {
-            require_same_origin: true,
+        WsServerConfig {
+            binding: Some(binding),
+            options: WsFrontendOptions {
+                require_same_origin: true,
+            },
+            fallback: Some(assets::static_router(source)),
         },
-        Some(assets::static_router(source)),
     )
     .await
 }

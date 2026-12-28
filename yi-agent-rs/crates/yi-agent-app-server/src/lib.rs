@@ -70,7 +70,6 @@ pub mod ws;
 /// 单项目无头宿主(`yi-agent kanban-host`)的入口与契约:桌面端离线时由它在
 /// 项目级跑同一套驱动引擎。
 pub use server::{SingleProjectDriverConfig, SingleProjectExitReason, serve_single_project_driver};
-pub use server::{run, run_with_binding};
+pub use server::{run, serve_stdio_with_relay};
 // Merged entry for `app-server --listen stdio:// --relay <url>`: the CLI crate
 // calls it, so it must be publicly reachable (the underlying core is private).
-pub use server::{serve_stdio_with_relay, serve_stdio_with_relay_and_binding};

@@ -13,11 +13,8 @@ use yi_agent_runtime::config::RuntimeConfig;
 
 // 这些项仍由 `server.rs`（或其子模块经其 re-export）提供。
 use crate::server::{
-    BuiltAgent, ClientInitialized, ClientScopes, PERMISSION_TIMEOUT, ProjectRuntimes,
-    RuntimeAttachments, ThreadRoots, cleanup_legacy_watchman_on_startup, install_device_registry,
-    instance_home_dir, migrate_legacy_model_keys_on_startup,
-    migrate_legacy_resident_requests_on_startup, production_factory_with_binding, pump_stdout,
-    read_lines, serve, skills_home_dir, spawn_resident_watch_loop,
+    BuiltAgent, ClientInitialized, ClientScopes, PERMISSION_TIMEOUT, RuntimeAttachments,
+    install_device_registry, pump_stdout, read_lines, serve,
 };
 
 /// 退出收尾时等待 stdout 出口泵排空已入队帧的上限。
@@ -75,19 +72,14 @@ async fn drain_stdout_pump(mut pump: tokio::task::JoinHandle<()>, timeout: Durat
 /// app-server 入口:在 stdio(或任意读写流)上跑 JSON-RPC 主循环。
 ///
 /// `cfg` 同时用于 `config/read` 响应与(每个 thread 的)`bootstrap_agent`。
-pub async fn run<R, W>(reader: R, writer: W, cfg: RuntimeConfig) -> anyhow::Result<()>
-where
-    R: tokio::io::AsyncRead + Unpin + Send + 'static,
-    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    run_with_binding(reader, writer, cfg, None).await
-}
-
-/// [`run`]，并把进程级运行期设置绑定交给该进程创建的每个会话。
 ///
-/// 生产入口用它：`None` 与历史行为逐字一致（静态装配），`Some` 则让保存后的
-/// 运行参数对**已存在**的会话在下一次安全执行点生效。
-pub async fn run_with_binding<R, W>(
+/// `binding` 是进程级运行期设置绑定：`None` 与历史静态装配逐字一致，生产入口传
+/// `Some`，让保存后的运行参数对**已存在**的会话在下一次安全执行点生效。
+///
+/// 这是生产入口:先做启动期一次性工作（[`crate::server::run_production_startup`]），
+/// 再走统一的运行期装配（[`crate::server::build_production_runtime`]），最后交给
+/// 测试接缝同款的 [`serve_stdio`]。
+pub async fn run<R, W>(
     reader: R,
     writer: W,
     cfg: RuntimeConfig,
@@ -100,43 +92,19 @@ where
     let workspaces = Arc::new(WorkspaceIndex::new(crate::workspace_index::default_path()));
     // 配对状态(配对码 + 设备表)与 workspace 索引同位构造:主循环持有同一个
     // `Arc`,故 `pair/create` 铸出的码与 `device/list` / `device/revoke` 读写的
-    // 是**同一张**设备表。`run` 的公开签名不因此改变。
+    // 是**同一张**设备表。
     let pairing = Arc::new(PairingState::new(crate::device_store::DeviceStore::new(
         crate::device_store::default_path(),
     )));
-    let runtimes: ProjectRuntimes = Arc::new(StdMutex::new(HashMap::new()));
-    let thread_roots: ThreadRoots = Arc::new(StdMutex::new(HashMap::new()));
     // A fallback, not a policy: resolution failing (unset HOME) would otherwise
     // make the whole server fail to start. Resident RPCs then register into a
     // directory nobody lists from, which is the same as having no resident need
     // — better than losing every unrelated RPC.
     let resident_dir = yi_agent_store::resident::default_dir().unwrap_or_default();
-    // 会话期自愈:app 打开期间后台每 ~30s 重新确保每个登记项目都有活着的 daemon。
-    // 只在生产入口启动;`serve_stdio`/`serve_scoped` 不装,故单元测试永远不会拉起
-    // 真实进程。传入已算好的 `resident_dir`,循环内不重读 HOME。
-    spawn_resident_watch_loop(resident_dir.clone());
-    // 主题句柄:`ui/settings/read|write` 与每个 thread 的 `set_theme` 工具共用。
-    // 工厂闭包 `'static`,拿不到主循环里的 `theme`;先克隆一份专供工厂。
-    let theme = crate::theme_tool::ThemeHandle::new(cfg.workdir.clone());
-    let theme_for_factory = theme.clone();
-    crate::translate::set_inference_telemetry_enabled(
-        crate::settings_store::load_inference_telemetry_enabled(&cfg.workdir),
-    );
-    crate::feature_gates::set_live_preview_enabled(crate::settings_store::load_live_stage_enabled(
-        &cfg.workdir,
-    ));
-    crate::feature_gates::set_ces_demo_enabled(crate::settings_store::load_ces_demo_enabled(
-        &cfg.workdir,
-    ));
-    // 清单按指纹跟随 `models.json`:运行期改条目,新建 thread 立刻用上新值。
-    let catalog =
-        yi_agent_runtime::models::CatalogWatcher::new(yi_agent_runtime::models::models_path());
-    // 启动期把存量 `.env` 模型键收边进清单（一次性、幂等）。
-    migrate_legacy_model_keys_on_startup();
-    // 启动期把旧登记表导入通用常驻登记（一次性、幂等；失败只 warn）。
-    migrate_legacy_resident_requests_on_startup(&resident_dir);
-    // 启动期静默清理历史后台值守 LaunchAgent（一次性、幂等；非阻塞；失败只 warn）。
-    cleanup_legacy_watchman_on_startup();
+    // 会话期自愈 + 迁移等一次性工作:只在生产入口做,`serve_stdio`/`serve_scoped`
+    // 是测试接缝,绝不调用（否则 libtest 二进制会递归拉起 `current_exe() daemon serve`）。
+    crate::server::run_production_startup(&resident_dir);
+    let runtime = crate::server::build_production_runtime(&cfg, binding, resident_dir);
     serve_stdio(
         reader,
         writer,
@@ -145,38 +113,8 @@ where
         workspaces,
         pairing,
         Arc::new(crate::broadcast::Broadcaster::new()),
-        RuntimeAttachments {
-            runtimes,
-            thread_roots,
-            models_path: yi_agent_runtime::models::models_path(),
-            websearch_path: yi_agent_tools::websearch_path(),
-            settings_path: yi_agent_runtime::settings::settings_path(),
-            // 本进程的绑定:内嵌项目 daemon 的 worker 工厂据此跟随保存。
-            live_settings: binding.clone(),
-            // 开关。生产构造点共用同一个入口，避免各写一份「怎么算」。
-            lead_gate: crate::feature_gates::flag_gate(crate::feature_gates::LEAD_AGENT_FLAG),
-            peer_inbox: crate::peer_messaging::PeerInbox::new(),
-            peer_gate: crate::feature_gates::flag_gate(
-                crate::feature_gates::SESSION_MESSAGING_FLAG,
-            ),
-            persistent_gate: crate::feature_gates::flag_gate(
-                crate::feature_gates::PERSISTENT_MODE_FLAG,
-            ),
-            side_gate: crate::feature_gates::always_on(),
-            kanban_gate: crate::feature_gates::always_on(),
-            // 引导读写的全局文件。生产 = 真实的 `~/.yi-agent`;测试由 harness
-            // 注入隔离 tempdir。HOME 缺失回退空路径,与 `resident_dir` 同一策略。
-            onboarding_preferences_path: instance_home_dir().join("preferences.json"),
-            resident_dir,
-            skills_home: skills_home_dir(),
-            live_side_parents: None,
-            side_bridge: None,
-            theme,
-            // 进程一条组长信箱,由 `serve` 的主循环消费。
-            lead_inbox: crate::lead::LeadInbox::new(),
-            lead_action_inbox: crate::lead::LeadActionInbox::new(),
-        },
-        production_factory_with_binding(cfg, theme_for_factory, catalog, binding),
+        runtime.attachments,
+        runtime.factory,
     )
     .await
 }
@@ -196,25 +134,10 @@ where
 /// `seed_local_device("relay-bridge")` 凭据交中继客户端;该取法按名字**幂等**,
 /// 重启不会重复落表)。stdio EOF(桌面退出)⇒
 /// `serve()` 返回 ⇒ 整个合并会话优雅退出(spec §3.2 不变量 4)。
-pub async fn serve_stdio_with_relay<R, W>(
-    reader: R,
-    writer: W,
-    cfg: RuntimeConfig,
-    relay_url: String,
-) -> anyhow::Result<()>
-where
-    R: tokio::io::AsyncRead + Unpin + Send + 'static,
-    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    serve_stdio_with_relay_and_binding(reader, writer, cfg, relay_url, None).await
-}
-
-/// [`serve_stdio_with_relay`]，并把进程级运行期设置绑定交给每个会话。
 ///
-/// `None` 与历史行为逐字一致；生产入口传 `Some`，使保存的运行参数对已存在的
-/// 会话也生效（与 [`run_with_binding`] 同一契约，只是这一条路径还多接一条环回
-/// ws 前端）。
-pub async fn serve_stdio_with_relay_and_binding<R, W>(
+/// `binding` 与 [`run`] 同一契约：生产入口传 `Some`，使保存的运行参数对已存在的
+/// 会话也生效。
+pub async fn serve_stdio_with_relay<R, W>(
     reader: R,
     writer: W,
     cfg: RuntimeConfig,
@@ -229,32 +152,11 @@ where
     let pairing = Arc::new(PairingState::new(crate::device_store::DeviceStore::new(
         crate::device_store::default_path(),
     )));
-    let runtimes: ProjectRuntimes = Arc::new(StdMutex::new(HashMap::new()));
-    let thread_roots: ThreadRoots = Arc::new(StdMutex::new(HashMap::new()));
     let resident_dir = yi_agent_store::resident::default_dir().unwrap_or_default();
-    // 与 `run` 一致:本函数是合一模式的生产入口,故同样在会话期自愈地确保
-    // 各登记项目有一枚活着的 daemon(桌面经 `--relay` 启动时不应丢掉该保障)。
-    spawn_resident_watch_loop(resident_dir.clone());
-    let theme = crate::theme_tool::ThemeHandle::new(cfg.workdir.clone());
-    let theme_for_factory = theme.clone();
-    crate::translate::set_inference_telemetry_enabled(
-        crate::settings_store::load_inference_telemetry_enabled(&cfg.workdir),
-    );
-    crate::feature_gates::set_live_preview_enabled(crate::settings_store::load_live_stage_enabled(
-        &cfg.workdir,
-    ));
-    crate::feature_gates::set_ces_demo_enabled(crate::settings_store::load_ces_demo_enabled(
-        &cfg.workdir,
-    ));
-    // 与 `run` 一致:清单按指纹跟随 `models.json`,工厂逐会话取当前值。
-    let catalog =
-        yi_agent_runtime::models::CatalogWatcher::new(yi_agent_runtime::models::models_path());
-    // 与 `run` 一致:启动期做一次性 `.env` → 清单迁移。
-    migrate_legacy_model_keys_on_startup();
-    // 与 `run` 一致:启动期把旧登记表导入通用常驻登记(一次性、幂等)。
-    migrate_legacy_resident_requests_on_startup(&resident_dir);
-    // 与 `run` 一致:启动期静默清理历史后台值守 LaunchAgent(非阻塞、幂等)。
-    cleanup_legacy_watchman_on_startup();
+    // 与 `run` 一致:本函数是合一模式的生产入口,故同样做启动期一次性工作与会话期
+    // 自愈(桌面经 `--relay` 启动时不应丢掉该保障)。
+    crate::server::run_production_startup(&resident_dir);
+    let runtime = crate::server::build_production_runtime(&cfg, binding, resident_dir);
     // 默认只监听 `127.0.0.1`：同一个前端服务中继桥的环回连接即可，无需把入站
     // 口暴露给整个局域网。只有显式 opt-in（[`LAN_DIRECT_OPT_IN_ENV`]）才恢复
     // `0.0.0.0` 监听并由 `initialize` 下发 `lanUrls`。准入不变——每条入站连接
@@ -268,38 +170,8 @@ where
         workspaces,
         pairing,
         Arc::new(crate::broadcast::Broadcaster::new()),
-        RuntimeAttachments {
-            runtimes,
-            thread_roots,
-            models_path: yi_agent_runtime::models::models_path(),
-            websearch_path: yi_agent_tools::websearch_path(),
-            settings_path: yi_agent_runtime::settings::settings_path(),
-            // 本进程的绑定:内嵌项目 daemon 的 worker 工厂据此跟随保存。
-            live_settings: binding.clone(),
-            // 开关。生产构造点共用同一个入口，避免各写一份「怎么算」。
-            lead_gate: crate::feature_gates::flag_gate(crate::feature_gates::LEAD_AGENT_FLAG),
-            peer_inbox: crate::peer_messaging::PeerInbox::new(),
-            peer_gate: crate::feature_gates::flag_gate(
-                crate::feature_gates::SESSION_MESSAGING_FLAG,
-            ),
-            persistent_gate: crate::feature_gates::flag_gate(
-                crate::feature_gates::PERSISTENT_MODE_FLAG,
-            ),
-            side_gate: crate::feature_gates::always_on(),
-            kanban_gate: crate::feature_gates::always_on(),
-            // 引导读写的全局文件。生产 = 真实的 `~/.yi-agent`;测试由 harness
-            // 注入隔离 tempdir。HOME 缺失回退空路径,与 `resident_dir` 同一策略。
-            onboarding_preferences_path: instance_home_dir().join("preferences.json"),
-            resident_dir,
-            skills_home: skills_home_dir(),
-            live_side_parents: None,
-            side_bridge: None,
-            theme,
-            // 进程一条组长信箱,由 `serve` 的主循环消费。
-            lead_inbox: crate::lead::LeadInbox::new(),
-            lead_action_inbox: crate::lead::LeadActionInbox::new(),
-        },
-        production_factory_with_binding(cfg, theme_for_factory, catalog, binding),
+        runtime.attachments,
+        runtime.factory,
         // 桌面 = Admin(与 `run`/`serve_stdio` 的 stdio 注册完全一致)。
         Scope::Admin,
         Some(listener),

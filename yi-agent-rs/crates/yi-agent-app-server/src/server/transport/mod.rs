@@ -49,9 +49,7 @@ pub(crate) use notifications::{pump_settings_notifications, pump_theme_notificat
 // `run` 与 `serve_stdio_with_relay` 由 `lib.rs` 以 `pub use` 再导出给 CLI，故这里
 // 必须同样是 `pub`；其余仅在 crate 内使用。
 pub(crate) use scoped::{parse_relay_url, serve_scoped, serve_scoped_core, serve_stdio};
-pub use scoped::{
-    run, run_with_binding, serve_stdio_with_relay, serve_stdio_with_relay_and_binding,
-};
+pub use scoped::{run, serve_stdio_with_relay};
 #[allow(unused_imports)]
 pub(crate) use stdio::{pump_stdout, read_lines};
 /// 往 `initialize` 响应里补一条 `lanUrls`（同局域网直连地址）。

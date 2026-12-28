@@ -115,12 +115,18 @@ pub use thread_index::saturate_u32;
 
 pub(crate) mod migration;
 pub(crate) mod resident_watch;
+pub(crate) mod startup;
 pub(crate) mod watchman;
 
 #[allow(unused_imports)]
 pub(crate) use migration::{
     cleanup_legacy_watchman_on_startup, migrate_legacy_model_keys_on_startup,
     migrate_legacy_registry_file, migrate_legacy_resident_requests_on_startup,
+};
+#[allow(unused_imports)]
+pub(crate) use startup::{
+    AgentFactory, ProductionRuntime, build_production_runtime, production_attachments,
+    run_production_startup,
 };
 #[allow(unused_imports)]
 pub(crate) use watchman::{
@@ -149,9 +155,7 @@ pub(crate) use transport::{
 // 这条链路必须一路 `pub`。`cargo fix` 会把它当"未用"删掉（lib target 里确实没
 // 有用到它的地方，用的是 lib.rs 的再导出），故放行。
 #[allow(unused_imports)]
-pub use transport::{
-    run, run_with_binding, serve_stdio_with_relay, serve_stdio_with_relay_and_binding,
-};
+pub use transport::{run, serve_stdio_with_relay};
 
 #[allow(unused_imports)]
 pub(crate) use driver::{
