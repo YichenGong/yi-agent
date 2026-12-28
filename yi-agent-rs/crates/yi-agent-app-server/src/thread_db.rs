@@ -110,6 +110,23 @@ fn wal_path(path: &Path) -> PathBuf {
 static INITIALIZED_DBS: LazyLock<Mutex<HashSet<PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
+/// Test-only tally of how many times the full DDL batch ran, per database path.
+///
+/// Proves that concurrent first connections on a fresh database initialize the
+/// schema exactly once rather than each running the batch.
+#[cfg(test)]
+static DDL_INIT_RUNS: LazyLock<Mutex<std::collections::HashMap<PathBuf, usize>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+fn record_ddl_init(path: &Path) {
+    *DDL_INIT_RUNS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(path.to_path_buf())
+        .or_insert(0) += 1;
+}
+
 /// Open an existing database strictly read-only for the production read path.
 ///
 /// Unlike [`open_read_only`], the connection is never opened with
@@ -142,20 +159,53 @@ fn is_no_such_table(err: &rusqlite::Error) -> bool {
     matches!(err, rusqlite::Error::SqliteFailure(..)) && err.to_string().contains("no such table")
 }
 
-/// Map a read-path `rusqlite` error: a missing table becomes
-/// [`io::ErrorKind::NotFound`] so the caller can degrade to an empty result,
-/// while the message text stays identical to [`db_err`].
-fn read_err(err: rusqlite::Error) -> io::Error {
-    if is_no_such_table(&err) {
-        io::Error::new(io::ErrorKind::NotFound, format!("thread db error: {err}"))
-    } else {
-        db_err(err)
+/// Error of the internal read helpers.
+///
+/// "The database exists but has no schema yet" is its own variant rather than
+/// something sniffed back out of an [`io::Error`]'s kind or message, so
+/// `with_read_conn` can degrade it to `Ok(None)` without any string matching.
+#[derive(Debug)]
+pub(crate) enum ReadError {
+    /// SQLite reported `no such table`: the database has no schema yet.
+    NoSchema(io::Error),
+    /// Any other failure.
+    Db(io::Error),
+}
+
+impl ReadError {
+    /// Classify a read-path `rusqlite` error. Both variants keep the exact
+    /// `"thread db error: ..."` message [`db_err`] produces.
+    fn from_sqlite(err: rusqlite::Error) -> Self {
+        let no_schema = is_no_such_table(&err);
+        let io = db_err(err);
+        if no_schema {
+            Self::NoSchema(io)
+        } else {
+            Self::Db(io)
+        }
+    }
+
+    /// Collapse back to an [`io::Error`].
+    fn into_io(self) -> io::Error {
+        match self {
+            Self::NoSchema(io) | Self::Db(io) => io,
+        }
     }
 }
 
-/// Whether a read helper's error is the "no schema yet" sentinel from [`read_err`].
-fn missing_schema(err: &io::Error) -> bool {
-    err.kind() == io::ErrorKind::NotFound && err.to_string().contains("no such table")
+impl From<io::Error> for ReadError {
+    fn from(err: io::Error) -> Self {
+        Self::Db(err)
+    }
+}
+
+/// Result of the internal read helpers: [`ReadError::NoSchema`] lets
+/// [`ThreadDb::with_read_conn`] degrade a schema-less database to "no data".
+type ReadResult<T> = Result<T, ReadError>;
+
+/// Map a read-path `rusqlite` error into [`ReadError`].
+fn read_err(err: rusqlite::Error) -> ReadError {
+    ReadError::from_sqlite(err)
 }
 
 #[derive(Debug)]
@@ -230,13 +280,13 @@ fn decode_items(
     rows: impl Iterator<Item = rusqlite::Result<String>>,
     thread_id: &str,
     strict: bool,
-) -> io::Result<Vec<Item>> {
+) -> ReadResult<Vec<Item>> {
     let mut items = Vec::new();
     for row in rows {
         let raw = row.map_err(read_err)?;
         match serde_json::from_str::<Item>(&raw) {
             Ok(it) => items.push(it),
-            Err(e) if strict => return Err(json_err(e)),
+            Err(e) if strict => return Err(json_err(e).into()),
             Err(e) => eprintln!("[app-server] skipping corrupt db item ({thread_id}): {e}"),
         }
     }
@@ -252,7 +302,7 @@ fn decode_desc_page(
     rows: impl Iterator<Item = rusqlite::Result<String>>,
     thread_id: &str,
     limit: usize,
-) -> io::Result<(Vec<Item>, bool)> {
+) -> ReadResult<(Vec<Item>, bool)> {
     let mut raw_desc: Vec<String> = Vec::new();
     for row in rows {
         raw_desc.push(row.map_err(read_err)?);
@@ -267,7 +317,7 @@ fn decode_desc_page(
 }
 
 /// Whether this thread has any row in either table, over an open connection.
-pub(crate) fn has_thread_data_on(conn: &Connection, thread_id: &str) -> io::Result<bool> {
+pub(crate) fn has_thread_data_on(conn: &Connection, thread_id: &str) -> ReadResult<bool> {
     let has_items: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM thread_items WHERE thread_id = ?1 LIMIT 1)",
@@ -350,7 +400,8 @@ pub(crate) fn scan(
                 r.get::<_, String>(0)
             })
             .map_err(db_err)?;
-        let (items, _) = decode_desc_page(rows, thread_id, keep_tail)?;
+        let (items, _) =
+            decode_desc_page(rows, thread_id, keep_tail).map_err(ReadError::into_io)?;
         items
     };
 
@@ -374,22 +425,22 @@ impl ThreadDb {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        // Hold the guard across the marker check, the open and the DDL batch so
+        // concurrent first connections on a fresh database cannot both see
+        // `already_init == false` and each run the full batch. It is dropped
+        // before returning, so only the one-time init is serialized.
+        let mut initialized = INITIALIZED_DBS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // The marker is only trusted while the file still exists: a deleted or
         // recreated database must get the full DDL batch again.
-        let already_init = self.path.exists()
-            && INITIALIZED_DBS
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .contains(&self.path);
+        let already_init = self.path.exists() && initialized.contains(&self.path);
         let conn = Connection::open(&self.path).map_err(db_err)?;
         if already_init {
             conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;")
                 .map_err(db_err)?;
         } else {
-            INITIALIZED_DBS
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&self.path);
+            initialized.remove(&self.path);
             conn.execute_batch(
                 "PRAGMA journal_mode = WAL;
                  PRAGMA synchronous = NORMAL;
@@ -420,30 +471,31 @@ impl ThreadDb {
                  );",
             )
             .map_err(db_err)?;
-            INITIALIZED_DBS
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(self.path.clone());
+            #[cfg(test)]
+            record_ddl_init(&self.path);
+            initialized.insert(self.path.clone());
         }
+        drop(initialized);
         Ok(conn)
     }
 
     /// Run a read-path query on a read-only connection.
     ///
-    /// `Ok(None)` when the database file does not exist or has no schema yet:
-    /// callers turn that into their empty result. Never creates the file and
-    /// never runs DDL.
+    /// `Ok(None)` when the database file does not exist or has no schema yet
+    /// ([`ReadError::NoSchema`]): callers turn that into their empty result.
+    /// Every other error is surfaced. Never creates the file and never runs
+    /// DDL.
     fn with_read_conn<T>(
         &self,
-        f: impl FnOnce(&Connection) -> io::Result<T>,
+        f: impl FnOnce(&Connection) -> ReadResult<T>,
     ) -> io::Result<Option<T>> {
         let Some(conn) = open_read_only_live(&self.path)? else {
             return Ok(None);
         };
         match f(&conn) {
             Ok(value) => Ok(Some(value)),
-            Err(e) if missing_schema(&e) => Ok(None),
-            Err(e) => Err(e),
+            Err(ReadError::NoSchema(_)) => Ok(None),
+            Err(ReadError::Db(e)) => Err(e),
         }
     }
 
@@ -581,7 +633,7 @@ impl ThreadDb {
     fn read_turn_timings_on(
         conn: &Connection,
         thread_id: &str,
-    ) -> io::Result<Vec<TurnTimingRecord>> {
+    ) -> ReadResult<Vec<TurnTimingRecord>> {
         // 老库（本特性之前的 `threads.db`）没有这张表，且只读连接不会跑
         // `CREATE TABLE IF NOT EXISTS`：缺表等同「没有任何 timing」，不是错误。
         let has_table: bool = conn
@@ -706,7 +758,7 @@ impl ThreadDb {
     fn read_usage_and_totals(
         conn: &Connection,
         thread_id: &str,
-    ) -> io::Result<(Option<TurnUsage>, UsageTotals)> {
+    ) -> ReadResult<(Option<TurnUsage>, UsageTotals)> {
         let row: Option<(Option<String>, String)> = conn
             .query_row(
                 "SELECT usage_json, totals_json FROM thread_context WHERE thread_id = ?1",
@@ -725,7 +777,7 @@ impl ThreadDb {
         }
     }
 
-    fn count_items(conn: &Connection, thread_id: &str) -> io::Result<usize> {
+    fn count_items(conn: &Connection, thread_id: &str) -> ReadResult<usize> {
         let count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM thread_items WHERE thread_id = ?1",
@@ -740,7 +792,7 @@ impl ThreadDb {
         conn: &Connection,
         thread_id: &str,
         target_id: &str,
-    ) -> io::Result<Option<i64>> {
+    ) -> ReadResult<Option<i64>> {
         conn.query_row(
             "SELECT seq FROM thread_items
              WHERE thread_id = ?1 AND item_id = ?2
@@ -945,14 +997,14 @@ impl ThreadDb {
     /// The decode half of [`ThreadDb::load_full`], over an already-open
     /// connection.
     ///
-    /// Split out so `side_cold` can run it on a **read-only** connection: a cold
-    /// read of a migrated parent must not create the database or take the writer
-    /// lock.
+    /// Split out so callers that already hold a connection (the `observe_*`
+    /// read-only helpers and `with_read_conn`) can reuse the decode half without
+    /// reopening the database.
     pub(crate) fn load_full_from(
         conn: &Connection,
         thread_id: &str,
         strict: bool,
-    ) -> io::Result<DbFullThread> {
+    ) -> ReadResult<DbFullThread> {
         let (saw_item_row, items) = {
             let mut stmt = conn
                 .prepare_cached(
@@ -1029,7 +1081,7 @@ impl ThreadDb {
         let Some(conn) = open_read_only(&self.path)? else {
             return Ok(0);
         };
-        Self::count_items(&conn, thread_id)
+        Self::count_items(&conn, thread_id).map_err(ReadError::into_io)
     }
 
     /// See [`ThreadDb::observe_item_count`]. Loose decode, like `load_full(.., false)`.
@@ -1038,7 +1090,9 @@ impl ThreadDb {
         let Some(conn) = open_read_only(&self.path)? else {
             return Ok(None);
         };
-        Self::load_full_from(&conn, thread_id, false).map(Some)
+        Self::load_full_from(&conn, thread_id, false)
+            .map(Some)
+            .map_err(ReadError::into_io)
     }
 
     pub(crate) fn contains_item_id(&self, thread_id: &str, target_id: &str) -> io::Result<bool> {
@@ -1079,7 +1133,7 @@ impl ThreadDb {
                 let raw = raw.map_err(read_err)?;
                 serde_json::from_str::<Item>(&raw)
                     .map(Some)
-                    .map_err(json_err)
+                    .map_err(|e| ReadError::from(json_err(e)))
             })?
             .flatten())
     }
@@ -1293,6 +1347,16 @@ mod tests {
             !db_path.exists(),
             "the read path must never create threads.db"
         );
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = db_path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let sidecar = PathBuf::from(sidecar);
+            assert!(
+                !sidecar.exists(),
+                "the read path must not create {}",
+                sidecar.display()
+            );
+        }
     }
 
     #[test]
@@ -1376,5 +1440,46 @@ mod tests {
         assert!(full.has_rows);
         assert_eq!(full.items.len(), 1);
         assert_eq!(item_id(&full.items[0]), Some("item-1"));
+    }
+
+    /// Concurrent first write connections on a fresh database must serialize
+    /// the one-time schema init: the marker check, the open and the DDL batch
+    /// have to be one critical section, otherwise every racing thread sees
+    /// `already_init == false` and re-runs the full batch.
+    #[test]
+    fn concurrent_open_conn_initializes_schema_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(ThreadDb::new(dir.path().join("threads.db")));
+        let threads = 8;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                let db = std::sync::Arc::clone(&db);
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    db.open_conn().map(|_| ())
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle
+                .join()
+                .unwrap()
+                .expect("concurrent open must succeed");
+        }
+
+        let runs = DDL_INIT_RUNS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&db.path)
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(runs, 1, "the full DDL batch must run once per database");
+
+        // The initialized schema is usable for writes and reads.
+        db.append_turn("t1", &turn_with(vec![user_item(0)], "turn1", 100))
+            .unwrap();
+        assert_eq!(db.read_tail("t1", 10).unwrap().total_count, 1);
     }
 }

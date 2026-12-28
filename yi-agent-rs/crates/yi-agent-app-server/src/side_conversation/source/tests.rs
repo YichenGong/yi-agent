@@ -143,11 +143,20 @@ async fn side_open_cold_parent_has_no_resume_side_effects() {
         store.partial_path("p1"),
     ];
     let before: Vec<Option<Vec<u8>>> = paths.iter().map(|p| std::fs::read(p).ok()).collect();
+    // SQLite sidecars are excluded: the cold read opens the database with a
+    // read-only WAL connection (no `?immutable=1`, spec §2.1.3) so committed
+    // `-wal` rows stay visible, and SQLite materializes `-shm`/`-wal` (and at
+    // most a transient `-journal`) for such an open. They are SQLite-internal,
+    // not parent content — everything else is asserted verbatim below.
+    let sqlite_internal = |name: &str| {
+        name == "threads.db-shm" || name == "threads.db-wal" || name == "threads.db-journal"
+    };
     let listing_before: Vec<String> = {
         let mut names: Vec<String> = std::fs::read_dir(store.root())
             .unwrap()
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| !sqlite_internal(name))
             .collect();
         names.sort();
         names
@@ -164,6 +173,7 @@ async fn side_open_cold_parent_has_no_resume_side_effects() {
             .unwrap()
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| !sqlite_internal(name))
             .collect();
         names.sort();
         names
