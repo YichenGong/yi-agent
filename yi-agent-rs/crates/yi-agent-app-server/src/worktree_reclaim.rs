@@ -8,7 +8,8 @@
 //! 与理由）；本模块只消费它，不再自己拼字符串。
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 /// A `git` command with the shared isolation flags
 /// (null stdin, no terminal prompt, no pager, no console window).
@@ -16,6 +17,75 @@ fn git_command() -> Command {
     let mut cmd = Command::new("git");
     yi_agent_tools::worktree::configure_git_command(&mut cmd);
     cmd
+}
+
+/// 单条 git 子进程命令的超时上限。
+///
+/// 慢盘或损坏的 git 仓库可能让 `git status` / `git worktree remove` 永不返回；
+/// 在阻塞线程上无限挂起会占住 blocking 线程池。超时后 kill 子进程并按保守
+/// 口径返回：探针视为「未知」→ 分类落到 `Keep`（绝不误删），`remove` 报错。
+const GIT_CMD_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 轮询 `try_wait` 的间隔：快命令通常第一轮就返回，无需睡满。
+const GIT_CMD_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// 运行一条 git 子进程命令，最多等待 `timeout`。
+///
+/// 超时会 kill + wait 子进程并返回 `None`（调用方把它当「未知」保守处理）。
+/// stdout/stderr 由独立读线程抽干，避免大输出（例如大仓库的
+/// `git status --porcelain` 或 `git worktree list`）写满管道把子进程堵在
+/// 写端、永远等不到退出。
+fn run_git_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<Output> {
+    use std::io::Read;
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(GIT_CMD_POLL_INTERVAL);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    // kill 后管道关闭，读线程随即收尾；先收输出再判超时，避免泄漏线程。
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    let status = status?;
+    Some(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// worktree slug：与插件 `worktree::slugify` 逐字一致。
@@ -47,12 +117,11 @@ pub fn slugify(driver_ref: &str) -> String {
 
 /// 项目默认分支：`origin/HEAD` 退化到 `main`（与插件 `merge::default_branch` 同口径）。
 pub fn default_branch(project: &Path) -> String {
-    let out = git_command()
-        .arg("-C")
+    let mut cmd = git_command();
+    cmd.arg("-C")
         .arg(project)
-        .args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
-        .output();
-    if let Ok(out) = out
+        .args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]);
+    if let Some(out) = run_git_with_timeout(&mut cmd, GIT_CMD_TIMEOUT)
         && out.status.success()
     {
         let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -188,9 +257,12 @@ pub fn remove(path: &Path, project: &Path, force: bool) -> Result<(), String> {
         cmd.arg("--force");
     }
     cmd.arg(path);
-    let out = cmd
-        .output()
-        .map_err(|error| format!("could not run git: {error}"))?;
+    let out = run_git_with_timeout(&mut cmd, GIT_CMD_TIMEOUT).ok_or_else(|| {
+        format!(
+            "git worktree remove failed or timed out after {}s",
+            GIT_CMD_TIMEOUT.as_secs()
+        )
+    })?;
     if out.status.success() {
         Ok(())
     } else {
@@ -198,23 +270,23 @@ pub fn remove(path: &Path, project: &Path, force: bool) -> Result<(), String> {
     }
 }
 
-/// `git -C <dir> <args>` 成功时返回 stdout（失败/未安装 → None）。
+/// `git -C <dir> <args>` 成功时返回 stdout（失败/未安装/超时 → None）。
 fn git_ok(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = git_command().arg("-C").arg(dir).args(args).output().ok()?;
+    let mut cmd = git_command();
+    cmd.arg("-C").arg(dir).args(args);
+    let out = run_git_with_timeout(&mut cmd, GIT_CMD_TIMEOUT)?;
     if !out.status.success() {
         return None;
     }
     Some(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-/// 只看退出码（不关心输出）。
+/// 只看退出码（不关心输出）。失败/未安装/超时 → false（保守，不误判为干净）。
 fn git_status_ok(dir: &Path, args: &[&str]) -> bool {
-    git_command()
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .status()
-        .map(|status| status.success())
+    let mut cmd = git_command();
+    cmd.arg("-C").arg(dir).args(args);
+    run_git_with_timeout(&mut cmd, GIT_CMD_TIMEOUT)
+        .map(|out| out.status.success())
         .unwrap_or(false)
 }
 
@@ -442,5 +514,57 @@ mod tests {
             std::fs::create_dir_all(self).unwrap();
             self.to_path_buf()
         }
+    }
+
+    /// 超时分支：慢命令必须在超时后被杀掉并返回 `None`，绝不能等它自己结束。
+    #[cfg(unix)]
+    #[test]
+    fn run_git_with_timeout_returns_none_when_command_exceeds_deadline() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 30"]);
+        let started = Instant::now();
+        let out = run_git_with_timeout(&mut cmd, Duration::from_millis(200));
+        assert!(
+            out.is_none(),
+            "a command exceeding the timeout must yield None"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "helper must kill the slow command instead of waiting for it to exit; elapsed {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// 正常分支：快命令的 stdout / 状态必须被完整收回（读线程处理不能丢输出）。
+    #[test]
+    fn run_git_with_timeout_collects_output_of_a_fast_command() {
+        let mut cmd = git_command();
+        cmd.arg("--version");
+        let out = run_git_with_timeout(&mut cmd, Duration::from_secs(10))
+            .expect("a fast git command must return output before the deadline");
+        assert!(out.status.success(), "git --version must succeed");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("git version"),
+            "unexpected `git --version` output: {text:?}"
+        );
+    }
+
+    /// git 事实不可得时按保守口径分类：探针失败 → `in_worktree_list = false` → `Keep`，
+    /// 绝不因为探针失败而误删 worktree。
+    #[test]
+    fn decide_keeps_a_card_worktree_when_git_facts_are_unavailable() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // 非 git 仓库目录：所有 git 探针都会失败。
+        let proj = dir.path().join("not-a-repo").tap_mkdir();
+        let cwd = crate::driver_worktree::worktree_dir(&proj)
+            .join("card-1")
+            .tap_mkdir();
+        let p = proj.to_string_lossy().to_string();
+        let got = decide(Some("card-1"), Some(&p), &cwd);
+        assert!(
+            matches!(got, Reclaim::Keep { .. }),
+            "unavailable git facts must be conservative Keep, got {got:?}"
+        );
     }
 }
