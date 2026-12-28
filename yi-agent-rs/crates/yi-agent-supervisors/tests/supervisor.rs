@@ -179,90 +179,83 @@ fn supervisor_for(workdir: &Path, build_kind: &str) -> Supervisor {
         .with_flags_path(workdir.join(".yi-agent/flags.json"))
 }
 
+/// 开关的生命周期矩阵：开 → 起进程；关 → 绝不起；运行中关 → 停掉。
 #[test]
-fn a_switch_on_spawns_the_child() {
-    let _guard = spawn_serial_guard();
-    let dir = tempfile::tempdir().unwrap();
-    let workdir = dir.path();
-    let marker = workdir.join("child.pid");
-    let child = write_fake_child(workdir, &marker);
-    let layout = layout_for(workdir);
-    write_manifest(
-        &layout.manifests_dir(),
-        "demo",
-        &child,
-        "example_plugin_switch",
-    );
-    // 打开项目层开关
-    enable(workdir, "example_plugin_switch");
+fn switch_lifecycle_controls_the_child() {
+    #[derive(Clone, Copy)]
+    enum Expect {
+        Starts,
+        NeverStarts,
+        StopsAfterStart,
+    }
+    let cases = [
+        ("switch on spawns the child", true, None, Expect::Starts),
+        (
+            "switch off keeps the child stopped",
+            false,
+            None,
+            Expect::NeverStarts,
+        ),
+        (
+            "turning the switch off stops a running child",
+            true,
+            Some(false),
+            Expect::StopsAfterStart,
+        ),
+    ];
+    for (case, initial_switch, flip_to, expect) in cases {
+        let _guard = spawn_serial_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path();
+        let marker = workdir.join("child.pid");
+        let child = write_fake_child(workdir, &marker);
+        let layout = layout_for(workdir);
+        write_manifest(
+            &layout.manifests_dir(),
+            "demo",
+            &child,
+            "example_plugin_switch",
+        );
+        let flags = workdir.join(".yi-agent/flags.json");
+        if initial_switch {
+            enable(workdir, "example_plugin_switch");
+        }
 
-    let mut supervisor = supervisor_for(workdir, "dev");
-    supervisor.reconcile();
-    assert!(
-        wait_for_pid_marker(&marker),
-        "child should start and write its pid"
-    );
-    supervisor.stop_all();
-}
-
-#[test]
-fn a_switch_off_keeps_the_child_stopped() {
-    let _guard = spawn_serial_guard();
-    let dir = tempfile::tempdir().unwrap();
-    let workdir = dir.path();
-    let marker = workdir.join("child.pid");
-    let child = write_fake_child(workdir, &marker);
-    let layout = layout_for(workdir);
-    write_manifest(
-        &layout.manifests_dir(),
-        "demo",
-        &child,
-        "example_plugin_switch",
-    );
-
-    let mut supervisor = supervisor_for(workdir, "dev");
-    supervisor.reconcile();
-    // Negative check: we are proving nothing starts, so there is no positive
-    // condition to poll for. The wait only has to outlast a spawn that should
-    // not happen; with the switch off, `reconcile` never spawns at all.
-    std::thread::sleep(Duration::from_millis(150));
-    assert!(
-        !marker.exists(),
-        "child must not start while the switch is off"
-    );
-    supervisor.stop_all();
-}
-
-#[test]
-fn turning_the_switch_off_stops_a_running_child() {
-    let _guard = spawn_serial_guard();
-    let dir = tempfile::tempdir().unwrap();
-    let workdir = dir.path();
-    let marker = workdir.join("child.pid");
-    let child = write_fake_child(workdir, &marker);
-    let layout = layout_for(workdir);
-    write_manifest(
-        &layout.manifests_dir(),
-        "demo",
-        &child,
-        "example_plugin_switch",
-    );
-    let flags = workdir.join(".yi-agent/flags.json");
-    enable(workdir, "example_plugin_switch");
-
-    let mut supervisor = supervisor_for(workdir, "dev");
-    supervisor.reconcile();
-    assert!(
-        wait_for_pid_marker(&marker),
-        "child should start and write its pid"
-    );
-
-    std::fs::write(&flags, r#"{"flags":{"example_plugin_switch":false}}"#).unwrap();
-    supervisor.reconcile();
-    assert!(
-        supervisor.running_count() == 0,
-        "turning the switch off must stop the child"
-    );
+        let mut supervisor = supervisor_for(workdir, "dev");
+        supervisor.reconcile();
+        match expect {
+            Expect::Starts => {
+                assert!(
+                    wait_for_pid_marker(&marker),
+                    "{case}: child should start and write its pid"
+                );
+            }
+            Expect::NeverStarts => {
+                // Negative check: with the switch off, `reconcile` never spawns
+                // at all; the sleep only has to outlast a spawn that should not happen.
+                std::thread::sleep(Duration::from_millis(150));
+                assert!(!marker.exists(), "{case}: child must not start while off");
+            }
+            Expect::StopsAfterStart => {
+                assert!(
+                    wait_for_pid_marker(&marker),
+                    "{case}: child should start and write its pid"
+                );
+                let flag = flip_to.unwrap();
+                std::fs::write(
+                    &flags,
+                    format!(r#"{{"flags":{{"example_plugin_switch":{flag}}}}}"#),
+                )
+                .unwrap();
+                supervisor.reconcile();
+                assert!(
+                    supervisor.running_count() == 0,
+                    "{case}: turning the switch off must stop the child"
+                );
+            }
+        }
+        supervisor.stop_all();
+    }
 }
 
 #[test]
@@ -758,81 +751,59 @@ fn the_supervisor_records_when_it_starts_a_child() {
     supervisor.stop_all();
 }
 
+/// 两种停因在日志里可区分：开关关闭记 `switch off`（不得写成 `manifest removed`），
+/// 清单被删除记 `manifest removed`。
 #[test]
-fn removing_a_manifest_records_why_the_child_stopped() {
-    let _guard = spawn_serial_guard();
-    let dir = tempfile::tempdir().unwrap();
-    let workdir = dir.path();
-    let marker = workdir.join("child.pid");
-    let child = write_fake_child(workdir, &marker);
-    let layout = layout_for(workdir);
-    write_manifest(
-        &layout.manifests_dir(),
-        "demo",
-        &child,
-        "example_plugin_switch",
-    );
-    enable(workdir, "example_plugin_switch");
+fn stop_reasons_are_recorded_and_distinguishable() {
+    let cases = [
+        ("switch off", false, "switch off", Some("manifest removed")),
+        ("manifest removed", true, "manifest removed", None),
+    ];
+    for (case, remove_manifest, expected_reason, forbidden) in cases {
+        let _guard = spawn_serial_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path();
+        let marker = workdir.join("child.pid");
+        let child = write_fake_child(workdir, &marker);
+        let layout = layout_for(workdir);
+        write_manifest(
+            &layout.manifests_dir(),
+            "demo",
+            &child,
+            "example_plugin_switch",
+        );
+        let flags = workdir.join(".yi-agent/flags.json");
+        enable(workdir, "example_plugin_switch");
 
-    let mut supervisor = supervisor_for(workdir, "dev");
-    supervisor.reconcile();
-    assert!(wait_for_pid_marker(&marker), "child should start");
+        let mut supervisor = supervisor_for(workdir, "dev");
+        supervisor.reconcile();
+        assert!(wait_for_pid_marker(&marker), "{case}: child should start");
 
-    // 清单消失（插件被卸载）→ 必须记下是**这个**原因，而不是"开关关闭"。
-    std::fs::remove_file(layout.manifests_dir().join("demo.json")).unwrap();
-    supervisor.reconcile();
+        if remove_manifest {
+            std::fs::remove_file(layout.manifests_dir().join("demo.json")).unwrap();
+        } else {
+            std::fs::write(&flags, r#"{"flags":{"example_plugin_switch":false}}"#).unwrap();
+        }
+        supervisor.reconcile();
 
-    let log = layout.logs_dir().join("demo.log");
-    assert!(
-        wait_until(
-            || std::fs::read_to_string(&log)
-                .map(|text| text.contains("manifest removed"))
-                .unwrap_or(false),
-            "the stop reason to reach the log"
-        ),
-        "a stop caused by a removed manifest must say so"
-    );
-}
-
-#[test]
-fn switching_off_records_a_different_reason_than_removing_the_manifest() {
-    let _guard = spawn_serial_guard();
-    let dir = tempfile::tempdir().unwrap();
-    let workdir = dir.path();
-    let marker = workdir.join("child.pid");
-    let child = write_fake_child(workdir, &marker);
-    let layout = layout_for(workdir);
-    write_manifest(
-        &layout.manifests_dir(),
-        "demo",
-        &child,
-        "example_plugin_switch",
-    );
-    let flags = workdir.join(".yi-agent/flags.json");
-    enable(workdir, "example_plugin_switch");
-
-    let mut supervisor = supervisor_for(workdir, "dev");
-    supervisor.reconcile();
-    assert!(wait_for_pid_marker(&marker), "child should start");
-
-    std::fs::write(&flags, r#"{"flags":{"example_plugin_switch":false}}"#).unwrap();
-    supervisor.reconcile();
-
-    let log = layout.logs_dir().join("demo.log");
-    assert!(
-        wait_until(
-            || std::fs::read_to_string(&log)
-                .map(|text| text.contains("switch off"))
-                .unwrap_or(false),
-            "the switch-off reason to reach the log"
-        ),
-        "a stop caused by the switch must be distinguishable from a removed manifest"
-    );
-    let text = std::fs::read_to_string(&log).unwrap();
-    assert!(
-        !text.contains("manifest removed"),
-        "the manifest is still there; the reason must not be misattributed: {text:?}"
-    );
+        let log = layout.logs_dir().join("demo.log");
+        assert!(
+            wait_until(
+                || std::fs::read_to_string(&log)
+                    .map(|text| text.contains(expected_reason))
+                    .unwrap_or(false),
+                "the stop reason to reach the log"
+            ),
+            "{case}: a stop caused by {expected_reason:?} must say so"
+        );
+        if let Some(forbidden) = forbidden {
+            let text = std::fs::read_to_string(&log).unwrap();
+            assert!(
+                !text.contains(forbidden),
+                "{case}: the reason must not be misattributed as {forbidden:?}: {text:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -983,167 +954,143 @@ fn a_live_orphan_that_answers_is_published_after_a_daemon_restart() {
     supervisor.stop_all();
 }
 
-/// 声明了查询通道、但没人在听：不该进转发表。
+/// 转发表只登记「清单声明了 + 真有人在听」的通道：
 ///
-/// 路由的唯一意义是「能连上」；把连不上的路径登进去只会让查询等到超时。
+/// - 声明了、但没人在听 → 不登记（路由的唯一意义是「能连上」）；
+/// - 没声明，即使那个路径上碰巧有人在听 → 也不登记（路由来自清单的**声明**，
+///   不是来自「某个文件恰好存在」，否则宿主就变成了任意本地 socket 的代理）。
 #[test]
-fn a_declared_socket_with_no_listener_is_not_published() {
-    let _guard = spawn_serial_guard();
-    let dir = tempfile::tempdir().unwrap();
-    let workdir = dir.path();
-    let child = write_fake_child(workdir, &workdir.join("child.pid"));
-    let layout = layout_for(workdir);
-    // 开关关着，故 reconcile 不会起子进程；socket 也没人 bind。
-    let _manifest = write_manifest_with_query_socket(
-        &layout.manifests_dir(),
-        "demo",
-        &child,
-        "example_plugin_switch",
-        "{workdir}/.yi-agent/query.sock",
-    );
+fn unpublished_query_socket_matrix() {
+    let cases = [
+        ("declared socket with no listener", true),
+        ("manifest without a query socket", false),
+    ];
+    for (case, declares_socket) in cases {
+        let _guard = spawn_serial_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path();
+        let marker = workdir.join("child.pid");
+        let child = write_fake_child(workdir, &marker);
+        let layout = layout_for(workdir);
+        // 缰绳活到 reconcile 之后；否则 stray socket 已被 close，就测不到「声明」语义了。
+        let _stray_listener;
+        if declares_socket {
+            // 开关关着，故 reconcile 不会起子进程；socket 也没人 bind。
+            let _manifest = write_manifest_with_query_socket(
+                &layout.manifests_dir(),
+                "demo",
+                &child,
+                "example_plugin_switch",
+                "{workdir}/.yi-agent/query.sock",
+            );
+        } else {
+            write_manifest(
+                &layout.manifests_dir(),
+                "demo",
+                &child,
+                "example_plugin_switch",
+            );
+            enable(workdir, "example_plugin_switch");
+            // 在常见位置放一个真在监听的 socket。
+            let stray = workdir.join(".yi-agent").join("query.sock");
+            std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
+            _stray_listener = std::os::unix::net::UnixListener::bind(&stray).unwrap();
+        }
 
-    let mut supervisor = supervisor_for(workdir, "dev");
-    supervisor.reconcile();
-
-    assert!(
-        supervisor.query_sockets().is_empty(),
-        "a socket nobody listens on must not be published"
-    );
-    supervisor.stop_all();
+        let mut supervisor = supervisor_for(workdir, "dev");
+        supervisor.reconcile();
+        if !declares_socket {
+            assert!(
+                wait_for_pid_marker(&marker),
+                "{case}: the child should be running"
+            );
+        }
+        assert!(
+            supervisor.query_sockets().is_empty(),
+            "{case}: must not be published, got {:?}",
+            supervisor.query_sockets()
+        );
+        supervisor.stop_all();
+    }
 }
 
-/// 清单没声明查询通道：即使那个路径上碰巧有人在听，也不该登记。
-///
-/// 路由来自清单的**声明**，不是来自「某个文件恰好存在」——否则宿主就变成了
-/// 任意本地 socket 的代理。
+/// 全局 flag 关（`flags.json` 里没有这个键）或 stable 构建（flag 恒关）→ 子进程
+/// 绝不能被起；前者从清单出发（不扫 flags.json 里有什么），后者忽略 flags.json。
 #[test]
-fn a_manifest_without_a_query_socket_is_never_published() {
-    let _guard = spawn_serial_guard();
-    let dir = tempfile::tempdir().unwrap();
-    let workdir = dir.path();
-    let marker = workdir.join("child.pid");
-    let child = write_fake_child(workdir, &marker);
-    let layout = layout_for(workdir);
-    write_manifest(
-        &layout.manifests_dir(),
-        "demo",
-        &child,
-        "example_plugin_switch",
-    );
-    enable(workdir, "example_plugin_switch");
+fn a_manifest_that_may_not_run_never_starts() {
+    let cases = [
+        ("global flag off", false, "dev"),
+        ("release build ignores flags.json", true, "release"),
+    ];
+    for (case, enable_flag, build_kind) in cases {
+        let _guard = spawn_serial_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path();
+        let marker = workdir.join("child.pid");
+        let child = write_fake_child(workdir, &marker);
+        write_manifest(
+            &layout_for(workdir).manifests_dir(),
+            "demo",
+            &child,
+            "example_plugin_switch",
+        );
+        if enable_flag {
+            enable(workdir, "example_plugin_switch");
+        }
 
-    // 在常见位置放一个真在监听的 socket。
-    let stray = workdir.join(".yi-agent").join("query.sock");
-    std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
-    let _listener = std::os::unix::net::UnixListener::bind(&stray).unwrap();
-
-    let mut supervisor = supervisor_for(workdir, "dev");
-    supervisor.reconcile();
-    assert!(wait_for_pid_marker(&marker), "the child should be running");
-
-    assert!(
-        supervisor.query_sockets().is_empty(),
-        "a manifest that declares no query channel must never be published: {:?}",
-        supervisor.query_sockets()
-    );
-    supervisor.stop_all();
+        let mut supervisor = supervisor_for(workdir, build_kind);
+        supervisor.reconcile();
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!marker.exists(), "{case}: child must not start");
+        supervisor.stop_all();
+    }
 }
 
-/// 全局 flag 关（`flags.json` 里没有这个键）→ 子进程绝不能被起。
-#[test]
-fn a_manifest_whose_global_flag_is_off_is_stopped() {
-    let _guard = spawn_serial_guard();
-    let dir = tempfile::tempdir().unwrap();
-    let workdir = dir.path();
-    let marker = workdir.join("child.pid");
-    let child = write_fake_child(workdir, &marker);
-    write_manifest(
-        &layout_for(workdir).manifests_dir(),
-        "demo",
-        &child,
-        "example_plugin_switch",
-    );
-
-    let mut supervisor = supervisor_for(workdir, "dev");
-    supervisor.reconcile();
-    std::thread::sleep(Duration::from_millis(150));
-    assert!(!marker.exists(), "flag off must never start the child");
-    supervisor.stop_all();
-}
-
-/// 全局 flag 开 → 起进程，**与项目层无关**。
-///
-/// 这是刻意的：项目开关归插件解析，supervisor 停掉它就断了恢复路径。
+/// 全局 flag 开 → 起进程，**与项目层无关**（项目开关归插件解析，supervisor 停掉
+/// 它就断了恢复路径）；清单自述的 `switch_key` 不要求在宿主注册表登记——清单说
+/// 开、flags.json 也开着它，进程就该起来。
 #[test]
 fn a_manifest_whose_global_flag_is_on_is_started() {
-    let _guard = spawn_serial_guard();
-    let dir = tempfile::tempdir().unwrap();
-    let workdir = dir.path();
-    let marker = workdir.join("child.pid");
-    let child = write_fake_child(workdir, &marker);
-    write_manifest(
-        &layout_for(workdir).manifests_dir(),
-        "demo",
-        &child,
-        "example_plugin_switch",
-    );
-    enable(workdir, "example_plugin_switch");
+    // (case, switch_key, build_kind, extra manifest fields, 是否打开全局 flag)
+    let cases = [
+        (
+            "registered switch key",
+            "example_plugin_switch",
+            "dev",
+            "",
+            true,
+        ),
+        ("manifest-declared switch key", "demo_on", "dev", "", true),
+        (
+            "release build starts an always_on manifest without flags.json",
+            "example_plugin_switch",
+            "release",
+            r#","always_on":true"#,
+            false,
+        ),
+    ];
+    for (case, switch_key, build_kind, extra, enable_flag) in cases {
+        let _guard = spawn_serial_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path();
+        let marker = workdir.join("child.pid");
+        let child = write_fake_child(workdir, &marker);
+        write_manifest_json(
+            &layout_for(workdir).manifests_dir(),
+            "demo",
+            &child,
+            switch_key,
+            extra,
+        );
+        if enable_flag {
+            enable(workdir, switch_key);
+        }
 
-    let mut supervisor = supervisor_for(workdir, "dev");
-    supervisor.reconcile();
-    assert!(wait_for_pid_marker(&marker), "flag on must start the child");
-    supervisor.stop_all();
-}
-
-/// stable 构建里 flag 恒关，哪怕 flags.json 写着 true。
-#[test]
-fn a_release_build_never_starts_a_flagged_manifest() {
-    let _guard = spawn_serial_guard();
-    let dir = tempfile::tempdir().unwrap();
-    let workdir = dir.path();
-    let marker = workdir.join("child.pid");
-    let child = write_fake_child(workdir, &marker);
-    write_manifest(
-        &layout_for(workdir).manifests_dir(),
-        "demo",
-        &child,
-        "example_plugin_switch",
-    );
-    enable(workdir, "example_plugin_switch");
-
-    let mut supervisor = supervisor_for(workdir, "release");
-    supervisor.reconcile();
-    std::thread::sleep(Duration::from_millis(150));
-    assert!(
-        !marker.exists(),
-        "a stable build must ignore flags.json entirely"
-    );
-    supervisor.stop_all();
-}
-
-/// 显式声明 `always_on: true` 的清单即使在 release 构建且无 flags.json 时也会启动。
-#[test]
-fn a_release_build_starts_an_always_on_manifest() {
-    let _guard = spawn_serial_guard();
-    let dir = tempfile::tempdir().unwrap();
-    let workdir = dir.path();
-    let marker = workdir.join("child.pid");
-    let child = write_fake_child(workdir, &marker);
-    write_manifest_json(
-        &layout_for(workdir).manifests_dir(),
-        "demo",
-        &child,
-        "example_plugin_switch",
-        r#","always_on":true"#,
-    );
-
-    let mut supervisor = supervisor_for(workdir, "release");
-    supervisor.reconcile();
-    assert!(
-        wait_for_pid_marker(&marker),
-        "an always_on manifest must start in release builds without flags.json"
-    );
-    supervisor.stop_all();
+        let mut supervisor = supervisor_for(workdir, build_kind);
+        supervisor.reconcile();
+        assert!(wait_for_pid_marker(&marker), "{case}: the child must start");
+        supervisor.stop_all();
+    }
 }
 
 /// 只有注册表里的名字才能开：`read_at` 对未注册的键一律返回 `None`。
@@ -1173,32 +1120,6 @@ fn a_switch_key_no_manifest_declares_never_starts_anything() {
     assert!(
         !marker.exists(),
         "a key no manifest declares must never switch anything on"
-    );
-    supervisor.stop_all();
-}
-
-#[test]
-fn a_manifest_declared_switch_starts_the_child_without_a_registry_entry() {
-    // 第二个插件不该为了一个开关去改主程序：清单说 `switch_key: demo_on`，
-    // flags.json 里也开着它，进程就该起来。
-    let _guard = spawn_serial_guard();
-    let dir = tempfile::tempdir().unwrap();
-    let workdir = dir.path();
-    let marker = workdir.join("child.pid");
-    let child = write_fake_child(workdir, &marker);
-    write_manifest(
-        &layout_for(workdir).manifests_dir(),
-        "demo",
-        &child,
-        "demo_on",
-    );
-    enable(workdir, "demo_on");
-
-    let mut supervisor = supervisor_for(workdir, "dev");
-    supervisor.reconcile();
-    assert!(
-        wait_for_pid_marker(&marker),
-        "a manifest-declared switch must start its own child"
     );
     supervisor.stop_all();
 }

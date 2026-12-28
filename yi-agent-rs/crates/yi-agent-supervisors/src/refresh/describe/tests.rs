@@ -29,6 +29,11 @@ fn capture_accepts_exactly_the_limit_and_rejects_the_next_byte() {
     assert!(!capture.truncated);
     let error = capture.push(b"x").expect_err("one more byte must fail");
     assert!(matches!(error, DescribeError::StdoutLimit(l) if l == limit));
+
+    // 非 UTF-8 内容由 text() 明确拒绝，而不是静默替换。
+    let mut non_utf8 = Capture::new(16, true);
+    non_utf8.push(b"\xff").unwrap();
+    assert!(matches!(non_utf8.text(), Err(DescribeError::InvalidUtf8)));
 }
 
 #[test]
@@ -40,13 +45,6 @@ fn capture_with_a_soft_limit_truncates_and_keeps_reading() {
     // 继续 push 不报错——stderr 超限后仍要排空，否则会堵住 stdout。
     capture.push(&[b'y'; 4096]).expect("draining continues");
     assert_eq!(capture.bytes.len(), 64);
-}
-
-#[test]
-fn capture_text_is_strict_utf8() {
-    let mut capture = Capture::new(16, true);
-    capture.push(b"\xff").unwrap();
-    assert!(matches!(capture.text(), Err(DescribeError::InvalidUtf8)));
 }
 
 #[test]
@@ -63,30 +61,30 @@ fn diagnostic_keeps_the_first_line_within_the_character_budget() {
     assert!(diag_core(&diagnostic).chars().all(|c| c == '中'));
 }
 
+/// 诊断文本的边界情形：空 stderr → 空串；已截断的 capture → 以
+/// ` [truncated]` 结尾且长度有界；首行为空且已截断 → 仅返回 `[truncated]`
+/// （不得带前导空格）。
 #[test]
-fn diagnostic_of_an_empty_stderr_is_empty() {
-    let capture = Capture::new(64, false);
-    assert_eq!(capture.diagnostic(), "");
-}
+fn diagnostic_edge_cases() {
+    let empty = Capture::new(64, false);
+    assert_eq!(empty.diagnostic(), "", "empty stderr must be empty");
 
-#[test]
-fn diagnostic_of_a_truncated_capture_is_marked() {
-    let mut capture = Capture::new(8, false);
-    capture.push(&[b'z'; 64]).unwrap();
-    let diagnostic = capture.diagnostic();
-    assert!(diagnostic.ends_with(" [truncated]"));
+    let mut truncated = Capture::new(8, false);
+    truncated.push(&[b'z'; 64]).unwrap();
+    let diagnostic = truncated.diagnostic();
+    assert!(
+        diagnostic.ends_with(" [truncated]"),
+        "truncated capture must be marked: {diagnostic:?}"
+    );
     assert!(diagnostic.chars().count() <= 512);
-}
 
-#[test]
-fn diagnostic_of_an_empty_first_line_after_truncation_is_just_the_marker() {
-    let mut capture = Capture::new(4, false);
-    capture.push(b"abcd").unwrap();
-    capture.truncated = true;
-    // 首行为空、但 capture 已截断：不能返回 " [truncated]" 这种前导空格。
-    let mut empty = Capture::new(4, false);
-    empty.truncated = true;
-    assert_eq!(empty.diagnostic(), "[truncated]");
+    let mut empty_truncated = Capture::new(4, false);
+    empty_truncated.truncated = true;
+    assert_eq!(
+        empty_truncated.diagnostic(),
+        "[truncated]",
+        "empty first line plus truncation must be just the marker"
+    );
 }
 
 fn diag_core(diagnostic: &str) -> &str {
@@ -222,15 +220,19 @@ fn drain_stops_at_the_round_budget() {
 // 2. 可控时钟（目标状态断言 + 真实 backstop）
 // ---------------------------------------------------------------------------
 
-/// 旧 API 的背压回归：256 KiB 合法清单必须成功。
+/// 背压回归，两种方向：
+///
+/// - 256 KiB 合法清单必须成功（旧 API 的背压回归），且清单被替换；
+/// - 先写 2 MiB stderr、再输出小清单：stderr 超过 capture 上限也不能阻断 stdout。
 #[test]
-fn describe_drains_large_stdout_without_a_false_timeout() {
+fn describe_drains_large_streams_without_a_false_timeout() {
     let fixture = PluginFixture::new();
     let plugin = fixture.plugin("a", "small", 256 * 1024, 0);
     let before = std::fs::read(&plugin.stored).unwrap();
     assert_eq!(
         refreshed_with_a_wide_budget(&fixture),
-        vec!["a".to_string()]
+        vec!["a".to_string()],
+        "a 256 KiB manifest must not look like a hung plugin"
     );
     let after = std::fs::read(&plugin.stored).unwrap();
     assert_ne!(after, before);
@@ -238,19 +240,16 @@ fn describe_drains_large_stdout_without_a_false_timeout() {
         crate::manifest::SupervisorManifest::parse(std::str::from_utf8(&after).unwrap()).unwrap();
     assert!(parsed.stop_when_disabled);
     assert_eq!(parsed.args.last().unwrap().len(), 256 * 1024);
-}
 
-/// 先写 2 MiB stderr、再输出小清单：stderr 超过 capture 上限也不能阻断 stdout。
-#[test]
-fn describe_drains_stderr_after_its_capture_limit() {
-    let fixture = PluginFixture::new();
-    let plugin = fixture.plugin("a", "noisy", 0, 0);
-    let before = std::fs::read(&plugin.stored).unwrap();
+    let noisy_fixture = PluginFixture::new();
+    let noisy = noisy_fixture.plugin("a", "noisy", 0, 0);
+    let before = std::fs::read(&noisy.stored).unwrap();
     assert_eq!(
-        refreshed_with_a_wide_budget(&fixture),
-        vec!["a".to_string()]
+        refreshed_with_a_wide_budget(&noisy_fixture),
+        vec!["a".to_string()],
+        "2 MiB of stderr must not block stdout"
     );
-    let after = std::fs::read(&plugin.stored).unwrap();
+    let after = std::fs::read(&noisy.stored).unwrap();
     assert_ne!(after, before);
     let parsed =
         crate::manifest::SupervisorManifest::parse(std::str::from_utf8(&after).unwrap()).unwrap();

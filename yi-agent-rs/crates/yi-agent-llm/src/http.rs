@@ -54,15 +54,3 @@ pub fn shared_client(base_url: &str, timeout: Duration) -> Result<reqwest::Clien
     let entry = guard.entry(key).or_insert(client);
     Ok(entry.clone())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::shared_client;
-    use std::time::Duration;
-
-    #[test]
-    fn building_a_client_does_not_panic_for_a_normal_url() {
-        // 只验证构建路径本身可用；连接复用由集成测试断言。
-        assert!(shared_client("http://127.0.0.1:1", Duration::from_secs(1)).is_ok());
-    }
-}

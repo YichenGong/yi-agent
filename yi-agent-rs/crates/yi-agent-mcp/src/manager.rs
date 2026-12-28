@@ -1460,21 +1460,22 @@ mod tests {
         assert_eq!(m.enabled_tools().len(), 0);
     }
 
+    /// 调用停用的 server 与不存在的 server 都返回 error 结果（不 panic）。
     #[test]
-    fn call_on_disabled_server_returns_error_result() {
+    fn call_on_disabled_or_unknown_server_returns_error_result() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let mut m = McpManager::new_for_test(true);
-        m.insert_server_with_tools_for_test("fs", cfg("npx"), false, vec![]);
-        let res = rt.block_on(m.call_tool("fs", "read", serde_json::json!({})));
-        assert!(res.is_error);
-    }
-
-    #[test]
-    fn call_unknown_server_returns_error_result() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let m = McpManager::new_for_test(true);
-        let res = rt.block_on(m.call_tool("nope", "x", serde_json::json!({})));
-        assert!(res.is_error);
+        let cases = [
+            ("disabled server", "fs", "read", true),
+            ("unknown server", "nope", "x", false),
+        ];
+        for (case, server, tool, insert_disabled) in cases {
+            let mut m = McpManager::new_for_test(true);
+            if insert_disabled {
+                m.insert_server_with_tools_for_test("fs", cfg("npx"), false, vec![]);
+            }
+            let res = rt.block_on(m.call_tool(server, tool, serde_json::json!({})));
+            assert!(res.is_error, "{case}: must return an error result");
+        }
     }
 
     /// 配置没变时 `reload` 不得重新探测——探测会 spawn 子进程并可能耗时 55s。
@@ -2162,133 +2163,121 @@ mod tests {
         McpManager::load_and_probe(cfg, dir).await.unwrap()
     }
 
+    /// `needs_reload` 的状态矩阵：无变化 / 文件变化 / 缓存过期 / 缓存新鲜 /
+    /// 过期但处于退避 / 停用 server 过期 / 总开关关闭。
+    ///
+    /// 每个 case 都先 `manager_in_sync`（`last_seen` 对齐磁盘现状），再施加该
+    /// case 的差异，断言是否触发重载。
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
-    async fn needs_reload_is_false_when_nothing_changed() {
-        let dir = tempfile::TempDir::new().unwrap();
-        write_mcp(dir.path(), r#"{"mcpServers":{"fs":{"command":"npx"}}}"#);
-        let _serial = seam_guard();
-        let _seam = SeamGuard;
-        install_failing_connector();
-        let mgr = manager_in_sync(dir.path()).await;
-        assert!(!mgr.needs_reload(dir.path(), now_unix()));
-    }
+    async fn needs_reload_state_matrix() {
+        #[derive(Clone, Copy)]
+        enum CachePrepare {
+            None,
+            Expired,
+            Fresh,
+            ExpiredBackedOff,
+        }
 
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn needs_reload_is_true_when_the_file_changed() {
-        let dir = tempfile::TempDir::new().unwrap();
-        write_mcp(dir.path(), r#"{"mcpServers":{"fs":{"command":"npx"}}}"#);
-        let _serial = seam_guard();
-        let _seam = SeamGuard;
-        install_failing_connector();
-        let mgr = manager_in_sync(dir.path()).await;
+        // (case, 磁盘 mcp.json, 缓存准备, 缓存条目的 enabled, 可选的改写 mcp.json, 期望)
+        let cases = [
+            (
+                "nothing changed",
+                r#"{"mcpServers":{"fs":{"command":"npx"}}}"#,
+                CachePrepare::None,
+                true,
+                None,
+                false,
+            ),
+            (
+                "file changed",
+                r#"{"mcpServers":{"fs":{"command":"npx"}}}"#,
+                CachePrepare::None,
+                true,
+                Some(r#"{"mcpServers":{"fs":{"command":"uvx"}}}"#),
+                true,
+            ),
+            (
+                "cache entry expired",
+                r#"{"mcpServers":{"fs":{"command":"npx"}}}"#,
+                CachePrepare::Expired,
+                true,
+                None,
+                true,
+            ),
+            (
+                "cache is fresh",
+                r#"{"mcpServers":{"fs":{"command":"npx"}}}"#,
+                CachePrepare::Fresh,
+                true,
+                None,
+                false,
+            ),
+            (
+                "stale entry is backed off",
+                r#"{"mcpServers":{"fs":{"command":"npx"}}}"#,
+                CachePrepare::ExpiredBackedOff,
+                true,
+                None,
+                false,
+            ),
+            (
+                "disabled expired server",
+                r#"{"mcpServers":{"fs":{"command":"npx","enabled":false}}}"#,
+                CachePrepare::Expired,
+                false,
+                None,
+                false,
+            ),
+            (
+                "master off",
+                r#"{"enabled":false,"mcpServers":{"fs":{"command":"npx"}}}"#,
+                CachePrepare::Expired,
+                true,
+                None,
+                false,
+            ),
+        ];
+        for (case, config_json, cache_prepare, cache_enabled, rewrite_to, expected) in cases {
+            let dir = tempfile::TempDir::new().unwrap();
+            write_mcp(dir.path(), config_json);
+            let _serial = seam_guard();
+            let _seam = SeamGuard;
+            install_failing_connector();
+            let mgr = manager_in_sync(dir.path()).await;
 
-        write_mcp(dir.path(), r#"{"mcpServers":{"fs":{"command":"uvx"}}}"#);
-        assert!(mgr.needs_reload(dir.path(), now_unix()));
-    }
-
-    /// 配置没变、但缓存过期 ⇒ 触发重载(本 bug 的自愈入口)。
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn needs_reload_is_true_when_a_cache_entry_expired() {
-        let dir = tempfile::TempDir::new().unwrap();
-        write_mcp(dir.path(), r#"{"mcpServers":{"fs":{"command":"npx"}}}"#);
-        let _serial = seam_guard();
-        let _seam = SeamGuard;
-        install_failing_connector();
-        let mgr = manager_in_sync(dir.path()).await;
-
-        let mut cache = McpCache::load(dir.path());
-        cache.put("fs", &cfg("npx"), vec![], now_unix() - 25 * 3600);
-        cache.save(dir.path()).unwrap();
-
-        assert!(mgr.needs_reload(dir.path(), now_unix()));
-    }
-
-    /// 配置没变、缓存新鲜 ⇒ 不重载(防每轮重探)。
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn needs_reload_is_false_when_the_cache_is_fresh() {
-        let dir = tempfile::TempDir::new().unwrap();
-        write_mcp(dir.path(), r#"{"mcpServers":{"fs":{"command":"npx"}}}"#);
-        let _serial = seam_guard();
-        let _seam = SeamGuard;
-        install_failing_connector();
-        let mgr = manager_in_sync(dir.path()).await;
-
-        let mut cache = McpCache::load(dir.path());
-        cache.put("fs", &cfg("npx"), vec![], now_unix() - 23 * 3600);
-        cache.save(dir.path()).unwrap();
-
-        assert!(!mgr.needs_reload(dir.path(), now_unix()));
-    }
-
-    /// 过期 + 刚失败 ⇒ 不重载(否则每轮白跑一遍 reload + 重建 agent)。
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn needs_reload_is_false_while_a_stale_entry_is_backed_off() {
-        let dir = tempfile::TempDir::new().unwrap();
-        write_mcp(dir.path(), r#"{"mcpServers":{"fs":{"command":"npx"}}}"#);
-        let _serial = seam_guard();
-        let _seam = SeamGuard;
-        install_failing_connector();
-        let mgr = manager_in_sync(dir.path()).await;
-
-        let now = now_unix();
-        let mut cache = McpCache::load(dir.path());
-        let sc = cfg("npx");
-        cache.put("fs", &sc, vec![], now - 25 * 3600);
-        cache.note_failure("fs", &sc, now - 60);
-        cache.save(dir.path()).unwrap();
-
-        assert!(!mgr.needs_reload(dir.path(), now));
-    }
-
-    /// 停用的 server 过期后不能触发 reload(否则永久空转)。
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn needs_reload_is_false_for_a_disabled_expired_server() {
-        let dir = tempfile::TempDir::new().unwrap();
-        write_mcp(
-            dir.path(),
-            r#"{"mcpServers":{"fs":{"command":"npx","enabled":false}}}"#,
-        );
-        let _serial = seam_guard();
-        let _seam = SeamGuard;
-        install_failing_connector();
-        let mgr = manager_in_sync(dir.path()).await;
-
-        let now = now_unix();
-        let mut cache = McpCache::load(dir.path());
-        let mut sc = cfg("npx");
-        sc.enabled = false;
-        cache.put("fs", &sc, vec![], now - 25 * 3600);
-        cache.save(dir.path()).unwrap();
-
-        assert!(!mgr.needs_reload(dir.path(), now));
-    }
-
-    /// 总开关关闭时,任何过期条目都不能触发 reload。
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn master_off_suppresses_needs_reload() {
-        let dir = tempfile::TempDir::new().unwrap();
-        write_mcp(
-            dir.path(),
-            r#"{"enabled":false,"mcpServers":{"fs":{"command":"npx"}}}"#,
-        );
-        let _serial = seam_guard();
-        let _seam = SeamGuard;
-        install_failing_connector();
-        let mgr = manager_in_sync(dir.path()).await;
-
-        let now = now_unix();
-        let mut cache = McpCache::load(dir.path());
-        cache.put("fs", &cfg("npx"), vec![], now - 25 * 3600);
-        cache.save(dir.path()).unwrap();
-
-        assert!(!mgr.needs_reload(dir.path(), now));
+            let now = now_unix();
+            match cache_prepare {
+                CachePrepare::None => {}
+                CachePrepare::Expired => {
+                    let mut cache = McpCache::load(dir.path());
+                    let mut sc = cfg("npx");
+                    sc.enabled = cache_enabled;
+                    cache.put("fs", &sc, vec![], now - 25 * 3600);
+                    cache.save(dir.path()).unwrap();
+                }
+                CachePrepare::Fresh => {
+                    let mut cache = McpCache::load(dir.path());
+                    let mut sc = cfg("npx");
+                    sc.enabled = cache_enabled;
+                    cache.put("fs", &sc, vec![], now - 23 * 3600);
+                    cache.save(dir.path()).unwrap();
+                }
+                CachePrepare::ExpiredBackedOff => {
+                    let mut cache = McpCache::load(dir.path());
+                    let mut sc = cfg("npx");
+                    sc.enabled = cache_enabled;
+                    cache.put("fs", &sc, vec![], now - 25 * 3600);
+                    cache.note_failure("fs", &sc, now - 60);
+                    cache.save(dir.path()).unwrap();
+                }
+            }
+            if let Some(body) = rewrite_to {
+                write_mcp(dir.path(), body);
+            }
+            assert_eq!(mgr.needs_reload(dir.path(), now), expected, "{case}");
+            mgr.shutdown().await;
+        }
     }
 
     // ---- reload 分派 ----
@@ -2354,32 +2343,28 @@ mod tests {
     // 于是下一轮开跑前 `needs_reload` 返回 false,driver 不再重建 registry,
     // 新工具永远进不了 `ToolRegistry`。只看磁盘指纹是会被自己骗过的代理指标。
 
-    /// 快照里有新工具、registry 里没有 ⇒ 必须刷新。这正是「本轮 mcp_reload
-    /// 写盘 + 探测完,下一轮该把工具装进 registry」的那一刻。
+    /// `needs_registry_refresh` 的判定矩阵：快照有新工具 / registry 留旧名 /
+    /// server 被停用 / 非 MCP 工具不干扰 / 空快照。
     #[test]
-    fn needs_registry_refresh_when_the_snapshot_has_tools_the_registry_lacks() {
+    fn needs_registry_refresh_state_matrix() {
+        // 快照里有新工具、registry 里没有 ⇒ 必须刷新；refresh 后相等。
         let m = manager_with_fs_read();
-        let registry = ToolRegistry::new(); // 还没装任何 MCP 工具
+        let registry = ToolRegistry::new();
         assert!(
             m.needs_registry_refresh(&registry),
             "a registry missing the snapshot's tools must be reported stale"
         );
-
         let mut refreshed = registry.clone();
         m.refresh_registry(&mut refreshed);
         assert!(
             !m.needs_registry_refresh(&refreshed),
             "after refresh the registry matches the snapshot"
         );
-    }
 
-    /// 远端工具改名后,registry 里留着旧名 ⇒ 也必须刷新(否则模型会拿旧名调用)。
-    #[test]
-    fn needs_registry_refresh_when_the_registry_keeps_a_renamed_tool() {
+        // 远端工具改名后，registry 里留着旧名 ⇒ 必须刷新。
         let m = manager_with_fs_read();
         let mut registry = ToolRegistry::new();
         m.refresh_registry(&mut registry);
-
         m.replace_server_tools_for_test(
             "fs",
             vec![CachedTool {
@@ -2393,11 +2378,8 @@ mod tests {
             m.needs_registry_refresh(&registry),
             "an old tool name must count as stale"
         );
-    }
 
-    /// 停用某个 server 后,registry 里残留它的工具 ⇒ 必须刷新。
-    #[test]
-    fn needs_registry_refresh_after_a_server_is_disabled() {
+        // 停用 server 后 registry 里残留它的工具 ⇒ 必须刷新。
         let m = manager_with_fs_read();
         let mut registry = ToolRegistry::new();
         m.refresh_registry(&mut registry);
@@ -2406,31 +2388,23 @@ mod tests {
             m.needs_registry_refresh(&registry),
             "tools of a now-disabled server must be reported stale"
         );
-    }
 
-    /// 非 MCP 工具不该被算进「落后」的判定里:只有 `ToolSource::Mcp` 是 manager
-    /// 的责任范围,别的工具(内置/skills/插件)它管不着也不算错。
-    #[test]
-    fn needs_registry_refresh_ignores_non_mcp_tools() {
+        // 非 MCP 工具不参与「落后」判定；refresh 后不再落后。
         let m = manager_with_fs_read();
         let mut registry = ToolRegistry::new();
         registry.register(Arc::new(LocalTool));
         assert!(m.needs_registry_refresh(&registry));
-
         m.refresh_registry(&mut registry);
         assert!(
             !m.needs_registry_refresh(&registry),
             "an unrelated local tool must not be treated as a stale MCP tool"
         );
-    }
 
-    /// 空快照 + 空 MCP 工具集 ⇒ 不必刷新。否则每轮都会无谓重建一次 agent。
-    #[test]
-    fn needs_registry_refresh_is_false_for_an_empty_snapshot() {
-        let m = McpManager::empty();
+        // 空快照 + 只有非 MCP 工具 ⇒ 不必刷新。
+        let empty = McpManager::empty();
         let mut registry = ToolRegistry::new();
         registry.register(Arc::new(LocalTool));
-        assert!(!m.needs_registry_refresh(&registry));
+        assert!(!empty.needs_registry_refresh(&registry));
     }
 
     /// 过期 + 探测失败 ⇒ 工具沿用、error 非空、failed_at 被写。
@@ -3658,21 +3632,20 @@ mod map_result_tests {
     use rmcp::model::{CallToolResult, ContentBlock as McpContent};
     use yi_agent_core::message::{ContentBlock, ImageDetail, ImageSource};
 
+    /// 内容块映射表：文本透传、图片转 base64 且 detail=High、其它块转 JSON
+    /// 文本、工具层 `is_error` 透传。
     #[test]
-    fn text_block_maps_to_one_text_block() {
-        let out = map_result(CallToolResult::success(vec![McpContent::text("hello")]));
-        assert!(!out.is_error);
-        assert_eq!(out.content, vec![ContentBlock::Text("hello".into())]);
-    }
+    fn content_blocks_map_to_expected_tool_results() {
+        let text = map_result(CallToolResult::success(vec![McpContent::text("hello")]));
+        assert!(!text.is_error, "success must not be an error");
+        assert_eq!(text.content, vec![ContentBlock::Text("hello".into())]);
 
-    #[test]
-    fn image_block_maps_to_base64_image_with_high_detail() {
-        let out = map_result(CallToolResult::success(vec![McpContent::image(
+        let image = map_result(CallToolResult::success(vec![McpContent::image(
             "ZGF0YQ==",
             "image/png",
         )]));
         assert_eq!(
-            out.content,
+            image.content,
             vec![ContentBlock::Image {
                 source: ImageSource::Base64 {
                     media_type: "image/png".into(),
@@ -3680,52 +3653,52 @@ mod map_result_tests {
                 },
                 detail: ImageDetail::High,
                 path: None,
-            }]
+            }],
+            "image block must map to a base64 image with high detail"
         );
-    }
 
-    #[test]
-    fn non_text_block_maps_to_json_text() {
-        let out = map_result(CallToolResult::success(vec![McpContent::embedded_text(
+        let other = map_result(CallToolResult::success(vec![McpContent::embedded_text(
             "file:///x",
             "contents",
         )]));
-        assert_eq!(out.content.len(), 1);
-        match &out.content[0] {
+        assert_eq!(
+            other.content.len(),
+            1,
+            "non-text block maps to one text block"
+        );
+        match &other.content[0] {
             ContentBlock::Text(t) => {
                 assert!(t.contains("resource"), "expected resource JSON, got {t}");
                 assert!(t.contains("file:///x"), "expected uri JSON, got {t}");
             }
-            other => panic!("expected a text block, got {other:?}"),
+            block => panic!("expected a text block, got {block:?}"),
         }
+
+        let error = map_result(CallToolResult::error(vec![McpContent::text("boom")]));
+        assert!(error.is_error, "tool-level error flag must be preserved");
+        assert_eq!(error.content, vec![ContentBlock::Text("boom".into())]);
     }
 
+    /// 空内容兜底：有 `structuredContent` 时序列化成文本，否则给空文本块。
     #[test]
-    fn tool_level_error_flag_is_preserved() {
-        let out = map_result(CallToolResult::error(vec![McpContent::text("boom")]));
-        assert!(out.is_error);
-        assert_eq!(out.content, vec![ContentBlock::Text("boom".into())]);
-    }
-
-    #[test]
-    fn empty_content_with_structured_content_yields_structured_text() {
-        let result: CallToolResult = serde_json::from_value(serde_json::json!({
+    fn empty_content_falls_back_to_structured_or_empty_text() {
+        let structured: CallToolResult = serde_json::from_value(serde_json::json!({
             "content": [],
             "structuredContent": {"answer": 42}
         }))
         .unwrap();
-        let out = map_result(result);
         assert_eq!(
-            out.content,
-            vec![ContentBlock::Text("{\"answer\":42}".into())]
+            map_result(structured).content,
+            vec![ContentBlock::Text("{\"answer\":42}".into())],
+            "structuredContent must serialize to text when content is empty"
         );
-    }
 
-    #[test]
-    fn empty_content_without_structured_content_yields_empty_text() {
-        let result: CallToolResult =
+        let bare: CallToolResult =
             serde_json::from_value(serde_json::json!({"content": []})).unwrap();
-        let out = map_result(result);
-        assert_eq!(out.content, vec![ContentBlock::Text(String::new())]);
+        assert_eq!(
+            map_result(bare).content,
+            vec![ContentBlock::Text(String::new())],
+            "empty content without structuredContent must yield one empty text block"
+        );
     }
 }

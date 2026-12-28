@@ -634,25 +634,19 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_dead_socket_is_a_liveness_error() {
-        let dead = IpcError::Io(IoError::new(ErrorKind::ConnectionRefused, "refused"));
-        assert!(is_liveness_error(&dead));
-    }
-
-    #[test]
-    fn a_frame_too_large_is_not_a_liveness_error() {
-        assert!(!is_liveness_error(&IpcError::FrameTooLarge));
-    }
-
-    /// A read deadline is the transport telling us "no reply yet".
+    /// `is_liveness_error` 的分类矩阵，以及立刻带出的反面：期限类错误虽是
+    /// liveness 错误、要触发自愈，但**不能**被当成「请求没发出去」——a deadline
+    /// fires on the read side, so the daemon may have applied the request already;
+    /// `never_left_the_client` 决定了修复后能否重发单次写，判错会让 spawn 跑两遍。
     ///
-    /// macOS reports it as `EAGAIN` (`WouldBlock`), Linux may report `TimedOut`,
-    /// and neither used to count as a liveness failure -- so the self-heal path
-    /// that repairs a dead runtime and retries an idempotent request never ran
-    /// for a timeout on macOS.
+    /// 前提：死 socket（`ConnectionRefused`）与读取期限（`TimedOut` /
+    /// `WouldBlock` / `UnexpectedEof`；macOS 报 `EAGAIN`、Linux 报 `TimedOut`）
+    /// 都要触发自愈；`FrameTooLarge` 属于协议错，不算。
     #[test]
-    fn a_read_deadline_is_a_liveness_error() {
+    fn liveness_error_classification_matrix() {
+        let dead = IpcError::Io(IoError::new(ErrorKind::ConnectionRefused, "refused"));
+        assert!(is_liveness_error(&dead), "dead socket must self-heal");
+
         for kind in [
             ErrorKind::TimedOut,
             ErrorKind::WouldBlock,
@@ -661,45 +655,43 @@ mod tests {
             let error = IpcError::Io(IoError::new(kind, "no reply"));
             assert!(is_liveness_error(&error), "{kind:?} must self-heal");
         }
-    }
 
-    /// A timeout is *ambiguous*, never "the request never left".
-    ///
-    /// `never_left_the_client` decides whether a single-shot write may be resent
-    /// after a repair. A deadline fires on the read side, so the daemon may have
-    /// applied the request already; treating it as "never delivered" would let a
-    /// spawn happen twice.
-    #[test]
-    fn a_timeout_does_not_prove_the_request_never_left() {
         for kind in [ErrorKind::TimedOut, ErrorKind::WouldBlock] {
             let error = IpcError::Io(IoError::new(kind, "no reply"));
-            assert!(is_liveness_error(&error));
             assert!(
                 !crate::thread_root::never_left_the_client_for_test(&error),
                 "{kind:?} must stay on the ambiguous side"
             );
         }
+
+        assert!(
+            !is_liveness_error(&IpcError::FrameTooLarge),
+            "a frame-too-large protocol error must not trigger repair"
+        );
     }
 
     /// 陈旧 root 的判据：daemon 明确说「这个 session / root 我不认识」。
     /// 实测替换后的 daemon 对 send_message / spawn_agent / wait_agent / detach
-    /// 四条路径稳定返回 NotFound（见 spec §1.3）。
+    /// 四条路径稳定返回 NotFound（见 spec §1.3）；AuthorityDenied 同理。
     #[test]
-    fn a_not_found_response_marks_the_root_stale() {
-        let response = IpcResponse::Error {
-            code: yi_agent_store::ipc::IpcErrorCode::NotFound,
-            message: None,
-        };
-        assert!(is_stale_root_response(&response));
-    }
-
-    #[test]
-    fn an_authority_denied_response_marks_the_root_stale() {
-        let response = IpcResponse::Error {
-            code: yi_agent_store::ipc::IpcErrorCode::AuthorityDenied,
-            message: None,
-        };
-        assert!(is_stale_root_response(&response));
+    fn not_found_and_authority_denied_responses_mark_the_root_stale() {
+        let cases = [
+            ("not found", yi_agent_store::ipc::IpcErrorCode::NotFound),
+            (
+                "authority denied",
+                yi_agent_store::ipc::IpcErrorCode::AuthorityDenied,
+            ),
+        ];
+        for (case, code) in cases {
+            let response = IpcResponse::Error {
+                code,
+                message: None,
+            };
+            assert!(
+                is_stale_root_response(&response),
+                "{case} must mark root stale"
+            );
+        }
     }
 
     /// 业务拒绝绝不能被当成「root 过期」，否则一次参数错误就会触发 repair。

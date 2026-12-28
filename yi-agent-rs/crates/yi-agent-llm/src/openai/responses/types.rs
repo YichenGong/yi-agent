@@ -489,160 +489,125 @@ mod tests {
         assert_eq!(input[3]["content"][0]["text"], "next question");
     }
 
+    /// 加密思考的三种回放性质：reasoning item 排在 function_call 之前并带回
+    /// `encrypted_content`；必须带数组型 `summary` 字段（省略即 400）；捕获到的
+    /// `summary` 逐字回放、不能被压成 `[]`（B 方案核心）。
     #[test]
-    fn reasoning_item_is_replayed_before_function_call() {
+    fn reasoning_items_are_replayed_before_function_calls_with_verbatim_summary() {
         use yi_agent_core::{ContentBlock, ThinkingToken};
-        let req = ProviderRequest {
-            model: "gpt-6-sol".into(),
-            system: None,
-            messages: vec![Message::assistant(vec![
-                ContentBlock::Thinking {
-                    text: "".into(),
-                    token: ThinkingToken::Encrypted {
-                        encrypted_content: "enc-blob".into(),
-                        summary: vec![],
-                    },
-                },
-                ContentBlock::ToolUse {
-                    id: "call_1".into(),
-                    name: "read".into(),
-                    input: serde_json::json!({}),
-                },
-            ])],
-            tools: vec![],
-            params: GenParams::default(),
-            request_id: None,
-        };
-        let body = serde_json::to_value(responses_request_from(req)).unwrap();
-        let input = body["input"].as_array().unwrap();
-        let reasoning_at = input
-            .iter()
-            .position(|i| i["type"] == "reasoning")
-            .expect("reasoning item must be present");
-        let call_at = input
-            .iter()
-            .position(|i| i["type"] == "function_call")
-            .expect("function_call must be present");
-        assert!(
-            reasoning_at < call_at,
-            "reasoning must precede function_call"
-        );
-        assert_eq!(input[reasoning_at]["encrypted_content"], "enc-blob");
-    }
-
-    #[test]
-    fn replayed_reasoning_item_always_carries_a_summary_field() {
-        // 上游硬要求：reasoning item 必须带 `summary`，省略即 400
-        //（实测 `Missing required parameter: 'input[1].summary'`）。空数组也必须显式发。
-        use yi_agent_core::{ContentBlock, ThinkingToken};
-        let req = base_request(vec![Message::assistant(vec![
-            ContentBlock::Thinking {
-                text: "".into(),
-                token: ThinkingToken::Encrypted {
-                    encrypted_content: "enc-blob".into(),
-                    summary: vec![],
-                },
-            },
-            ContentBlock::ToolUse {
-                id: "call_1".into(),
-                name: "read".into(),
-                input: serde_json::json!({}),
-            },
-        ])]);
-        let body = serde_json::to_value(responses_request_from(req)).unwrap();
-        let input = body["input"].as_array().unwrap();
-        let reasoning = input
-            .iter()
-            .find(|i| i["type"] == "reasoning")
-            .expect("reasoning item must be present");
-        assert!(
-            reasoning.get("summary").is_some_and(|s| s.is_array()),
-            "reasoning item must carry an array `summary` field: {reasoning:?}"
-        );
-    }
-
-    #[test]
-    fn replayed_reasoning_item_carries_the_captured_summary_verbatim() {
-        // B 方案核心：捕获到的 `summary` 必须逐字回放，不能被压成 `[]`。
-        use yi_agent_core::{ContentBlock, ThinkingToken};
-        let summary = vec![
+        let captured = vec![
             serde_json::json!({"type": "summary_text", "text": "first"}),
             serde_json::json!({"type": "summary_text", "text": "second"}),
         ];
-        let req = base_request(vec![Message::assistant(vec![ContentBlock::Thinking {
-            text: "".into(),
-            token: ThinkingToken::Encrypted {
-                encrypted_content: "enc-blob".into(),
-                summary: summary.clone(),
-            },
-        }])]);
-        let body = serde_json::to_value(responses_request_from(req)).unwrap();
-        let input = body["input"].as_array().unwrap();
-        let reasoning = input
-            .iter()
-            .find(|i| i["type"] == "reasoning")
-            .expect("reasoning item must be present");
-        assert_eq!(
-            reasoning["summary"],
-            serde_json::Value::Array(summary),
-            "the captured summary must be replayed verbatim"
-        );
+        let cases = [
+            ("reasoning precedes function_call", vec![], "enc-blob"),
+            (
+                "captured summary is replayed verbatim",
+                captured.clone(),
+                "enc-blob",
+            ),
+        ];
+        for (case, summary, encrypted) in cases {
+            let req = ProviderRequest {
+                model: "gpt-6-sol".into(),
+                system: None,
+                messages: vec![Message::assistant(vec![
+                    ContentBlock::Thinking {
+                        text: "".into(),
+                        token: ThinkingToken::Encrypted {
+                            encrypted_content: encrypted.into(),
+                            summary,
+                        },
+                    },
+                    ContentBlock::ToolUse {
+                        id: "call_1".into(),
+                        name: "read".into(),
+                        input: serde_json::json!({}),
+                    },
+                ])],
+                tools: vec![],
+                params: GenParams::default(),
+                request_id: None,
+            };
+            let body = serde_json::to_value(responses_request_from(req)).unwrap();
+            let input = body["input"].as_array().unwrap();
+            let reasoning_at = input
+                .iter()
+                .position(|i| i["type"] == "reasoning")
+                .unwrap_or_else(|| panic!("{case}: reasoning item must be present"));
+            let call_at = input
+                .iter()
+                .position(|i| i["type"] == "function_call")
+                .unwrap_or_else(|| panic!("{case}: function_call must be present"));
+            assert!(
+                reasoning_at < call_at,
+                "{case}: reasoning must precede function_call"
+            );
+            let reasoning = &input[reasoning_at];
+            assert_eq!(reasoning["encrypted_content"], encrypted, "{case}");
+            assert!(
+                reasoning.get("summary").is_some_and(|s| s.is_array()),
+                "{case}: reasoning item must carry an array `summary` field: {reasoning:?}"
+            );
+            if case.starts_with("captured") {
+                assert_eq!(
+                    reasoning["summary"],
+                    serde_json::Value::Array(captured.clone()),
+                    "{case}: the captured summary must be replayed verbatim"
+                );
+            }
+        }
     }
 
-    /// 第二轮（带历史）时，回放的 assistant 文本 item 必须显式带
-    /// `type: "message"`：网关（kev-router）对缺少 type 的 assistant
-    /// message 会按上游路由分流，部分路由直接 400 `invalid_model_request`，
-    /// 表现为「第一轮正常、第二轮（工具往返后带 assistant 历史）失败」。
-    /// user item 缺 type 也能过，但 assistant 文本 item 必须补。
+    /// 回放的 assistant 文本 item 必须显式带 `type: "message"`：网关
+    /// （kev-router）对缺少 type 的 assistant message 会按上游路由分流，部分
+    /// 路由直接 400 `invalid_model_request`，表现为「第一轮正常、第二轮（工具
+    /// 往返后带 assistant 历史）失败」；user item 缺 type 也能过，但 assistant
+    /// 文本 item 必须补。这里同时覆盖纯对话历史与工具往返历史。
     #[test]
-    fn assistant_text_item_carries_explicit_message_type() {
-        let req = base_request(vec![
-            Message::user("run ls"),
-            Message::assistant(vec![ContentBlock::Text("running".into())]),
-        ]);
-        let body = serde_json::to_value(responses_request_from(req)).unwrap();
-        let input = body["input"].as_array().unwrap();
-
-        let assistant = input
-            .iter()
-            .find(|i| i["role"] == "assistant")
-            .expect("assistant item present");
-        assert_eq!(
-            assistant["type"], "message",
-            "assistant text item must carry type=message: {assistant:?}"
-        );
-        assert_eq!(assistant["content"][0]["type"], "output_text");
-    }
-
-    /// 真实故障形态：工具往返后回到第二轮，历史里同时有 assistant 文本、
-    /// function_call 与 function_call_output，assistant 文本 item 仍必须是
-    /// `type=message`，否则整轮被网关 400 拒绝。
-    #[test]
-    fn assistant_text_item_typed_in_tool_round_trip_history() {
-        let req = base_request(vec![
-            Message::user("run ls"),
-            Message::assistant(vec![
-                ContentBlock::Text("running".into()),
-                ContentBlock::ToolUse {
-                    id: "call_1".into(),
-                    name: "bash".into(),
-                    input: serde_json::json!({"command": "ls"}),
-                },
-            ]),
-            Message::tool_results(vec![ContentBlock::ToolResult {
-                tool_use_id: "call_1".into(),
-                content: vec![ContentBlock::Text("a.txt".into())],
-                is_error: false,
-            }]),
-        ]);
-        let body = serde_json::to_value(responses_request_from(req)).unwrap();
-        let input = body["input"].as_array().unwrap();
-
-        let assistant = input
-            .iter()
-            .find(|i| i["role"] == "assistant")
-            .expect("assistant item present");
-        assert_eq!(assistant["type"], "message", "{assistant:?}");
+    fn assistant_text_items_carry_explicit_message_type() {
+        let cases = [
+            (
+                "plain conversation history",
+                vec![
+                    Message::user("run ls"),
+                    Message::assistant(vec![ContentBlock::Text("running".into())]),
+                ],
+            ),
+            (
+                "tool round-trip history",
+                vec![
+                    Message::user("run ls"),
+                    Message::assistant(vec![
+                        ContentBlock::Text("running".into()),
+                        ContentBlock::ToolUse {
+                            id: "call_1".into(),
+                            name: "bash".into(),
+                            input: serde_json::json!({"command": "ls"}),
+                        },
+                    ]),
+                    Message::tool_results(vec![ContentBlock::ToolResult {
+                        tool_use_id: "call_1".into(),
+                        content: vec![ContentBlock::Text("a.txt".into())],
+                        is_error: false,
+                    }]),
+                ],
+            ),
+        ];
+        for (case, messages) in cases {
+            let body =
+                serde_json::to_value(responses_request_from(base_request(messages))).unwrap();
+            let input = body["input"].as_array().unwrap();
+            let assistant = input
+                .iter()
+                .find(|i| i["role"] == "assistant")
+                .unwrap_or_else(|| panic!("{case}: assistant item present"));
+            assert_eq!(
+                assistant["type"], "message",
+                "{case}: assistant text item must carry type=message: {assistant:?}"
+            );
+            assert_eq!(assistant["content"][0]["type"], "output_text", "{case}");
+        }
     }
 
     // ---- 以下为超出 brief 的防御性用例 ----

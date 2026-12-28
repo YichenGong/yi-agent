@@ -151,13 +151,17 @@ mod tests {
 
     #[test]
     fn real_maas_rejection_is_transient() {
-        assert!(is_transient_gateway_rejection(400, REAL_MAAS_BODY));
-    }
-
-    #[test]
-    fn the_same_marker_is_transient_on_any_server_side_status() {
-        // 网关换状态码（500）但标记不变时仍然算瞬时。
-        assert!(is_transient_gateway_rejection(500, REAL_MAAS_BODY));
+        // 线上原始 400 形态，以及网关换状态码（500）但标记不变的情况：都算瞬时。
+        let cases = [
+            ("real MaaS rejection on 400", 400),
+            ("same marker on a server-side status", 500),
+        ];
+        for (case, status) in cases {
+            assert!(
+                is_transient_gateway_rejection(status, REAL_MAAS_BODY),
+                "{case}: status {status} must be treated as transient"
+            );
+        }
     }
 
     #[test]

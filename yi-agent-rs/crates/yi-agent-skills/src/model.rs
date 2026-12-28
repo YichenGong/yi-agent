@@ -131,23 +131,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn valid_names() {
-        assert!(is_valid_skill_name("skill-creator"));
-        assert!(is_valid_skill_name("foo"));
-        assert!(is_valid_skill_name("a"));
-        assert!(is_valid_skill_name("skill-creator-2"));
-        assert!(is_valid_skill_name("abc123"));
-    }
-
-    #[test]
-    fn invalid_names() {
-        assert!(!is_valid_skill_name(""));
-        assert!(!is_valid_skill_name("Skill-Creator")); // uppercase
-        assert!(!is_valid_skill_name("skill_creator")); // underscore
-        assert!(!is_valid_skill_name("skill creator")); // space
-        assert!(!is_valid_skill_name("-leading"));
-        assert!(!is_valid_skill_name("trailing-"));
-        assert!(!is_valid_skill_name("double--hyphen"));
-        assert!(!is_valid_skill_name(&"a".repeat(65))); // too long
+    fn skill_name_validity_matrix() {
+        let too_long = "a".repeat(65);
+        let cases: [(&str, bool); 13] = [
+            ("skill-creator", true),
+            ("foo", true),
+            ("a", true),
+            ("skill-creator-2", true),
+            ("abc123", true),
+            ("", false),
+            ("Skill-Creator", false), // uppercase
+            ("skill_creator", false), // underscore
+            ("skill creator", false), // space
+            ("-leading", false),
+            ("trailing-", false),
+            ("double--hyphen", false),
+            (too_long.as_str(), false), // too long
+        ];
+        for (name, expected) in cases {
+            assert_eq!(
+                is_valid_skill_name(name),
+                expected,
+                "is_valid_skill_name({name:?})"
+            );
+        }
     }
 }

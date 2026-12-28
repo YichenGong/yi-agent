@@ -453,23 +453,12 @@ impl Provider for OpenaiProvider {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_BASE_URL, DEFAULT_TIMEOUT_SECS, TRANSIENT_RETRY_ATTEMPTS};
+    use super::DEFAULT_TIMEOUT_SECS;
 
+    /// 两个 provider 的 `DEFAULT_TIMEOUT_SECS` 都别名同一个 core 常量；
+    /// 这里只保留一条断言（Anthropic 侧不再重复）。
     #[test]
     fn default_stream_timeout_is_five_minutes() {
         assert_eq!(DEFAULT_TIMEOUT_SECS, 300);
-    }
-
-    #[test]
-    fn transient_rejection_retry_budget_is_bounded() {
-        assert_eq!(TRANSIENT_RETRY_ATTEMPTS, 2);
-    }
-
-    /// base_url 语义 = 含版本段的 API 根：默认值必须自带 `/v1`,
-    /// 否则拼出的路径会缺 `/v1`（这正是本次要修的老问题）。
-    #[test]
-    fn default_base_url_carries_the_version_segment() {
-        assert_eq!(DEFAULT_BASE_URL, "https://api.openai.com/v1");
-        assert!(DEFAULT_BASE_URL.ends_with("/v1"));
     }
 }

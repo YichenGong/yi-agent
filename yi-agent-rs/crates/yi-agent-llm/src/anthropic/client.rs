@@ -219,13 +219,3 @@ impl Provider for AnthropicProvider {
         .await
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::DEFAULT_TIMEOUT_SECS;
-
-    #[test]
-    fn default_stream_timeout_is_five_minutes() {
-        assert_eq!(DEFAULT_TIMEOUT_SECS, 300);
-    }
-}

@@ -321,9 +321,12 @@ mod tests {
     use super::*;
     use yi_agent_core::{GenParams, ImageDetail, ImageSource, Message};
 
+    /// 请求的基本形状：模型名透传、`stream` 恒开；系统提示被提到顶层
+    /// （消息里的 `System` 与 `system` 字段按 `system` 在前合并）；`tool` 角色
+    /// 序列化成 `user`。
     #[test]
-    fn converts_simple_user_text_request() {
-        let req = ProviderRequest {
+    fn request_shape_covers_system_and_tool_roles() {
+        let simple = ProviderRequest {
             model: "claude-sonnet-4-5".to_string(),
             system: None,
             messages: vec![Message::user("hello")],
@@ -331,18 +334,15 @@ mod tests {
             params: GenParams::default(),
             request_id: None,
         };
-        let a: AnthropicRequest = req.into();
+        let a: AnthropicRequest = simple.into();
         assert_eq!(a.model, "claude-sonnet-4-5");
         assert_eq!(a.messages.len(), 1);
         assert_eq!(a.messages[0].role, "user");
         assert!(a.system.is_none());
         assert_eq!(a.tools.len(), 0);
         assert!(a.stream);
-    }
 
-    #[test]
-    fn pulls_system_message_to_top_level() {
-        let req = ProviderRequest {
+        let system_message = ProviderRequest {
             model: "claude-sonnet-4-5".to_string(),
             system: None,
             messages: vec![Message::system("be helpful"), Message::user("hi")],
@@ -350,15 +350,12 @@ mod tests {
             params: GenParams::default(),
             request_id: None,
         };
-        let a: AnthropicRequest = req.into();
+        let a: AnthropicRequest = system_message.into();
         assert_eq!(a.system.as_deref(), Some("be helpful"));
         assert_eq!(a.messages.len(), 1);
         assert_eq!(a.messages[0].role, "user");
-    }
 
-    #[test]
-    fn merges_system_field_and_system_message() {
-        let req = ProviderRequest {
+        let merged = ProviderRequest {
             model: "claude-sonnet-4-5".to_string(),
             system: Some("base prompt".to_string()),
             messages: vec![Message::system("extra instructions"), Message::user("hi")],
@@ -366,21 +363,18 @@ mod tests {
             params: GenParams::default(),
             request_id: None,
         };
-        let a: AnthropicRequest = req.into();
+        let a: AnthropicRequest = merged.into();
         assert_eq!(
             a.system.as_deref(),
             Some("base prompt\n\nextra instructions")
         );
-    }
 
-    #[test]
-    fn tool_role_serializes_as_user() {
         let result = ContentBlock::ToolResult {
             tool_use_id: "t1".into(),
             content: vec![ContentBlock::Text("ok".into())],
             is_error: false,
         };
-        let req = ProviderRequest {
+        let tool_result = ProviderRequest {
             model: "claude-sonnet-4-5".to_string(),
             system: None,
             messages: vec![Message::tool_results(vec![result])],
@@ -388,7 +382,7 @@ mod tests {
             params: GenParams::default(),
             request_id: None,
         };
-        let a: AnthropicRequest = req.into();
+        let a: AnthropicRequest = tool_result.into();
         assert_eq!(a.messages[0].role, "user");
     }
 
@@ -490,10 +484,13 @@ mod tests {
         assert_eq!(inner[1]["source"]["data"], "AAA");
     }
 
+    /// 两类思考块各有专属 wire 形状：`Signature` 仍发 `type: "thinking"` 且签名
+    /// 逐字保留、排在 `tool_use` 之前；`Redacted` 发 `type: "redacted_thinking"`
+    /// 且只有 `data`，不带 `signature`。
     #[test]
-    fn thinking_block_serializes_before_tool_use_with_verbatim_signature() {
+    fn thinking_block_wire_shapes() {
         use yi_agent_core::{ContentBlock, ThinkingToken};
-        let req = ProviderRequest {
+        let signed = ProviderRequest {
             model: "claude-opus-5-5".into(),
             system: None,
             messages: vec![Message::assistant(vec![
@@ -511,18 +508,14 @@ mod tests {
             params: GenParams::default(),
             request_id: None,
         };
-        let json = serde_json::to_value(AnthropicRequest::from(req)).unwrap();
+        let json = serde_json::to_value(AnthropicRequest::from(signed)).unwrap();
         let blocks = json["messages"][0]["content"].as_array().unwrap();
         assert_eq!(blocks[0]["type"], "thinking", "thinking must be first");
         assert_eq!(blocks[0]["signature"], "sig-part-1.sig-part-2", "verbatim");
         assert_eq!(blocks[0]["thinking"], "");
         assert_eq!(blocks[1]["type"], "tool_use", "tool_use must follow");
-    }
 
-    #[test]
-    fn redacted_thinking_serializes_as_its_own_type() {
-        use yi_agent_core::{ContentBlock, ThinkingToken};
-        let req = ProviderRequest {
+        let redacted = ProviderRequest {
             model: "claude-opus-5-5".into(),
             system: None,
             messages: vec![Message::assistant(vec![ContentBlock::Thinking {
@@ -533,7 +526,7 @@ mod tests {
             params: GenParams::default(),
             request_id: None,
         };
-        let json = serde_json::to_value(AnthropicRequest::from(req)).unwrap();
+        let json = serde_json::to_value(AnthropicRequest::from(redacted)).unwrap();
         let block = &json["messages"][0]["content"][0];
         assert_eq!(block["type"], "redacted_thinking");
         assert_eq!(block["data"], "enc-blob");
@@ -571,15 +564,18 @@ mod tests {
         }
     }
 
-    /// `disable_thinking` 必须让 Anthropic 请求省略 `thinking` 字段。
+    /// 思考开关与档位的三种组合：
     ///
-    /// 这是三条通道里唯一做不到「靠 effort 档位关闭」的一条：`thinking` 原本是
-    /// 无条件 `Some(adaptive)`。标题调用（20 字的分类任务）不需要推理，且推理
-    /// token 与正文共用 `max_tokens`，不关就会把额度烧光、返回空标题。
+    /// - `disable_thinking: true` 必须让请求省略 `thinking` 字段（三条通道里唯一
+    ///   做不到「靠 effort 档位关闭」的一条：`thinking` 原本无条件 `Some(adaptive)`，
+    ///   标题调用不关就会把与正文共用 `max_tokens` 的额度烧光）；
+    /// - 缺省（`None`）保持旧行为：`thinking` 照发 `adaptive`；
+    /// - 配了 `reasoning_effort` 时 `thinking` 带 `display: "summarized"`、无手工
+    ///   `budget_tokens`，并发出 `output_config.effort`。
     #[test]
-    fn disable_thinking_omits_the_thinking_field() {
+    fn thinking_and_effort_serialization_matrix() {
         use yi_agent_core::GenParams;
-        let req = ProviderRequest {
+        let disabled = ProviderRequest {
             model: "claude-sonnet-4-5".into(),
             system: Some("title".into()),
             messages: vec![Message::user("hi")],
@@ -591,7 +587,7 @@ mod tests {
             },
             request_id: None,
         };
-        let json = serde_json::to_value(AnthropicRequest::from(req)).unwrap();
+        let json = serde_json::to_value(AnthropicRequest::from(disabled)).unwrap();
         assert!(
             json.get("thinking").is_none(),
             "disable_thinking must drop the thinking field entirely: {json}"
@@ -600,13 +596,8 @@ mod tests {
             json.get("output_config").is_none(),
             "no effort configured, so no output_config"
         );
-    }
 
-    /// 缺省（`None`）保持旧行为：`thinking` 照发。零回归。
-    #[test]
-    fn thinking_stays_on_by_default() {
-        use yi_agent_core::GenParams;
-        let req = ProviderRequest {
+        let default = ProviderRequest {
             model: "claude-sonnet-4-5".into(),
             system: None,
             messages: vec![Message::user("hi")],
@@ -614,14 +605,10 @@ mod tests {
             params: GenParams::default(),
             request_id: None,
         };
-        let json = serde_json::to_value(AnthropicRequest::from(req)).unwrap();
+        let json = serde_json::to_value(AnthropicRequest::from(default)).unwrap();
         assert_eq!(json["thinking"]["type"], "adaptive");
-    }
 
-    #[test]
-    fn thinking_and_output_config_are_emitted_when_effort_set() {
-        use yi_agent_core::GenParams;
-        let req = ProviderRequest {
+        let with_effort = ProviderRequest {
             model: "claude-opus-5-5".into(),
             system: None,
             messages: vec![Message::user("hi")],
@@ -632,7 +619,7 @@ mod tests {
             },
             request_id: None,
         };
-        let json = serde_json::to_value(AnthropicRequest::from(req)).unwrap();
+        let json = serde_json::to_value(AnthropicRequest::from(with_effort)).unwrap();
         assert_eq!(json["thinking"]["type"], "adaptive");
         assert_eq!(json["thinking"]["display"], "summarized");
         assert!(
@@ -668,76 +655,70 @@ mod tests {
         }
     }
 
-    /// 嵌套于 `ToolResult` 内的 `ThinkingToken::None` 必须被丢弃。
-    /// 修复前该用例会触达 `From<ContentBlock>` 里的 `unreachable!` 而 panic。
+    /// 嵌套于 `ToolResult` 内的思考块都是非法 wire 形状（tool_result 只接受
+    /// text / image / document / search_result），无论带不带签名都必须丢弃；
+    /// 兄弟 `Text` 块须保留。`ThinkingToken::None` 那条修复前会触达
+    /// `From<ContentBlock>` 里的 `unreachable!` 而 panic。
     #[test]
-    fn tool_result_drops_nested_thinking_without_signature() {
+    fn tool_result_drops_nested_thinking_and_keeps_text() {
         use yi_agent_core::{ContentBlock, ThinkingToken};
-        let result = ContentBlock::ToolResult {
-            tool_use_id: "t1".into(),
-            content: vec![
+        let cases = [
+            (
+                "nested thinking without signature",
                 ContentBlock::Thinking {
                     text: "leaked".into(),
                     token: ThinkingToken::None,
                 },
-                ContentBlock::Text("tool output".into()),
-            ],
-            is_error: false,
-        };
-        let req = ProviderRequest {
-            model: "claude-opus-5-5".into(),
-            system: None,
-            messages: vec![Message::tool_results(vec![result])],
-            tools: vec![],
-            params: GenParams::default(),
-            request_id: None,
-        };
-        let json = serde_json::to_value(AnthropicRequest::from(req)).unwrap();
-        let inner = json["messages"][0]["content"][0]["content"]
-            .as_array()
-            .unwrap();
-        assert_eq!(inner.len(), 1, "nested Thinking must be dropped");
-        assert_eq!(inner[0]["type"], "text");
-        assert_no_nested_thinking(&json["messages"][0]["content"][0], "tool_result");
-    }
-
-    /// 嵌套于 `ToolResult` 内的 `ThinkingToken::Signature` 同样是非法 wire 形状
-    /// （tool_result 不接受 assistant 专属的 thinking 块），必须一并丢弃；
-    /// 兄弟 `Text` 块须保留。
-    #[test]
-    fn tool_result_drops_nested_signed_thinking_but_keeps_text() {
-        use yi_agent_core::{ContentBlock, ThinkingToken};
-        let result = ContentBlock::ToolResult {
-            tool_use_id: "t1".into(),
-            content: vec![
-                ContentBlock::Text("kept".into()),
+                "tool output",
+                false,
+            ),
+            (
+                "nested signed thinking",
                 ContentBlock::Thinking {
                     text: "".into(),
                     token: ThinkingToken::Signature("sig-part-1.sig-part-2".into()),
                 },
-            ],
-            is_error: false,
-        };
-        let req = ProviderRequest {
-            model: "claude-opus-5-5".into(),
-            system: None,
-            messages: vec![Message::tool_results(vec![result])],
-            tools: vec![],
-            params: GenParams::default(),
-            request_id: None,
-        };
-        let json = serde_json::to_value(AnthropicRequest::from(req)).unwrap();
-        let inner = json["messages"][0]["content"][0]["content"]
-            .as_array()
-            .unwrap();
-        assert_eq!(inner.len(), 1, "nested signed Thinking must be dropped");
-        assert_eq!(inner[0]["type"], "text");
-        assert_eq!(inner[0]["text"], "kept", "sibling text must survive");
-        assert_no_nested_thinking(&json["messages"][0]["content"][0], "tool_result");
-        assert!(
-            !serde_json::to_string(&json).unwrap().contains("sig-part-1"),
-            "the signature must not appear anywhere on the wire"
-        );
+                "kept",
+                true,
+            ),
+        ];
+        for (case, thinking, sibling_text, signed) in cases {
+            let blocks = if signed {
+                vec![ContentBlock::Text(sibling_text.into()), thinking]
+            } else {
+                vec![thinking, ContentBlock::Text(sibling_text.into())]
+            };
+            let result = ContentBlock::ToolResult {
+                tool_use_id: "t1".into(),
+                content: blocks,
+                is_error: false,
+            };
+            let req = ProviderRequest {
+                model: "claude-opus-5-5".into(),
+                system: None,
+                messages: vec![Message::tool_results(vec![result])],
+                tools: vec![],
+                params: GenParams::default(),
+                request_id: None,
+            };
+            let json = serde_json::to_value(AnthropicRequest::from(req)).unwrap();
+            let inner = json["messages"][0]["content"][0]["content"]
+                .as_array()
+                .unwrap();
+            assert_eq!(inner.len(), 1, "{case}: nested Thinking must be dropped");
+            assert_eq!(inner[0]["type"], "text", "{case}");
+            assert_eq!(
+                inner[0]["text"], sibling_text,
+                "{case}: sibling text must survive"
+            );
+            assert_no_nested_thinking(&json["messages"][0]["content"][0], "tool_result");
+            if signed {
+                assert!(
+                    !serde_json::to_string(&json).unwrap().contains("sig-part-1"),
+                    "{case}: the signature must not appear anywhere on the wire"
+                );
+            }
+        }
     }
 
     #[test]
