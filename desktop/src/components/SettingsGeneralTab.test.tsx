@@ -84,7 +84,7 @@ describe("SettingsGeneralTab font size", () => {
       ["大", "large"],
     ] as const;
 
-    for (const [currentLabel, current] of tiers) {
+    for (const [, current] of tiers) {
       cleanup();
       const onFontScaleChange = vi.fn();
       render(
@@ -94,7 +94,6 @@ describe("SettingsGeneralTab font size", () => {
           onFontScaleChange={onFontScaleChange}
         />,
       );
-      expect(currentLabel).toBeTruthy();
       for (const [label, value] of tiers) {
         expect(
           screen.getByRole("button", { name: label }).getAttribute("aria-pressed"),

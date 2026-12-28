@@ -268,7 +268,7 @@ describe("ThreadSidebar", () => {
     expect(header.querySelector('button[aria-label="Expand"]')).not.toBeNull();
   });
 
-  it("相邻文件夹分组之间留出空档", () => {
+  it("keeps adjacent folder group wrappers under a shared list parent", () => {
     const { container } = renderSidebar();
     const headers = Array.from(container.querySelectorAll<HTMLElement>("[data-ws-header]"));
     const wrappers = headers.map((h) => h.parentElement!);

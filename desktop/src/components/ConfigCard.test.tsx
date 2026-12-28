@@ -96,7 +96,7 @@ describe("ConfigCard", () => {
     expect(screen.queryByText("leak")).toBeNull();
   });
 
-  it("wraps a long value instead of breaking the card", () => {
+  it("renders a long value untruncated", () => {
     render(<ConfigCard config={sample} />);
     // 长值仍完整可读，不被截断或替换。
     expect(screen.getByText("/Users/me/a/very/long/project/path").textContent).toBe(

@@ -1783,7 +1783,7 @@ describe("transcript windowing", () => {
     expect(parseFloat(bottom!.style.height)).toBe(0);
   });
 
-  it("keeps both spacers as aria-hidden scroll placeholders with non-zero height", () => {
+  it("keeps both spacers as aria-hidden scroll placeholders with numeric height", () => {
     // 未挂载区间必须真的占位：上下 spacer 带 `aria-hidden`，且高度来自行数估算。
     const { container } = renderWith(manyItems(3000));
     for (const which of ["top", "bottom"] as const) {

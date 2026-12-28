@@ -25,6 +25,7 @@ describe("ProcessStatusIcon", () => {
     expect(icon({ state: "exited" }, { exitCode: 0 }).getAttribute("data-variant")).toBe("check");
     expect(icon({ state: "exited" }, { exitCode: 1 }).getAttribute("data-variant")).toBe("cross");
     expect(icon({ state: "exited" }).getAttribute("data-variant")).toBe("check");
+    expect(icon({ state: "exited" }, { exitCode: null }).getAttribute("data-variant")).toBe("check");
     expect(icon({ state: "failed_to_start", reason: "spawn ENOENT" }).getAttribute("data-variant")).toBe(
       "cross",
     );

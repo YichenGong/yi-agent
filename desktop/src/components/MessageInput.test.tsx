@@ -201,15 +201,6 @@ describe("MessageInput", () => {
     expect(onSend).toHaveBeenCalledWith("hi");
   });
 
-  it("gives the composer a visible, theme-aware focus affordance", () => {
-    renderInput();
-    const textarea = screen.getByRole("textbox");
-    const card = screen.getByTestId("composer-card");
-    // 焦点指示由卡片承载（卡内任意控件获得焦点时整卡高亮），textarea 不画自己的框。
-    expect(card).toBeTruthy();
-    expect(textarea.closest("[data-testid='composer-card']")).toBe(card);
-  });
-
   it("renders a floating surface card in home variant without bottom bar chrome", () => {
     const { container } = renderInput({ variant: "home" });
     const root = container.querySelector<HTMLElement>("[data-composer-variant='home']");
