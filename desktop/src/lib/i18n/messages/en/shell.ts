@@ -124,6 +124,51 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "app.detail.tab.diff": "Git Diff",
   "app.detail.tab.inference": "Inference speed",
   "app.detail.tab.preview": "Live Stage",
+  "app.detail.tab.files": "Files",
+  "app.detail.tab.newTab": "New tab",
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // app.workspace.* — browser-style tab strip and New Tab launcher
+  // ══════════════════════════════════════════════════════════════════════════
+  "app.workspace.newTabTitle": "Workspace",
+  "app.workspace.newTabSubtitle": "Choose a view to open in a new tab",
+  "app.workspace.card.files.desc": "Browse, preview, and edit project files",
+  "app.workspace.card.subagents.desc": "Inspect subagent tasks and traces",
+  "app.workspace.card.processes.desc": "Monitor managed background processes",
+  "app.workspace.card.diff.desc": "Review git changes in this session",
+  "app.workspace.card.inference.desc": "Live token throughput and telemetry",
+  "app.workspace.card.preview.desc": "Interactive local dev preview stage",
+  "app.workspace.tab.add": "Open new tab",
+  "app.workspace.tab.close": "Close tab",
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // app.files.* — project file explorer, viewers, and lightweight editor
+  // ══════════════════════════════════════════════════════════════════════════
+  "app.files.filterPlaceholder": "Filter files…",
+  "app.files.showHidden": "Show hidden files",
+  "app.files.refresh": "Refresh",
+  "app.files.emptyDir": "This directory is empty",
+  "app.files.noWorkspace": "No project directory associated with this session",
+  "app.files.mode.preview": "Preview",
+  "app.files.mode.source": "Source",
+  "app.files.action.edit": "Edit",
+  "app.files.action.save": "Save",
+  "app.files.action.saving": "Saving…",
+  "app.files.action.revert": "Revert",
+  "app.files.action.reload": "Reload",
+  "app.files.action.wrap": "Wrap",
+  "app.files.action.reveal": "Reveal in file manager",
+  "app.files.conflict.banner": "This file was modified externally since you opened it.",
+  "app.files.conflict.reload": "Reload latest",
+  "app.files.conflict.overwrite": "Overwrite anyway",
+  "app.files.unsaved.prompt": "You have unsaved changes in {name}.",
+  "app.files.unsaved.save": "Save & close",
+  "app.files.unsaved.discard": "Discard",
+  "app.files.unsaved.cancel": "Cancel",
+  "app.files.fallback.binary": "Binary file cannot be previewed as text.",
+  "app.files.fallback.tooLarge": "File exceeds the inline preview size limit ({size}).",
+  "app.files.zoom.fit": "Fit",
+  "app.files.pdf.pageOf": "{page} / {total}",
 
   // ══════════════════════════════════════════════════════════════════════════
   // app.preview.* — Live Stage (Settings → Features `live_stage_enabled`, off by default)
