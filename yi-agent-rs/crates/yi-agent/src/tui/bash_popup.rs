@@ -73,6 +73,15 @@ impl DetailPopup {
         self.scroll = self.scroll.saturating_sub(n);
         self.scroll_locked = false;
     }
+    /// `Up` from follow mode must start at the bottom, not at whatever stale
+    /// offset `scroll` still holds (usually 0). Mirrors
+    /// `ProcessDetailPopup::scroll_up_from_bottom`.
+    pub fn scroll_up_from_bottom(&mut self, n: usize, max: usize) {
+        if self.scroll_locked {
+            self.scroll = max;
+        }
+        self.scroll_up(n);
+    }
     pub fn scroll_down(&mut self, n: usize, max: usize) {
         if max == 0 {
             return;
@@ -157,13 +166,25 @@ pub fn render_list_popup_with<'a>(
             )
         })
         .collect();
+    // Keep the selection inside the inner (borderless) viewport: without this
+    // a long list put the highlighted row below the visible window.
+    let inner_height = area.height.saturating_sub(2) as usize;
+    // `selected` can outlive a shrinking list (a process exits while the popup
+    // is open); clamp so the offset never scrolls past the last row.
+    let selected_row = popup.selected.min(popup.task_ids.len().saturating_sub(1));
+    let viewport_scroll = if inner_height > 0 && selected_row >= inner_height {
+        (selected_row + 1 - inner_height) as u16
+    } else {
+        0
+    };
     Paragraph::new(items)
         .style(Style::new().bg(theme.bg_raised))
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title("bash tasks (↑↓ select, Enter open, q close)"),
+                .title("bash tasks (↑↓ select, Enter open, Tab switch, q close)"),
         )
+        .scroll((viewport_scroll, 0))
 }
 
 /// Render the detail-mode popup as a `Paragraph` with header + stdout/stderr.
@@ -176,10 +197,35 @@ pub fn render_detail_popup_with(
     area: Rect,
     theme: TuiTheme,
 ) -> Paragraph<'static> {
-    Paragraph::new(detail_lines_with(task, area.width, theme))
+    // No block here, so the inner rect (what ratatui scrolls within) is `area`
+    // itself.
+    let lines = detail_lines_with(task, area.width, theme);
+    let scroll = bash_detail_scroll(popup, lines.len(), area.height);
+    Paragraph::new(lines)
         .style(Style::new().bg(theme.bg_raised))
         .alignment(Alignment::Left)
-        .scroll((popup.scroll as u16, 0))
+        .scroll((scroll, 0))
+}
+
+/// Scroll offset for the bash detail view.
+///
+/// `scroll_locked` is the auto-follow flag: while it is set the view tracks the
+/// tail as new output arrives, so the offset is `max_scroll` rather than the
+/// stale `popup.scroll`. Mirrors
+/// [`crate::tui::process_popup::process_detail_scroll`].
+pub(crate) fn bash_detail_scroll(
+    popup: &DetailPopup,
+    total_lines: usize,
+    viewport_height: u16,
+) -> u16 {
+    let max_scroll = total_lines
+        .saturating_sub(usize::from(viewport_height))
+        .min(usize::from(u16::MAX)) as u16;
+    if popup.scroll_locked {
+        max_scroll
+    } else {
+        popup.scroll.min(usize::from(max_scroll)) as u16
+    }
 }
 
 /// Number of visual detail lines at the given terminal width.
@@ -247,7 +293,7 @@ fn detail_lines_with(task: &TaskState, width: u16, theme: TuiTheme) -> Vec<Line<
     lines.push(Line::raw(""));
 
     let footer = Line::styled(
-        " [q] back  [k] kill  [↑↓] scroll  [f] follow",
+        " [q] back  [k] kill  [↑↓] scroll  [f] follow  [Tab] switch",
         Style::new().fg(theme.fg_faint),
     );
     lines.push(footer);
@@ -449,5 +495,145 @@ mod tests {
         for ch in "一二三四五六七".chars() {
             assert!(rendered.contains(ch), "missing {ch} in {rendered:?}");
         }
+    }
+
+    /// Flatten a rendered buffer into row-major text so a test can assert what
+    /// the user actually sees (not just what the `Paragraph` was built from).
+    fn buffer_text(buf: &Buffer, area: Rect) -> String {
+        let mut out = String::new();
+        for y in 0..area.height {
+            for x in 0..area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn task_with_stdout(lines: usize) -> RunningTaskRegistry {
+        let mut tasks = RunningTaskRegistry::new();
+        tasks.on_tool_call("t1", "bash", "echo hi", 120);
+        let stdout: String = (0..lines)
+            .map(|i| format!("stdout-line-{i:02}\n"))
+            .collect();
+        tasks.on_output_delta("t1", yi_agent_core::OutputStream::Stdout, &stdout);
+        tasks
+    }
+
+    /// `scroll_locked` is the auto-follow flag: while locked the detail must
+    /// render the tail, not line 0.
+    #[test]
+    fn bash_detail_scroll_locked_follows_the_tail() {
+        let tasks = task_with_stdout(30);
+        let task = tasks.get("t1").unwrap();
+        let total = detail_line_count(task, 60);
+        let viewport = 8u16;
+        assert!(total > viewport as usize, "fixture must overflow: {total}");
+        let popup = DetailPopup::new("t1".into());
+        assert!(popup.scroll_locked);
+        assert_eq!(
+            bash_detail_scroll(&popup, total, viewport),
+            (total - viewport as usize) as u16
+        );
+    }
+
+    #[test]
+    fn bash_detail_scroll_unlocked_clamps_to_max() {
+        let mut popup = DetailPopup::new("t1".into());
+        popup.scroll_locked = false;
+        popup.scroll = 3;
+        assert_eq!(bash_detail_scroll(&popup, 40, 8), 3);
+        popup.scroll = 100;
+        assert_eq!(bash_detail_scroll(&popup, 40, 8), 32);
+        // Content shorter than the viewport cannot scroll at all.
+        assert_eq!(bash_detail_scroll(&popup, 5, 8), 0);
+    }
+
+    #[test]
+    fn detail_render_follows_bottom_when_locked() {
+        let tasks = task_with_stdout(30);
+        let task = tasks.get("t1").unwrap();
+        let area = Rect::new(0, 0, 60, 8);
+        let mut buf = Buffer::empty(area);
+        render_detail_popup_with(&DetailPopup::new("t1".into()), task, area, TuiTheme::DARK)
+            .render(area, &mut buf);
+        let text = buffer_text(&buf, area);
+        assert!(
+            text.contains("stdout-line-29"),
+            "locked detail must render the tail: {text:?}"
+        );
+        assert!(
+            !text.contains("stdout-line-00"),
+            "locked detail must not render the head: {text:?}"
+        );
+    }
+
+    #[test]
+    fn list_popup_scrolls_to_keep_the_selected_last_row_visible() {
+        let mut tasks = RunningTaskRegistry::new();
+        let ids: Vec<String> = (1..=10).map(|i| format!("t{i}")).collect();
+        for (i, id) in ids.iter().enumerate() {
+            tasks.on_tool_call(id, "bash", &format!("cmd-{:02}", i + 1), 120);
+        }
+        let mut popup = ListPopup::new(ids);
+        popup.selected = 9;
+        let area = Rect::new(0, 0, 60, 6); // inner height 4
+        let mut buf = Buffer::empty(area);
+        Widget::render(
+            render_list_popup_with(&popup, &tasks, area, TuiTheme::LIGHT),
+            area,
+            &mut buf,
+        );
+        let text = buffer_text(&buf, area);
+        assert!(
+            text.contains("cmd-10"),
+            "selected last row must be inside the viewport: {text:?}"
+        );
+        let selection_visible = (0..area.height)
+            .any(|y| (0..area.width).any(|x| buf[(x, y)].bg == TuiTheme::LIGHT.sel_bg));
+        assert!(
+            selection_visible,
+            "selected row highlight must be inside the viewport"
+        );
+    }
+
+    #[test]
+    fn bash_popup_list_title_and_detail_footer_hint_tab() {
+        let mut tasks = RunningTaskRegistry::new();
+        tasks.on_tool_call("t1", "bash", "echo hi", 120);
+        tasks.on_exit("t1", Some(0));
+
+        let list_area = Rect::new(0, 0, 60, 6);
+        let mut buf = Buffer::empty(list_area);
+        Widget::render(
+            render_list_popup_with(
+                &ListPopup::new(vec!["t1".into()]),
+                &tasks,
+                list_area,
+                TuiTheme::DARK,
+            ),
+            list_area,
+            &mut buf,
+        );
+        let list_text = buffer_text(&buf, list_area);
+        assert!(
+            list_text.contains("Tab"),
+            "bash list title must hint Tab: {list_text:?}"
+        );
+
+        let detail = DetailPopup::new("t1".into());
+        let task = tasks.get("t1").unwrap();
+        let detail_area = Rect::new(0, 0, 60, 10);
+        let mut dbuf = Buffer::empty(detail_area);
+        Widget::render(
+            render_detail_popup_with(&detail, task, detail_area, TuiTheme::DARK),
+            detail_area,
+            &mut dbuf,
+        );
+        let detail_text = buffer_text(&dbuf, detail_area);
+        assert!(
+            detail_text.contains("Tab"),
+            "bash detail footer must hint Tab: {detail_text:?}"
+        );
     }
 }

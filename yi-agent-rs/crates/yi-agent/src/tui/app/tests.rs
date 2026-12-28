@@ -4842,6 +4842,7 @@ fn bash_panel_kill_sends_the_tool_call_id_to_the_driver() {
         &registry,
         &kill_tx,
         80,
+        24,
     );
 
     assert_eq!(
@@ -4849,6 +4850,94 @@ fn bash_panel_kill_sends_the_tool_call_id_to_the_driver() {
         Ok("call_1"),
         "confirming the kill must ask the driver to cancel that tool call"
     );
+}
+
+#[test]
+fn bash_popup_detail_up_from_follow_moves_one_line_above_bottom() {
+    const VIEWPORT: u16 = 10;
+    const WIDTH: u16 = 60;
+    let mut registry = RunningTaskRegistry::new();
+    registry.on_tool_call("call_1", "bash", "echo hi", 120);
+    let stdout: String = (0..40).map(|i| format!("stdout-line-{i:02}\n")).collect();
+    registry.on_output_delta("call_1", OutputStream::Stdout, &stdout);
+    let total = crate::tui::bash_popup::detail_line_count(registry.get("call_1").unwrap(), WIDTH);
+    let max_scroll = total.saturating_sub(VIEWPORT as usize);
+    assert!(max_scroll > 1, "fixture must overflow: total={total}");
+
+    let mut bash_popup = BashPopup::Detail(DetailPopup::new("call_1".into()));
+    assert!(matches!(&bash_popup, BashPopup::Detail(d) if d.scroll_locked));
+    let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
+
+    handle_bash_popup_key(
+        key(KeyCode::Up),
+        &mut bash_popup,
+        &registry,
+        &kill_tx,
+        WIDTH,
+        VIEWPORT,
+    );
+
+    match bash_popup {
+        BashPopup::Detail(d) => {
+            assert!(!d.scroll_locked, "Up must leave follow mode");
+            assert_eq!(
+                d.scroll,
+                max_scroll - 1,
+                "Up from follow must anchor at the bottom and move one line up, not jump to 0"
+            );
+        }
+        _ => panic!("expected detail popup"),
+    }
+}
+
+#[test]
+fn bash_popup_detail_down_is_bounded_by_max_scroll_and_relocks_at_bottom() {
+    const VIEWPORT: u16 = 10;
+    const WIDTH: u16 = 60;
+    let mut registry = RunningTaskRegistry::new();
+    registry.on_tool_call("call_1", "bash", "echo hi", 120);
+    let stdout: String = (0..40).map(|i| format!("stdout-line-{i:02}\n")).collect();
+    registry.on_output_delta("call_1", OutputStream::Stdout, &stdout);
+    let total = crate::tui::bash_popup::detail_line_count(registry.get("call_1").unwrap(), WIDTH);
+    let max_scroll = total.saturating_sub(VIEWPORT as usize);
+    assert!(max_scroll > 1, "fixture must overflow: total={total}");
+
+    let mut bash_popup = BashPopup::Detail(DetailPopup::new("call_1".into()));
+    let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
+
+    // Leave follow mode first, then scroll down well past the bottom.
+    handle_bash_popup_key(
+        key(KeyCode::Up),
+        &mut bash_popup,
+        &registry,
+        &kill_tx,
+        WIDTH,
+        VIEWPORT,
+    );
+    for _ in 0..(max_scroll as u16 + 10) {
+        handle_bash_popup_key(
+            key(KeyCode::Down),
+            &mut bash_popup,
+            &registry,
+            &kill_tx,
+            WIDTH,
+            VIEWPORT,
+        );
+    }
+
+    match bash_popup {
+        BashPopup::Detail(d) => {
+            assert_eq!(
+                d.scroll, max_scroll,
+                "Down must clamp to total_lines - viewport_height, never past it"
+            );
+            assert!(
+                d.scroll_locked,
+                "reaching the bottom must re-lock follow mode"
+            );
+        }
+        _ => panic!("expected detail popup"),
+    }
 }
 
 /// `n`/Esc must back out without killing anything.
@@ -4867,6 +4956,7 @@ fn bash_panel_kill_cancel_does_not_send_a_request() {
         &registry,
         &kill_tx,
         80,
+        24,
     );
 
     assert!(

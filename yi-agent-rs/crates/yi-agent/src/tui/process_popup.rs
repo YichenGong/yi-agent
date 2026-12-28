@@ -136,7 +136,7 @@ fn status_color_with(status: &ProcessStatus, theme: TuiTheme) -> Color {
 pub fn render_process_list_popup_with<'a>(
     popup: &'a ProcessListPopup,
     processes: &'a [ManagedProcessSnapshot],
-    _area: Rect,
+    area: Rect,
     theme: TuiTheme,
 ) -> Paragraph<'a> {
     let lines: Vec<Line> = processes
@@ -167,6 +167,17 @@ pub fn render_process_list_popup_with<'a>(
         })
         .collect();
 
+    // Keep the selection inside the inner (borderless) viewport: without this
+    // a long list put the highlighted row below the visible window.
+    let inner_height = area.height.saturating_sub(2) as usize;
+    // `selected` can outlive a shrinking list (a process exits while the popup
+    // is open); clamp so the offset never scrolls past the last row.
+    let selected_row = popup.selected.min(processes.len().saturating_sub(1));
+    let viewport_scroll = if inner_height > 0 && selected_row >= inner_height {
+        (selected_row + 1 - inner_height) as u16
+    } else {
+        0
+    };
     Paragraph::new(lines)
         .style(Style::new().bg(theme.bg_raised))
         .block(
@@ -174,6 +185,7 @@ pub fn render_process_list_popup_with<'a>(
                 .borders(Borders::ALL)
                 .title("processes (Up/Down select, Enter open, Tab switch, q close)"),
         )
+        .scroll((viewport_scroll, 0))
 }
 
 /// Renders the process detail with the given theme. The raised surface is
@@ -605,5 +617,52 @@ mod tests {
         assert_eq!(RuntimeTab::Processes.next(), RuntimeTab::Agents);
         assert_eq!(RuntimeTab::Agents.next(), RuntimeTab::Kanban);
         assert_eq!(RuntimeTab::Kanban.next(), RuntimeTab::BashTasks);
+    }
+
+    fn buffer_text(buf: &ratatui::buffer::Buffer, area: Rect) -> String {
+        let mut out = String::new();
+        for y in 0..area.height {
+            for x in 0..area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn process_list_scrolls_to_keep_the_selected_last_row_visible() {
+        use ratatui::buffer::Buffer;
+        use ratatui::widgets::Widget;
+
+        let processes: Vec<ManagedProcessSnapshot> = (1..=12)
+            .map(|i| {
+                snapshot(
+                    &format!("proc_{i}"),
+                    Some(&format!("name{i}")),
+                    ProcessStatus::Running,
+                )
+            })
+            .collect();
+        let mut popup = ProcessListPopup::new();
+        popup.selected = 11;
+        let area = Rect::new(0, 0, 80, 8); // inner height 6
+        let mut buf = Buffer::empty(area);
+        Widget::render(
+            render_process_list_popup_with(&popup, &processes, area, TuiTheme::LIGHT),
+            area,
+            &mut buf,
+        );
+        let text = buffer_text(&buf, area);
+        assert!(
+            text.contains("proc_12"),
+            "selected last row must be inside the viewport: {text:?}"
+        );
+        let selection_visible = (0..area.height)
+            .any(|y| (0..area.width).any(|x| buf[(x, y)].bg == TuiTheme::LIGHT.sel_bg));
+        assert!(
+            selection_visible,
+            "selected row highlight must be inside the viewport"
+        );
     }
 }

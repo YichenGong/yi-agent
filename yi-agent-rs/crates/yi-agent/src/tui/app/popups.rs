@@ -881,7 +881,14 @@ pub(crate) fn handle_runtime_popup_key(
             if key.code == KeyCode::Tab {
                 switch_runtime_tab(runtime_popup, task_registry, children);
             } else {
-                handle_bash_popup_key(key, bash_popup, task_registry, kill_tx, detail_width);
+                handle_bash_popup_key(
+                    key,
+                    bash_popup,
+                    task_registry,
+                    kill_tx,
+                    detail_width,
+                    detail_height,
+                );
                 if matches!(bash_popup, BashPopup::None) {
                     *runtime_popup = RuntimePopup::None;
                 }
@@ -1841,6 +1848,22 @@ pub(crate) fn process_detail_max_scroll(
         .unwrap_or(0)
 }
 
+/// Largest scroll offset the bash detail can hold: total lines minus the
+/// viewport height. Same bound as [`process_detail_max_scroll`].
+pub(crate) fn bash_detail_max_scroll(
+    detail: &DetailPopup,
+    task_registry: &RunningTaskRegistry,
+    width: u16,
+    height: u16,
+) -> usize {
+    task_registry
+        .get(&detail.task_id)
+        .map(|task| {
+            crate::tui::bash_popup::detail_line_count(task, width).saturating_sub(height as usize)
+        })
+        .unwrap_or(0)
+}
+
 /// Handle a key event for the bash popup state machine.
 pub(crate) fn handle_bash_popup_key(
     key: KeyEvent,
@@ -1848,6 +1871,7 @@ pub(crate) fn handle_bash_popup_key(
     task_registry: &RunningTaskRegistry,
     kill_tx: &tokio::sync::mpsc::Sender<String>,
     detail_width: u16,
+    detail_height: u16,
 ) {
     match bash_popup {
         BashPopup::List(p) => match key.code {
@@ -1886,14 +1910,12 @@ pub(crate) fn handle_bash_popup_key(
                 }
             }
             KeyCode::Up => {
-                d.scroll_up(1);
+                let max = bash_detail_max_scroll(d, task_registry, detail_width, detail_height);
+                d.scroll_up_from_bottom(1, max);
             }
             KeyCode::Down => {
-                let lines = task_registry
-                    .get(&d.task_id)
-                    .map(|t| crate::tui::bash_popup::detail_line_count(t, detail_width))
-                    .unwrap_or(0);
-                d.scroll_down(1, lines);
+                let max = bash_detail_max_scroll(d, task_registry, detail_width, detail_height);
+                d.scroll_down(1, max);
             }
             KeyCode::Char('f') => {
                 d.scroll_to_bottom();
