@@ -99,6 +99,19 @@ function extractCompactStats(r: ThreadCompactResult): CompactStats | undefined {
     : undefined;
 }
 
+/**
+ * 发送的内部选项。只给 hook 内部（草稿态交接）用，**不**暴露在
+ * `ComposerActions["send"]` 的公开签名上。
+ */
+type SendInternalOpts = {
+  /**
+   * 失败回滚时，即使本次没有做乐观清稿，也把文本/链接/附件恢复到目标
+   * 会话（仅当该会话草稿与待发附件仍为空时）。草稿态 `newThread` 成功后
+   * 直接发新会话的路径靠它保住「失败可重试」契约。
+   */
+  restoreDraftOnFailure?: boolean;
+};
+
 export interface ComposerActionsDeps {
   clientRef: { current: RpcClient | null };
   store: ThreadStore;
@@ -614,18 +627,20 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
    * 异步窗口——用户在这期间切了会话，`store.currentId` 就不再是新建那一条，
    * 安装指令会落进别人家。把 id 显式带进来，比事后比对 state 更可靠。
    */
-  const send = async (
+  const sendInner = async (
     text: string,
     threadIdOverride?: string,
     draftLinks?: DraftInlineLink[],
     attachmentsOverride?: PendingAttachment[],
+    opts?: SendInternalOpts,
   ): Promise<boolean> => {
     const c = clientRef.current;
     if (!c) return false;
     const connecting = !isRemoteClient() && status !== "connected";
 
-    // 草稿态提交首条消息：确保 cwd、校验记忆配置、thread/start 成功后迁移附件并
-    // 退出草稿，再沿现有发送链路把文本/链接/附件发给新会话。
+    // 草稿态提交首条消息：确保 cwd、校验记忆配置、thread/start 成功后退出草稿，
+    // 再沿现有发送链路把文本/链接/附件发给新会话；cwd 一旦确定就立刻乐观清空
+    // 草稿输入与 __draft__ 附件（不等 listModels/newThread 往返），失败时再恢复。
     if (threadIdOverride === undefined && draftThread !== null) {
       if (offline || connecting) {
         setDraftError(tr("app.connectingWait"));
@@ -643,6 +658,24 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
         const picked = ensureDraftCwd ? await ensureDraftCwd() : null;
         if (picked === null) return false; // 取消：留在草稿态，文本/附件原样保留
         cwd = picked;
+      }
+      // 乐观清稿：只清确实等于本次提交文本的草稿，旁路程序化发送不动用户正在
+      // 编辑的其他文本；附件只在没有显式 override 时清 __draft__。
+      const submittedLinks = draftLinks ?? draftThread.links;
+      const optimisticClearDraftText = draftThread.text === text;
+      const optimisticClearDraftFiles =
+        attachmentsOverride === undefined && files.length > 0;
+      if (optimisticClearDraftText) {
+        updateDraft?.((d) => ({ ...d, cwd, text: "", links: [] }));
+      } else {
+        updateDraft?.((d) => ({ ...d, cwd }));
+      }
+      if (optimisticClearDraftFiles) {
+        setPending((prev) =>
+          prev[DRAFT_ATTACHMENT_KEY]?.length
+            ? { ...prev, [DRAFT_ATTACHMENT_KEY]: [] }
+            : prev,
+        );
       }
       // 规格 §2.3：记住的 modelRef 不在清单中 → 视为 null；remembered effort 不被
       // 当前模型支持 → 视为 null。清单读不到时保持原值，交给服务端降级。
@@ -671,21 +704,31 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
         modelRef,
         reasoningEffort,
       });
-      if (!newId) return false; // thread/start 失败：草稿、文本、附件全部保留
-      // 把草稿附件迁移到新会话；成功时清空 __draft__。
-      setPending((prev) => {
-        const next: Record<string, PendingAttachment[]> = {
-          ...prev,
-          [DRAFT_ATTACHMENT_KEY]: [],
-        };
-        if (files.length > 0) next[newId] = files;
-        return next;
-      });
+      if (!newId) {
+        // thread/start 失败：把乐观清掉的文本/链接/附件恢复到草稿（仅当用户在此
+        // 期间没有重新输入内容时），保住「失败可重试」。
+        if (optimisticClearDraftText) {
+          updateDraft?.((d) =>
+            d.text === "" && d.links.length === 0
+              ? { ...d, cwd, modelRef, reasoningEffort, text, links: submittedLinks }
+              : { ...d, cwd, modelRef, reasoningEffort },
+          );
+        }
+        if (optimisticClearDraftFiles) {
+          setPending((prev) =>
+            (prev[DRAFT_ATTACHMENT_KEY]?.length ?? 0) === 0
+              ? { ...prev, [DRAFT_ATTACHMENT_KEY]: files }
+              : prev,
+          );
+        }
+        return false;
+      }
       clearDraft?.();
-      // 预写新会话草稿：turn/start 失败时文本仍可恢复，重试不丢。
-      const links = draftLinks ?? draftThread.links;
-      store.setDraftState(newId, text, links);
-      return send(text, newId, links, files);
+      // 不预写新会话的 pending/草稿：新会话输入框不该闪回已提交的文本与附件；
+      // 若 turn/start 失败，由 sendInner 的 restoreDraftOnFailure 负责恢复。
+      return sendInner(text, newId, submittedLinks, files, {
+        restoreDraftOnFailure: true,
+      });
     }
 
     const id = threadIdOverride ?? store.currentId;
@@ -823,16 +866,58 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     // 失效区间（越界、标签不再匹配）在这里被丢弃。
     const links = draftLinks ?? store.peek(id)?.draftLinks ?? [];
     const wireLinks = draftLinksToWire(text, links);
+    // 乐观清稿判据：只有当前会话草稿确实等于本次提交文本时才做清稿与失败恢复，
+    // 避免外部程序化调用 `send("...")` 误清用户正在编辑的其他草稿。
+    const optimisticClearDraft = store.peek(id)?.draft === text;
+    // Task 2 的草稿态交接路径：新会话草稿本来为空，但 `turn/start` 失败时仍须把
+    // 文本/链接恢复进去，所以由调用方显式声明。
+    const shouldRestoreDraft = optimisticClearDraft || Boolean(opts?.restoreDraftOnFailure);
+    // 只有待发列表（不是显式 override）才在乐观阶段清空；override 路径的附件
+    // 还没进 `pending`，无需预先写入再清。
+    const optimisticClearPending = attachmentsOverride === undefined && files.length > 0;
+    const shouldRestorePending =
+      optimisticClearPending || (Boolean(opts?.restoreDraftOnFailure) && files.length > 0);
     // 乐观回显只带**文档**：图片由服务端在回显的 item 上带 `images` 引用
     // （元数据来自摄取后的落盘），本地此刻并不知道 media_type/size。
     // 乐观回显写进 store 并立即通知：用户点发送的这一刻就看得到自己那条。
-    store.mutateSession(id, (sess2) => {
-      sess2.addUserMessage(
-        text,
-        documents.map((f) => ({ name: f.name, path: f.path, size: f.size })),
-        wireLinks,
-      );
+    // 与乐观清稿放进同一次 `batch`：订阅者只收到一次通知，React 在同一帧里既把
+    // 气泡画进消息列表，又把受控输入框的值与 `draftLinks` 置空，消除 RPC 往返
+    // 期间的残留错位。
+    store.batch(() => {
+      store.mutateSession(id, (sess2) => {
+        sess2.addUserMessage(
+          text,
+          documents.map((f) => ({ name: f.name, path: f.path, size: f.size })),
+          wireLinks,
+        );
+      });
+      if (optimisticClearDraft) {
+        store.setDraftState(id, "", []);
+      }
     });
+    if (optimisticClearPending) {
+      setPending((prev) => (prev[id]?.length ? { ...prev, [id]: [] } : prev));
+    }
+    // RPC 失败时把乐观回显与乐观清稿一起回滚；两项恢复都带守卫，绝不覆盖用户在
+    // 等待期间新键入的文本/链接或新添加的附件。
+    const rollbackOptimistic = () => {
+      store.batch(() => {
+        store.mutateSession(id, (sess2) => {
+          sess2.dropLocalUserMessage(text);
+        });
+        if (shouldRestoreDraft) {
+          const cur = store.peek(id);
+          if (cur && cur.draft === "" && cur.draftLinks.length === 0) {
+            store.setDraftState(id, text, links);
+          }
+        }
+      });
+      if (shouldRestorePending) {
+        setPending((prev) =>
+          (prev[id]?.length ?? 0) === 0 ? { ...prev, [id]: files } : prev,
+        );
+      }
+    };
     // The cached status can be stale: `turn/completed` reaches us before the
     // server flips the thread back to idle, and a listing read inside that
     // window keeps the old value. Send the method the cache implies, then let
@@ -886,9 +971,8 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     for (let hop = 0; hop < 2; hop += 1) {
       try {
         await c.request(method, withAnchor(method));
-        // 成功才清空该会话的待发附件（本地路径），服务端已把它们落库。
-        setPending((prev) => ({ ...prev, [id]: [] }));
-        if (store.peek(id)?.draft === text) store.setDraftState(id, "", []);
+        // 草稿、链接与待发附件已在发包前的同一次 `batch` 里乐观清空，这里不再
+        // 重复写——重复写反而会误清用户在 RPC 飞行期间键入的新草稿。
         // 侧栏顺序的键是「用户最后一次输入」，服务端在 `prepare_turn_core` /
         // `turn/interject` 里就落了盘，此刻重拉即读到新顺序（尤其 `turn/interject`
         // 时会话已在 running，不再重推 `thread/status/updated`）。
@@ -918,9 +1002,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
           // 发送没有成功：乐观回声必须回滚，否则转录里会留下一条「已发出」的幽灵
           // 消息（与下方的普通失败路径一致）。草稿与待发附件保留，用户确认后可重发
           //（spec §7.3「草稿保留」）。
-          store.mutateSession(id, (sess2) => {
-            sess2.dropLocalUserMessage(text);
-          });
+          rollbackOptimistic();
           void selectThread(id, { forceResume: true });
           return false;
         }
@@ -944,13 +1026,23 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     store.setSessionError(id, formatError(lastError));
     // Roll back the optimistic bubble so a rejected send does not leave a
     // phantom user message. (The server echoes the opening item on success, so
-    // this only ever removes *our* pending copy.) The attachments stay pending:
-    // the user's files must survive a failed send for a retry.
-    store.mutateSession(id, (sess2) => {
-      sess2.dropLocalUserMessage(text);
-    });
+    // this only ever removes *our* pending copy.) The draft, links and pending
+    // attachments are restored too (only when still empty) so the user's text
+    // and files survive a failed send for a retry.
+    rollbackOptimistic();
     return false;
   };
+
+  /**
+   * 公开的 `send`：保持 `ComposerActions["send"]` 的契约不变，内部选项不对外暴露。
+   */
+  const send = (
+    text: string,
+    threadIdOverride?: string,
+    draftLinks?: DraftInlineLink[],
+    attachmentsOverride?: PendingAttachment[],
+  ): Promise<boolean> =>
+    sendInner(text, threadIdOverride, draftLinks, attachmentsOverride);
 
   /**
    * 「一键安装 Superpowers」：起一个新会话，把安装指令发给 agent 去执行。
