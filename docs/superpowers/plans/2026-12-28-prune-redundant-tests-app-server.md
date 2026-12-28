@@ -35,13 +35,13 @@
 - Modify: `yi-agent-rs/crates/yi-agent-app-server/src/session.rs`
 - Modify: `yi-agent-rs/crates/yi-agent-app-server/src/rpc/side/tests.rs`
 
-- [ ] **Step 1: 删除 9 个源码文本/注释扫描测试**
+- [x] **Step 1: 删除 9 个源码文本/注释扫描测试**
 
 1. `src/server/legacy_migration_tests.rs`：保留 L1-91 的纯函数迁移行为测试，删除 7 个使用 `include_str!` 切片生产源码的测试（`every_production_entry_runs_the_migration_at_startup`、`every_production_entry_cleans_up_the_legacy_watchman`、`the_resident_watch_loop_stays_budgeted`、`the_ws_test_seam_does_no_startup_work`、`the_startup_migration_runs_both_model_and_settings_migrations`、`the_ws_entry_runs_the_startup_migration`、`the_migration_does_not_depend_on_the_boards_crate`）及未使用的 `production_source()` helper。
 2. `src/rpc/mcp.rs`：删除 `mcp_set_reloads_on_the_selected_thread_in_the_background`（L577，按源码字符串切片）。
 3. `src/server/tests/runtime_settings.rs`：删除 `the_notification_pump_subscribes_between_baseline_and_catch_up`（L804，依赖注释 `// 补齐`）。
 
-- [ ] **Step 2: 清理重言式、常量函数与无断言用例**
+- [x] **Step 2: 清理重言式、常量函数与无断言用例**
 
 1. `src/lead_gate.rs`：删除 `a_dev_build_without_the_file_reports_off`（测外部 `yi_agent_flags` 默认值）。
 2. `src/ces_demo_gate.rs`：删除 `gate_guard_sets_and_resets_to_false`（仅测测试用 RAII guard）。
@@ -52,7 +52,7 @@
 7. `src/session.rs`：删除 `refusing_a_hot_apply_command_is_silent_and_does_not_panic`（无断言冒烟）。
 8. `src/rpc/side/tests.rs`：移除硬编码数字 `assert_eq!(all.len(), 4)`，保留双向集合一致断言。
 
-- [ ] **Step 3: 格式化并运行 crate 测试**
+- [x] **Step 3: 格式化并运行 crate 测试**
 
 Run:
 ```bash
@@ -60,7 +60,7 @@ cd yi-agent-rs && cargo fmt --all && just test-crate yi-agent-app-server
 ```
 Expected: 全部 PASS，无未使用导入/函数 clippy 警告。
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add -A yi-agent-rs/crates/yi-agent-app-server/
@@ -81,17 +81,17 @@ git commit -m "test(app-server): remove source-text regex tests and tautological
 - Modify: `yi-agent-rs/crates/yi-agent-app-server/src/rpc/settings.rs`
 - Modify: `yi-agent-rs/crates/yi-agent-app-server/src/server/tests/runtime_settings.rs`
 
-- [ ] **Step 1: 压缩 4 个 gate 模块重复测试**
+- [x] **Step 1: 压缩 4 个 gate 模块重复测试**
 
 在 `lead_gate.rs`、`peer_gate.rs`、`persistent_gate.rs`、`preview_gate.rs` 中，将各自重复的 `gate_closure_reflects_live_flips` / `missing_gate_fails_closed` / `an_injected_value_wins` / `a_missing_value_means_off` / `the_flag_name_matches_the_registry` 合并为每个模块 1 条综合行为测试（覆盖默认关闭、注入覆盖、动态翻转），删除冗余副本（净减约 12–14 条）。
 
-- [ ] **Step 2: 将 `settings_store.rs` 与 `model_settings.rs` 的 4 布尔开关与 `relay_url` 表驱动化**
+- [x] **Step 2: 将 `settings_store.rs` 与 `model_settings.rs` 的 4 布尔开关与 `relay_url` 表驱动化**
 
 1. `src/settings_store.rs`：将 `dynamic_island`、`inference_telemetry`、`live_stage`、`ces_demo` 的 4×2=8 条 `defaults_to_off_and_round_trips` / `falls_back_to_off_on_broken_or_non_bool` 合并为 1 条表驱动测试；将 `saving_the_relay_url_leaves_no_temp_file_behind` 并入通用原子写临时文件清理测试；将两处同名 `missing_file_defaults_to_auto` 改名为区分类型。
 2. `src/server/tests/model_settings.rs`：将 4 个布尔开关的 12 条 `ui_settings_read/write/reject` 压缩为 3 条表驱动测试（默认读、写入+广播、拒绝非布尔）；将 `relay_url` 5 条合并为 2 条；将 `thread_set_model_persists_and_reports_the_effective_model` 与 `thread_set_model_to_null_clears_the_override` 合并为 1 条生命周期测试。
 3. 核对 `src/rpc/settings.rs:566` 与 `src/server/tests/runtime_settings.rs:203` 同名 `a_live_read_reports_capability_origin_and_health`，若完全重复则保留集成路径一条、删除重复项。
 
-- [ ] **Step 3: 格式化并运行测试**
+- [x] **Step 3: 格式化并运行测试**
 
 Run:
 ```bash
@@ -99,7 +99,7 @@ cd yi-agent-rs && cargo fmt --all && just test-crate yi-agent-app-server
 ```
 Expected: 全部 PASS。
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add -A yi-agent-rs/crates/yi-agent-app-server/
@@ -120,17 +120,17 @@ git commit -m "test(app-server): consolidate gate and boolean UI settings test m
 - Modify: `yi-agent-rs/crates/yi-agent-app-server/src/translate.rs`
 - Modify: `yi-agent-rs/crates/yi-agent-app-server/src/server/tests/thread_index.rs`
 
-- [ ] **Step 1: 合并 `protocol.rs` 通知形状复制模板**
+- [x] **Step 1: 合并 `protocol.rs` 通知形状复制模板**
 
 保留所有含 `delivery()`/`thread_key()` 路由语义、`None` 省略、`null` 语义、错误码防碰撞与 `deny_unknown_fields` 的测试；将约 20–25 个纯“构造 `Notification::X` → `to_value` → 断言 `method` + 单字段”用例合并为 1–2 个表驱动测试。
 
-- [ ] **Step 2: 合并 `rpc/model/ops.rs` 与 `rpc/*.rs` 负向模板**
+- [x] **Step 2: 合并 `rpc/model/ops.rs` 与 `rpc/*.rs` 负向模板**
 
 1. `src/rpc/model/ops.rs`：将 6 条“坏输入拒绝且不落盘”（empty name、non-string api_key、unknown api_style、unknown reasoning_effort、invalid context_length、invalid input）合并为 1 条表驱动测试。
 2. `src/rpc/mcp.rs`：合并 `set_rejects_a_server_scope_without_a_name` 与 `set_rejects_an_unknown_server` 为 1 条。
 3. 核对 `mcp.rs`/`model/ops.rs`/`onboarding.rs`/`skill.rs` 4 处的 `unknown_method_is_method_not_found`，若为相同分发框架测试则仅保留 1 处代表或合并。
 
-- [ ] **Step 3: 合并 `thread_store/tests.rs`、`translate.rs` 与 `thread_index.rs` 近似族**
+- [x] **Step 3: 合并 `thread_store/tests.rs`、`translate.rs` 与 `thread_index.rs` 近似族**
 
 1. `src/thread_store/tests.rs`：
    - 8 条未知 thread id 负向用例（`rename`/`set_title_if_unchanged`/`set_permission_mode`/`set_pin_seq`/`set_tag`/`mark_read`/`bump_content_epoch`/`load_missing`）合并为 1 条循环测试；
@@ -139,7 +139,7 @@ git commit -m "test(app-server): consolidate gate and boolean UI settings test m
 2. `src/translate.rs`：将 `done_end_turn`/`done_max_turns`、`tool_exit_zero`/`nonzero`/`timeout`、`usage_emits`/`missing_cache_tokens` 分别合并为表驱动测试。
 3. `src/server/tests/thread_index.rs`：合并 `set_tag_persists_and_reports_in_list` 与 `set_tag_null_clears`；若 `thread_diff_read_rejects_unknown_thread` 仍存在则与 `thread_view_read_rejects_unknown_thread` 合并。
 
-- [ ] **Step 4: 格式化并跑 `just ci-fast`**
+- [x] **Step 4: 格式化并跑 `just ci-fast`**
 
 Run:
 ```bash
@@ -147,7 +147,7 @@ cd yi-agent-rs && cargo fmt --all && just ci-fast
 ```
 Expected: fmt、clippy、`test-affected`、`secret-check` 全部 PASS。
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add -A yi-agent-rs/crates/yi-agent-app-server/
