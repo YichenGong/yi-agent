@@ -863,8 +863,10 @@ export function ChatView({
   // 直接回调 React setState 只会引入新的一帧而不解决位置。
   // `onLayoutChange` 用 ref 转达（hook 内部按 ref 读），所以这里传一个稳定函数。
   const layoutTickRef = useRef<() => void>(() => {});
+  const userScrollTickRef = useRef<() => void>(() => {});
   const scrollApi = useTranscriptScroll({
     ownerKey: layoutOwnerKey,
+    onUserScroll: () => userScrollTickRef.current(),
     onLayoutChange: () => layoutTickRef.current(),
   });
   const {
@@ -1198,6 +1200,9 @@ export function ChatView({
     anchorIds,
   });
   const { window: win, nudge, requestFocus } = windowApi;
+  // 滚动驱动窗口翻页：只接 `useTranscriptScroll` 过滤程序化回声后的 `onUserScroll`，
+  // 避免 `planLayout()` 写 `el.scrollTop` 触发的回声反复调用 `nudge()` 清空收敛预算。
+  userScrollTickRef.current = () => nudge();
 
   /**
    * 宿主（搜索跳转）请求开窗的**目标条号**，开到位后要一次性把视口移过去。
@@ -1303,23 +1308,10 @@ export function ChatView({
     });
   }, [manualOverrides, followIfAtBottom, requestRestore, planLayout, hostApi]);
 
-  // **翻页必须由滚动驱动。** 滚动既不改变 `itemCount` 也不改变 `focus`，hook 内部
-  // 没有任何 React 依赖会因此变化——不在这里接上滚动事件，窗口会永远停在首屏那
-  // 60 条，用户滚到顶也加载不出更早的历史。`nudge` 内部按帧去重，可逐帧调用。
-  //
-  // 与 `useStickToBottom` 各挂一个 `scroll` 监听：职责不同（一个管贴底意图、一个
-  // 管窗口翻页），都走 passive，开销可忽略。
-  useEffect(() => {
-    const el = elRef.current;
-    if (!el) return;
-    const onScroll = () => nudge();
-    el.addEventListener("scroll", onScroll, { passive: true });
-    return () => el.removeEventListener("scroll", onScroll);
-  }, [nudge]);
-
-  // **向上翻页的触发点**（stage 2）。与上面那个 `nudge` 监听职责不同（那个只把
-  // 滚动交给窗口收敛器），这里是「已到达内存数据的最头部且用户滚近顶部」→ 向
-  // 宿主补拉更早一屏。
+  // **向上翻页的触发点**（stage 2）。与窗口翻页那条路径职责不同：nudge 现走
+  // `useTranscriptScroll` 过滤回声后的 `onUserScroll`（只把滚动交给窗口收敛器），
+  // 而这里是唯一触发补拉更早历史的地方——「已到达内存数据的最头部且用户滚近顶
+  // 部」→ 向宿主补拉更早一屏。两者刻意分开，不共用同一监听。
   //
   // 判据里的 `win.start === 0` 必须是**当前的**窗口起点，但监听器不该因窗口每
   // 次变动就重挂；故经由 ref 读取最新值，见下。
