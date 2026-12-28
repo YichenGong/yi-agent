@@ -19,11 +19,18 @@ const KANBAN_RECOVERY_PROMPT: &str = "[系统自动恢复] 上一轮看板卡片
 struct RecordedCall {
     user_texts: Vec<String>,
     tool_names: Vec<String>,
+    tool_results: Vec<String>,
 }
 
 #[derive(Default)]
 struct AutoResumeProvider {
     calls: Arc<std::sync::Mutex<Vec<RecordedCall>>>,
+    /// 非 `None` 时第一次对话调用在产出事件前先等该 gate 放行：让用例能在
+    /// 续跑 turn 收尾清账本之前，观察到 `record_running` 落盘的真实条目。
+    hold_first_call: Option<Arc<tokio::sync::Semaphore>>,
+    /// 非 `None` 时第一次对话调用改为发一条 `bash` 工具调用（该值为命令），
+    /// 第二次调用（看到工具结果后）再以文本收尾。
+    first_tool_command: Option<String>,
 }
 
 impl AutoResumeProvider {
@@ -62,6 +69,14 @@ impl AutoResumeProvider {
             .iter()
             .any(|c| c.tool_names.iter().any(|n| n == tool))
     }
+
+    fn saw_tool_result(&self, needle: &str) -> bool {
+        self.calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|c| c.tool_results.iter().any(|t| t.contains(needle)))
+    }
 }
 
 #[async_trait]
@@ -95,13 +110,58 @@ impl yi_agent_core::Provider for AutoResumeProvider {
             })
             .collect();
         let tool_names = req.tools.iter().map(|t| t.name.clone()).collect();
-        self.calls
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(RecordedCall {
+        let tool_results = req
+            .messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|b| match b {
+                yi_agent_core::ContentBlock::ToolResult { content, .. } => Some(
+                    content
+                        .iter()
+                        .filter_map(|c| match c {
+                            yi_agent_core::ContentBlock::Text(t) => Some(t.clone()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                _ => None,
+            })
+            .collect();
+        let call_index = {
+            let mut calls = self.calls.lock().unwrap_or_else(|p| p.into_inner());
+            calls.push(RecordedCall {
                 user_texts,
                 tool_names,
+                tool_results,
             });
+            calls.len()
+        };
+        if call_index == 1
+            && let Some(gate) = &self.hold_first_call
+        {
+            let _permit = gate.acquire().await;
+        }
+        if call_index == 1
+            && let Some(command) = &self.first_tool_command
+        {
+            return Ok(Box::pin(futures::stream::iter(vec![
+                E::ToolUseStart {
+                    id: "bash-env-1".into(),
+                    name: "bash".into(),
+                },
+                E::ToolUseDelta {
+                    id: "bash-env-1".into(),
+                    partial_json: serde_json::json!({ "command": command }).to_string(),
+                },
+                E::ToolUseEnd {
+                    id: "bash-env-1".into(),
+                },
+                E::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ])));
+        }
         Ok(Box::pin(futures::stream::iter(vec![
             E::TextDelta("ok".into()),
             E::Stop {
@@ -217,18 +277,49 @@ fn seed_ledger_entry(
     driver_ref: Option<&str>,
     persistent_mode: bool,
 ) {
+    seed_ledger_entry_with(
+        ledger,
+        tid,
+        cwd,
+        &format!("turn-{tid}-orig"),
+        recovery_attempts,
+        status,
+        updated_at,
+        driver_project,
+        driver_ref,
+        Vec::new(),
+        persistent_mode,
+    );
+}
+
+/// [`seed_ledger_entry`] 的完整版：可指定 `root_turn_id` 与 `extra_session_env`，
+/// 供边界用例观察恢复链路的延续与看板环境变量注入。
+#[allow(clippy::too_many_arguments)]
+fn seed_ledger_entry_with(
+    ledger: &ActiveSessionLedger,
+    tid: &str,
+    cwd: &Path,
+    root_turn_id: &str,
+    recovery_attempts: u32,
+    status: LedgerSessionStatus,
+    updated_at: i64,
+    driver_project: Option<&str>,
+    driver_ref: Option<&str>,
+    extra_session_env: Vec<(String, String)>,
+    persistent_mode: bool,
+) {
     ledger.record_running(ActiveSessionEntry {
         thread_id: tid.to_string(),
         cwd: cwd.to_string_lossy().into(),
         turn_id: format!("turn-{tid}-orig"),
-        root_turn_id: format!("turn-{tid}-orig"),
+        root_turn_id: root_turn_id.to_string(),
         recovery_attempts,
         status,
         started_at: updated_at,
         updated_at,
         driver_project: driver_project.map(str::to_string),
         driver_ref: driver_ref.map(str::to_string),
-        extra_session_env: Vec::new(),
+        extra_session_env,
         persistent_mode,
     });
 }
@@ -714,6 +805,176 @@ async fn boot_auto_resume_restores_persistent_mode_when_both_flags_enabled() {
     assert!(
         provider.saw_exact_user_text(NORMAL_RECOVERY_PROMPT),
         "the recovered turn must still receive the recovery prompt"
+    );
+
+    h.shutdown().await;
+}
+
+/// Crash-loop 边界：`recovery_attempts == 2`（未达 `MAX_RECOVERY_ATTEMPTS == 3`）
+/// 的条目仍可续跑；续跑期间账本该条目必须是推进后的 `recovery_attempts == 3`，
+/// 且 `root_turn_id` 原样保留（`RecoveryContext { root_turn_id, attempt: 2 + 1 }`
+/// 路径），续跑 turn 完成后账本清空。
+#[tokio::test(flavor = "multi_thread")]
+async fn boot_auto_resume_resumes_at_attempt_two_and_advances_to_three() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let tid = "thread-boot-attempt-boundary";
+    const ROOT_TURN_ID: &str = "turn-root-attempt-two";
+    // 语义为「0 张许可证」：首次 provider 调用停在此处，让用例能在续跑 turn
+    // 收尾清账本之前观察到 driver `record_running` 落盘的真实条目。
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let provider = Arc::new(AutoResumeProvider {
+        hold_first_call: Some(Arc::clone(&gate)),
+        ..Default::default()
+    });
+    let mut h = Harness::with_boot_auto_resume(
+        auto_resume_cfg(dir.path()),
+        provider_factory(Arc::clone(&provider)),
+        crate::auto_resume_gate::constant(true),
+        false,
+        move |resident_dir, workdir| {
+            seed_thread_meta(workdir, tid, None, None);
+            seed_interrupted_partial(workdir, tid);
+            let ledger =
+                ActiveSessionLedger::new(resident_dir, crate::auto_resume_gate::constant(true));
+            seed_ledger_entry_with(
+                &ledger,
+                tid,
+                workdir,
+                ROOT_TURN_ID,
+                2,
+                LedgerSessionStatus::Running,
+                now_secs(),
+                None,
+                None,
+                Vec::new(),
+                false,
+            );
+        },
+    )
+    .await;
+    let init = initialize_response(&mut h).await;
+    assert!(
+        init.get("result").is_some(),
+        "initialize must succeed: {init}"
+    );
+
+    let resident = h.resident_dir.path().to_path_buf();
+    let workdir = h.workdir.clone();
+    wait_until(
+        || {
+            ledger_entries(&resident).iter().any(|entry| {
+                entry.thread_id == tid
+                    && entry.recovery_attempts == 3
+                    && entry.root_turn_id == ROOT_TURN_ID
+            })
+        },
+        "the in-flight attempt-2 recovery turn to persist attempt 3 with the root turn id preserved",
+    )
+    .await;
+    // 放行首次 provider 调用，让续跑 turn 走完并清账本。
+    gate.add_permits(1);
+
+    wait_until(
+        || {
+            provider.saw_exact_user_text(NORMAL_RECOVERY_PROMPT)
+                && ledger_entries(&resident).is_empty()
+                && transcript_has(&workdir, tid, "ok")
+        },
+        "the attempt-2 recovery turn to complete and clear the ledger",
+    )
+    .await;
+
+    assert!(
+        provider.saw_exact_user_text(NORMAL_RECOVERY_PROMPT),
+        "an entry at recovery_attempts == 2 must still be resumed; calls={:?}",
+        provider.calls()
+    );
+    assert!(
+        ledger_entries(&resident).is_empty(),
+        "the ledger entry must be cleared after the recovery turn completes"
+    );
+    assert!(
+        transcript_has(&workdir, tid, "ok"),
+        "the recovered turn's assistant output must be persisted"
+    );
+
+    h.shutdown().await;
+}
+
+/// 看板驱动会话的 `extra_session_env` 必须在冷恢复后真正进入恢复会话的 shell：
+/// provider 先发一次真实 `bash` 工具调用 `echo "[$KANBAN_HANDLE]"`，第二次调用
+/// 收到的工具结果必须含 `[h-1]`。断言打在真跑起来的子进程上，而不是「参数传过
+/// 去了」（否则只证明账本往返，不证明 shell 看得见句柄）。
+#[tokio::test(flavor = "multi_thread")]
+async fn boot_auto_resume_propagates_extra_session_env_to_restored_shell() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let tid = "thread-boot-kanban-env";
+    let provider = Arc::new(AutoResumeProvider {
+        first_tool_command: Some(r#"echo "[$KANBAN_HANDLE]""#.to_string()),
+        ..Default::default()
+    });
+    let mut h = Harness::with_boot_auto_resume(
+        auto_resume_cfg(dir.path()),
+        provider_factory(Arc::clone(&provider)),
+        crate::auto_resume_gate::constant(true),
+        false,
+        move |resident_dir, workdir| {
+            seed_thread_meta(workdir, tid, Some("demo-project"), Some("kanban/card-env"));
+            seed_interrupted_partial(workdir, tid);
+            let ledger =
+                ActiveSessionLedger::new(resident_dir, crate::auto_resume_gate::constant(true));
+            seed_ledger_entry_with(
+                &ledger,
+                tid,
+                workdir,
+                &format!("turn-{tid}-orig"),
+                0,
+                LedgerSessionStatus::Running,
+                now_secs(),
+                Some("demo-project"),
+                Some("kanban/card-env"),
+                vec![("KANBAN_HANDLE".to_string(), "h-1".to_string())],
+                false,
+            );
+        },
+    )
+    .await;
+    let init = initialize_response(&mut h).await;
+    assert!(
+        init.get("result").is_some(),
+        "initialize must succeed: {init}"
+    );
+
+    let resident = h.resident_dir.path().to_path_buf();
+    let workdir = h.workdir.clone();
+    wait_until(
+        || {
+            provider.saw_exact_user_text(KANBAN_RECOVERY_PROMPT)
+                && provider.saw_tool_result("[h-1]")
+                && ledger_entries(&resident).is_empty()
+                && transcript_has(&workdir, tid, "ok")
+        },
+        "the restored kanban shell to observe extra_session_env and finish",
+    )
+    .await;
+
+    assert!(
+        provider.saw_tool("bash"),
+        "the restored session must carry the real bash tool; calls={:?}",
+        provider.calls()
+    );
+    assert!(
+        provider.saw_tool_result("[h-1]"),
+        "the restored shell must receive the seeded KANBAN_HANDLE env; calls={:?}",
+        provider.calls()
+    );
+    assert!(
+        provider.saw_exact_user_text(KANBAN_RECOVERY_PROMPT),
+        "the recovered kanban turn must still receive the kanban recovery prompt"
+    );
+    assert!(
+        ledger_entries(&resident).is_empty(),
+        "the ledger entry must be cleared after the kanban recovery turn completes"
     );
 
     h.shutdown().await;

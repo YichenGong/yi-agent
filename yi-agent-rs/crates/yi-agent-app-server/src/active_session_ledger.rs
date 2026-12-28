@@ -8,8 +8,10 @@
 //! `update_persistent_mode` 完全 no-op，不创建、不修改文件；`remove` / `remove_many`
 //! 不受门控限制，确保运行中关掉开关后收尾仍能清理过期条目。
 //!
-//! 所有操作在进程内 `Mutex` 下串行化，写盘采用「同目录临时文件 + `rename`」保证
-//! 原子性；磁盘损坏或 schema 版本不兼容时打印警告并回退为空表，绝不阻塞启动。
+//! 所有操作在进程内 `Mutex` 下串行化，写盘采用「同目录临时文件 + 原子替换」保证
+//! 原子性（经共享的 `yi_agent_paths::fs_atomic::replace_file_atomic`，Windows 上
+//! 会重试杀软/索引器造成的瞬时共享冲突）；磁盘损坏或 schema 版本不兼容时打印
+//! 警告并回退为空表，绝不阻塞启动。
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -289,7 +291,12 @@ fn read_entries(path: &Path) -> Vec<ActiveSessionEntry> {
     }
 }
 
-/// 原子写盘：同目录临时文件 `active-sessions.json.tmp.<pid>.<seq>` + `rename` 覆盖。
+/// 原子写盘：同目录临时文件 `active-sessions.json.tmp.<pid>.<seq>` +
+/// [`yi_agent_paths::fs_atomic::replace_file_atomic`] 原子替换（rename）覆盖。
+///
+/// `replace_file_atomic` 已在所有失败路径（非 Windows 的 rename 失败、Windows 的
+/// 不可重试错误或重试耗尽）删除临时文件，因此这里无需再手动清理；只有临时文件
+/// 写入本身失败时才由本函数清理可能留下的半成品。
 fn write_atomic(path: &Path, file: &ActiveSessionLedgerFile) -> std::io::Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
@@ -305,11 +312,7 @@ fn write_atomic(path: &Path, file: &ActiveSessionLedgerFile) -> std::io::Result<
         let _ = std::fs::remove_file(&tmp_path);
         return Err(error);
     }
-    if let Err(error) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(error);
-    }
-    Ok(())
+    yi_agent_paths::fs_atomic::replace_file_atomic(&tmp_path, path)
 }
 
 /// 解析 Stale TTL：读 `YI_AGENT_AUTO_RESUME_TTL_SECS`，非法或负值回退默认 24 小时。

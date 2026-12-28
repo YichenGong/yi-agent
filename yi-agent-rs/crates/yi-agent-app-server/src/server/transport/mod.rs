@@ -201,8 +201,8 @@ where
             }
         }
     };
-    // 实时运行态账本：一个进程一份。运行期 turn 状态变化同步落盘，供重启后
-    // 自动续跑读取（本任务只写不读；启动恢复调度器是后续任务）。
+    // 实时运行态账本：一个进程一份。运行期 turn 状态变化同步落盘，重启后由下方
+    // 的 `run_boot_auto_resume` 读取并投递续跑。
     let active_ledger =
         std::sync::Arc::new(crate::active_session_ledger::ActiveSessionLedger::new(
             &resident_dir,
