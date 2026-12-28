@@ -241,7 +241,7 @@ fn build_tool_setup_with_switch(
     build_tool_setup_with_controller(cfg, naked, roots, controller, Vec::new())
 }
 
-/// Same as [`build_tool_setup_with_switch`], but with an externally-owned
+/// Same as `build_tool_setup_with_switch`, but with an externally-owned
 /// controller so the caller can share one controller with other tools (e.g.
 /// the subagent spawn tools); this keeps the root's sandbox and the spawn
 /// tools reading the same live YOLO switch.
