@@ -545,40 +545,74 @@ describe("useTranscriptScroll: 平滑回到底部", () => {
   });
 
   it("动画中途用户用滚轮向上滚动时立即取消平滑滚动，控制权交还用户", () => {
-    const { result } = renderHook(() => useTranscriptScroll({ ownerKey: "smooth-interrupt" }));
-    const { el, state } = mount(result.current, {
-      scrollHeight: 2000,
-      clientHeight: 500,
-      scrollTop: 200,
-    });
-    scroll(el);
-    expect(result.current.isFollowing()).toBe(false);
+    // 判别性：仅断言 `isFollowing() === false` / `planLayout() === null` 无法证明取消
+    // 生效——非跟随状态启动动画时它们本就是这两个值。真正的判据是 650ms 保险丝定时器：
+    // 取消必须把它一并清掉，否则超时收尾会把位置写到底部并恢复跟随。
+    vi.useFakeTimers();
+    try {
+      const onUserScroll = vi.fn();
+      const { result } = renderHook(() =>
+        useTranscriptScroll({ ownerKey: "smooth-interrupt", onUserScroll }),
+      );
+      const { el, state } = mount(result.current, {
+        scrollHeight: 2000,
+        clientHeight: 500,
+        scrollTop: 200,
+      });
+      scroll(el);
+      expect(result.current.isFollowing()).toBe(false);
 
-    const scrollToSpy = vi.fn();
-    el.scrollTo = scrollToSpy as unknown as typeof el.scrollTo;
-    act(() => {
-      result.current.scrollToBottom({ smooth: true });
-    });
-    expect(scrollToSpy).toHaveBeenCalledWith({ top: 2000, behavior: "smooth" });
+      const scrollToSpy = vi.fn();
+      el.scrollTo = scrollToSpy as unknown as typeof el.scrollTo;
+      act(() => {
+        result.current.scrollToBottom({ smooth: true });
+      });
+      expect(scrollToSpy).toHaveBeenCalledWith({ top: 2000, behavior: "smooth" });
 
-    // 动画向下推进到 800。
-    state.scrollTop = 800;
-    scroll(el);
+      // 动画向下推进到 800（位置只向下走，只有 wheel 监听能取消动画）。
+      state.scrollTop = 800;
+      scroll(el);
+      onUserScroll.mockClear();
 
-    // 用户向上滚轮。
-    act(() => {
-      el.dispatchEvent(new WheelEvent("wheel", { deltaY: -40 }));
-    });
-    state.scrollTop = 720;
-    scroll(el);
-    expect(result.current.isFollowing()).toBe(false);
-    // 取消后用户位置不被任何后续布局计划拽回底部。
-    let written: number | null = 0;
-    act(() => {
-      written = result.current.planLayout();
-    });
-    expect(written).toBeNull();
-    expect(state.scrollTop).toBe(720);
+      // 用户向上滚轮。
+      act(() => {
+        el.dispatchEvent(new WheelEvent("wheel", { deltaY: -40 }));
+      });
+      // 越过保险丝：若 wheel 没有取消并清掉定时器，这里会被瞬时写到底部。
+      act(() => {
+        vi.advanceTimersByTime(700);
+      });
+      expect(state.scrollTop).toBe(800);
+      expect(result.current.isFollowing()).toBe(false);
+
+      // 取消后用户位置不被任何后续布局计划拽回底部，且真实滚动被交还给外层。
+      state.scrollTop = 720;
+      scroll(el);
+      expect(onUserScroll).toHaveBeenCalled();
+      expect(result.current.isFollowing()).toBe(false);
+      let written: number | null = 0;
+      act(() => {
+        written = result.current.planLayout();
+      });
+      expect(written).toBeNull();
+      expect(state.scrollTop).toBe(720);
+
+      // 第二条路径：没有 wheel、位置直接向上（键盘/拖滚动条）也必须取消并清掉定时器。
+      onUserScroll.mockClear();
+      act(() => {
+        result.current.scrollToBottom({ smooth: true });
+      });
+      state.scrollTop = 640;
+      scroll(el);
+      act(() => {
+        vi.advanceTimersByTime(700);
+      });
+      expect(onUserScroll).toHaveBeenCalled();
+      expect(state.scrollTop).toBe(640);
+      expect(result.current.isFollowing()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("prefers-reduced-motion 开启时回退到瞬时贴底写入", () => {

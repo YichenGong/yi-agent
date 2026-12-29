@@ -44,7 +44,8 @@ export interface TranscriptScrollApi {
    *
    * 传 `{ smooth: true }` 且容器支持原生 `scrollTo`、系统未开启
    * `prefers-reduced-motion` 时走原生平滑滚动；否则立即写入。平滑期间由
-   * `smoothTargetRef` 接管 `scroll` 事件，布局决策与用户上滑会打断它。
+   * `smoothTargetRef` 接管 `scroll` 事件，布局决策会为其让路（不覆写位置），
+   * 用户的真实交互（上滑、滚轮向上、触碰/按下）会打断它。
    */
   scrollToBottom: (options?: { smooth?: boolean }) => void;
   followIfAtBottom: () => void;
