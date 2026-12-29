@@ -404,10 +404,13 @@ model-setup-docs-check:
 rebuild-install-check:
     bash ../scripts/test_rebuild_global_link.sh
 
-# 发布门禁自测：tag 必须落在 main 可达的提交上。release.yml 只由 tag 触发、
-# 只打包不跑测试，所以打在未合并功能分支上的 tag 会被直接发出去。
+# 发布门禁自测：tag 必须落在 main 可达的提交上，且 tag 必须与 Cargo.toml 版本一致。
+# release.yml 只由 tag 触发、只打包不跑测试，所以打在未合并功能分支上的 tag、
+# 或与 Cargo.toml 版本不一致的 tag 都会被直接发出去。后者与 GitLab 侧的
+# release-dmg.sh 共用同一个 check-tag-matches-cargo.sh。
 tag-gate-check:
     bash scripts/test_check_tag_on_main.sh
+    bash scripts/test_check_tag_matches_cargo.sh
 
 # 构建环境门禁自测：PATH 必须让 rustup 的 Rust 优先于 Homebrew 的 Rust，
 # 否则交叉编译会以 E0463 "can't find crate for core" 秒挂（实测 0.5~3 秒），

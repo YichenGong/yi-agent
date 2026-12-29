@@ -26,6 +26,9 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
+      # 刻意裸跑 `cargo audit`，不用仓库根 `scripts/` 下的 `audit-deps.sh` 包装：
+      # 后者在 advisory-db 网络失败时降级通过，免得网络抖动卡住本地/PR 开发；
+      # 云端夜间任务跑在稳定 runner 上，网络失败也要真红，作为兜底防线。
       - name: Audit
         working-directory: yi-agent-rs
         run: cargo audit

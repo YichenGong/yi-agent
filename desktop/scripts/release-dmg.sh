@@ -42,19 +42,9 @@ if [ -z "$TAG" ]; then
   echo "ERROR: 需要 tag：设置 CI_COMMIT_TAG 或传首个参数（如 v0.1.4）" >&2
   exit 1
 fi
-if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "ERROR: tag 必须形如 v0.1.4，实际: $TAG" >&2
-  exit 1
-fi
-VERSION="${TAG#v}"
+VERSION="$(bash "$ROOT/yi-agent-rs/scripts/check-tag-matches-cargo.sh" "$TAG" "$ROOT/yi-agent-rs/Cargo.toml")"
 export VERSION
 
-CARGO_VERSION="$(grep '^version' "$ROOT/yi-agent-rs/Cargo.toml" | head -1 | awk -F'"' '{print $2}')"
-if [ "$VERSION" != "$CARGO_VERSION" ]; then
-  echo "ERROR: tag ($TAG) 与 yi-agent-rs/Cargo.toml 版本 (v$CARGO_VERSION) 不一致" >&2
-  echo "       请先同步 Cargo.toml 再打 tag。" >&2
-  exit 1
-fi
 log "版本校验通过: $VERSION (arm64)"
 
 log "环境与版本检查完成"
@@ -106,6 +96,9 @@ if [ ! -d "$APP_BUNDLE" ]; then
   ls -l "$DMG_TARGET_DIR/release/bundle/macos/" >&2 || true
   exit 1
 fi
+log "校验 sidecar 自报版本"
+REPORTED_VERSION="$("$APP_BUNDLE/Contents/MacOS/yi-agent" --version | awk '{print $2}')"
+bash "$ROOT/yi-agent-rs/scripts/check-release-version.sh" "$VERSION" "$REPORTED_VERSION"
 log "重签 bundle"
 codesign --force --sign - "$APP_BUNDLE/Contents/MacOS/yi-agent"
 if [ -f "$APP_BUNDLE/Contents/MacOS/desktop" ]; then

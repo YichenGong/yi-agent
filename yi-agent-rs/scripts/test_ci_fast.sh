@@ -129,7 +129,7 @@ fi
 #    yi-agent-rs/ 下的未跟踪文件也匹配不到 yi-agent-rs/* 而不回退全仓 lint + test。
 GITREPO="$TMP/gitrepo"
 mkdir -p "$GITREPO/yi-agent-rs/scripts" "$GITREPO/yi-agent-rs/crates/yi-agent-core/src"
-cp "$TARGET" "$SCRIPT_DIR/test-tiers.sh" "$GITREPO/yi-agent-rs/scripts/"
+cp "$TARGET" "$SCRIPT_DIR/test-tiers.sh" "$SCRIPT_DIR/lib-git-diff.sh" "$GITREPO/yi-agent-rs/scripts/"
 printf 'tracked\n' >"$GITREPO/yi-agent-rs/keep.txt"
 git -C "$GITREPO" init -q
 git -C "$GITREPO" add -A
@@ -162,7 +162,7 @@ fi
 #    于是 desktop/ 改动被当成空 diff 而不打印提示。
 GITREPO2="$TMP/gitrepo-root"
 mkdir -p "$GITREPO2/yi-agent-rs/scripts" "$GITREPO2/desktop/src"
-cp "$TARGET" "$SCRIPT_DIR/test-tiers.sh" "$GITREPO2/yi-agent-rs/scripts/"
+cp "$TARGET" "$SCRIPT_DIR/test-tiers.sh" "$SCRIPT_DIR/lib-git-diff.sh" "$GITREPO2/yi-agent-rs/scripts/"
 printf 'tracked\n' >"$GITREPO2/yi-agent-rs/keep.txt"
 git -C "$GITREPO2" init -q
 git -C "$GITREPO2" add -A

@@ -229,4 +229,29 @@ grep -q 'no tests matched' "$runerr" && fail "explained rc=4 on a successful run
 n=$((n + 1)); pass "stays silent on rc=0"
 rm -f "$runerr"
 
+# --- affected 子命令：真实 git 仓库下的未追踪文件必须被识别 ---
+# 背景：旧 diff_paths 只跑 `git diff --name-only`，漏掉了 `git ls-files --others`。
+# 开发者新建一个 crate 源文件还没 `git add` 时，`just test-affected` 会报「空 diff」
+# 或漏掉该 crate —— 静默少测。这里在临时 git 仓库里钉住 untracked 场景。
+UGIT="$(mktemp -d)"
+trap 'rm -rf "$fakebin" "$UGIT"' EXIT
+mkdir -p "$UGIT/yi-agent-rs/crates/yi-agent-flags/src"
+printf 'tracked\n' >"$UGIT/yi-agent-rs/keep.txt"
+git -C "$UGIT" init -q
+git -C "$UGIT" add -A
+git -C "$UGIT" -c user.email=affected@example.com -c user.name=affected \
+  -c commit.gpgsign=false commit -q -m init
+printf 'pub fn new_flag() {}\n' >"$UGIT/yi-agent-rs/crates/yi-agent-flags/src/untracked.rs"
+
+uout="$(cd "$UGIT" && env -u FAKE_DIFF WORKSPACE_CRATES="yi-agent-core yi-agent-flags" \
+  bash "$SCRIPT" affected 2>&1)"
+urc=$?
+if [ "$urc" -eq 0 ] && grep -qx 'rdeps(yi-agent-flags)' <<<"$uout"; then
+  pass "recognizes an untracked new source file as an affected crate"
+else
+  printf '%s\n' "$uout" >&2
+  fail "untracked file not recognized (rc=$urc)"
+fi
+n=$((n + 1))
+
 printf '\n%d passed\n' "$n"
