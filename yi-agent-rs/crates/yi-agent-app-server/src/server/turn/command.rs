@@ -239,24 +239,26 @@ pub(crate) async fn apply_session_command(
                 .lock()
                 .unwrap()
                 .clear_token_tracking();
-            let truncate = store.truncate(thread_id);
-            if let Err(e) = &truncate {
-                eprintln!("[app-server] failed to truncate thread log {thread_id}: {e}");
-            }
-            // 世代递增：/clear 让可见内容集合从"有"变"无"，客户端手上的内容就此
-            // 结构性不一致，必须靠 epoch 变化才能被判为过期（spec §3）。这是**唯一**
-            // 的递增点——`compact` 不在此列，它不丢 item（spec §1.2）。
-            // 失败只记 stderr：清空本身已成功，世代滞后最坏让客户端做一次多余的
-            // 全量 resume（幂等），绝不因此让 clear 报错。
-            if truncate.is_ok() {
-                if let Err(e) = store.bump_content_epoch(thread_id) {
-                    eprintln!("[app-server] failed to bump content epoch ({thread_id}): {e}");
+            let cleared = store.clear_history(thread_id);
+            match &cleared {
+                Err(e) => {
+                    eprintln!("[app-server] failed to truncate thread log {thread_id}: {e}");
                 }
-                // clear 是唯一真正清空可见内容的路径：世代已递增，游标也必须清掉，
-                // 否则 listAll 会继续报一个已被删除的 item id。
-                // 与上面的 bump 同款：失败只记 stderr，绝不让 clear 报错。
-                if let Err(e) = store.set_last_item_id(thread_id, None) {
-                    eprintln!("[app-server] failed to clear last_item_id for {thread_id}: {e}");
+                Ok(report) => {
+                    // 世代递增：/clear 让可见内容集合从"有"变"无"，客户端手上的内容就此
+                    // 结构性不一致，必须靠 epoch 变化才能被判为过期（spec §3）。这是**唯一**
+                    // 的递增点——`compact` 不在此列，它不丢 item（spec §1.2）。
+                    // 失败只记 stderr：清空本身已成功，世代滞后最坏让客户端做一次多余的
+                    // 全量 resume（幂等），绝不因此让 clear 报错。
+                    if let Some(e) = &report.bump_epoch_error {
+                        eprintln!("[app-server] failed to bump content epoch ({thread_id}): {e}");
+                    }
+                    // clear 是唯一真正清空可见内容的路径：世代已递增，游标也必须清掉，
+                    // 否则 listAll 会继续报一个已被删除的 item id。
+                    // 与上面的 bump 同款：失败只记 stderr，绝不让 clear 报错。
+                    if let Some(e) = &report.clear_last_item_id_error {
+                        eprintln!("[app-server] failed to clear last_item_id for {thread_id}: {e}");
+                    }
                 }
             }
             // 不是 turn 收尾：turn_id 传 None（不发 Finished），也不 touch meta。
@@ -287,8 +289,8 @@ pub(crate) async fn apply_session_command(
                 None,
             )
             .await;
-            // `truncate` 返回 io::Result<bool>，而 reply 通道是 Result<(), String>。
-            persisted = truncate
+            // `clear_history` 的 `io::Result` 转成 reply 通道的 `Result<(), String>`。
+            persisted = cleared
                 .map(|_| ())
                 .map_err(|e| e.to_string())
                 .and(persisted);

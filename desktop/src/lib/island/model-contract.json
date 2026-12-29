@@ -1,0 +1,71 @@
+{
+  "fullModel": {
+    "awaiting": [
+      {
+        "slot": "remote-a",
+        "threadId": "thread-await",
+        "title": "Approve the pending tool call",
+        "awaitingSince": 1700000000000
+      }
+    ],
+    "running": [
+      {
+        "slot": "local",
+        "threadId": "thread-run",
+        "title": "Refactor the island geometry"
+      }
+    ],
+    "finished": [
+      {
+        "slot": "remote-b",
+        "threadId": "thread-done",
+        "title": "Summarize the notes",
+        "outcome": "completed",
+        "completedAt": 1700000005000
+      }
+    ],
+    "finishedOverflow": 2
+  },
+  "legacyModelWithoutSlot": {
+    "awaiting": [
+      {
+        "threadId": "legacy-await",
+        "title": "Legacy awaiting",
+        "awaitingSince": 1700000001000
+      }
+    ],
+    "running": [
+      {
+        "threadId": "legacy-run",
+        "title": "Legacy running"
+      }
+    ],
+    "finished": [
+      {
+        "threadId": "legacy-done",
+        "title": "Legacy finished",
+        "outcome": "failed",
+        "completedAt": 1700000002000
+      }
+    ],
+    "finishedOverflow": 0
+  },
+  "emptyModel": {
+    "awaiting": [],
+    "running": [],
+    "finished": [],
+    "finishedOverflow": 0
+  },
+  "notchScreen": {
+    "hasNotch": true,
+    "notchWidth": 180.0,
+    "notchHeight": 32.0,
+    "screenWidth": 1512.0
+  },
+  "noNotchScreen": {
+    "hasNotch": false,
+    "notchWidth": 0.0,
+    "notchHeight": 0.0,
+    "screenWidth": 1440.0
+  }
+}

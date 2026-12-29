@@ -2822,8 +2822,8 @@ fn run_headless(
                 .lock()
                 .map(|s| s.messages().to_vec())
                 .unwrap_or_default();
-            if let Some((items, usage, usage_total)) = turn_log.finish(&prompt_for_log, true) {
-                if let Err(e) = store.append_turn(&items, &messages, usage, usage_total) {
+            if let Some(turn) = turn_log.finish(&prompt_for_log, true) {
+                if let Err(e) = store.append_turn(&turn, &messages) {
                     eprintln!("[yi-agent] 落盘失败（对话继续）: {e}");
                 }
                 if let Err(e) = store.touch(&prompt_for_log) {
@@ -4316,10 +4316,8 @@ fn run_tui_agent(
                         .map(|s| s.messages().to_vec())
                         .unwrap_or_default();
 
-                    if let Some((items, usage, usage_total)) =
-                        turn_log.finish(&prompt_for_log, true)
-                    {
-                        if let Err(e) = store.append_turn(&items, &messages, usage, usage_total) {
+                    if let Some(turn) = turn_log.finish(&prompt_for_log, true) {
+                        if let Err(e) = store.append_turn(&turn, &messages) {
                             eprintln!("[yi-agent] 落盘失败（对话继续）: {e}");
                         }
                         if let Err(e) = store.touch(&prompt_for_log) {
@@ -4738,20 +4736,16 @@ mod tests {
         .unwrap();
         store
             .append_turn(
-                &[yi_agent_app_server::protocol::Item::UserMessage {
-                    id: "u1".into(),
-                    text: "问".into(),
-                    attachments: Vec::new(),
-                    images: Vec::new(),
-                    links: Vec::new(),
-                    quotes: Vec::new(),
-                }],
+                &crate::turn_log::TurnLogOutput {
+                    prompt: "问".into(),
+                    completed_items: Vec::new(),
+                    usage: None,
+                    usage_total: None,
+                },
                 &[yi_agent_core::Message {
                     role: yi_agent_core::Role::User,
                     content: vec![yi_agent_core::ContentBlock::Text("问".into())],
                 }],
-                None,
-                None,
             )
             .unwrap();
 
