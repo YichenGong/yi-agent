@@ -69,14 +69,7 @@ pub(crate) fn stream_subscription(
         None,
         &IpcResponse::Subscription(SubscriptionSnapshot {
             high_water_event_id: snapshot.high_water_event_id,
-            tasks: snapshot
-                .tasks
-                .into_iter()
-                .map(|task| IpcTask {
-                    task_id: task.task_id,
-                    state: task.state,
-                })
-                .collect(),
+            tasks: snapshot.tasks.into_iter().map(IpcTask::from).collect(),
             events: snapshot
                 .events
                 .into_iter()

@@ -782,7 +782,7 @@ pub(crate) fn ipc_event(event: crate::repository::PersistedEvent) -> IpcEvent {
     IpcEvent {
         event_id: event.id,
         task_id: event.task_id.to_string(),
-        kind: runtime_event_name(event.event).into(),
+        kind: event.event.name().into(),
         payload_json: event.payload_json,
     }
 }
@@ -796,29 +796,97 @@ pub(crate) fn ipc_trace_row(row: crate::repository::PersistedTraceRow) -> IpcTra
     }
 }
 
-pub(crate) fn runtime_event_name(event: crate::repository::RuntimeEvent) -> &'static str {
-    match event {
-        crate::repository::RuntimeEvent::RuntimeDraining => "runtime_draining",
-        crate::repository::RuntimeEvent::RuntimeRecovered => "runtime_recovered",
-        crate::repository::RuntimeEvent::TaskQueued => "task_queued",
-        crate::repository::RuntimeEvent::TaskStarted => "task_started",
-        crate::repository::RuntimeEvent::TaskCompleted => "task_completed",
-        crate::repository::RuntimeEvent::TaskCancelled => "task_cancelled",
-        crate::repository::RuntimeEvent::TaskPauseRequested => "task_pause_requested",
-        crate::repository::RuntimeEvent::TaskPaused => "task_paused",
-        crate::repository::RuntimeEvent::TaskProgress => "task_progress",
-        crate::repository::RuntimeEvent::TaskBlocked => "task_blocked",
-        crate::repository::RuntimeEvent::TaskStalled => "task_stalled",
-        crate::repository::RuntimeEvent::TaskTimedOut => "task_timed_out",
-        crate::repository::RuntimeEvent::TaskBudgetExhausted => "task_budget_exhausted",
-        crate::repository::RuntimeEvent::TaskFailed => "task_failed",
-        crate::repository::RuntimeEvent::TaskRecoveryRequired => "task_recovery_required",
-        crate::repository::RuntimeEvent::TaskRecoveryAttested => "task_recovery_attested",
-        crate::repository::RuntimeEvent::TaskDelivered => "task_delivered",
-        crate::repository::RuntimeEvent::MailboxMessageQueued => "mailbox_message_queued",
-        crate::repository::RuntimeEvent::MailboxMessageConsumed => "mailbox_message_consumed",
-        crate::repository::RuntimeEvent::PermissionRequested => "permission_requested",
-        crate::repository::RuntimeEvent::PermissionResolved => "permission_resolved",
+impl From<crate::repository::PersistedTask> for IpcTask {
+    fn from(task: crate::repository::PersistedTask) -> Self {
+        Self {
+            task_id: task.task_id,
+            state: task.state,
+        }
+    }
+}
+
+impl From<crate::repository::PersistedTaskDetail> for IpcTaskDetail {
+    fn from(detail: crate::repository::PersistedTaskDetail) -> Self {
+        Self {
+            task_id: detail.task_id,
+            session_id: detail.session_id,
+            parent_task_id: detail.parent_task_id,
+            depth: detail.depth,
+            state: detail.state,
+            delivery_json: detail.delivery_json,
+            terminal_json: detail.terminal_json,
+        }
+    }
+}
+
+impl From<crate::repository::PersistedTaskSummary> for IpcTaskSummary {
+    fn from(task: crate::repository::PersistedTaskSummary) -> Self {
+        Self {
+            task_id: task.task_id,
+            state: task.state,
+            is_root: task.is_root,
+            parent_task_id: task.parent_task_id,
+            thread_id: task.thread_id,
+            usage: task.usage,
+            role: task.role,
+            container_activity: task.container_activity,
+            historical_execution_state: task.historical_execution_state,
+            objective: task.objective,
+            subagent_role: task.subagent_role,
+            model: task.model,
+            last_step: task.last_step,
+        }
+    }
+}
+
+impl From<crate::repository::PersistedMailboxMessage> for IpcMailboxMessage {
+    fn from(message: crate::repository::PersistedMailboxMessage) -> Self {
+        Self {
+            message_id: message.message_id,
+            recipient_task_id: message.recipient_task_id.to_string(),
+            sender_task_id: message.sender_task_id.map(|task_id| task_id.to_string()),
+            kind: message.kind,
+            priority: message.priority,
+            payload_json: message.payload_json,
+            delivered_at: message.delivered_at,
+            created_at: message.created_at,
+        }
+    }
+}
+
+impl From<crate::repository::PersistedActiveLease> for IpcCancelLease {
+    fn from(lease: crate::repository::PersistedActiveLease) -> Self {
+        Self {
+            lease_id: lease.lease_id,
+            task_id: lease.task_id.to_string(),
+            resource_key: lease.resource_key,
+        }
+    }
+}
+
+impl From<crate::repository::PersistedUnmergedDelivery> for IpcCancelDelivery {
+    fn from(delivery: crate::repository::PersistedUnmergedDelivery) -> Self {
+        Self {
+            delivery_id: delivery.delivery_id,
+            task_id: delivery.task_id.to_string(),
+            payload_json: delivery.payload_json,
+        }
+    }
+}
+
+/// Projects one supervisor completion report onto the wire form.
+///
+/// Named rather than a `From` impl because the source lives in
+/// `yi-agent-core` while the target is a local IPC DTO: the projection stays
+/// here so the daemon never hand-copies the four fields.
+pub(crate) fn ipc_completed_child_report(
+    report: yi_agent_core::subagent::supervisor::CompletedChildReport,
+) -> IpcCompletedChildReport {
+    IpcCompletedChildReport {
+        task_id: report.task_id.to_string(),
+        state: report.state,
+        report: report.report,
+        delivery: report.delivery,
     }
 }
 
@@ -1126,5 +1194,403 @@ mod settled_parent_wire_tests {
             IpcErrorCode::AuthorityDenied,
             "an unvouched client must be retryable, and only the code can say so"
         );
+    }
+}
+
+#[cfg(test)]
+mod persisted_to_ipc_conversion_tests {
+    //! Field-level fidelity of the centralized `Persisted* -> Ipc*` conversions.
+    //!
+    //! Each conversion is the single place a persisted row becomes wire data, so
+    //! these tests pin both the Rust field mapping and the serialized JSON shape:
+    //! the wire format must stay byte-for-byte compatible with what the scattered
+    //! hand-built constructions produced before the conversions were centralized.
+
+    use super::*;
+    use crate::repository::{
+        PersistedActiveLease, PersistedMailboxMessage, PersistedTask, PersistedTaskDetail,
+        PersistedTaskSummary, PersistedUnmergedDelivery, RuntimeEvent,
+    };
+    use yi_agent_core::subagent::supervisor::CompletedChildReport;
+
+    fn task_id() -> TaskId {
+        "11111111-1111-1111-1111-111111111111".parse().unwrap()
+    }
+
+    #[test]
+    fn persisted_task_maps_to_ipc_task_with_identical_fields() {
+        let persisted = PersistedTask {
+            task_id: "task-1".into(),
+            state: "running".into(),
+        };
+        let ipc = IpcTask::from(persisted);
+        assert_eq!(
+            ipc,
+            IpcTask {
+                task_id: "task-1".into(),
+                state: "running".into(),
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&ipc).unwrap(),
+            r#"{"task_id":"task-1","state":"running"}"#
+        );
+    }
+
+    #[test]
+    fn persisted_task_detail_maps_to_ipc_task_detail_and_keeps_terminal_omission() {
+        let persisted = PersistedTaskDetail {
+            task_id: "task-1".into(),
+            session_id: "session-1".into(),
+            parent_task_id: Some("parent-1".into()),
+            depth: 2,
+            state: "completed".into(),
+            delivery_json: "{}".into(),
+            terminal_json: None,
+        };
+        let ipc = IpcTaskDetail::from(persisted.clone());
+        assert_eq!(ipc.task_id, persisted.task_id);
+        assert_eq!(ipc.session_id, persisted.session_id);
+        assert_eq!(ipc.parent_task_id, persisted.parent_task_id);
+        assert_eq!(ipc.depth, persisted.depth);
+        assert_eq!(ipc.state, persisted.state);
+        assert_eq!(ipc.delivery_json, persisted.delivery_json);
+        assert_eq!(ipc.terminal_json, None);
+
+        let wire = serde_json::to_value(&ipc).unwrap();
+        assert!(wire.get("terminal_json").is_none(), "{wire}");
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "task_id": "task-1",
+                "session_id": "session-1",
+                "parent_task_id": "parent-1",
+                "depth": 2,
+                "state": "completed",
+                "delivery_json": "{}",
+            })
+        );
+
+        let with_terminal = IpcTaskDetail::from(PersistedTaskDetail {
+            terminal_json: Some("{\"kind\":\"failed\"}".into()),
+            ..persisted
+        });
+        assert_eq!(
+            with_terminal.terminal_json.as_deref(),
+            Some("{\"kind\":\"failed\"}")
+        );
+        assert_eq!(
+            serde_json::to_value(&with_terminal)
+                .unwrap()
+                .get("terminal_json")
+                .unwrap(),
+            "{\"kind\":\"failed\"}"
+        );
+    }
+
+    #[test]
+    fn persisted_task_summary_maps_all_thirteen_fields_verbatim() {
+        let persisted = PersistedTaskSummary {
+            task_id: "task-1".into(),
+            state: "paused".into(),
+            is_root: true,
+            parent_task_id: None,
+            thread_id: Some("thread-1".into()),
+            usage: IpcTaskUsage {
+                input_tokens: 10,
+                output_tokens: 20,
+                cache_read_tokens: 30,
+            },
+            role: "session_container".into(),
+            container_activity: "open".into(),
+            historical_execution_state: Some("stalled".into()),
+            objective: Some("ship it".into()),
+            subagent_role: Some(yi_agent_core::subagent::SubagentRole::Review),
+            model: Some("claude-opus".into()),
+            last_step: Some("calling Read".into()),
+        };
+        let ipc = IpcTaskSummary::from(persisted);
+        assert_eq!(ipc.task_id, "task-1");
+        assert_eq!(ipc.state, "paused");
+        assert!(ipc.is_root);
+        assert_eq!(ipc.parent_task_id, None);
+        assert_eq!(ipc.thread_id.as_deref(), Some("thread-1"));
+        assert_eq!(
+            ipc.usage,
+            IpcTaskUsage {
+                input_tokens: 10,
+                output_tokens: 20,
+                cache_read_tokens: 30,
+            }
+        );
+        assert_eq!(ipc.role, "session_container");
+        assert_eq!(ipc.container_activity, "open");
+        assert_eq!(ipc.historical_execution_state.as_deref(), Some("stalled"));
+        assert_eq!(ipc.objective.as_deref(), Some("ship it"));
+        assert_eq!(
+            ipc.subagent_role,
+            Some(yi_agent_core::subagent::SubagentRole::Review)
+        );
+        assert_eq!(ipc.model.as_deref(), Some("claude-opus"));
+        assert_eq!(ipc.last_step.as_deref(), Some("calling Read"));
+
+        let wire = serde_json::to_value(&ipc).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "task_id": "task-1",
+                "state": "paused",
+                "is_root": true,
+                "parent_task_id": null,
+                "thread_id": "thread-1",
+                "usage": {
+                    "input_tokens": 10,
+                    "output_tokens": 20,
+                    "cache_read_tokens": 30,
+                },
+                "role": "session_container",
+                "container_activity": "open",
+                "historical_execution_state": "stalled",
+                "objective": "ship it",
+                "subagent_role": "review",
+                "model": "claude-opus",
+                "last_step": "calling Read",
+            })
+        );
+    }
+
+    #[test]
+    fn persisted_task_summary_keeps_absent_optional_fields_omitted_on_the_wire() {
+        let ipc = IpcTaskSummary::from(PersistedTaskSummary {
+            task_id: "task-1".into(),
+            state: "queued".into(),
+            is_root: false,
+            parent_task_id: Some("parent-1".into()),
+            thread_id: None,
+            usage: IpcTaskUsage::default(),
+            role: "execution".into(),
+            container_activity: "unknown".into(),
+            historical_execution_state: None,
+            objective: None,
+            subagent_role: None,
+            model: None,
+            last_step: None,
+        });
+        let wire = serde_json::to_value(&ipc).unwrap();
+        for absent in [
+            "historical_execution_state",
+            "objective",
+            "subagent_role",
+            "model",
+            "last_step",
+        ] {
+            assert!(
+                wire.get(absent).is_none(),
+                "{absent} must be omitted: {wire}"
+            );
+        }
+        // Non-omit fields stay present even when absent, just as before.
+        assert_eq!(wire.get("thread_id").unwrap(), &serde_json::Value::Null);
+        assert_eq!(
+            wire.get("parent_task_id").unwrap(),
+            &serde_json::json!("parent-1")
+        );
+    }
+
+    #[test]
+    fn persisted_mailbox_message_converts_task_ids_to_strings() {
+        let sender = task_id();
+        let recipient = "22222222-2222-2222-2222-222222222222"
+            .parse::<TaskId>()
+            .unwrap();
+        let persisted = PersistedMailboxMessage {
+            message_id: "msg-1".into(),
+            recipient_task_id: recipient.clone(),
+            sender_task_id: Some(sender.clone()),
+            kind: "note".into(),
+            priority: 3,
+            payload_json: "{\"text\":\"hi\"}".into(),
+            delivered_at: Some("2026-01-01T00:00:00Z".into()),
+            created_at: "2025-12-31T00:00:00Z".into(),
+        };
+        let ipc = IpcMailboxMessage::from(persisted);
+        assert_eq!(ipc.message_id, "msg-1");
+        assert_eq!(ipc.recipient_task_id, recipient.to_string());
+        assert_eq!(ipc.sender_task_id, Some(sender.to_string()));
+        assert_eq!(ipc.kind, "note");
+        assert_eq!(ipc.priority, 3);
+        assert_eq!(ipc.payload_json, "{\"text\":\"hi\"}");
+        assert_eq!(ipc.delivered_at.as_deref(), Some("2026-01-01T00:00:00Z"));
+        assert_eq!(ipc.created_at, "2025-12-31T00:00:00Z");
+
+        let wire = serde_json::to_value(&ipc).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "message_id": "msg-1",
+                "recipient_task_id": recipient.to_string(),
+                "sender_task_id": sender.to_string(),
+                "kind": "note",
+                "priority": 3,
+                "payload_json": "{\"text\":\"hi\"}",
+                "delivered_at": "2026-01-01T00:00:00Z",
+                "created_at": "2025-12-31T00:00:00Z",
+            })
+        );
+
+        let without_sender = IpcMailboxMessage::from(PersistedMailboxMessage {
+            message_id: "msg-2".into(),
+            recipient_task_id: recipient.clone(),
+            sender_task_id: None,
+            kind: "note".into(),
+            priority: 0,
+            payload_json: "{}".into(),
+            delivered_at: None,
+            created_at: "2025-12-31T00:00:00Z".into(),
+        });
+        assert_eq!(without_sender.sender_task_id, None);
+        let wire = serde_json::to_value(&without_sender).unwrap();
+        // `sender_task_id` has no `skip_serializing_if`: absent is `null` on the wire.
+        assert_eq!(
+            wire.get("sender_task_id").unwrap(),
+            &serde_json::Value::Null
+        );
+        assert_eq!(wire.get("delivered_at").unwrap(), &serde_json::Value::Null);
+    }
+
+    #[test]
+    fn persisted_cancel_scope_rows_map_to_ipc_cancel_rows() {
+        let task = task_id();
+        let lease = IpcCancelLease::from(PersistedActiveLease {
+            lease_id: "lease-1".into(),
+            task_id: task.clone(),
+            resource_key: "workspace:/tmp/wt".into(),
+        });
+        assert_eq!(
+            lease,
+            IpcCancelLease {
+                lease_id: "lease-1".into(),
+                task_id: task.to_string(),
+                resource_key: "workspace:/tmp/wt".into(),
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&lease).unwrap(),
+            format!(
+                r#"{{"lease_id":"lease-1","task_id":"{task}","resource_key":"workspace:/tmp/wt"}}"#
+            )
+        );
+
+        let delivery = IpcCancelDelivery::from(PersistedUnmergedDelivery {
+            delivery_id: "delivery-1".into(),
+            task_id: task.clone(),
+            payload_json: "{\"commit\":\"abc\"}".into(),
+        });
+        assert_eq!(
+            delivery,
+            IpcCancelDelivery {
+                delivery_id: "delivery-1".into(),
+                task_id: task.to_string(),
+                payload_json: "{\"commit\":\"abc\"}".into(),
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&delivery).unwrap(),
+            format!(
+                r#"{{"delivery_id":"delivery-1","task_id":"{task}","payload_json":"{{\"commit\":\"abc\"}}"}}"#
+            )
+        );
+    }
+
+    #[test]
+    fn completed_child_report_helper_maps_ids_and_keeps_optional_omission() {
+        let task = task_id();
+        let ipc = ipc_completed_child_report(CompletedChildReport {
+            task_id: task.clone(),
+            state: "completed".into(),
+            report: Some("done".into()),
+            delivery: Some("abc123".into()),
+        });
+        assert_eq!(
+            ipc,
+            IpcCompletedChildReport {
+                task_id: task.to_string(),
+                state: "completed".into(),
+                report: Some("done".into()),
+                delivery: Some("abc123".into()),
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&ipc).unwrap(),
+            serde_json::json!({
+                "task_id": task.to_string(),
+                "state": "completed",
+                "report": "done",
+                "delivery": "abc123",
+            })
+        );
+
+        let bare = ipc_completed_child_report(CompletedChildReport {
+            task_id: task.clone(),
+            state: "failed".into(),
+            report: None,
+            delivery: None,
+        });
+        assert_eq!(bare.task_id, task.to_string());
+        assert_eq!(bare.state, "failed");
+        assert_eq!(bare.report, None);
+        assert_eq!(bare.delivery, None);
+        let wire = serde_json::to_value(&bare).unwrap();
+        assert!(wire.get("report").is_none(), "{wire}");
+        assert!(wire.get("delivery").is_none(), "{wire}");
+    }
+
+    #[test]
+    fn ipc_event_kind_matches_the_shared_event_vocabulary() {
+        let variants = [
+            (RuntimeEvent::RuntimeDraining, "runtime_draining"),
+            (RuntimeEvent::RuntimeRecovered, "runtime_recovered"),
+            (RuntimeEvent::TaskQueued, "task_queued"),
+            (RuntimeEvent::TaskStarted, "task_started"),
+            (RuntimeEvent::TaskCompleted, "task_completed"),
+            (RuntimeEvent::TaskCancelled, "task_cancelled"),
+            (RuntimeEvent::TaskPauseRequested, "task_pause_requested"),
+            (RuntimeEvent::TaskPaused, "task_paused"),
+            (RuntimeEvent::TaskProgress, "task_progress"),
+            (RuntimeEvent::TaskBlocked, "task_blocked"),
+            (RuntimeEvent::TaskStalled, "task_stalled"),
+            (RuntimeEvent::TaskTimedOut, "task_timed_out"),
+            (RuntimeEvent::TaskBudgetExhausted, "task_budget_exhausted"),
+            (RuntimeEvent::TaskFailed, "task_failed"),
+            (RuntimeEvent::TaskRecoveryRequired, "task_recovery_required"),
+            (RuntimeEvent::TaskRecoveryAttested, "task_recovery_attested"),
+            (RuntimeEvent::TaskDelivered, "task_delivered"),
+            (RuntimeEvent::MailboxMessageQueued, "mailbox_message_queued"),
+            (
+                RuntimeEvent::MailboxMessageConsumed,
+                "mailbox_message_consumed",
+            ),
+            (RuntimeEvent::PermissionRequested, "permission_requested"),
+            (RuntimeEvent::PermissionResolved, "permission_resolved"),
+        ];
+        let task = task_id();
+        for (event, expected) in variants {
+            assert_eq!(event.name(), expected);
+            let ipc = ipc_event(crate::repository::PersistedEvent {
+                id: 7,
+                task_id: task.clone(),
+                event,
+                payload_json: "{}".into(),
+            });
+            assert_eq!(
+                ipc,
+                IpcEvent {
+                    event_id: 7,
+                    task_id: task.to_string(),
+                    kind: expected.into(),
+                    payload_json: "{}".into(),
+                }
+            );
+        }
     }
 }

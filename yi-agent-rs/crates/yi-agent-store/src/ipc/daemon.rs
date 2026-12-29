@@ -999,20 +999,12 @@ pub(crate) fn cancellation_scope(
         active_leases: scope
             .active_leases
             .into_iter()
-            .map(|lease| IpcCancelLease {
-                lease_id: lease.lease_id,
-                task_id: lease.task_id.to_string(),
-                resource_key: lease.resource_key,
-            })
+            .map(IpcCancelLease::from)
             .collect(),
         unmerged_deliveries: scope
             .unmerged_deliveries
             .into_iter()
-            .map(|delivery| IpcCancelDelivery {
-                delivery_id: delivery.delivery_id,
-                task_id: delivery.task_id.to_string(),
-                payload_json: delivery.payload_json,
-            })
+            .map(IpcCancelDelivery::from)
             .collect(),
     })
 }
@@ -1616,12 +1608,7 @@ pub(crate) fn respond(
                             .collect(),
                         reports
                             .into_iter()
-                            .map(|report| IpcCompletedChildReport {
-                                task_id: report.task_id.to_string(),
-                                state: report.state,
-                                report: report.report,
-                                delivery: report.delivery,
-                            })
+                            .map(ipc_completed_child_report)
                             .collect(),
                     )
                 }
@@ -1633,12 +1620,7 @@ pub(crate) fn respond(
                         Vec::new(),
                         reports
                             .into_iter()
-                            .map(|report| IpcCompletedChildReport {
-                                task_id: report.task_id.to_string(),
-                                state: report.state,
-                                report: report.report,
-                                delivery: report.delivery,
-                            })
+                            .map(ipc_completed_child_report)
                             .collect(),
                     ),
                     yi_agent_core::subagent::supervisor::WaitOutcome::Completed {
@@ -1652,12 +1634,7 @@ pub(crate) fn respond(
                             .collect(),
                         reports
                             .into_iter()
-                            .map(|report| IpcCompletedChildReport {
-                                task_id: report.task_id.to_string(),
-                                state: report.state,
-                                report: report.report,
-                                delivery: report.delivery,
-                            })
+                            .map(ipc_completed_child_report)
                             .collect(),
                     ),
                 },
@@ -1673,15 +1650,7 @@ pub(crate) fn respond(
             let detail = context.with_repository(|repository| {
                 repository.task_detail(&task_id).map_err(IpcError::from)
             })?;
-            Ok(IpcResponse::TaskDetail(IpcTaskDetail {
-                task_id: detail.task_id,
-                session_id: detail.session_id,
-                parent_task_id: detail.parent_task_id,
-                depth: detail.depth,
-                state: detail.state,
-                delivery_json: detail.delivery_json,
-                terminal_json: detail.terminal_json,
-            }))
+            Ok(IpcResponse::TaskDetail(IpcTaskDetail::from(detail)))
         }
         IpcRequest::InspectChild {
             session_id,
@@ -1701,15 +1670,7 @@ pub(crate) fn respond(
                 &capability,
                 &task_id,
             ))?;
-            Ok(IpcResponse::TaskDetail(IpcTaskDetail {
-                task_id: detail.task_id,
-                session_id: detail.session_id,
-                parent_task_id: detail.parent_task_id,
-                depth: detail.depth,
-                state: detail.state,
-                delivery_json: detail.delivery_json,
-                terminal_json: detail.terminal_json,
-            }))
+            Ok(IpcResponse::TaskDetail(IpcTaskDetail::from(detail)))
         }
         IpcRequest::CancelChild {
             session_id,
@@ -1753,21 +1714,7 @@ pub(crate) fn respond(
                         .map_err(IpcError::from)
                 })?
                 .into_iter()
-                .map(|task| IpcTaskSummary {
-                    task_id: task.task_id,
-                    state: task.state,
-                    is_root: task.is_root,
-                    parent_task_id: task.parent_task_id,
-                    thread_id: task.thread_id,
-                    usage: task.usage,
-                    role: task.role,
-                    container_activity: task.container_activity,
-                    historical_execution_state: task.historical_execution_state,
-                    objective: task.objective,
-                    subagent_role: task.subagent_role,
-                    model: task.model,
-                    last_step: task.last_step,
-                })
+                .map(IpcTaskSummary::from)
                 .collect();
             Ok(IpcResponse::TaskSummaries { tasks })
         }
@@ -1796,16 +1743,7 @@ pub(crate) fn respond(
                         .map_err(IpcError::from)
                 })?
                 .into_iter()
-                .map(|message| IpcMailboxMessage {
-                    message_id: message.message_id,
-                    recipient_task_id: message.recipient_task_id.to_string(),
-                    sender_task_id: message.sender_task_id.map(|task_id| task_id.to_string()),
-                    kind: message.kind,
-                    priority: message.priority,
-                    payload_json: message.payload_json,
-                    delivered_at: message.delivered_at,
-                    created_at: message.created_at,
-                })
+                .map(IpcMailboxMessage::from)
                 .collect();
             Ok(IpcResponse::TaskMailbox { messages })
         }
@@ -1848,14 +1786,7 @@ pub(crate) fn respond(
                     .subscription_snapshot(after_event_id)
                     .map_err(IpcError::from)
             })?;
-            let tasks = snapshot
-                .tasks
-                .into_iter()
-                .map(|task| IpcTask {
-                    task_id: task.task_id,
-                    state: task.state,
-                })
-                .collect();
+            let tasks = snapshot.tasks.into_iter().map(IpcTask::from).collect();
             let events = snapshot
                 .events
                 .into_iter()
