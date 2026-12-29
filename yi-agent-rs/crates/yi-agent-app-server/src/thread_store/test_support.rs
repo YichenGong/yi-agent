@@ -20,7 +20,7 @@ impl ThreadStore {
     #[cfg(any(test, feature = "test-support"))]
     pub fn persisted_item_jsons_for_test(&self, id: &str) -> io::Result<Vec<serde_json::Value>> {
         let full = self.db().observe_full(id)?;
-        full.unwrap_or_else(crate::thread_db::DbFullThread::empty)
+        full.unwrap_or_else(super::db::DbFullThread::empty)
             .items
             .iter()
             .map(|it| serde_json::to_value(it).map_err(io_err))
@@ -37,7 +37,7 @@ impl ThreadStore {
         let full = self
             .db()
             .observe_full(id)?
-            .unwrap_or_else(crate::thread_db::DbFullThread::empty);
+            .unwrap_or_else(super::db::DbFullThread::empty);
         let items = full
             .items
             .iter()

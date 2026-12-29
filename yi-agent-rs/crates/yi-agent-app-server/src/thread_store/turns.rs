@@ -892,7 +892,7 @@ impl ThreadStore {
         id: &str,
         p_items: Vec<Item>,
         limit: usize,
-    ) -> io::Result<(Vec<Item>, bool, crate::thread_db::DbPageResult)> {
+    ) -> io::Result<(Vec<Item>, bool, db::DbPageResult)> {
         let p_len = p_items.len();
         if p_len >= limit {
             let page = self.db().read_page_meta(id)?;

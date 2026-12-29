@@ -13,6 +13,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod db;
 mod fork;
 mod lock;
 mod meta;
@@ -24,6 +25,7 @@ mod tests;
 mod turn_commit;
 mod turns;
 
+pub(crate) use db::TranscriptScan;
 pub use lock::{
     ThreadBusy, ThreadLockError, ThreadWriterLock, acquire_thread_lock, thread_lock_path,
 };
@@ -218,8 +220,38 @@ impl ThreadStore {
     }
 
     /// 本 store 的 SQLite 句柄。每次调用都很轻(只存一个 `PathBuf`,连接按需打开)。
-    pub(super) fn db(&self) -> crate::thread_db::ThreadDb {
-        crate::thread_db::ThreadDb::new(self.root.join("threads.db"))
+    pub(in crate::thread_store) fn db(&self) -> db::ThreadDb {
+        db::ThreadDb::new(self.root.join("threads.db"))
+    }
+
+    /// 组长只读视野的统一入口：一次有界扫描，**零磁盘副作用**。
+    ///
+    /// 判定顺序（与旧 `lead_index::scan_transcript` 完全一致）：
+    /// 1. `exists`（纯 stat，绝不碰 SQLite）不成立 ⇒ `Ok(None)`；
+    /// 2. `<id>.jsonl` 还在 ⇒ [`db::scan_legacy_log`] 流式读，**不迁移**；
+    /// 3. 已迁移 ⇒ [`db::open_read_only`] + [`db::scan`]；DB 不存在但 thread 存在
+    ///    （只剩 meta 的极老空会话）⇒ 空 `TranscriptScan`。
+    ///
+    /// 这条路径**绝不**调用 `ensure_migrated` 或 `self.db()`：不创建 `threads.db` /
+    /// `-wal` / `-shm`，不把 legacy `.jsonl` 搬进 SQLite。
+    pub(crate) fn scan_transcript_readonly(
+        &self,
+        thread_id: &str,
+        keep_tail: usize,
+    ) -> io::Result<Option<db::TranscriptScan>> {
+        if !self.exists(thread_id) {
+            return Ok(None);
+        }
+
+        let legacy = self.log_path(thread_id);
+        if legacy.exists() {
+            return db::scan_legacy_log(&legacy, keep_tail).map(Some);
+        }
+
+        let Some(conn) = db::open_read_only(&self.root.join("threads.db"))? else {
+            return Ok(Some(db::TranscriptScan::default()));
+        };
+        db::scan(&conn, thread_id, keep_tail).map(Some)
     }
 
     /// 确保 `<id>.jsonl`(若存在)已经搬进 SQLite。

@@ -1,5 +1,8 @@
 //! SQLite-backed IM message & context store (`<threads_dir>/threads.db`).
 //!
+//! Private collaborator of [`super::ThreadStore`]: nothing outside `thread_store`
+//! reaches into the raw database API except through [`super::TranscriptScan`].
+//!
 //! Separates display `thread_items` (indexed by `(thread_id, seq)` and
 //! `(thread_id, item_id)`) from latest-only LLM `thread_context` (`messages_json`),
 //! so paginated reads never deserialize conversation context snapshots.
@@ -12,8 +15,8 @@ use std::sync::{LazyLock, Mutex};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use yi_agent_core::Message;
 
+use super::{TurnLine, TurnTimingRecord, TurnUsage, UsageTotals};
 use crate::protocol::{Item, item_id};
-use crate::thread_store::{TurnLine, TurnTimingRecord, TurnUsage, UsageTotals};
 
 /// How many newest rows [`ThreadDb::scan`] will walk looking for the last
 /// non-empty agent message before giving up.
@@ -30,7 +33,7 @@ const LAST_AGENT_TEXT_SCAN_LIMIT: usize = 400;
 ///
 /// Deliberately never touches `messages_json`: this backs the lead's read-only
 /// tools, which must not pay for the conversation-context snapshots.
-#[derive(Debug)]
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct TranscriptScan {
     pub total_items: usize,
     pub last_agent_text: Option<String>,
@@ -53,7 +56,7 @@ pub(crate) struct TranscriptScan {
 ///   would silently skip it and hand back a stale history, so fall back to a
 ///   normal read-only open. That does create the `-shm`/`-wal` sidecars (SQLite
 ///   needs them to read a WAL), which is the safe trade: correct over pristine.
-pub(crate) fn open_read_only(path: &Path) -> io::Result<Option<Connection>> {
+pub(super) fn open_read_only(path: &Path) -> io::Result<Option<Connection>> {
     if !path.exists() {
         return Ok(None);
     }
@@ -165,7 +168,7 @@ fn is_no_such_table(err: &rusqlite::Error) -> bool {
 /// something sniffed back out of an [`io::Error`]'s kind or message, so
 /// `with_read_conn` can degrade it to `Ok(None)` without any string matching.
 #[derive(Debug)]
-pub(crate) enum ReadError {
+pub(super) enum ReadError {
     /// SQLite reported `no such table`: the database has no schema yet.
     NoSchema(io::Error),
     /// Any other failure.
@@ -209,7 +212,7 @@ fn read_err(err: rusqlite::Error) -> ReadError {
 }
 
 #[derive(Debug)]
-pub(crate) struct DbPageResult {
+pub(super) struct DbPageResult {
     pub items: Vec<Item>,
     pub has_older: bool,
     pub total_count: usize,
@@ -221,7 +224,7 @@ pub(crate) struct DbPageResult {
 
 impl DbPageResult {
     /// No database (or no schema yet) — every field at its empty value.
-    pub(crate) fn empty() -> Self {
+    pub(super) fn empty() -> Self {
         Self {
             items: Vec::new(),
             has_older: false,
@@ -235,7 +238,7 @@ impl DbPageResult {
 }
 
 #[derive(Debug)]
-pub(crate) struct DbFullThread {
+pub(super) struct DbFullThread {
     pub items: Vec<Item>,
     pub messages: Vec<Message>,
     pub usage: Option<TurnUsage>,
@@ -246,7 +249,7 @@ pub(crate) struct DbFullThread {
 
 impl DbFullThread {
     /// No database at all — every field at its empty value.
-    pub(crate) fn empty() -> Self {
+    pub(super) fn empty() -> Self {
         Self {
             items: Vec::new(),
             messages: Vec::new(),
@@ -258,7 +261,7 @@ impl DbFullThread {
     }
 }
 
-pub(crate) struct ThreadDb {
+pub(super) struct ThreadDb {
     path: PathBuf,
 }
 
@@ -317,7 +320,7 @@ fn decode_desc_page(
 }
 
 /// Whether this thread has any row in either table, over an open connection.
-pub(crate) fn has_thread_data_on(conn: &Connection, thread_id: &str) -> ReadResult<bool> {
+fn has_thread_data_on(conn: &Connection, thread_id: &str) -> ReadResult<bool> {
     let has_items: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM thread_items WHERE thread_id = ?1 LIMIT 1)",
@@ -342,7 +345,7 @@ pub(crate) fn has_thread_data_on(conn: &Connection, thread_id: &str) -> ReadResu
 ///
 /// Loose decode (a corrupt row is skipped and logged, matching `read_log`), and
 /// never reads `messages_json`.
-pub(crate) fn scan(
+pub(super) fn scan(
     conn: &Connection,
     thread_id: &str,
     keep_tail: usize,
@@ -412,12 +415,71 @@ pub(crate) fn scan(
     })
 }
 
+/// 迁移前的 `.jsonl` 流式只读扫描：逐行读，绝不把整份转录读进内存。
+///
+/// 损坏/不可读行跳过并记 stderr（与 `ThreadStore::read_log` 的宽容口径
+/// 一致）；文件缺失视为空。**只读**：绝不改名、绝不写 SQLite。
+pub(super) fn scan_legacy_log(path: &Path, keep_tail: usize) -> io::Result<TranscriptScan> {
+    use std::collections::VecDeque;
+    use std::io::BufRead;
+
+    let mut total_items = 0usize;
+    let mut last_agent_text: Option<String> = None;
+    let mut tail: VecDeque<Item> = VecDeque::new();
+
+    match std::fs::File::open(path) {
+        Ok(file) => {
+            for line in std::io::BufReader::new(file).lines() {
+                let line = match line {
+                    Ok(l) => l,
+                    Err(e) => {
+                        eprintln!("[app-server] skipping unreadable transcript line: {e}");
+                        continue;
+                    }
+                };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let TurnLine::Turn { items, .. } = match serde_json::from_str::<TurnLine>(&line) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!("[app-server] skipping corrupt transcript line: {e}");
+                        continue;
+                    }
+                };
+                for item in items {
+                    total_items += 1;
+                    if let Item::AgentMessage { text, .. } = &item
+                        && !text.trim().is_empty()
+                    {
+                        last_agent_text = Some(text.clone());
+                    }
+                    if keep_tail > 0 {
+                        tail.push_back(item);
+                        while tail.len() > keep_tail {
+                            tail.pop_front();
+                        }
+                    }
+                }
+            }
+        }
+        Err(ref e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
+    Ok(TranscriptScan {
+        total_items,
+        last_agent_text,
+        tail_items: tail.into_iter().collect(),
+    })
+}
+
 impl ThreadDb {
-    pub(crate) fn new(path: PathBuf) -> Self {
+    pub(super) fn new(path: PathBuf) -> Self {
         Self { path }
     }
 
-    pub(crate) fn exists(&self) -> bool {
+    pub(super) fn exists(&self) -> bool {
         self.path.exists()
     }
 
@@ -499,7 +561,7 @@ impl ThreadDb {
         }
     }
 
-    pub(crate) fn append_turn(&self, thread_id: &str, turn: &TurnLine) -> io::Result<()> {
+    pub(super) fn append_turn(&self, thread_id: &str, turn: &TurnLine) -> io::Result<()> {
         let mut conn = self.open_conn()?;
         let tx = conn.transaction().map_err(db_err)?;
         let TurnLine::Turn {
@@ -585,7 +647,7 @@ impl ThreadDb {
 
         // 只有 `turn_id` 与三份计时字段齐全才落库：`thread_turn_timings` 的三列是
         // `NOT NULL`，半份计时（老日志 / 尚未收尾的回合）一律不插行。
-        if let Some(rec) = crate::thread_store::TurnTimingRecord::from_turn_fields(
+        if let Some(rec) = super::TurnTimingRecord::from_turn_fields(
             turn_id.as_deref(),
             *started_at,
             *completed_at,
@@ -624,7 +686,7 @@ impl ThreadDb {
     /// 它们直接用同一连接里 `DbPageResult` / `DbFullThread` 的 `turn_timings`。
     /// 这个入口留给测试与 `test-support` 观察，与同文件的 `observe_*` 同口径。
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn read_turn_timings(&self, thread_id: &str) -> io::Result<Vec<TurnTimingRecord>> {
+    pub(super) fn read_turn_timings(&self, thread_id: &str) -> io::Result<Vec<TurnTimingRecord>> {
         Ok(self
             .with_read_conn(|conn| Self::read_turn_timings_on(conn, thread_id))?
             .unwrap_or_default())
@@ -673,7 +735,7 @@ impl ThreadDb {
     ///
     /// `thread_turn_timings` 以 `thread_id` 为键，不随 `thread_items` 一起复制，
     /// 必须显式搬一次；单事务 `INSERT OR REPLACE` 保证幂等。
-    pub(crate) fn copy_turn_timings(&self, from: &str, to: &str) -> io::Result<usize> {
+    pub(super) fn copy_turn_timings(&self, from: &str, to: &str) -> io::Result<usize> {
         let mut conn = self.open_conn()?;
         let tx = conn.transaction().map_err(db_err)?;
         let copied = tx
@@ -691,7 +753,7 @@ impl ThreadDb {
 
     /// Idempotent migration write: inserts legacy turns only if this thread
     /// has no rows in `thread_items` and `thread_context` yet.
-    pub(crate) fn migrate_if_empty(
+    pub(super) fn migrate_if_empty(
         &self,
         thread_id: &str,
         items: &[Item],
@@ -804,7 +866,7 @@ impl ThreadDb {
         .map_err(read_err)
     }
 
-    pub(crate) fn read_tail(&self, thread_id: &str, limit: usize) -> io::Result<DbPageResult> {
+    pub(super) fn read_tail(&self, thread_id: &str, limit: usize) -> io::Result<DbPageResult> {
         Ok(self
             .with_read_conn(|conn| {
                 let (usage, totals) = Self::read_usage_and_totals(conn, thread_id)?;
@@ -836,7 +898,7 @@ impl ThreadDb {
             .unwrap_or_else(DbPageResult::empty))
     }
 
-    pub(crate) fn read_before(
+    pub(super) fn read_before(
         &self,
         thread_id: &str,
         before_item_id: &str,
@@ -890,7 +952,7 @@ impl ThreadDb {
         }))
     }
 
-    pub(crate) fn read_after(
+    pub(super) fn read_after(
         &self,
         thread_id: &str,
         after_item_id: &str,
@@ -933,7 +995,7 @@ impl ThreadDb {
         }
     }
 
-    pub(crate) fn read_all_items(&self, thread_id: &str) -> io::Result<DbPageResult> {
+    pub(super) fn read_all_items(&self, thread_id: &str) -> io::Result<DbPageResult> {
         Ok(self
             .with_read_conn(|conn| {
                 let (usage, totals) = Self::read_usage_and_totals(conn, thread_id)?;
@@ -969,7 +1031,7 @@ impl ThreadDb {
     /// bookkeeping even on branches whose items come entirely from the
     /// uncommitted partial or not at all. Reading them without touching
     /// `item_json` (let alone `messages_json`) keeps those branches cheap.
-    pub(crate) fn read_page_meta(&self, thread_id: &str) -> io::Result<DbPageResult> {
+    pub(super) fn read_page_meta(&self, thread_id: &str) -> io::Result<DbPageResult> {
         Ok(self
             .with_read_conn(|conn| {
                 let (usage, totals) = Self::read_usage_and_totals(conn, thread_id)?;
@@ -988,7 +1050,7 @@ impl ThreadDb {
             .unwrap_or_else(DbPageResult::empty))
     }
 
-    pub(crate) fn load_full(&self, thread_id: &str, strict: bool) -> io::Result<DbFullThread> {
+    pub(super) fn load_full(&self, thread_id: &str, strict: bool) -> io::Result<DbFullThread> {
         Ok(self
             .with_read_conn(|conn| Self::load_full_from(conn, thread_id, strict))?
             .unwrap_or_else(DbFullThread::empty))
@@ -1000,7 +1062,7 @@ impl ThreadDb {
     /// Split out so callers that already hold a connection (the `observe_*`
     /// read-only helpers and `with_read_conn`) can reuse the decode half without
     /// reopening the database.
-    pub(crate) fn load_full_from(
+    pub(super) fn load_full_from(
         conn: &Connection,
         thread_id: &str,
         strict: bool,
@@ -1077,7 +1139,7 @@ impl ThreadDb {
     /// transactions that contend with the very writer it is waiting for — and,
     /// at suite scale, starving unrelated timing-sensitive tests.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn observe_item_count(&self, thread_id: &str) -> io::Result<usize> {
+    pub(super) fn observe_item_count(&self, thread_id: &str) -> io::Result<usize> {
         let Some(conn) = open_read_only(&self.path)? else {
             return Ok(0);
         };
@@ -1086,7 +1148,7 @@ impl ThreadDb {
 
     /// See [`ThreadDb::observe_item_count`]. Loose decode, like `load_full(.., false)`.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn observe_full(&self, thread_id: &str) -> io::Result<Option<DbFullThread>> {
+    pub(super) fn observe_full(&self, thread_id: &str) -> io::Result<Option<DbFullThread>> {
         let Some(conn) = open_read_only(&self.path)? else {
             return Ok(None);
         };
@@ -1095,7 +1157,7 @@ impl ThreadDb {
             .map_err(ReadError::into_io)
     }
 
-    pub(crate) fn contains_item_id(&self, thread_id: &str, target_id: &str) -> io::Result<bool> {
+    pub(super) fn contains_item_id(&self, thread_id: &str, target_id: &str) -> io::Result<bool> {
         Ok(self
             .with_read_conn(
                 |conn| Ok(Self::find_anchor_seq(conn, thread_id, target_id)?.is_some()),
@@ -1110,7 +1172,7 @@ impl ThreadDb {
     /// A corrupt row surfaces as `InvalidData` rather than `Ok(None)`: the
     /// caller asked for *that* item specifically, so "unreadable" must not be
     /// silently reported as "absent".
-    pub(crate) fn read_item_by_id(
+    pub(super) fn read_item_by_id(
         &self,
         thread_id: &str,
         item_id: &str,
@@ -1138,13 +1200,13 @@ impl ThreadDb {
             .flatten())
     }
 
-    pub(crate) fn has_thread_data(&self, thread_id: &str) -> io::Result<bool> {
+    pub(super) fn has_thread_data(&self, thread_id: &str) -> io::Result<bool> {
         Ok(self
             .with_read_conn(|conn| has_thread_data_on(conn, thread_id))?
             .unwrap_or(false))
     }
 
-    pub(crate) fn delete_thread(&self, thread_id: &str) -> io::Result<bool> {
+    pub(super) fn delete_thread(&self, thread_id: &str) -> io::Result<bool> {
         if !self.exists() {
             return Ok(false);
         }
