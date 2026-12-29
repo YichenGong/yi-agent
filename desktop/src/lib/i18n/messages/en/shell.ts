@@ -46,6 +46,9 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "app.persistentInvalidArg": "Usage: /persistent [on|off]",
   "app.persistentFailed": "Failed to toggle persistent mode: {error}",
   "app.persistentInSide": "Cannot run /persistent in an aside; return to the main conversation first",
+  "app.persistentNotReady": "Runtime not ready; persistent mode toggle cancelled",
+  "app.draftSlashNeedsMessage":
+    "Send a message to start the session before using /{name}",
 
   "app.connectingWait": "Connecting, please wait",
   "app.syncingWait": "Syncing, please wait",

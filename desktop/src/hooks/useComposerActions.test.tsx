@@ -1698,11 +1698,12 @@ describe("useComposerActions /persistent", () => {
     expect(noticeTexts(store)).toContain("app.persistentFlagOff");
   });
 
-  it("旁支会话里拒绝受理（旁支没有自己的持久模式）", async () => {
+  it("移动端整页旁支会话里拒绝受理（旁支没有自己的持久模式）", async () => {
     const store = new ThreadStore();
     seedIdle(store);
     const deps = makeDeps({
       store,
+      isMobile: true,
       sideSessionRef: { current: { active: { id: "side-1" } } } as never,
     });
     const { result } = renderHook(() => useComposerActions(deps));
@@ -1715,6 +1716,217 @@ describe("useComposerActions /persistent", () => {
     expect(ok).toBe(false);
     expect(requestSpy(deps)).not.toHaveBeenCalled();
     expect(noticeTexts(store)).toContain("app.persistentInSide");
+  });
+
+  it("桌面端右侧旁支面板开启时，主输入框的 /persistent 仍对主会话生效", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    const deps = makeDeps({
+      store,
+      isMobile: false,
+      sideSessionRef: { current: { active: { id: "side-1" } } } as never,
+    });
+    requestSpy(deps).mockResolvedValueOnce({ enabled: true });
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    let ok = false;
+    await act(async () => {
+      ok = await result.current.onSlashCommand("persistent", "on");
+    });
+
+    expect(ok).toBe(true);
+    expect(requestSpy(deps)).toHaveBeenCalledWith("thread/setPersistentMode", {
+      threadId: "t1",
+      enabled: true,
+    });
+    expect(store.peek("t1")?.persistentMode).toBe(true);
+  });
+
+  it("远端冷会话执行 /persistent 前先轻量激活运行环境，未就绪则取消", async () => {
+    const originalTauri = (window as unknown as { __TAURI_INTERNALS__?: unknown })
+      .__TAURI_INTERNALS__;
+    (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    localStorage.setItem(
+      REMOTE_STORAGE_KEY,
+      JSON.stringify({ url: "wss://relay.example/ws", token: "yia_x" }),
+    );
+    try {
+      const store = new ThreadStore();
+      seedIdle(store);
+      store.setRuntimeState("t1", "cold", null);
+      const activate = vi.fn(async () => false);
+      const deps = makeDeps({
+        store,
+        ensureRuntimeActiveRef: { current: activate },
+      });
+      const { result } = renderHook(() => useComposerActions(deps));
+
+      let ok = true;
+      await act(async () => {
+        ok = await result.current.onSlashCommand("persistent", "on");
+      });
+
+      expect(activate).toHaveBeenCalledWith("t1");
+      expect(ok).toBe(false);
+      expect(requestSpy(deps)).not.toHaveBeenCalled();
+      expect(noticeTexts(store)).toContain("app.persistentNotReady");
+
+      activate.mockResolvedValueOnce(true);
+      requestSpy(deps).mockResolvedValueOnce({ enabled: true });
+      await act(async () => {
+        ok = await result.current.onSlashCommand("persistent", "on");
+      });
+      expect(ok).toBe(true);
+      expect(requestSpy(deps)).toHaveBeenCalledWith("thread/setPersistentMode", {
+        threadId: "t1",
+        enabled: true,
+      });
+    } finally {
+      (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ =
+        originalTauri;
+    }
+  });
+
+  it("草稿态下 /persistent 可切换（无参 / on / off），并在首条消息建会话后下发 RPC", async () => {
+    const store = new ThreadStore();
+    let draftState: DraftThread = {
+      cwd: "/tmp/ws",
+      mode: "normal",
+      modelRef: null,
+      reasoningEffort: null,
+      text: "/persistent",
+      links: [],
+      persistentMode: false,
+    };
+    const setDraftError = vi.fn();
+    const updateDraft = vi.fn((updater: (d: DraftThread) => DraftThread) => {
+      draftState = updater(draftState);
+    });
+    const newThread = vi.fn(async () => {
+      store.seed([summary("t-new")]);
+      store.select("t-new");
+      store.setSyncState("t-new", "synced");
+      store.setRuntimeState("t-new", "active", null);
+      return "t-new";
+    });
+    const deps = makeDeps({
+      store,
+      draftThread: draftState,
+      updateDraft,
+      setDraftError,
+      clearDraft: vi.fn(),
+      newThread,
+    });
+    const { result, rerender } = renderHook((d: ComposerActionsDeps) => useComposerActions(d), {
+      initialProps: deps,
+    });
+
+    let ok = false;
+    await act(async () => {
+      ok = await result.current.onSlashCommand("persistent", null);
+    });
+    expect(ok).toBe(true);
+    expect(draftState.persistentMode).toBe(true);
+    expect(setDraftError).toHaveBeenLastCalledWith(null);
+
+    rerender({ ...deps, draftThread: draftState });
+    await act(async () => {
+      ok = await result.current.onSlashCommand("persistent", "off");
+    });
+    expect(ok).toBe(true);
+    expect(draftState.persistentMode).toBe(false);
+
+    rerender({ ...deps, draftThread: draftState });
+    await act(async () => {
+      ok = await result.current.onSlashCommand("persistent", "on");
+    });
+    expect(ok).toBe(true);
+    expect(draftState.persistentMode).toBe(true);
+
+    rerender({ ...deps, draftThread: { ...draftState, text: "start long task" } });
+    requestSpy(deps)
+      .mockResolvedValueOnce({ models: [] })
+      .mockResolvedValueOnce({ enabled: true })
+      .mockResolvedValueOnce({});
+
+    let sent = false;
+    await act(async () => {
+      sent = await result.current.send("start long task");
+    });
+    expect(sent).toBe(true);
+    expect(requestSpy(deps)).toHaveBeenCalledWith("thread/setPersistentMode", {
+      threadId: "t-new",
+      enabled: true,
+    });
+    expect(store.peek("t-new")?.persistentMode).toBe(true);
+    const methods = requestSpy(deps).mock.calls.map((call) => call[0]);
+    expect(methods.indexOf("thread/setPersistentMode")).toBeGreaterThan(-1);
+    expect(methods.indexOf("thread/setPersistentMode")).toBeLessThan(
+      methods.indexOf("turn/start"),
+    );
+  });
+
+  it("草稿态下 /persistent 在实验开关关闭或参数非法时通过 setDraftError 给出提示", async () => {
+    const store = new ThreadStore();
+    const draftState: DraftThread = {
+      cwd: "/tmp/ws",
+      mode: "normal",
+      modelRef: null,
+      reasoningEffort: null,
+      text: "/persistent",
+      links: [],
+      persistentMode: false,
+    };
+    const setDraftError = vi.fn();
+    const depsOff = makeDeps({
+      store,
+      draftThread: draftState,
+      setDraftError,
+      persistentModeFlagEnabled: false,
+    });
+    const { result, rerender } = renderHook((d: ComposerActionsDeps) => useComposerActions(d), {
+      initialProps: depsOff,
+    });
+
+    let ok = true;
+    await act(async () => {
+      ok = await result.current.onSlashCommand("persistent", "on");
+    });
+    expect(ok).toBe(false);
+    expect(setDraftError).toHaveBeenCalledWith("app.persistentFlagOff");
+
+    rerender({ ...depsOff, persistentModeFlagEnabled: true });
+    await act(async () => {
+      ok = await result.current.onSlashCommand("persistent", "bogus");
+    });
+    expect(ok).toBe(false);
+    expect(setDraftError).toHaveBeenLastCalledWith("app.persistentInvalidArg");
+  });
+
+  it("草稿态下输入其它 slash 命令给出可见提示而不是静默无反应", async () => {
+    const store = new ThreadStore();
+    const draftState: DraftThread = {
+      cwd: "/tmp/ws",
+      mode: "normal",
+      modelRef: null,
+      reasoningEffort: null,
+      text: "/usage",
+      links: [],
+    };
+    const setDraftError = vi.fn();
+    const deps = makeDeps({
+      store,
+      draftThread: draftState,
+      setDraftError,
+    });
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    let ok = true;
+    await act(async () => {
+      ok = await result.current.onSlashCommand("usage", null);
+    });
+    expect(ok).toBe(false);
+    expect(setDraftError).toHaveBeenCalledWith("app.draftSlashNeedsMessage");
   });
 
   it("RPC 失败时保留原状态并给出错误提示", async () => {

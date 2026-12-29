@@ -66,6 +66,8 @@ export const zhShell = {
   "app.persistentInvalidArg": "用法: /persistent [on|off]",
   "app.persistentFailed": "切换持久模式失败: {error}",
   "app.persistentInSide": "旁问里不能执行 /persistent，先返回主会话",
+  "app.persistentNotReady": "运行环境尚未就绪，切换持久模式已取消",
+  "app.draftSlashNeedsMessage": "请先发送一条消息创建会话后再使用 /{name}",
 
   // —— 发送前的闸门 ——
   "app.connectingWait": "正在连接，请稍候",
