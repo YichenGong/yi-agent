@@ -27,6 +27,7 @@ interface EditableWindow {
 interface EditableSettings {
   default_max_tasks: string;
   windows: EditableWindow[];
+  auto_merge: boolean;
 }
 
 /** 后端算出的只读观测值，刷新只影响这一块，不动正在编辑的表单。 */
@@ -35,7 +36,11 @@ interface LiveLoad {
   running_sessions: number;
 }
 
-const EMPTY_DRAFT: EditableSettings = { default_max_tasks: "3", windows: [] };
+const EMPTY_DRAFT: EditableSettings = {
+  default_max_tasks: "3",
+  windows: [],
+  auto_merge: false,
+};
 
 /** 新增时段的默认值，与短任务说明保持一致。 */
 const NEW_WINDOW: EditableWindow = {
@@ -61,6 +66,7 @@ function errText(e: unknown): string {
 function toDraft(settings: KanbanConcurrencySettings): EditableSettings {
   return {
     default_max_tasks: String(settings.default_max_tasks),
+    auto_merge: settings.auto_merge,
     windows: settings.windows.map((window) => ({
       days: window.days,
       start: window.start,
@@ -75,6 +81,7 @@ function toDraft(settings: KanbanConcurrencySettings): EditableSettings {
 function toPayload(draft: EditableSettings): KanbanSettingsDraft {
   return {
     default_max_tasks: toCount(draft.default_max_tasks),
+    auto_merge: draft.auto_merge,
     windows: draft.windows.map((window) => ({
       days: window.days,
       start: window.start,
@@ -326,6 +333,27 @@ export function SettingsKanbanTab({
         />
         <p className="mt-3 text-xs text-fg-subtle">
           {tr("settings.kanban.default.hint")}
+        </p>
+      </div>
+
+      <h2 className="mt-8 text-sm font-medium text-fg">
+        {tr("settings.kanban.autoMerge.title")}
+      </h2>
+      <div className="mt-3 rounded-md border border-line bg-panel p-4">
+        <label className="flex cursor-pointer select-none items-center gap-2 text-sm text-fg">
+          <Checkbox
+            aria-label={tr("settings.kanban.autoMerge.label")}
+            checked={draft.auto_merge}
+            touchTarget={isMobile}
+            onChange={(next) => {
+              setDraft((prev) => ({ ...prev, auto_merge: next }));
+              setToast(null);
+            }}
+          />
+          {tr("settings.kanban.autoMerge.label")}
+        </label>
+        <p className="mt-3 text-xs text-fg-subtle">
+          {tr("settings.kanban.autoMerge.hint")}
         </p>
       </div>
 

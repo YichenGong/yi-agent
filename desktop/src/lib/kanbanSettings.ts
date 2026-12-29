@@ -41,6 +41,7 @@ export interface KanbanConcurrencyWindow {
 export interface KanbanConcurrencySettings {
   default_max_tasks: number;
   windows: KanbanConcurrencyWindow[];
+  auto_merge: boolean;
   effective_limit: number;
   running_sessions: number;
 }
@@ -49,6 +50,7 @@ export interface KanbanConcurrencySettings {
 export interface KanbanSettingsDraft {
   default_max_tasks: number;
   windows: KanbanConcurrencyWindow[];
+  auto_merge: boolean;
 }
 
 /** 设置页注入的 RPC 调用签名；默认实现由外层把 `request` 包一层即可。 */
@@ -233,6 +235,7 @@ export function parseKanbanSettings(raw: unknown): KanbanConcurrencySettings {
       ? record.default_max_tasks
       : 3,
     windows,
+    auto_merge: record.auto_merge === true,
     effective_limit:
       typeof record.effective_limit === "number" &&
       Number.isFinite(record.effective_limit)
@@ -262,6 +265,7 @@ export async function writeKanbanSettings(
   const raw = await call("kanban/settingsWrite", {
     default_max_tasks: draft.default_max_tasks,
     windows: draft.windows,
+    auto_merge: draft.auto_merge,
   });
   return parseKanbanSettings(raw);
 }
