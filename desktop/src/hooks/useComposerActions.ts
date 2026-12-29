@@ -32,26 +32,34 @@ import { superpowersInstallPrompt } from "../lib/kanbanGuide";
 import { draftLinksToWire, type DraftInlineLink } from "../lib/inlineLinks";
 import { DRAFT_ATTACHMENT_KEY, type DraftThread } from "../lib/draftThread";
 import type { PendingQuote } from "../lib/textQuoteAnchor";
-import { entrySupportedEfforts } from "../lib/modelPicker";
 import { listModels } from "../lib/models";
 import type { NewThreadDefaults } from "../lib/newThreadDefaults";
 import type { ThreadStartOptions } from "../lib/threadStart";
 import { isRemoteClient, isTauriRuntime } from "../lib/platform";
 import type {
-  TextQuote,
   ThreadCompactResult,
   ThreadContextStatus,
 } from "../lib/protocol";
 import type { CompactStats } from "../lib/session";
 import { canRunSlashDuringTurn, SLASH_COMMANDS } from "../lib/slash";
-import { SYNC_IDLE_TIMEOUT_MS } from "../lib/syncWatchdog";
 import type { ThreadStore, ThreadView } from "../lib/threadStore";
 import type { RpcClient } from "../lib/rpc";
 import type { TranslateFn } from "../lib/i18n";
 import { buildUsageReport } from "../lib/usageCommand";
-
-/** 延迟多久才把「正在准备运行环境」的长提示摆出来（多数唤醒在 100ms 量级）。 */
-const PREPARING_NOTICE_DELAY_MS = 400;
+import {
+  buildContextAnchor,
+  buildSendInputParams,
+  createOptimisticSendState,
+  pendingQuotesToWire,
+  reconcileDraftModelAndEffort,
+  rollbackOptimisticSend,
+  selectSendMethod,
+  validateSendConnectionGate,
+  validateSendContentGate,
+  waitForPendingActivation,
+  type SendGate,
+  type SendInputParams,
+} from "../lib/composerSendHelpers";
 
 /** `turn/interrupt` 的请求级超时：连接半开时不能让按钮永远停在 stopping。 */
 const STOP_REQUEST_TIMEOUT_MS = 10_000;
@@ -640,162 +648,147 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     return accepted;
   };
 
+  /** 发送闸门拒绝原因 → 用户可见提示文案。 */
+  const sendGateMessage = (gate: SendGate): string => {
+    switch (gate) {
+      case "connecting":
+        return tr("app.connectingWait");
+      case "syncing":
+        return tr("app.syncingWait");
+      case "content_not_loaded":
+        return tr("app.contentNotLoaded");
+      case "attachment_blocked":
+        return tr("app.sendBlockedAttachment");
+    }
+  };
+
   /**
-   * 发一条用户消息。`threadIdOverride` 只给「刚建好会话、马上要往里发」的
-   * 调用方用（一键安装 Superpowers）。
-   *
-   * 不加这个参数时行为与从前完全一致：读 `store.currentId`。之所以还要留这个
-   * 口子，是因为 `newThread` 末尾的 `await sess.refreshThreads()` 是一个真实的
-   * 异步窗口——用户在这期间切了会话，`store.currentId` 就不再是新建那一条，
-   * 安装指令会落进别人家。把 id 显式带进来，比事后比对 state 更可靠。
+   * 草稿态提交首条消息：确保 cwd、校验记忆配置、thread/start 成功后退出草稿，
+   * 再沿发送链路把文本/链接/附件发给新会话；cwd 一旦确定就立刻乐观清空草稿输入
+   * 与 __draft__ 附件（不等 listModels/newThread 往返），失败时再恢复。
    */
-  const sendInner = async (
+  const submitDraftThread = async (
     text: string,
-    threadIdOverride?: string,
     draftLinks?: DraftInlineLink[],
     attachmentsOverride?: PendingAttachment[],
-    opts?: SendInternalOpts,
   ): Promise<boolean> => {
+    if (!draftThread) return false;
     const c = clientRef.current;
     if (!c) return false;
     const connecting = !isRemoteClient() && status !== "connected";
-
-    // 草稿态提交首条消息：确保 cwd、校验记忆配置、thread/start 成功后退出草稿，
-    // 再沿现有发送链路把文本/链接/附件发给新会话；cwd 一旦确定就立刻乐观清空
-    // 草稿输入与 __draft__ 附件（不等 listModels/newThread 往返），失败时再恢复。
-    if (threadIdOverride === undefined && draftThread !== null) {
-      if (offline || connecting) {
-        setDraftError(tr("app.connectingWait"));
-        return false;
-      }
-      if (isRemoteClient() && !listSyncedRef.current) {
-        setDraftError(tr("app.syncingWait"));
-        return false;
-      }
-      const files = attachmentsOverride ?? pending[DRAFT_ATTACHMENT_KEY] ?? [];
-      // 引用与附件一样是消息的一部分：草稿桶的引用同样随首条消息交接。
-      const draftQuotes = pendingQuotes[DRAFT_ATTACHMENT_KEY] ?? [];
-      if (!text.trim() && files.length === 0 && draftQuotes.length === 0) return false;
-      setDraftError(null);
-      let cwd = draftThread.cwd;
-      if (cwd === null) {
-        const picked = ensureDraftCwd ? await ensureDraftCwd() : null;
-        if (picked === null) return false; // 取消：留在草稿态，文本/附件原样保留
-        cwd = picked;
-      }
-      // 乐观清稿：只清确实等于本次提交文本的草稿，旁路程序化发送不动用户正在
-      // 编辑的其他文本；附件只在没有显式 override 时清 __draft__。
-      const submittedLinks = draftLinks ?? draftThread.links;
-      const optimisticClearDraftText = draftThread.text === text;
-      const optimisticClearDraftFiles =
-        attachmentsOverride === undefined && files.length > 0;
-      const optimisticClearDraftQuotes = draftQuotes.length > 0;
+    const gate = validateSendConnectionGate({
+      offline,
+      connecting,
+      remote: isRemoteClient(),
+      listSynced: listSyncedRef.current,
+    });
+    if (gate) {
+      setDraftError(
+        gate === "connecting" ? tr("app.connectingWait") : tr("app.syncingWait"),
+      );
+      return false;
+    }
+    const files = attachmentsOverride ?? pending[DRAFT_ATTACHMENT_KEY] ?? [];
+    // 引用与附件一样是消息的一部分：草稿桶的引用同样随首条消息交接。
+    const draftQuotes = pendingQuotes[DRAFT_ATTACHMENT_KEY] ?? [];
+    if (!text.trim() && files.length === 0 && draftQuotes.length === 0) return false;
+    setDraftError(null);
+    let cwd = draftThread.cwd;
+    if (cwd === null) {
+      const picked = ensureDraftCwd ? await ensureDraftCwd() : null;
+      if (picked === null) return false; // 取消：留在草稿态，文本/附件原样保留
+      cwd = picked;
+    }
+    // 乐观清稿：只清确实等于本次提交文本的草稿，旁路程序化发送不动用户正在
+    // 编辑的其他文本；附件只在没有显式 override 时清 __draft__。
+    const submittedLinks = draftLinks ?? draftThread.links;
+    const optimisticClearDraftText = draftThread.text === text;
+    const optimisticClearDraftFiles = attachmentsOverride === undefined && files.length > 0;
+    const optimisticClearDraftQuotes = draftQuotes.length > 0;
+    if (optimisticClearDraftText) {
+      updateDraft?.((d) => ({ ...d, cwd, text: "", links: [] }));
+    } else {
+      updateDraft?.((d) => ({ ...d, cwd }));
+    }
+    if (optimisticClearDraftFiles) {
+      setPending((prev) =>
+        prev[DRAFT_ATTACHMENT_KEY]?.length ? { ...prev, [DRAFT_ATTACHMENT_KEY]: [] } : prev,
+      );
+    }
+    if (optimisticClearDraftQuotes) {
+      setPendingQuotes((prev) =>
+        prev[DRAFT_ATTACHMENT_KEY]?.length
+          ? { ...prev, [DRAFT_ATTACHMENT_KEY]: [] }
+          : prev,
+      );
+    }
+    // 规格 §2.3：记住的 modelRef 不在清单中 → 视为 null；remembered effort 不被
+    // 当前模型支持 → 视为 null。清单读不到时保持原值，交给服务端降级。
+    let modelRef = draftThread.modelRef;
+    let reasoningEffort = draftThread.reasoningEffort;
+    try {
+      const catalog = await listModels((m, p) => c.request(m, p));
+      ({ modelRef, reasoningEffort } = reconcileDraftModelAndEffort({
+        catalog,
+        modelRef,
+        reasoningEffort,
+      }));
+    } catch {
+      // 清单读取失败不阻断建会话。
+    }
+    const mode = draftThread.mode;
+    updateDraft?.((d) => ({ ...d, cwd, modelRef, reasoningEffort }));
+    persistNewThreadDefaults?.({ cwd, mode, modelRef, reasoningEffort });
+    const newId = await newThread({
+      cwd: cwd ?? undefined,
+      permissionMode: mode,
+      modelRef,
+      reasoningEffort,
+    });
+    if (!newId) {
+      // thread/start 失败：把乐观清掉的文本/链接/附件恢复到草稿（仅当用户在此
+      // 期间没有重新输入内容时），保住「失败可重试」。
       if (optimisticClearDraftText) {
-        updateDraft?.((d) => ({ ...d, cwd, text: "", links: [] }));
-      } else {
-        updateDraft?.((d) => ({ ...d, cwd }));
+        updateDraft?.((d) =>
+          d.text === "" && d.links.length === 0
+            ? { ...d, cwd, modelRef, reasoningEffort, text, links: submittedLinks }
+            : { ...d, cwd, modelRef, reasoningEffort },
+        );
       }
       if (optimisticClearDraftFiles) {
         setPending((prev) =>
-          prev[DRAFT_ATTACHMENT_KEY]?.length
-            ? { ...prev, [DRAFT_ATTACHMENT_KEY]: [] }
+          (prev[DRAFT_ATTACHMENT_KEY]?.length ?? 0) === 0
+            ? { ...prev, [DRAFT_ATTACHMENT_KEY]: files }
             : prev,
         );
       }
       if (optimisticClearDraftQuotes) {
         setPendingQuotes((prev) =>
-          prev[DRAFT_ATTACHMENT_KEY]?.length
-            ? { ...prev, [DRAFT_ATTACHMENT_KEY]: [] }
+          (prev[DRAFT_ATTACHMENT_KEY]?.length ?? 0) === 0
+            ? { ...prev, [DRAFT_ATTACHMENT_KEY]: draftQuotes }
             : prev,
         );
       }
-      // 规格 §2.3：记住的 modelRef 不在清单中 → 视为 null；remembered effort 不被
-      // 当前模型支持 → 视为 null。清单读不到时保持原值，交给服务端降级。
-      let modelRef = draftThread.modelRef;
-      let reasoningEffort = draftThread.reasoningEffort;
-      try {
-        const catalog = await listModels((m, p) => c.request(m, p));
-        if (modelRef !== null && !catalog.models.some((m) => m.name === modelRef)) {
-          modelRef = null;
-        }
-        if (reasoningEffort !== null) {
-          const supported = entrySupportedEfforts(catalog, modelRef);
-          if (supported !== null && !supported.includes(reasoningEffort)) {
-            reasoningEffort = null;
-          }
-        }
-      } catch {
-        // 清单读取失败不阻断建会话。
-      }
-      const mode = draftThread.mode;
-      updateDraft?.((d) => ({ ...d, cwd, modelRef, reasoningEffort }));
-      persistNewThreadDefaults?.({ cwd, mode, modelRef, reasoningEffort });
-      const newId = await newThread({
-        cwd: cwd ?? undefined,
-        permissionMode: mode,
-        modelRef,
-        reasoningEffort,
-      });
-      if (!newId) {
-        // thread/start 失败：把乐观清掉的文本/链接/附件恢复到草稿（仅当用户在此
-        // 期间没有重新输入内容时），保住「失败可重试」。
-        if (optimisticClearDraftText) {
-          updateDraft?.((d) =>
-            d.text === "" && d.links.length === 0
-              ? { ...d, cwd, modelRef, reasoningEffort, text, links: submittedLinks }
-              : { ...d, cwd, modelRef, reasoningEffort },
-          );
-        }
-        if (optimisticClearDraftFiles) {
-          setPending((prev) =>
-            (prev[DRAFT_ATTACHMENT_KEY]?.length ?? 0) === 0
-              ? { ...prev, [DRAFT_ATTACHMENT_KEY]: files }
-              : prev,
-          );
-        }
-        if (optimisticClearDraftQuotes) {
-          setPendingQuotes((prev) =>
-            (prev[DRAFT_ATTACHMENT_KEY]?.length ?? 0) === 0
-              ? { ...prev, [DRAFT_ATTACHMENT_KEY]: draftQuotes }
-              : prev,
-          );
-        }
-        return false;
-      }
-      clearDraft?.();
-      // 不预写新会话的 pending/草稿：新会话输入框不该闪回已提交的文本与附件；
-      // 若 turn/start 失败，由 sendInner 的 restoreDraftOnFailure 负责恢复。
-      return sendInner(text, newId, submittedLinks, files, {
-        restoreDraftOnFailure: true,
-        quotesOverride: draftQuotes,
-      });
+      return false;
     }
+    clearDraft?.();
+    // 不预写新会话的 pending/草稿：新会话输入框不该闪回已提交的文本与附件；
+    // 若 turn/start 失败，由 sendInner 的 restoreDraftOnFailure 负责恢复。
+    return sendInner(text, newId, submittedLinks, files, {
+      restoreDraftOnFailure: true,
+      quotesOverride: draftQuotes,
+    });
+  };
 
-    const id = threadIdOverride ?? store.currentId;
-    if (!id) return false;
-    // 离线时不发：缓存内容可以看，但不能对着它发消息（服务端根本收不到）。
-    // 只提示、保留草稿，交给用户连上后再发——不排队、不自动重发。
-    // 同样地，会话尚在对账中（syncing）也不能发：屏上可能还是旧缓存，此刻发出去
-    // 的上下文与服务端实际上下文可能不一致（spec §5.1）。
-    // **失败态（failed）同样要拦**：它比 syncing 更危险——用户以为自己已经看到了
-    // 完整上下文，其实一条都没到。这是加 failed 时最容易漏的一处。
-    if (offline || connecting) {
-      store.setSessionError(id, tr("app.connectingWait"));
-      return false;
-    }
-    // 已连上但列表还没对过账（spec §4.5）：屏上是缓存快照，此刻发出去的消息会
-    // 落进一个可能已被别的端删掉的会话。**只拦远端**：桌面端本地模式下没有这层
-    // 不一致，保持原有行为。
-    if (isRemoteClient() && !listSyncedRef.current) {
-      store.setSessionError(id, tr("app.syncingWait"));
-      return false;
-    }
-    // 冷态首次发送：先轻量激活运行环境（不重放历史）。**先清掉**上次失败留下的
-    // `activationError`，这样紧随其后的早退不会挡住重试（spec §3.5：再次点击发送
-    // 会自动重试激活）。`ensureRuntimeActive` 同步登记 `pendingResumes`，下面的等待
-    // 块因此能原样接管「等待提示 + 保留草稿 + 切会话/改草稿取消 + 就绪自动续发」。
-    // running 的会话 `runtimeState` 已是 active（冷开分支与快速路径都保证），
-    // 不会走到这里。
+  /**
+   * 冷态激活（spec §3.5）与上一轮激活失败的复述。返回 true 表示可以继续发送。
+   *
+   * 冷态首次发送先轻量激活运行环境（不重放历史），并**先清掉**上次失败留下的
+   * `activationError`（再次点击发送会自动重试激活）。`ensureRuntimeActive` 同步
+   * 登记 `pendingResumes`，随后的等待块因此能原样接管「等待提示 + 保留草稿 +
+   * 切会话/改草稿取消 + 就绪自动续发」。
+   */
+  const startPendingActivation = (id: string): boolean => {
     if (isRemoteClient() && store.peek(id)?.runtimeState === "cold") {
       // 清 `activationError` 必须走会通知的写法：`ensureRuntimeActive` 可能在上
       // 面的快速路径里直接返回（会话已在跑），那时没人再补一次通知。
@@ -812,237 +805,90 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
       );
       return false;
     }
+    return true;
+  };
+
+  /**
+   * 等待在途运行环境激活（含延迟提示与超时）。调用方已确认 `pendingResumes` 里
+   * 有这条会话的激活 promise。返回 true 表示可以继续发送。
+   */
+  const awaitPendingActivation = async (c: RpcClient, id: string): Promise<boolean> => {
     const activating = pendingResumes.current.get(id);
-    if (activating) {
-      const target = store.peek(id);
-      const revision = selectionRevision.current;
-      const submittedDraft = target?.draft;
-      const preparing = tr("app.preparingSend");
-      // 「这次等待还作数吗」的**唯一**判据。延迟提示与超时分支都要用它：窗口内
-      // 换了会话/改了草稿/换了连接/进了旁支，就不该再弹等待条，也不该续发。
-      const isStillWaiting = () =>
-        clientRef.current === c &&
-        selectionRevision.current === revision &&
-        store.currentId === id &&
+    if (!activating) return true;
+    const target = store.peek(id);
+    const revision = selectionRevision.current;
+    const submittedDraft = target?.draft;
+    const preparing = tr("app.preparingSend");
+    // 「这次等待还作数吗」的**唯一**判据。延迟提示与超时分支都要用它：窗口内
+    // 换了会话/改了草稿/换了连接/进了旁支，就不该再弹等待条，也不该续发。
+    const isStillWaiting = () =>
+      clientRef.current === c &&
+      selectionRevision.current === revision &&
+      store.currentId === id &&
+      store.peek(id) === target &&
+      target?.draft === submittedDraft &&
+      sideSessionRef.current.active === null;
+    const outcome = await waitForPendingActivation({
+      activation: activating.activation,
+      isStillWaiting,
+      hasPending: () => pendingResumes.current.has(id),
+      onNotice: () => {
+        if (!target) return false;
+        store.setSessionError(id, preparing);
+        return true;
+      },
+      onClearNotice: () => {
+        if (target?.session.lastError === preparing) store.setSessionError(id, null);
+      },
+      setTimer: (fn, ms) => window.setTimeout(fn, ms),
+      clearTimer: (h) => window.clearTimeout(h as number),
+    });
+    if (outcome.kind === "timeout") {
+      // 超时前没来得及弹提示（窗口内就超时了）也要说一句，否则用户只看到
+      // 什么都没发生；已经弹过提示的就换成「本次发送已取消」。
+      if (
         store.peek(id) === target &&
-        target?.draft === submittedDraft &&
-        sideSessionRef.current.active === null;
-
-      // 不立刻写提示：绝大多数唤醒在 100ms 量级，同步上屏再清掉只会闪一下。
-      // 只有拖过 `PREPARING_NOTICE_DELAY_MS` 仍在等，才把长提示摆出来。
-      let noticeShown = false;
-      const noticeTimer = window.setTimeout(() => {
-        if (!isStillWaiting() || !pendingResumes.current.has(id)) return;
-        if (target) {
-          store.setSessionError(id, preparing);
-          noticeShown = true;
-        }
-      }, PREPARING_NOTICE_DELAY_MS);
-
-      let waitTimer: number | undefined;
-      const activated = await Promise.race([
-        activating.activation,
-        new Promise<"timeout">((resolve) => {
-          waitTimer = window.setTimeout(() => resolve("timeout"), SYNC_IDLE_TIMEOUT_MS);
-        }),
-      ]);
-      // 两边都清：激活先到就别再弹等待条，超时先到就别再留一个空转的等待定时器。
-      window.clearTimeout(noticeTimer);
-      window.clearTimeout(waitTimer);
-
-      if (activated === "timeout") {
-        // 超时前没来得及弹提示（窗口内就超时了）也要说一句，否则用户只看到
-        // 什么都没发生；已经弹过提示的就换成「本次发送已取消」。
-        if (
-          store.peek(id) === target &&
-          target &&
-          (target.session.lastError === preparing || (!noticeShown && isStillWaiting()))
-        ) {
-          store.setSessionError(id, tr("app.sendCancelledNotReady"));
-        }
-        return false;
+        target &&
+        (target.session.lastError === preparing ||
+          (!outcome.noticeShown && isStillWaiting()))
+      ) {
+        store.setSessionError(id, tr("app.sendCancelledNotReady"));
       }
-      if (noticeShown && target?.session.lastError === preparing) {
-        store.setSessionError(id, null);
-      }
-      if (!activated) {
-        // 400ms 内唤醒就失败了：等待条还没来得及出现，若不在这里说原因，用户
-        // 会以为点击发送毫无反应。草稿原样保留，重试走点击发送那条路。
-        if (isStillWaiting() && target?.activationError) {
-          store.setSessionError(
-            id,
-            formatActivationError(tr, target.activationError, target.activationErrorKind),
-          );
-        }
-        return false;
-      }
-      if (!isStillWaiting() || pendingResumes.current.has(id)) return false;
-    }
-    const syncState = store.peek(id)?.syncState;
-    if (syncState === "syncing" || syncState === "failed") {
-      store.setSessionError(
-        id,
-        syncState === "failed" ? tr("app.contentNotLoaded") : tr("app.syncingWait"),
-      );
       return false;
     }
-    // 这个会话待发送的附件。发送前先取快照：成功要清空它，失败要**留着**重试。
-    const files = attachmentsOverride ?? pending[id] ?? [];
-    // 引用附件同样先取快照：发送时乐观清空，失败回滚。
-    const quotes = opts?.quotesOverride ?? pendingQuotes[id] ?? [];
-    // 按类别分组：文档走清单 block，图片走内容 block，协议形态不同。
-    const images = files.filter((f) => f.kind === "image");
-    const documents = files.filter((f) => f.kind !== "image");
-    // 附件/引用本身即消息：纯附件或纯引用（文本框为空）也允许发送。
-    if (!text.trim() && files.length === 0 && quotes.length === 0) return false;
-
-    const view = store.view(id);
-    const session = view.session;
-    if ((files.length > 0 || quotes.length > 0) &&
-        (session.turnActive || view.status === "running" || view.status === "awaiting_approval")) {
-      store.setSessionError(id, tr("app.sendBlockedAttachment"));
+    if (outcome.kind === "rejected") {
+      // 400ms 内唤醒就失败了：等待条还没来得及出现，若不在这里说原因，用户
+      // 会以为点击发送毫无反应。草稿原样保留，重试走点击发送那条路。
+      if (isStillWaiting() && target?.activationError) {
+        store.setSessionError(
+          id,
+          formatActivationError(tr, target.activationError, target.activationErrorKind),
+        );
+      }
       return false;
     }
-    // 行内链接：显式传入的优先，否则读该会话草稿里存着的 `draftLinks`（切到
-    // 别的会话再发时也取的是目标会话自己的链接）。转成协议要求的 UTF-8 字节偏移；
-    // 失效区间（越界、标签不再匹配）在这里被丢弃。
-    const links = draftLinks ?? store.peek(id)?.draftLinks ?? [];
-    const wireLinks = draftLinksToWire(text, links);
-    // 乐观清稿判据：只有当前会话草稿确实等于本次提交文本时才做清稿与失败恢复，
-    // 避免外部程序化调用 `send("...")` 误清用户正在编辑的其他草稿。
-    const optimisticClearDraft = store.peek(id)?.draft === text;
-    // Task 2 的草稿态交接路径：新会话草稿本来为空，但 `turn/start` 失败时仍须把
-    // 文本/链接恢复进去，所以由调用方显式声明。
-    const shouldRestoreDraft = optimisticClearDraft || Boolean(opts?.restoreDraftOnFailure);
-    // 只有待发列表（不是显式 override）才在乐观阶段清空；override 路径的附件
-    // 还没进 `pending`，无需预先写入再清。
-    const optimisticClearPending = attachmentsOverride === undefined && files.length > 0;
-    const shouldRestorePending =
-      optimisticClearPending || (Boolean(opts?.restoreDraftOnFailure) && files.length > 0);
-    const optimisticClearQuotes = quotes.length > 0;
-    // 引用 block 与协议同形：不带 `textOffset`，`comment` 仅在有值时出现。
-    const wireQuotes: TextQuote[] = quotes.map((q) => {
-      const comment =
-        typeof q.comment === "string" && q.comment.trim() !== ""
-          ? q.comment
-          : undefined;
-      return {
-        id: q.id,
-        itemId: q.itemId,
-        text: q.text,
-        ...(comment !== undefined ? { comment } : {}),
-        ...(q.prefix !== undefined ? { prefix: q.prefix } : {}),
-        ...(q.suffix !== undefined ? { suffix: q.suffix } : {}),
-      };
-    });
-    // 乐观回显只带**文档**：图片由服务端在回显的 item 上带 `images` 引用
-    // （元数据来自摄取后的落盘），本地此刻并不知道 media_type/size。
-    // 乐观回显写进 store 并立即通知：用户点发送的这一刻就看得到自己那条。
-    // 与乐观清稿放进同一次 `batch`：订阅者只收到一次通知，React 在同一帧里既把
-    // 气泡画进消息列表，又把受控输入框的值与 `draftLinks` 置空，消除 RPC 往返
-    // 期间的残留错位。
-    store.batch(() => {
-      store.mutateSession(id, (sess2) => {
-        sess2.addUserMessage(
-          text,
-          documents.map((f) => ({ name: f.name, path: f.path, size: f.size })),
-          wireLinks,
-          wireQuotes,
-        );
-      });
-      if (optimisticClearDraft) {
-        store.setDraftState(id, "", []);
-      }
-    });
-    if (optimisticClearPending) {
-      setPending((prev) => (prev[id]?.length ? { ...prev, [id]: [] } : prev));
-    }
-    if (optimisticClearQuotes) {
-      setPendingQuotes((prev) => (prev[id]?.length ? { ...prev, [id]: [] } : prev));
-    }
-    // RPC 失败时把乐观回显与乐观清稿一起回滚；两项恢复都带守卫，绝不覆盖用户在
-    // 等待期间新键入的文本/链接或新添加的附件。
-    const rollbackOptimistic = () => {
-      store.batch(() => {
-        store.mutateSession(id, (sess2) => {
-          sess2.dropLocalUserMessage(text);
-        });
-        if (shouldRestoreDraft) {
-          const cur = store.peek(id);
-          if (cur && cur.draft === "" && cur.draftLinks.length === 0) {
-            store.setDraftState(id, text, links);
-          }
-        }
-      });
-      if (shouldRestorePending) {
-        setPending((prev) =>
-          (prev[id]?.length ?? 0) === 0 ? { ...prev, [id]: files } : prev,
-        );
-      }
-      if (optimisticClearQuotes) {
-        setPendingQuotes((prev) =>
-          (prev[id]?.length ?? 0) === 0 ? { ...prev, [id]: quotes } : prev,
-        );
-      }
+    return outcome.kind === "ready";
+  };
+
+  /**
+   * 发送循环与方法自愈。`turn/start` ↔ `turn/interject` 最多翻转一次；带附件
+   * 或引用绝不翻转（`turn/interject` 会静默丢掉附件）。`stale_context` 绝不自动
+   * 重发：作废 epoch、清 warm/inFlight、回滚乐观回显并强制全量 resume。
+   */
+  const runSendAttempts = async (input: {
+    c: RpcClient;
+    id: string;
+    method: "turn/interject" | "turn/start";
+    hasFiles: boolean;
+    withAnchor: (
+      m: "turn/interject" | "turn/start",
+    ) => SendInputParams & {
+      contextAnchor?: { contentEpoch: number; lastItemId: string | null };
     };
-    // The cached status can be stale: `turn/completed` reaches us before the
-    // server flips the thread back to idle, and a listing read inside that
-    // window keeps the old value. Send the method the cache implies, then let
-    // the server's error code say where it disagreed and switch to the other
-    // one. Each direction is tried once, so two mismatches cannot ping-pong.
-    //
-    // 附件/图片 block 必须排在文本 block **之前**：服务端按顺序读，附件先入场，
-    // 文本里只留问题本身，不放任何附件清单。
-    //
-    // 图片有两种引用形态，按待发项有没有 `uploadId` 分派：远端（iOS）的图已经分片
-    // 上传落盘，只能按句柄引用；桌面端的图在本地盘上，交给服务端自己按路径读。
-    const params = {
-      threadId: id,
-      input: [
-        ...images.map((f) =>
-          f.uploadId
-            ? { type: "uploaded_image" as const, uploadId: f.uploadId }
-            : { type: "image" as const, path: f.path },
-        ),
-        ...documents.map((f) => ({
-          type: "attachment" as const,
-          path: f.path,
-        })),
-        ...wireQuotes.map((q) => ({
-          type: "quote" as const,
-          id: q.id,
-          itemId: q.itemId,
-          text: q.text,
-          ...(q.comment !== undefined ? { comment: q.comment } : {}),
-          ...(q.prefix !== undefined ? { prefix: q.prefix } : {}),
-          ...(q.suffix !== undefined ? { suffix: q.suffix } : {}),
-        })),
-        // 没有链接时保持 dst 基线形状 `{ type: "text", text }`（不凭空多一个空数组）。
-        wireLinks.length > 0
-          ? { type: "text" as const, text, links: wireLinks }
-          : { type: "text" as const, text },
-      ],
-    };
-    // `turn/interject` 的入参只认文本——附件与引用会被服务端静默丢掉——所以带
-    // 附件或引用时只能走 `turn/start`，纯文本才沿用上面那次方法自愈。
-    const hasFiles = files.length > 0 || quotes.length > 0;
-    let method: "turn/interject" | "turn/start" =
-      !hasFiles && (session.turnActive || view.status === "running" || view.status === "awaiting_approval")
-        ? "turn/interject"
-        : "turn/start";
-    // 上下文锚点（spec §7.1）：客户端声明它以为的会话世代与游标。只在 `turn/start`
-    // 上发（`turn/interject` 是并入在途回合，不重开上下文），且仅手机端发；桌面端
-    // 字节不变。`contentEpoch` 未知（null）时不发——缺字段=保守，服务端就不校验。
-    const withAnchor = (m: "turn/interject" | "turn/start") =>
-      isRemoteClient() && session.contentEpoch !== null && m === "turn/start"
-        ? {
-            ...params,
-            contextAnchor: {
-              contentEpoch: session.contentEpoch,
-              lastItemId: session.lastServerItemId,
-            },
-          }
-        : params;
+    rollbackOptimistic: () => void;
+  }): Promise<boolean> => {
+    const { c, id, hasFiles, withAnchor, rollbackOptimistic } = input;
+    let method = input.method;
     let lastError: unknown = null;
     for (let hop = 0; hop < 2; hop += 1) {
       try {
@@ -1050,8 +896,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
         // 草稿、链接与待发附件已在发包前的同一次 `batch` 里乐观清空，这里不再
         // 重复写——重复写反而会误清用户在 RPC 飞行期间键入的新草稿。
         // 侧栏顺序的键是「用户最后一次输入」，服务端在 `prepare_turn_core` /
-        // `turn/interject` 里就落了盘，此刻重拉即读到新顺序（尤其 `turn/interject`
-        // 时会话已在 running，不再重推 `thread/status/updated`）。
+        // `turn/interject` 里就落了盘，此刻重拉即读到新顺序。
         void sess.refreshThreads();
         return true;
       } catch (e) {
@@ -1094,19 +939,190 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
         // 翻转，按钮会停在旧状态。放进一次 `batch`，只通知一次。
         const adoptedActive = method === "turn/interject";
         store.batch(() => {
-          store.mutateSession(id, (s) => { s.turnActive = adoptedActive; });
+          store.mutateSession(id, (s) => {
+            s.turnActive = adoptedActive;
+          });
           store.setStatus(id, adoptedActive ? "running" : "idle");
         });
       }
     }
     store.setSessionError(id, formatError(lastError));
     // Roll back the optimistic bubble so a rejected send does not leave a
-    // phantom user message. (The server echoes the opening item on success, so
-    // this only ever removes *our* pending copy.) The draft, links and pending
-    // attachments are restored too (only when still empty) so the user's text
-    // and files survive a failed send for a retry.
+    // phantom user message. The draft, links and pending attachments are
+    // restored too (only when still empty) so the user's text and files
+    // survive a failed send for a retry.
     rollbackOptimistic();
     return false;
+  };
+
+  /**
+   * 发一条用户消息。`threadIdOverride` 只给「刚建好会话、马上要往里发」的
+   * 调用方用（一键安装 Superpowers）。
+   *
+   * 不加这个参数时行为与从前完全一致：读 `store.currentId`。之所以还要留这个
+   * 口子，是因为 `newThread` 末尾的 `await sess.refreshThreads()` 是一个真实的
+   * 异步窗口——用户在这期间切了会话，`store.currentId` 就不再是新建那一条，
+   * 安装指令会落进别人家。把 id 显式带进来，比事后比对 state 更可靠。
+   */
+  const sendInner = async (
+    text: string,
+    threadIdOverride?: string,
+    draftLinks?: DraftInlineLink[],
+    attachmentsOverride?: PendingAttachment[],
+    opts?: SendInternalOpts,
+  ): Promise<boolean> => {
+    const c = clientRef.current;
+    if (!c) return false;
+    const connecting = !isRemoteClient() && status !== "connected";
+
+    // 草稿态提交首条消息：cwd、模型校正、thread/start 与失败恢复全在
+    // submitDraftThread 里；成功后再沿本链路把文本/链接/附件发给新会话。
+    if (threadIdOverride === undefined && draftThread !== null) {
+      return submitDraftThread(text, draftLinks, attachmentsOverride);
+    }
+
+    const id = threadIdOverride ?? store.currentId;
+    if (!id) return false;
+    // 离线时不发：缓存内容可以看，但不能对着它发消息（服务端根本收不到）。
+    // 同样地，会话尚在对账中（syncing）也不能发：屏上可能还是旧缓存。
+    // 已连上但列表还没对过账（spec §4.5）**只拦远端**：桌面端本地模式下没有
+    // 这层不一致，保持原有行为。
+    const connectionGate = validateSendConnectionGate({
+      offline,
+      connecting,
+      remote: isRemoteClient(),
+      listSynced: listSyncedRef.current,
+    });
+    if (connectionGate) {
+      store.setSessionError(id, sendGateMessage(connectionGate));
+      return false;
+    }
+    // 冷态激活 + 在途激活等待：任何早退都保留草稿、不自动重发。没有在途激活
+    // 时不进入 async 等待，保持「点击即同步乐观清稿」的手感。
+    if (!startPendingActivation(id)) return false;
+    if (pendingResumes.current.has(id)) {
+      if (!(await awaitPendingActivation(c, id))) return false;
+    }
+
+    // **失败态（failed）同样要拦**：它比 syncing 更危险——用户以为自己已经看到了
+    // 完整上下文，其实一条都没到。
+    const syncGate = validateSendContentGate({ syncState: store.peek(id)?.syncState });
+    if (syncGate) {
+      store.setSessionError(id, sendGateMessage(syncGate));
+      return false;
+    }
+    // 这个会话待发送的附件/引用先取快照：成功要清空，失败要**留着**重试。
+    const files = attachmentsOverride ?? pending[id] ?? [];
+    const quotes = opts?.quotesOverride ?? pendingQuotes[id] ?? [];
+    // 按类别分组：文档走清单 block，图片走内容 block，协议形态不同。
+    const images = files.filter((f) => f.kind === "image");
+    const documents = files.filter((f) => f.kind !== "image");
+    // 附件/引用本身即消息：纯附件或纯引用（文本框为空）也允许发送。
+    if (!text.trim() && files.length === 0 && quotes.length === 0) return false;
+
+    const view = store.view(id);
+    const session = view.session;
+    const busyWithTurn =
+      session.turnActive ||
+      view.status === "running" ||
+      view.status === "awaiting_approval";
+    // 附件/引用与运行中冲突：`turn/interject` 会静默丢附件，直接拒绝。
+    const attachmentGate = validateSendContentGate({
+      hasAttachments: files.length > 0 || quotes.length > 0,
+      busyWithTurn,
+    });
+    if (attachmentGate) {
+      store.setSessionError(id, sendGateMessage(attachmentGate));
+      return false;
+    }
+    // 行内链接：显式传入的优先，否则读该会话草稿里存着的 `draftLinks`（切到
+    // 别的会话再发时也取的是目标会话自己的链接）。失效区间在这里被丢弃。
+    const links = draftLinks ?? store.peek(id)?.draftLinks ?? [];
+    const wireLinks = draftLinksToWire(text, links);
+    // 乐观清稿/回滚守卫：只有当前会话草稿确实等于本次提交文本时才做清稿与
+    // 失败恢复，避免外部程序化调用 `send("...")` 误清用户正在编辑的其他草稿。
+    const optimistic = createOptimisticSendState({
+      currentDraft: store.peek(id)?.draft,
+      submittedText: text,
+      attachmentsOverridden: attachmentsOverride !== undefined,
+      fileCount: files.length,
+      quoteCount: quotes.length,
+      restoreDraftOnFailure: Boolean(opts?.restoreDraftOnFailure),
+    });
+    // 引用 block 与协议同形：不带 `textOffset`，`comment` 仅在有值时出现。
+    const wireQuotes = pendingQuotesToWire(quotes);
+    // 乐观回显只带**文档**：图片由服务端在回显的 item 上带 `images` 引用。
+    // 回显写进 store 并立即通知：用户点发送的这一刻就看得到自己那条；与乐观
+    // 清稿放进同一次 `batch`，订阅者只收到一次通知。
+    store.batch(() => {
+      store.mutateSession(id, (sess2) => {
+        sess2.addUserMessage(
+          text,
+          documents.map((f) => ({ name: f.name, path: f.path, size: f.size })),
+          wireLinks,
+          wireQuotes,
+        );
+      });
+      if (optimistic.optimisticClearDraft) {
+        store.setDraftState(id, "", []);
+      }
+    });
+    if (optimistic.optimisticClearPending) {
+      setPending((prev) => (prev[id]?.length ? { ...prev, [id]: [] } : prev));
+    }
+    if (optimistic.optimisticClearQuotes) {
+      setPendingQuotes((prev) => (prev[id]?.length ? { ...prev, [id]: [] } : prev));
+    }
+    // RPC 失败时把乐观回显与乐观清稿一起回滚；两项恢复都带守卫，绝不覆盖用户
+    // 在等待期间新键入的文本/链接或新添加的附件。
+    const rollbackOptimistic = () => {
+      rollbackOptimisticSend({
+        store,
+        id,
+        text,
+        links,
+        files,
+        quotes,
+        shouldRestoreDraft: optimistic.shouldRestoreDraft,
+        shouldRestorePending: optimistic.shouldRestorePending,
+        optimisticClearQuotes: optimistic.optimisticClearQuotes,
+        setPending,
+        setPendingQuotes,
+      });
+    };
+    // 附件/图片 block 必须排在文本 block **之前**：服务端按顺序读，附件先入场。
+    // 图片有 `uploadId` 时按句柄引用（远端），否则按本地路径（桌面端）。
+    const params = buildSendInputParams({
+      threadId: id,
+      text,
+      images,
+      documents,
+      wireQuotes,
+      wireLinks,
+    });
+    // `turn/interject` 的入参只认文本——附件与引用会被服务端静默丢掉——所以带
+    // 附件或引用时只能走 `turn/start`，纯文本才沿用方法自愈。
+    const hasFiles = files.length > 0 || quotes.length > 0;
+    const method = selectSendMethod({ hasFiles, busyWithTurn });
+    // 上下文锚点（spec §7.1）：只在 `turn/start` 上发（`turn/interject` 是并入
+    // 在途回合，不重开上下文），且仅手机端发；桌面端字节不变。`contentEpoch`
+    // 未知（null）时不发——缺字段=保守，服务端就不校验。
+    const withAnchor = (m: "turn/interject" | "turn/start") =>
+      buildContextAnchor({
+        remote: isRemoteClient(),
+        contentEpoch: session.contentEpoch,
+        lastServerItemId: session.lastServerItemId,
+        method: m,
+        params,
+      });
+    return runSendAttempts({
+      c,
+      id,
+      method,
+      hasFiles,
+      withAnchor,
+      rollbackOptimistic,
+    });
   };
 
   /**
