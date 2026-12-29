@@ -106,6 +106,38 @@ describe("resolveRemoteSyncPlan", () => {
     expect(out.silentTopUp).toBe(false);
   });
 
+  it("branch none: forceResume without a client still falls through to unknown", () => {
+    const plan = parseSyncPlan({ syncPlan: [{ threadId: "t1", action: "none", epoch: 3 }] });
+    const out = resolveRemoteSyncPlan(input({ plan, forceResume: true, hasClient: false }));
+    expect(out.decision).toBe("none");
+    expect(out.reconcile).toBe("none");
+    expect(out.selectPath).toBe("unknown");
+  });
+
+  it("branch none: a valid cold cache ends as cache_none, not readonly_tail", () => {
+    // 回归：hook 在 `none` 对账里 `warm.current.add(id)`（useThreadSelection.ts 的
+    // `action === "none"` 分支），故远端只读尾部守卫为假、热会话早退先返回。
+    const plan = parseSyncPlan({ syncPlan: [{ threadId: "t1", action: "none", epoch: 3 }] });
+    const out = resolveRemoteSyncPlan(
+      input({ plan, inWindow: false, running: false, warm: false, hasClient: true }),
+    );
+    expect(out.decision).toBe("none");
+    expect(out.reconcile).toBe("none");
+    expect(out.noneNeedsCatchUp).toBe(true);
+    expect(out.selectPath).toBe("cache_none");
+  });
+
+  it("branch none: a valid cold cache without a client is cache_none, not unknown", () => {
+    // 回归：`none` 已把 id 记进 warm，所以即使没有 client 也先命中热会话早退。
+    const plan = parseSyncPlan({ syncPlan: [{ threadId: "t1", action: "none", epoch: 3 }] });
+    const out = resolveRemoteSyncPlan(
+      input({ plan, inWindow: false, running: false, warm: false, hasClient: false }),
+    );
+    expect(out.decision).toBe("none");
+    expect(out.reconcile).toBe("none");
+    expect(out.selectPath).toBe("cache_none");
+  });
+
   it("branch full: desktop cold open falls through to full resume", () => {
     const plan = parseSyncPlan({ syncPlan: [{ threadId: "t1", action: "full", epoch: 5 }] });
     const out = resolveRemoteSyncPlan(input({ remote: false, plan, hasView: false }));

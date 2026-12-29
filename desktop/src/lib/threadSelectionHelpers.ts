@@ -148,6 +148,8 @@ export function resolveRemoteSyncPlan(input: RemoteSyncPlanInput): RemoteSyncPla
     remote && hasClient && noneNeedsCatchUp && !catchingUp && !toppedUp && !forceResume;
 
   // `readonly_tail`：远端冷开或 `forceResume`，有界只读尾部读，不建运行环境。
+  // 注意这里的 `warm` 是**对账前**的集合：对账判 `none` 时 hook 会随即
+  // `warm.current.add(id)`，那条路径的判定见下方 `reconcile === "none"` 分支。
   const readonlyTail =
     remote && hasClient && !((inWindow || running) && !forceResume) && (!warm || forceResume);
   // 远端窗口/运行中早退（只切视图，必要时收下预取）。
@@ -163,13 +165,17 @@ export function resolveRemoteSyncPlan(input: RemoteSyncPlanInput): RemoteSyncPla
     decision = "drop";
     selectPath = null;
   } else if (reconcile === "none") {
+    // 对账 `none` 在 `selectThread` 里会 `view.session.adoptEpoch(...)` 并
+    // `warm.current.add(id)`（并置 `noneNeedsCatchUp`）。所以之后：
+    // - 远端只读尾部守卫 `tailClient && (!warm.has(id) || forceResume)` 只可能
+    //   被 `forceResume` 打开（stale_context 重读尾部）；
+    // - 没有 client 时也走不到 `unknown`：`warm` 已在集合里，热会话早退先返回
+    //   `cache_none`；
+    // - 其余一律落到热会话早退 → `cache_none`（`noneNeedsCatchUp` 为真）。
     decision = "none";
-    if (remoteEarlyReturn) selectPath = running ? "running_read" : "cache_none";
-    else if (readonlyTail) selectPath = "readonly_tail";
-    else if (desktopRunning) selectPath = "running_read";
-    else if (warmEarlyReturn) selectPath = "cache_none";
-    else if (!hasClient) selectPath = "unknown";
-    else selectPath = "full_resume";
+    if (forceResume) selectPath = hasClient ? "readonly_tail" : "unknown";
+    else if (remoteEarlyReturn) selectPath = running ? "running_read" : "cache_none";
+    else selectPath = "cache_none";
   } else if (remoteEarlyReturn) {
     decision = "warm";
     selectPath = running ? "running_read" : "warm";
