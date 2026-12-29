@@ -471,6 +471,7 @@ mod read_items_tests {
                 attachments: vec![],
                 images: vec![],
                 links: Vec::new(),
+                quotes: Vec::new(),
             }],
             has_older: true,
             oldest_item_id: Some("item-0".into()),
@@ -623,6 +624,7 @@ mod read_items_tests {
                 attachments: vec![],
                 images: vec![],
                 links: Vec::new(),
+                quotes: Vec::new(),
             })
             .collect();
         store

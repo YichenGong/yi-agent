@@ -31,6 +31,7 @@ export type { ToolStatus } from "./generated/ToolStatus";
 export type { Attachment } from "./generated/Attachment";
 export type { ImageRef } from "./generated/ImageRef";
 export type { InlineLink } from "./generated/InlineLink";
+export type { TextQuote } from "./generated/TextQuote";
 export type { Item } from "./generated/Item";
 export type { TurnStatus } from "./generated/TurnStatus";
 export type { ThreadStatus } from "./generated/ThreadStatus";

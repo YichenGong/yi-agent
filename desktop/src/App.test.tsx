@@ -4760,11 +4760,11 @@ describe("App 会话详情栏的开合", () => {
   /**
    * 入口与 Tab 栏是同一批子 agent 的两个视图，数字必须一致。
    *
-   * 旁支视图是这条不变量最容易破的地方：那时 `sess.currentId` 仍是父会话，栏里
-   * 显示的也仍是父的行，可是入口曾在 `activeSide !== null` 时硬置 0，于是回退到
-   * 总数（「3」）而 Tab 栏写着「2/3」——同一批任务，两个答案。这条把两边一起钉住。
+   * 桌面端右侧分栏：`/side` 打开侧边聊天时自动收起详情栏（互斥，spec §2.5），
+   * 但状态栏入口的活跃数仍必须与 Tab 栏一致——不能因为侧栏被收起就把入口硬置 0
+   * 回退到总数「3」。点入口再展开详情栏时先关侧边聊天，Tab 栏恢复「2/3」。
    */
-  it("旁支视图下入口与 Tab 栏给出同一个活跃数", async () => {
+  it("旁支分栏与详情栏互斥，入口与 Tab 栏给出同一个活跃数", async () => {
     state.sideSupported = true;
     state.dataSources["agent/children/list"] = () => ({
       children: [
@@ -4782,16 +4782,28 @@ describe("App 会话详情栏的开合", () => {
       expect(screen.getByRole("tab", { name: /子 agent/ }).textContent).toContain("2/3"),
     );
 
-    // 进旁支：栏**不会**收起（它显示的是父会话的子 agent，spec §4.1 的入口也
-    // 仍挂在状态栏上）。
-    const box = screen.getByRole("textbox") as HTMLTextAreaElement;
+    // 进旁支：右侧分栏互斥，详情栏自动收起，侧边聊天面板展开。
+    const box = screen
+      .getByTestId("composer-card")
+      .querySelector("textarea") as HTMLTextAreaElement;
     fireEvent.change(box, { target: { value: "/side" } });
     fireEvent.keyDown(box, { key: "Enter" });
-    await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
+    await waitFor(() => expect(screen.getByTestId("side-chat-panel")).toBeTruthy());
+    expect(screen.queryByLabelText("会话详情")).toBeNull();
 
-    // 两边仍是同一句话：活跃/总数，而不是一边「2/3」、一边只剩总数「3」。
+    // 入口仍报同一句话：活跃/总数（2/3），而不是只剩总数「3」。
     expect(entry.textContent).toContain("2/3");
-    expect(screen.getByRole("tab", { name: /子 agent/ }).textContent).toContain("2/3");
+
+    // 点入口切回详情栏：先关侧边聊天，Tab 栏恢复并仍是「2/3」。
+    clients[0].requests.length = 0;
+    fireEvent.click(entry);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "side/close")).toBe(true),
+    );
+    await waitFor(() => expect(screen.queryByTestId("side-chat-panel")).toBeNull());
+    const restoredTab = await screen.findByRole("tab", { name: /子 agent/ });
+    await waitFor(() => expect(restoredTab.textContent).toContain("2/3"));
+    expect(entry.textContent).toContain("2/3");
   });
 
   it("栏宽度可拖拽调整", async () => {
@@ -5244,10 +5256,10 @@ describe("App 附件接线", () => {
 
     // 乐观回显只带文档：图片由服务端在回显的 item 上带 `images` 引用（本地此刻
     // 不知道 media_type/size）。文档 chip 出现在气泡里，图片名不在。
+    // 正文现在包在 `[data-quotable="true"]` 容器里（文本引用功能），不再是气泡
+    // div 的直接文本子节点；改用 textContent 包含匹配（仅限用户气泡，输入框不在其中）。
     const bubbles = Array.from(container.querySelectorAll("div.self-end")).filter((d) =>
-      Array.from(d.childNodes).some(
-        (n) => n.nodeType === Node.TEXT_NODE && n.textContent === "看看这些",
-      ),
+      (d.textContent ?? "").includes("看看这些"),
     );
     expect(bubbles).toHaveLength(1);
     expect(within(bubbles[0] as HTMLElement).getByText("报告.pdf")).toBeTruthy();
@@ -5320,13 +5332,12 @@ describe("App 附件接线", () => {
       expect(clients[0].requests.some((r) => r.method === "turn/start")).toBe(true),
     );
     // 乐观气泡回滚：失败的发送不能留下一条幻觉用户消息。
-    // 只看用户气泡本身——不能扫 div 的 textContent（输入框也叫"总结一下"），
-    // 也不能靠文本相等（带附件的气泡含 chip 子元素，textContent 不再等于纯文本）。
+    // 只看用户气泡本身——不扫整个 document（输入框也叫"总结一下"），也不用文本
+    // 相等（带附件的气泡含 chip 子元素，textContent 不再等于纯文本）；正文包在
+    // `[data-quotable="true"]` 容器里，用包含匹配。
     const bubbles = () =>
       Array.from(container.querySelectorAll("div.self-end")).filter((d) =>
-        Array.from(d.childNodes).some(
-          (n) => n.nodeType === Node.TEXT_NODE && n.textContent === "总结一下",
-        ),
+        (d.textContent ?? "").includes("总结一下"),
       );
     await waitFor(() => expect(bubbles()).toHaveLength(0));
     // 但附件**留着**：用户的文件必须能直接重试，而不是重新挑一遍。
@@ -8570,17 +8581,31 @@ describe("App 旁支视图", () => {
     clients[0].requests.length = 0;
   }
 
-  const box = () => screen.getByRole("textbox") as HTMLTextAreaElement;
+  /**
+   * 主会话输入框。桌面端侧边聊天是右侧分栏，主输入框（`composer-card`）与侧边
+   * 输入框（`side-chat-input`）同时存在，不能再靠 `getByRole("textbox")` 取唯一的。
+   */
+  const mainBox = () =>
+    screen.getByTestId("composer-card").querySelector("textarea") as HTMLTextAreaElement;
+
+  /** 右侧并排侧边聊天面板。 */
+  const sidePanel = () => screen.getByTestId("side-chat-panel");
+  const sideBox = () =>
+    screen.getByTestId("side-chat-input") as HTMLTextAreaElement;
+  const waitSidePanel = () =>
+    waitFor(() => expect(screen.getByTestId("side-chat-panel")).toBeTruthy());
+  const sideSend = () =>
+    within(sidePanel()).getByRole("button", { name: /^send$/i });
 
   /**
-   * 从输入框发一条命令。
+   * 从主输入框发一条命令。
    *
    * 这是**唯一**的旁支入口（spec §4.1 删除常驻模块与按钮）：用户在既有的输入框
    * 里敲 `/side`、`/btw` 或 `/back`，没有任何额外的标题栏、横幅或快捷操作组。
    */
   async function command(text: string) {
-    fireEvent.change(box(), { target: { value: text } });
-    fireEvent.keyDown(box(), { key: "Enter" });
+    fireEvent.change(mainBox(), { target: { value: text } });
+    fireEvent.keyDown(mainBox(), { key: "Enter" });
   }
 
   /**
@@ -8589,8 +8614,7 @@ describe("App 旁支视图", () => {
    * 放在这里反复调用，是因为它比任何功能断言都更容易在后续改动里被悄悄破坏：
    * 有人想「给旁支加个头」时，这几条会立刻红。
    *
-   * 例外是旁支视图里的**返回条**（`SideBackBar`）：它是用户在 GUI 上离开旁支
-   * 的唯一出口。所以这里**不**断言它不存在，只断言那些已经被删掉的入口不要回来。
+   * 桌面端侧边聊天面板是右侧分栏，不是常驻模块：入口仍是主输入框里的命令。
    */
   function expectNoSideChrome() {
     expect(screen.queryByTestId("side-header")).toBeNull();
@@ -8630,6 +8654,82 @@ describe("App 旁支视图", () => {
     };
   }
 
+  /**
+   * 桌面端整页切换已取消：右侧分栏 `SideChatPanel` 与主输入框并存，`/side ·`
+   * 状态栏标识与 `SideBackBar` 只在移动端整页视图里出现。这里单独铺一套移动端
+   * fixture，覆盖整页切换原样保留（spec §2.5）。
+   */
+  async function readyMobileWithSide(over: Record<string, unknown> = {}) {
+    state.platformUa = PHONE_UA;
+    localStorage.setItem(
+      "yi-agent.remote",
+      JSON.stringify({ url: "wss://relay.test/ws", token: "yia_tok" }),
+    );
+    await readyWithSide(over);
+  }
+
+  /** 已配对的手机：Enter 是换行，旁支命令走主动作按钮「执行命令」。 */
+  async function mobileCommand(text: string) {
+    fireEvent.change(mainBox(), { target: { value: text } });
+    fireEvent.click(screen.getByRole("button", { name: "执行命令" }));
+  }
+
+  /**
+   * 对 `[data-item-id]` 里的正文模拟一次划词（返回移除监听用的还原函数）。
+   * jsdom 没有真实布局/选区，按 ChatView.test 的模板桩掉 window.getSelection。
+   */
+  function selectInItem(itemId: string, start: number, end: number): () => void {
+    const quotable = document.querySelector(
+      `[data-item-id="${itemId}"] [data-quotable="true"]`,
+    ) as HTMLElement;
+    expect(quotable).not.toBeNull();
+    // 找到第一个非空文本节点（AgentMessage 是 markdown 渲染出的文本）。
+    const walker = document.createTreeWalker(quotable, NodeFilter.SHOW_TEXT);
+    let textNode: Node | null = null;
+    while (walker.nextNode()) {
+      const n = walker.currentNode;
+      if ((n.textContent ?? "").trim() !== "") {
+        textNode = n;
+        break;
+      }
+    }
+    expect(textNode).not.toBeNull();
+    const range = document.createRange();
+    range.setStart(textNode as Node, start);
+    range.setEnd(textNode as Node, end);
+    const origGetSelection = window.getSelection;
+    window.getSelection = (() =>
+      ({
+        rangeCount: 1,
+        isCollapsed: false,
+        getRangeAt: () => range,
+        removeAllRanges: () => {},
+      }) as unknown as Selection) as typeof window.getSelection;
+    const scroller = document.querySelector(
+      '[data-transcript-scroller]',
+    ) as HTMLElement;
+    fireEvent.mouseUp(scroller);
+    return () => {
+      window.getSelection = origGetSelection;
+    };
+  }
+
+  /** 给主会话注入一条 agent 消息，等它真正渲染出来。 */
+  async function injectAgentMessage(id: string, text: string) {
+    act(() => {
+      for (const cb of state.notifHandlers) {
+        cb({
+          method: "item/completed",
+          params: {
+            thread_id: "t1",
+            item: { type: "agentMessage", id, text },
+          },
+        });
+      }
+    });
+    await waitFor(() => expect(screen.getByText(text)).toBeTruthy());
+  }
+
   it("opens an empty side from /side without a module or a model call", async () => {
     await readyWithSide();
     // 没有任何常驻入口：旁支只能从输入框里的命令进入。
@@ -8638,21 +8738,27 @@ describe("App 旁支视图", () => {
     await command("/side");
 
     await waitFor(() => expect(methods()).toContain("side/open"));
+    await waitSidePanel();
     // 空问题只开旁支，不替用户发一条空消息。
     expect(methods()).not.toContain("side/turnStart");
     // 打开旁支不需要也不允许对父会话做任何动作。
     expect(methods()).not.toContain("turn/interrupt");
     expect(methods()).not.toContain("turn/start");
-    // 进入之后仍然没有模块：只靠 placeholder + 状态栏标识当前会话。
+    // 进入之后仍然没有模块；桌面端主会话仍在左侧，右侧是独立面板。
     expectNoSideChrome();
-    expect(box().placeholder).toContain("/back 返回");
-    expect(screen.getByText(/^\/side · /)).toBeTruthy();
+    expect(within(sidePanel()).getByText("侧边聊天")).toBeTruthy();
+    expect(within(sidePanel()).getByText("/side")).toBeTruthy();
+    // 主输入框仍在（分栏而非整页切换）；桌面没有返回条，也没有移动端状态栏标记。
+    expect(mainBox()).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "返回主会话" })).toBeNull();
+    expect(screen.queryByText(/^\/side · /)).toBeNull();
   });
 
   it("opens with the question typed after /btw, and only once", async () => {
     await readyWithSide();
     await command("/btw why is it slow");
     await waitFor(() => expect(methods()).toContain("side/open"));
+    await waitSidePanel();
     expect(methods().filter((m) => m === "side/open")).toHaveLength(1);
     // 问题作为第一条旁支消息发出去，且带一个去重 id。
     await waitFor(() => expect(methods()).toContain("side/turnStart"));
@@ -8671,23 +8777,29 @@ describe("App 旁支视图", () => {
     reset();
     await command("/side");
     await waitFor(() => expect(methods()).toContain("side/open"));
+    await waitSidePanel();
 
-    // 旁支里是它自己的空草稿（父没写过东西，所以两边都空）。
-    expect(box().value).toBe("");
-    fireEvent.change(box(), { target: { value: "side draft" } });
-    expect(box().value).toBe("side draft");
+    // 旁支里是它自己的空草稿（父没写过东西，所以两边都空）；两边输入框互相独立。
+    expect(sideBox().value).toBe("");
+    fireEvent.change(sideBox(), { target: { value: "side draft" } });
+    expect(sideBox().value).toBe("side draft");
+    expect(mainBox().value).toBe("");
+    fireEvent.change(mainBox(), { target: { value: "parent draft" } });
+    expect(mainBox().value).toBe("parent draft");
+    expect(sideBox().value).toBe("side draft");
 
-    // 用**侧栏**切回父会话（而不是再敲一次 `/back`——那会把命令文本打进同一个
-    // 输入框、覆盖掉正在测的那份草稿）。切回父会话就是**退出**旁支（spec §6.1）。
+    // 用**侧栏**切回父会话：桌面端侧边聊天是绑定在当前父会话上的分栏，换会话即
+    // 关闭并销毁旁支（spec §6.1）。父的草稿不受影响。
     const sidebar = document.querySelector("aside") as HTMLElement;
     fireEvent.click(within(sidebar).getByText("one"));
-    await waitFor(() => expect(box().value).toBe(""));
-    fireEvent.change(box(), { target: { value: "parent draft" } });
-    expect(box().value).toBe("parent draft");
+    await waitFor(() => expect(methods()).toContain("side/close"));
+    await waitFor(() => expect(screen.queryByTestId("side-chat-panel")).toBeNull());
+    expect(mainBox().value).toBe("parent draft");
 
     // 再进旁支：旧草稿已随退出丢弃，父的也没被带进来。
     await command("/side");
-    await waitFor(() => expect(box().value).toBe(""));
+    await waitSidePanel();
+    await waitFor(() => expect(sideBox().value).toBe(""));
     // 退出已销毁上一代，重进是**新的一代**：重新 open。
     await waitFor(() =>
       expect(methods().filter((m) => m === "side/open")).toHaveLength(2),
@@ -8695,18 +8807,30 @@ describe("App 旁支视图", () => {
   });
 
   it("keeps the parent's pending attachments out of the side", async () => {
-    // 附件属于父会话。进入旁支的命令**不能**把附件带过去、也不能丢掉它
-    // （spec §4.2「父的已有附件保持原位，返回后恢复」）。
+    // 附件属于父会话。侧边聊天是右侧独立面板：父的待发附件留在左侧主输入框
+    // （spec §4.2「父的已有附件保持原位」），侧边面板里没有附件/模式/模型入口。
     await readyWithSide();
-    fireEvent.change(box(), { target: { value: "parent text" } });
     reset();
     await command("/side");
     await waitFor(() => expect(methods()).toContain("side/open"));
-    // 旁支里不渲染父的附件 chip，也不提供附件入口之外的新控件。
-    expect(screen.queryByText("附加文件")).toBeTruthy(); // 入口仍在（同一输入卡片）
-    expect(screen.queryByRole("button", { name: "Permission mode: Normal" })).toBeNull();
-    // 模型切换只属于父会话。
-    expect(screen.queryByRole("button", { name: /model/i })).toBeNull();
+    await waitSidePanel();
+    // 侧边面板里没有任何父会话的控件。
+    expect(
+      within(sidePanel()).queryByRole("button", { name: "附加文件" }),
+    ).toBeNull();
+    expect(
+      within(sidePanel()).queryByRole("button", {
+        name: "Permission mode: Normal",
+      }),
+    ).toBeNull();
+    expect(within(sidePanel()).queryByRole("button", { name: /model/i })).toBeNull();
+    // 左侧主输入框仍可写，父草稿留在主列，不会被带进侧边面板。
+    fireEvent.change(mainBox(), { target: { value: "parent text" } });
+    expect(mainBox().value).toBe("parent text");
+    expect(sideBox().value).toBe("");
+    expect(
+      screen.getByRole("button", { name: "Permission mode: Normal" }),
+    ).toBeTruthy();
   });
 
   it("does not interrupt a running parent when opening a side", async () => {
@@ -8715,6 +8839,7 @@ describe("App 旁支视图", () => {
     reset();
     await command("/btw side question");
     await waitFor(() => expect(methods()).toContain("side/open"));
+    await waitSidePanel();
     expect(methods()).not.toContain("turn/interrupt");
     expect(methods()).not.toContain("turn/start");
   });
@@ -8723,7 +8848,7 @@ describe("App 旁支视图", () => {
     await readyWithSide();
     reset();
     await command("/side");
-    await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
+    await waitSidePanel();
     reset();
 
     act(() => {
@@ -8753,7 +8878,7 @@ describe("App 旁支视图", () => {
       }
     });
 
-    expect(await screen.findByText("SIDE_ANSWER_CHUNK")).toBeTruthy();
+    expect(await within(sidePanel()).findByText("SIDE_ANSWER_CHUNK")).toBeTruthy();
     // 旁支正文不走父的图片读取：`image/read` 一次都不该发。
     expect(methods()).not.toContain("image/read");
     // 整个周期也不订阅父会话、不轮询。
@@ -8764,11 +8889,11 @@ describe("App 旁支视图", () => {
   it("returns to the parent and destroys the side on /back", async () => {
     await readyWithSide();
     await command("/side");
-    await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
+    await waitSidePanel();
     reset();
 
     await command("/back");
-    await waitFor(() => expect(screen.queryByText(/^\/side · /)).toBeNull());
+    await waitFor(() => expect(screen.queryByTestId("side-chat-panel")).toBeNull());
     // 新契约里返回 == 退出并销毁（spec §6.1）：发 `side/close`，不打断父会话。
     await waitFor(() => expect(methods()).toContain("side/close"));
     expect(methods()).not.toContain("turn/interrupt");
@@ -8777,32 +8902,54 @@ describe("App 旁支视图", () => {
   });
 
   /**
-   * 用户报的「旁支里没有返回按钮」：`/back` 之外必须有可点的出口。
-   * 返回是退出并销毁，所以按钮点击同样要发 `side/close`。
+   * 桌面端侧边面板顶栏的关闭按钮：关闭是退出并销毁，同样要发 `side/close`。
+   * 返回条（`SideBackBar`）只在移动端整页视图里；桌面改用面板关闭按钮。
    */
-  it("gets back to the parent from the visible back button", async () => {
+  it("gets back to the parent from the visible close button", async () => {
     await readyWithSide();
     await command("/side");
-    await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
+    await waitSidePanel();
     reset();
 
-    const back = screen.getByRole("button", { name: "返回主会话" });
-    fireEvent.click(back);
+    const close = within(sidePanel()).getByRole("button", {
+      name: "关闭侧边聊天",
+    });
+    fireEvent.click(close);
 
-    await waitFor(() => expect(screen.queryByText(/^\/side · /)).toBeNull());
-    expect(screen.queryByRole("button", { name: "返回主会话" })).toBeNull();
+    await waitFor(() => expect(screen.queryByTestId("side-chat-panel")).toBeNull());
     await waitFor(() => expect(methods()).toContain("side/close"));
     expect(methods()).not.toContain("turn/interrupt");
   });
 
-  /** 主视图里没有这条返回条：它只表达"从旁支回来"。 */
-  it("shows no back bar in the main view", async () => {
+  /**
+   * 右侧面板里的输入必须走旁支作用域策略：`/usage` 读旁支自己的用量，
+   * 既不发给模型，也不会溜回父会话的 slash 处理。
+   */
+  it("runs side-scoped /usage from the split panel without sending it to the model", async () => {
     await readyWithSide();
+    openWithUsage(12, 34);
     await command("/side");
-    await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
-    await command("/back");
-    await waitFor(() => expect(screen.queryByText(/^\/side · /)).toBeNull());
+    await waitSidePanel();
+    reset();
 
+    fireEvent.change(sideBox(), { target: { value: "/usage" } });
+    fireEvent.keyDown(sideBox(), { key: "Enter" });
+
+    expect(await within(sidePanel()).findByText(/12/)).toBeTruthy();
+    expect(sideBox().value).toBe("");
+    expect(methods()).not.toContain("turn/start");
+  });
+
+  /** 桌面端任何时候都没有返回条：返回条只表达移动端整页视图的「从旁支回来」。 */
+  it("shows no back bar in the desktop main view or split panel", async () => {
+    await readyWithSide();
+    expect(screen.queryByRole("button", { name: "返回主会话" })).toBeNull();
+    await command("/side");
+    await waitSidePanel();
+    // 分栏时左侧仍是主会话，右侧面板也没有返回条。
+    expect(screen.queryByRole("button", { name: "返回主会话" })).toBeNull();
+    await command("/back");
+    await waitFor(() => expect(screen.queryByTestId("side-chat-panel")).toBeNull());
     expect(screen.queryByRole("button", { name: "返回主会话" })).toBeNull();
   });
 
@@ -8843,7 +8990,7 @@ describe("App 旁支视图", () => {
     reset();
     await command("/side");
     await waitFor(() => expect(methods()).toContain("side/open"));
-    await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
+    await waitSidePanel();
   });
 
   /**
@@ -8853,7 +9000,7 @@ describe("App 旁支视图", () => {
   it("makes a best-effort close when the page is actually left", async () => {
     await readyWithSide();
     await command("/side");
-    await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
+    await waitSidePanel();
     reset();
 
     act(() => {
@@ -8877,7 +9024,7 @@ describe("App 旁支视图", () => {
       expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
     );
     await command("/side");
-    await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
+    await waitSidePanel();
     // StrictMode 挂载期（含双调用）已经过去：到现在为止没有关闭。
     expect(methods()).not.toContain("side/close");
 
@@ -8894,7 +9041,7 @@ describe("App 旁支视图", () => {
   it("does not close when the document is merely hidden", async () => {
     await readyWithSide();
     await command("/side");
-    await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
+    await waitSidePanel();
     reset();
 
     act(() => {
@@ -8905,7 +9052,7 @@ describe("App 旁支视图", () => {
       document.dispatchEvent(new Event("visibilitychange"));
     });
     expect(methods()).not.toContain("side/close");
-    expect(screen.getByText(/^\/side · /)).toBeTruthy();
+    expect(sidePanel()).toBeTruthy();
     // 复位，别污染后面的用例。
     Object.defineProperty(document, "visibilityState", {
       configurable: true,
@@ -8916,12 +9063,14 @@ describe("App 旁支视图", () => {
   it("stops only the side's own turn", async () => {
     await readyWithSide();
     await command("/btw first question");
-    await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
+    await waitSidePanel();
     reset();
 
-    // 旁支运行中只有它自己的 Stop，没有 Send（不插话、不排队）。
-    expect(screen.queryByRole("button", { name: /^send$/i })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /^stop$/i }));
+    // 旁支运行中面板里只有它自己的 Stop，没有 Send（不插话、不排队）。
+    expect(
+      within(sidePanel()).queryByRole("button", { name: /^send$/i }),
+    ).toBeNull();
+    fireEvent.click(within(sidePanel()).getByRole("button", { name: /^stop$/i }));
     await waitFor(() => expect(methods()).toContain("side/turnInterrupt"));
     expect(clients[0].requests).toContainEqual({
       method: "side/turnInterrupt",
@@ -8938,7 +9087,7 @@ describe("App 旁支视图", () => {
   it("exits on /side-close without a second confirmation", async () => {
     await readyWithSide();
     await command("/btw running question");
-    await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
+    await waitSidePanel();
     reset();
 
     await command("/side-close");
@@ -8947,37 +9096,46 @@ describe("App 旁支视图", () => {
     await waitFor(() => expect(methods()).toContain("side/close"));
     const close = clients[0].requests.find((r) => r.method === "side/close");
     expect(close?.params).toMatchObject({ sideId: "side-1" });
-    // 退出后回主会话，父会话没被顺带停掉。
-    await waitFor(() => expect(screen.queryByText(/^\/side · /)).toBeNull());
+    // 退出后回到主视图，父会话没被顺带停掉。
+    await waitFor(() => expect(screen.queryByTestId("side-chat-panel")).toBeNull());
     expect(methods()).not.toContain("turn/interrupt");
     expect(methods()).not.toContain("side/exit");
   });
 
   it("keeps the typed question when the side's first turn is refused", async () => {
-    // 首问失败：旁支已经打开，但 `side/turnStart` 被拒。正文必须留在输入框里
+    // 首问失败：旁支已经打开，但 `side/turnStart` 被拒。正文必须留在侧边输入框里
     // （用户能直接重发），失败原因要当场可见，且绝不能改道去父会话。
     state.rejectCode["side/turnStart"] = -32603;
     await readyWithSide();
     reset();
     await command("/btw why is it slow");
     await waitFor(() => expect(methods()).toContain("side/turnStart"));
-    expect(await screen.findByText(/forced -32603/)).toBeTruthy();
-    await waitFor(() => expect(box().value).toBe("why is it slow"));
+    expect(
+      await within(sidePanel()).findByText(/forced -32603/),
+    ).toBeTruthy();
+    await waitFor(() => expect(sideBox().value).toBe("why is it slow"));
     expect(methods()).not.toContain("turn/start");
     expect(methods()).not.toContain("turn/interject");
-    // 失败不等于退出：仍然停在旁支视图里。
-    expect(screen.getByText(/^\/side · /)).toBeTruthy();
+    // 失败不等于退出：面板仍然在。
+    expect(sidePanel()).toBeTruthy();
   });
 
   it("dismisses the failed-turn error banner", async () => {
-    // 旁支视图的 `SessionErrorBanner` 必须接通 `onDismiss`：用户要能清掉红条。
+    // 侧边面板的 `SessionErrorBanner` 必须接通 `onDismiss`：用户要能清掉红条。
     state.rejectCode["side/turnStart"] = -32603;
     await readyWithSide();
     await command("/btw why is it slow");
-    expect(await screen.findByText(/forced -32603/)).toBeTruthy();
+    await waitSidePanel();
+    expect(
+      await within(sidePanel()).findByText(/forced -32603/),
+    ).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: "关闭错误提示" }));
-    await waitFor(() => expect(screen.queryByText(/forced -32603/)).toBeNull());
+    fireEvent.click(
+      within(sidePanel()).getByRole("button", { name: "关闭错误提示" }),
+    );
+    await waitFor(() =>
+      expect(within(sidePanel()).queryByText(/forced -32603/)).toBeNull(),
+    );
   });
 
   it("says so instead of pretending when there is nothing to close", async () => {
@@ -8999,8 +9157,8 @@ describe("App 旁支视图", () => {
     // 缺能力是终态：入口整个不出现，而不是点了弹一句"不支持"。
     expectNoSideChrome();
     // 显式键入也不当普通消息发给模型：明确说明不支持。
-    fireEvent.change(box(), { target: { value: "/side" } });
-    fireEvent.keyDown(box(), { key: "Enter" });
+    fireEvent.change(mainBox(), { target: { value: "/side" } });
+    fireEvent.keyDown(mainBox(), { key: "Enter" });
     expect(await screen.findByText("当前宿主不支持旁问")).toBeTruthy();
     expect(methods()).not.toContain("side/open");
     expect(methods()).not.toContain("turn/start");
@@ -9023,9 +9181,9 @@ describe("App 旁支视图", () => {
     expect(document.documentElement.dataset.mobile).toBe("true");
 
     reset();
-    fireEvent.change(box(), { target: { value: "/btw why" } });
+    fireEvent.change(mainBox(), { target: { value: "/btw why" } });
     expect(await screen.findByText("只读设备不能发起旁问")).toBeTruthy();
-    expect(box().value).toBe("/btw why");
+    expect(mainBox().value).toBe("/btw why");
     // 点主动作也不发：被拦的命令不进任何 RPC。
     fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
     await act(async () => {});
@@ -9035,7 +9193,7 @@ describe("App 旁支视图", () => {
     // 无参 `/side` 同样拒绝：不再有「只查看已有的那条」这条路。策略把整条
     // 命令判成 `blocked`，所以连「执行命令」按钮都不会出现——原因直接显示
     // 在输入框上方。
-    fireEvent.change(box(), { target: { value: "/side" } });
+    fireEvent.change(mainBox(), { target: { value: "/side" } });
     await waitFor(() =>
       expect(screen.getAllByText("只读设备不能发起旁问").length).toBeGreaterThan(0),
     );
@@ -9047,7 +9205,7 @@ describe("App 旁支视图", () => {
   it("never routes side notifications into the parent's mark-read or resume", async () => {
     await readyWithSide();
     await command("/side");
-    await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
+    await waitSidePanel();
     reset();
     act(() => {
       for (const cb of state.notifHandlers) {
@@ -9061,7 +9219,7 @@ describe("App 旁支视图", () => {
         });
       }
     });
-    expect(await screen.findByText("side only text")).toBeTruthy();
+    expect(await within(sidePanel()).findByText("side only text")).toBeTruthy();
     expect(methods()).not.toContain("thread/markRead");
     expect(methods()).not.toContain("thread/resume");
     expect(methods()).not.toContain("thread/subscribe");
@@ -9072,7 +9230,7 @@ describe("App 旁支视图", () => {
     // 自己还在旁支里继续问，而每条消息实际都进了父线程（spec §6.1 禁止 fallback）。
     await readyWithSide();
     await command("/side");
-    await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
+    await waitSidePanel();
     reset();
 
     act(() => {
@@ -9089,7 +9247,7 @@ describe("App 旁支视图", () => {
     });
 
     // 回到主视图，并说明为什么。
-    await waitFor(() => expect(screen.queryByText(/^\/side · /)).toBeNull());
+    await waitFor(() => expect(screen.queryByTestId("side-chat-panel")).toBeNull());
     expect(await screen.findByText(/长时间空闲已关闭/)).toBeTruthy();
     // 任何输入都不会被当作旁支消息再发出去。
     expect(methods()).not.toContain("side/turnStart");
@@ -9098,7 +9256,7 @@ describe("App 旁支视图", () => {
   it("keeps only the highest-seq item version", async () => {
     await readyWithSide();
     await command("/side");
-    await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
+    await waitSidePanel();
     reset();
     act(() => {
       for (const cb of state.notifHandlers) {
@@ -9122,24 +9280,25 @@ describe("App 旁支视图", () => {
         });
       }
     });
-    expect(await screen.findByText("second version")).toBeTruthy();
-    expect(screen.queryByText("first version")).toBeNull();
+    expect(await within(sidePanel()).findByText("second version")).toBeTruthy();
+    expect(within(sidePanel()).queryByText("first version")).toBeNull();
   });
 
-  it("shows the side's own usage rather than the parent's", async () => {
+  it("shows the side's own usage rather than the parent's on mobile", async () => {
     openWithUsage(7, 11);
-    await readyWithSide();
-    await command("/side");
+    await readyMobileWithSide();
+    await mobileCommand("/side");
+    await waitFor(() => expect(methods()).toContain("side/open"));
     await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
-    // 用量折叠态显示的是**旁支自己**的数字（7 in / 11 out），不是父的。
+    // 移动端整页切换：用量折叠态显示的是**旁支自己**的数字（7 in / 11 out），不是父的。
     const usageButton = screen.getByRole("button", { name: "Token usage details" });
     expect(usageButton.textContent).toContain("7");
     expect(usageButton.textContent).toContain("11");
   });
 
-  it("keeps the parent's approval dialog out of the side view", async () => {
-    await readyWithSide();
-    await command("/side");
+  it("keeps the parent's approval dialog out of the mobile side view", async () => {
+    await readyMobileWithSide();
+    await mobileCommand("/side");
     await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
 
     act(() => {
@@ -9156,10 +9315,181 @@ describe("App 旁支视图", () => {
         },
       });
     });
-    // 审批 id 属于父线程：在旁支里点它会把一次批准落到错误的线程上。
+    // 审批 id 属于父线程：在移动端旁支整页里点它会把一次批准落到错误的线程上。
     expect(screen.queryByRole("dialog")).toBeNull();
     // 但「父在等审批」必须可见——只提示，操作只能回父视图。
     expect(screen.getByText(/父会话等待审批/)).toBeTruthy();
+  });
+
+  /**
+   * 桌面端右侧分栏：主会话仍在左侧，父审批的操作 UI 也仍在主列（一次批准
+   * 落到父线程，正是它该落的地方）；侧边面板里没有审批弹窗。右侧分栏与详情栏
+   * 互斥（spec §2.5）。
+   */
+  it("keeps the desktop main column and side panel mutually exclusive with detail", async () => {
+    await readyWithSide();
+    // 打开详情栏。
+    const toggle = await screen.findByLabelText("会话详情面板");
+    fireEvent.click(toggle);
+    expect(await screen.findByLabelText("会话详情")).toBeTruthy();
+
+    // 主输入 `/side` 必须收起详情栏并展示侧边面板。
+    await command("/side");
+    await waitSidePanel();
+    expect(screen.queryByLabelText("会话详情")).toBeNull();
+
+    // 点顶部工具栏的详情栏开关：先关侧边聊天，再展开详情栏。
+    reset();
+    fireEvent.click(screen.getByLabelText("会话详情面板"));
+    await waitFor(() => expect(methods()).toContain("side/close"));
+    await waitFor(() => expect(screen.queryByTestId("side-chat-panel")).toBeNull());
+    expect(await screen.findByLabelText("会话详情")).toBeTruthy();
+
+    // 父审批的 dialog 仍会出现在主列（桌面端侧边面板不会拿走父审批）。
+    act(() => {
+      state.approvalHandlers[0]({
+        id: "perm-1",
+        params: {
+          thread_id: "t1",
+          turn_id: "u1",
+          request_id: 1,
+          tool_name: "bash",
+          tool_input: { command: "rm -rf /tmp/x" },
+          prefix_suggestion: null,
+          kind: "Normal",
+        },
+      });
+    });
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+  });
+
+  /**
+   * 划词「在侧边聊天中提问」的桌面端完整流程（spec §2.5）：隐藏气泡 → 写入
+   * 待发引用 → 自动 `side/open("")` → 右侧面板展开并显示引用卡片 → 输入问题后
+   * 把 `> 引用\n\n问题` 发给旁支模型 → 成功后清空引用卡片。
+   */
+  it("sends a selected quote through the right-hand side chat panel", async () => {
+    await readyWithSide();
+    await injectAgentMessage("a1", "hello world");
+    reset();
+
+    const restore = selectInItem("a1", 0, 5);
+    try {
+      expect(await screen.findByTestId("selection-popover")).toBeTruthy();
+      fireEvent.click(screen.getByText("在侧边聊天中提问"));
+    } finally {
+      restore();
+    }
+
+    await waitFor(() => expect(methods()).toContain("side/open"));
+    await waitSidePanel();
+    // 只开旁支，不自动发首轮。
+    expect(methods()).not.toContain("side/turnStart");
+    // 待发引用卡片展示摘录 + 取消按钮。
+    const card = screen.getByTestId("side-quote-card");
+    expect(card.textContent).toContain("hello");
+    expect(within(card).getByRole("button", { name: "移除引用" })).toBeTruthy();
+
+    fireEvent.change(sideBox(), { target: { value: "why?" } });
+    fireEvent.click(sideSend());
+
+    await waitFor(() => expect(methods()).toContain("side/turnStart"));
+    const start = clients[0].requests.find(
+      (r) => r.method === "side/turnStart",
+    );
+    expect((start?.params as { text: string }).text).toBe("> hello\n\nwhy?");
+    await waitFor(() => expect(screen.queryByTestId("side-quote-card")).toBeNull());
+  });
+
+  it("does not leak a pending side quote into another thread after a failed side/open", async () => {
+    state.threads = [
+      { thread_id: "t1", title: "one", permission_mode: "normal" },
+      { thread_id: "t2", title: "two", permission_mode: "normal" },
+    ];
+    await readyWithSide({ sideOpenError: { code: -32603, message: "open failed" } });
+    await injectAgentMessage("a1", "hello world");
+    reset();
+
+    const restore = selectInItem("a1", 0, 5);
+    try {
+      expect(await screen.findByTestId("selection-popover")).toBeTruthy();
+      fireEvent.click(screen.getByText("在侧边聊天中提问"));
+    } finally {
+      restore();
+    }
+    // `side/open` 失败：active 保持 null，待发引用原地保留供重试。
+    await waitFor(() => expect(methods()).toContain("side/open"));
+    expect(screen.queryByTestId("side-chat-panel")).toBeNull();
+
+    // 切到另一条会话后重新打开侧边聊天：旧线程的待发引用不能带过来。
+    fireEvent.click(screen.getByText("two"));
+    await waitFor(() =>
+      expect(
+        clients[0].requests.some(
+          (r) =>
+            r.method === "thread/resume" &&
+            (r.params as { threadId?: string }).threadId === "t2",
+        ),
+      ).toBe(true),
+    );
+    state.sideOpenError = null;
+    await command("/side");
+    await waitSidePanel();
+    expect(screen.queryByTestId("side-quote-card")).toBeNull();
+  });
+
+  /**
+   * 划词「添加到对话」→ 输入框引用芯片 → `turn/start` 携带 quote block（不带
+   * textOffset）→ 成功后芯片清空。这是 App 层端到端接线（spec §2.2–2.3）。
+   */
+  it("attaches a selected quote to the main composer and sends it as a quote block", async () => {
+    state.dataSources["turn/start"] = () => ({});
+    await readyWithSide();
+    await injectAgentMessage("a1", "hello world");
+    reset();
+
+    const restore = selectInItem("a1", 0, 5);
+    try {
+      fireEvent.click(await screen.findByText("添加到对话"));
+    } finally {
+      restore();
+    }
+
+    expect(await screen.findByTestId("quote-chip")).toBeTruthy();
+    // 只带引用即可发送：空文本也激活 Send。
+    const send = within(screen.getByTestId("composer-card")).getByRole("button", {
+      name: /^send$/i,
+    });
+    expect((send as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(send);
+
+    await waitFor(() => expect(methods()).toContain("turn/start"));
+    const call = clients[0].requests.find((r) => r.method === "turn/start");
+    const input = (call?.params as { input: Array<Record<string, unknown>> }).input;
+    const quote = input.find((b) => b.type === "quote");
+    expect(quote).toMatchObject({ itemId: "a1", text: "hello" });
+    expect(quote).not.toHaveProperty("textOffset");
+    await waitFor(() => expect(screen.queryByTestId("quote-chip")).toBeNull());
+  });
+
+  /**
+   * 移动端整页切换原样保留（spec §2.5）：`/side` 后不渲染右侧面板，而是整页
+   * 切到旁支 + `SideBackBar` + 状态栏 `/side ·` 标识；返回按钮发 `side/close`。
+   */
+  it("keeps the full-page side swap and back bar on mobile", async () => {
+    await readyMobileWithSide();
+    reset();
+    await mobileCommand("/side");
+    await waitFor(() => expect(methods()).toContain("side/open"));
+    await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
+    // 移动端不渲染桌面右侧分栏面板。
+    expect(screen.queryByTestId("side-chat-panel")).toBeNull();
+    // 整页切换后显示返回条。
+    const back = screen.getByRole("button", { name: "返回主会话" });
+    fireEvent.click(back);
+    await waitFor(() => expect(methods()).toContain("side/close"));
+    await waitFor(() => expect(screen.queryByText(/^\/side · /)).toBeNull());
+    expect(screen.queryByRole("button", { name: "返回主会话" })).toBeNull();
   });
 
   it("explains a /back taken from the main view", async () => {
@@ -9172,7 +9502,6 @@ describe("App 旁支视图", () => {
     expect(methods()).not.toContain("turn/start");
   });
 });
-
 
 describe("App desktop history snapshot", () => {
   const seed = async () => {
@@ -13386,23 +13715,25 @@ describe("App 新建会话草稿态", () => {
       expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
     );
 
-    // 先进入活动旁支（/side 是唯一入口）。
-    const box = screen.getByRole("textbox") as HTMLTextAreaElement;
+    // 先进入活动旁支（/side 是唯一入口）。桌面端右侧分栏面板展开。
+    const box = screen
+      .getByTestId("composer-card")
+      .querySelector("textarea") as HTMLTextAreaElement;
     fireEvent.change(box, { target: { value: "/side" } });
     fireEvent.keyDown(box, { key: "Enter" });
     await waitFor(() =>
       expect(clients[0].requests.some((r) => r.method === "side/open")).toBe(true),
     );
-    await waitFor(() => expect(screen.getByText(/^\/side · /)).toBeTruthy());
+    await waitFor(() => expect(screen.getByTestId("side-chat-panel")).toBeTruthy());
 
     clients[0].requests.length = 0;
     await clickNewThread();
 
-    // 旁支必须被关闭（否则 conversation.kind 仍是 side，草稿首页不出现）。
+    // 旁支必须被关闭并收起侧边面板（草稿首页在左侧主列出现）。
     await waitFor(() =>
       expect(clients[0].requests.some((r) => r.method === "side/close")).toBe(true),
     );
-    expect(screen.queryByText(/^\/side · /)).toBeNull();
+    await waitFor(() => expect(screen.queryByTestId("side-chat-panel")).toBeNull());
     expect(screen.getByTestId("workspace-bubble")).toBeTruthy();
     expect(await screen.findByText("开始构建你的想法")).toBeTruthy();
     // 草稿不因这次导航建会话。

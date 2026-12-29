@@ -794,6 +794,7 @@ impl Translator {
                     attachments: Vec::new(),
                     images: Vec::new(),
                     links,
+                    quotes: Vec::new(),
                 };
                 out.push(Notification::ItemStarted {
                     thread_id: self.thread_id.clone(),

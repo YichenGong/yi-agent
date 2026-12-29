@@ -4738,6 +4738,7 @@ mod tests {
                     attachments: Vec::new(),
                     images: Vec::new(),
                     links: Vec::new(),
+                    quotes: Vec::new(),
                 }],
                 &[yi_agent_core::Message {
                     role: yi_agent_core::Role::User,
@@ -4806,6 +4807,7 @@ mod tests {
                         attachments: Vec::new(),
                         images: Vec::new(),
                         links: Vec::new(),
+                        quotes: Vec::new(),
                     }],
                     messages: vec![yi_agent_core::Message::user("crash prompt")],
                     usage: None,

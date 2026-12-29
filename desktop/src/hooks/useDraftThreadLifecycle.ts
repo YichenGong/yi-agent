@@ -26,6 +26,7 @@ import {
 } from "../lib/newThreadDefaults";
 import { clearUnsupportedRememberedEffort } from "../lib/newThreadEffort";
 import type { PendingAttachment } from "../lib/attachmentLimits";
+import type { PendingQuote } from "../lib/textQuoteAnchor";
 import type { RpcClient } from "../lib/rpc";
 import type { Slot } from "../lib/slots";
 import type { ThreadMode } from "../lib/threadPermissionMode";
@@ -70,6 +71,12 @@ export interface UseDraftThreadLifecycleDeps {
       prev: Record<string, PendingAttachment[]>,
     ) => Record<string, PendingAttachment[]>,
   ) => void;
+  /** 待发引用 map state（草稿键为 `DRAFT_ATTACHMENT_KEY`）。 */
+  setPendingQuotes?: (
+    update: (
+      prev: Record<string, PendingQuote[]>,
+    ) => Record<string, PendingQuote[]>,
+  ) => void;
   /** 旁支会话句柄（草稿进入要退出旁支）。 */
   sideSessionRef: { current: { closeSide: (reason?: string) => void } };
   /** 会话存储（草稿进入要清选中）。 */
@@ -89,6 +96,7 @@ export function useDraftThreadLifecycle({
   setDraftThread,
   setKanbanProject,
   setPending,
+  setPendingQuotes,
   sideSessionRef,
   store,
   trace,
@@ -104,6 +112,10 @@ export function useDraftThreadLifecycle({
     setDraftThread(null);
     setDraftError(null);
     setPending((prev) => {
+      if (!(DRAFT_ATTACHMENT_KEY in prev)) return prev;
+      return { ...prev, [DRAFT_ATTACHMENT_KEY]: [] };
+    });
+    setPendingQuotes?.((prev) => {
       if (!(DRAFT_ATTACHMENT_KEY in prev)) return prev;
       return { ...prev, [DRAFT_ATTACHMENT_KEY]: [] };
     });
@@ -143,6 +155,10 @@ export function useDraftThreadLifecycle({
     // 草稿态重入（如草稿 A 里挂了附件，又从工作区 B 右键「新建会话」）：旧草稿的
     // 文本/链接随新 draft 重置，待发附件也必须一并清掉，否则 A 的附件会带给 B。
     setPending((prev) => {
+      if (!(DRAFT_ATTACHMENT_KEY in prev)) return prev;
+      return { ...prev, [DRAFT_ATTACHMENT_KEY]: [] };
+    });
+    setPendingQuotes?.((prev) => {
       if (!(DRAFT_ATTACHMENT_KEY in prev)) return prev;
       return { ...prev, [DRAFT_ATTACHMENT_KEY]: [] };
     });

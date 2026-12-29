@@ -31,12 +31,14 @@ import type { ImageReadCall } from "../lib/useImageData";
 import { superpowersInstallPrompt } from "../lib/kanbanGuide";
 import { draftLinksToWire, type DraftInlineLink } from "../lib/inlineLinks";
 import { DRAFT_ATTACHMENT_KEY, type DraftThread } from "../lib/draftThread";
+import type { PendingQuote } from "../lib/textQuoteAnchor";
 import { entrySupportedEfforts } from "../lib/modelPicker";
 import { listModels } from "../lib/models";
 import type { NewThreadDefaults } from "../lib/newThreadDefaults";
 import type { ThreadStartOptions } from "../lib/threadStart";
 import { isRemoteClient, isTauriRuntime } from "../lib/platform";
 import type {
+  TextQuote,
   ThreadCompactResult,
   ThreadContextStatus,
 } from "../lib/protocol";
@@ -113,6 +115,11 @@ type SendInternalOpts = {
    * 直接发新会话的路径靠它保住「失败可重试」契约。
    */
   restoreDraftOnFailure?: boolean;
+  /**
+   * 草稿态交接的引用快照：草稿桶里的引用在 `newThread` 成功后随 `clearDraft`
+   * 清空，但本转发必须把它们带进新会话的首条消息；失败回滚才用得到它们。
+   */
+  quotesOverride?: PendingQuote[];
 };
 
 export interface ComposerActionsDeps {
@@ -149,6 +156,13 @@ export interface ComposerActionsDeps {
     update: (
       prev: Record<string, PendingAttachment[]>,
     ) => Record<string, PendingAttachment[]>,
+  ) => void;
+  /** 当前线程（或草稿键）的待发引用附件。 */
+  pendingQuotes: Record<string, PendingQuote[]>;
+  setPendingQuotes: (
+    update: (
+      prev: Record<string, PendingQuote[]>,
+    ) => Record<string, PendingQuote[]>,
   ) => void;
   sess: { refreshThreads: () => Promise<unknown> };
   newThread: (input?: string | ThreadStartOptions) => Promise<string | null>;
@@ -226,6 +240,8 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     deleteCachedContent,
     pending,
     setPending,
+    pendingQuotes,
+    setPendingQuotes,
     sess,
     newThread,
     kanbanProject,
@@ -656,7 +672,9 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
         return false;
       }
       const files = attachmentsOverride ?? pending[DRAFT_ATTACHMENT_KEY] ?? [];
-      if (!text.trim() && files.length === 0) return false;
+      // 引用与附件一样是消息的一部分：草稿桶的引用同样随首条消息交接。
+      const draftQuotes = pendingQuotes[DRAFT_ATTACHMENT_KEY] ?? [];
+      if (!text.trim() && files.length === 0 && draftQuotes.length === 0) return false;
       setDraftError(null);
       let cwd = draftThread.cwd;
       if (cwd === null) {
@@ -670,6 +688,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
       const optimisticClearDraftText = draftThread.text === text;
       const optimisticClearDraftFiles =
         attachmentsOverride === undefined && files.length > 0;
+      const optimisticClearDraftQuotes = draftQuotes.length > 0;
       if (optimisticClearDraftText) {
         updateDraft?.((d) => ({ ...d, cwd, text: "", links: [] }));
       } else {
@@ -677,6 +696,13 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
       }
       if (optimisticClearDraftFiles) {
         setPending((prev) =>
+          prev[DRAFT_ATTACHMENT_KEY]?.length
+            ? { ...prev, [DRAFT_ATTACHMENT_KEY]: [] }
+            : prev,
+        );
+      }
+      if (optimisticClearDraftQuotes) {
+        setPendingQuotes((prev) =>
           prev[DRAFT_ATTACHMENT_KEY]?.length
             ? { ...prev, [DRAFT_ATTACHMENT_KEY]: [] }
             : prev,
@@ -726,6 +752,13 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
               : prev,
           );
         }
+        if (optimisticClearDraftQuotes) {
+          setPendingQuotes((prev) =>
+            (prev[DRAFT_ATTACHMENT_KEY]?.length ?? 0) === 0
+              ? { ...prev, [DRAFT_ATTACHMENT_KEY]: draftQuotes }
+              : prev,
+          );
+        }
         return false;
       }
       clearDraft?.();
@@ -733,6 +766,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
       // 若 turn/start 失败，由 sendInner 的 restoreDraftOnFailure 负责恢复。
       return sendInner(text, newId, submittedLinks, files, {
         restoreDraftOnFailure: true,
+        quotesOverride: draftQuotes,
       });
     }
 
@@ -853,15 +887,17 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     }
     // 这个会话待发送的附件。发送前先取快照：成功要清空它，失败要**留着**重试。
     const files = attachmentsOverride ?? pending[id] ?? [];
+    // 引用附件同样先取快照：发送时乐观清空，失败回滚。
+    const quotes = opts?.quotesOverride ?? pendingQuotes[id] ?? [];
     // 按类别分组：文档走清单 block，图片走内容 block，协议形态不同。
     const images = files.filter((f) => f.kind === "image");
     const documents = files.filter((f) => f.kind !== "image");
-    // 附件本身即消息：纯附件(文本框为空)也允许发送。
-    if (!text.trim() && files.length === 0) return false;
+    // 附件/引用本身即消息：纯附件或纯引用（文本框为空）也允许发送。
+    if (!text.trim() && files.length === 0 && quotes.length === 0) return false;
 
     const view = store.view(id);
     const session = view.session;
-    if (files.length > 0 &&
+    if ((files.length > 0 || quotes.length > 0) &&
         (session.turnActive || view.status === "running" || view.status === "awaiting_approval")) {
       store.setSessionError(id, tr("app.sendBlockedAttachment"));
       return false;
@@ -882,6 +918,22 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     const optimisticClearPending = attachmentsOverride === undefined && files.length > 0;
     const shouldRestorePending =
       optimisticClearPending || (Boolean(opts?.restoreDraftOnFailure) && files.length > 0);
+    const optimisticClearQuotes = quotes.length > 0;
+    // 引用 block 与协议同形：不带 `textOffset`，`comment` 仅在有值时出现。
+    const wireQuotes: TextQuote[] = quotes.map((q) => {
+      const comment =
+        typeof q.comment === "string" && q.comment.trim() !== ""
+          ? q.comment
+          : undefined;
+      return {
+        id: q.id,
+        itemId: q.itemId,
+        text: q.text,
+        ...(comment !== undefined ? { comment } : {}),
+        ...(q.prefix !== undefined ? { prefix: q.prefix } : {}),
+        ...(q.suffix !== undefined ? { suffix: q.suffix } : {}),
+      };
+    });
     // 乐观回显只带**文档**：图片由服务端在回显的 item 上带 `images` 引用
     // （元数据来自摄取后的落盘），本地此刻并不知道 media_type/size。
     // 乐观回显写进 store 并立即通知：用户点发送的这一刻就看得到自己那条。
@@ -894,6 +946,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
           text,
           documents.map((f) => ({ name: f.name, path: f.path, size: f.size })),
           wireLinks,
+          wireQuotes,
         );
       });
       if (optimisticClearDraft) {
@@ -902,6 +955,9 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     });
     if (optimisticClearPending) {
       setPending((prev) => (prev[id]?.length ? { ...prev, [id]: [] } : prev));
+    }
+    if (optimisticClearQuotes) {
+      setPendingQuotes((prev) => (prev[id]?.length ? { ...prev, [id]: [] } : prev));
     }
     // RPC 失败时把乐观回显与乐观清稿一起回滚；两项恢复都带守卫，绝不覆盖用户在
     // 等待期间新键入的文本/链接或新添加的附件。
@@ -920,6 +976,11 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
       if (shouldRestorePending) {
         setPending((prev) =>
           (prev[id]?.length ?? 0) === 0 ? { ...prev, [id]: files } : prev,
+        );
+      }
+      if (optimisticClearQuotes) {
+        setPendingQuotes((prev) =>
+          (prev[id]?.length ?? 0) === 0 ? { ...prev, [id]: quotes } : prev,
         );
       }
     };
@@ -946,15 +1007,24 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
           type: "attachment" as const,
           path: f.path,
         })),
+        ...wireQuotes.map((q) => ({
+          type: "quote" as const,
+          id: q.id,
+          itemId: q.itemId,
+          text: q.text,
+          ...(q.comment !== undefined ? { comment: q.comment } : {}),
+          ...(q.prefix !== undefined ? { prefix: q.prefix } : {}),
+          ...(q.suffix !== undefined ? { suffix: q.suffix } : {}),
+        })),
         // 没有链接时保持 dst 基线形状 `{ type: "text", text }`（不凭空多一个空数组）。
         wireLinks.length > 0
           ? { type: "text" as const, text, links: wireLinks }
           : { type: "text" as const, text },
       ],
     };
-    // `turn/interject` 的入参只认文本——附件会被服务端静默丢掉——所以带附件时
-    // 只能走 `turn/start`，纯文本才沿用上面那次方法自愈。
-    const hasFiles = files.length > 0;
+    // `turn/interject` 的入参只认文本——附件与引用会被服务端静默丢掉——所以带
+    // 附件或引用时只能走 `turn/start`，纯文本才沿用上面那次方法自愈。
+    const hasFiles = files.length > 0 || quotes.length > 0;
     let method: "turn/interject" | "turn/start" =
       !hasFiles && (session.turnActive || view.status === "running" || view.status === "awaiting_approval")
         ? "turn/interject"

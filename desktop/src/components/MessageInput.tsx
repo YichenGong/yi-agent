@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ClipboardEvent as ReactClipboardEvent, type ReactNode, type Ref } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { AttachmentChips } from "./AttachmentChips";
+import { QuoteChips } from "./QuoteChips";
 import { LinkPopover } from "./LinkPopover";
 import { ModeChip } from "./ModeChip";
 import { SlashPopup } from "./SlashPopup";
@@ -27,6 +28,7 @@ import { isImeEnter, useImeGuard } from "../lib/imeEnter";
 import { computeComposerTextareaMetrics, measureTextareaMinHeight } from "../lib/composerHeight";
 import type { ThreadMode } from "../lib/threadPermissionMode";
 import type { PendingAttachment } from "../lib/attachmentLimits";
+import type { PendingQuote } from "../lib/textQuoteAnchor";
 import type { ImageReadCall } from "../lib/useImageData";
 import { useI18n } from "../lib/i18n";
 
@@ -89,6 +91,10 @@ export function MessageInput({
   draftLinks,
   onDraftStateChange,
   attachments,
+  quotes = [],
+  activeQuoteId = null,
+  onSelectQuote = () => {},
+  onRemoveQuote = () => {},
   onPickAttachments,
   isMobile = false,
   onRemoveAttachment,
@@ -144,6 +150,17 @@ export function MessageInput({
    * 知识（`onSend` 返回 true 才代表服务端收下了这一轮）。
    */
   attachments: PendingAttachment[];
+  /**
+   * 当前会话待发送的引用（从消息里选中的片段），与 `attachments` 同理由父级按
+   * session 保管：发送成功后清空、移除都由父级裁决。缺省 `[]`，既有调用点无需改动。
+   */
+  quotes?: PendingQuote[];
+  /** 当前在消息里高亮/选中的引用 id；与 `QuoteChips` 激活态联动。 */
+  activeQuoteId?: string | null;
+  /** 点击某个引用 chip 本体（选中）。 */
+  onSelectQuote?: (id: string) => void;
+  /** 点击某个引用 chip 的 `×`（移除）。 */
+  onRemoveQuote?: (id: string) => void;
   /**
    * 用户点了回形针：打开文件选择器是父级的事（Tauri dialog 在 App 里）。
    *
@@ -225,7 +242,7 @@ export function MessageInput({
    * 失败把原文留在草稿里并可被 dismiss。本组件只负责「别重复发」这一层
    * （`takeLock` 按会话身份），不参与清稿判定。
    */
-  onSubmitSide?: ((text: string) => Promise<void>) | null;
+  onSubmitSide?: ((text: string) => Promise<unknown>) | null;
   /**
    * 当前会话的完整身份（主会话是父身份，旁支是含 generation 的完整序列化）。
    *
@@ -590,12 +607,17 @@ export function MessageInput({
    * 散落成三处各自判断的话，旁支与手机的运行中规则会各长出一个例外，而第四个
    * 入口（新加的按钮、补全确认）永远会漏掉其中一个。
    */
+  /**
+   * 待发送的「附件类」内容总数：附件 + 引用。对策略而言两者等价——都是「有内容
+   * 但可以没有文字」的待发载荷，也都不允许和命令同时出现。
+   */
+  const totalAttachmentCount = attachments.length + quotes.length;
   /** 策略的会话侧输入（与文本无关的那一半），供弹窗补全确认时复用。 */
   const policyContext = {
     platform: (isMobile ? "mobile" : "desktop") as "mobile" | "desktop",
     view: conversation.view,
     running: turnActive,
-    attachmentCount: attachments.length,
+    attachmentCount: totalAttachmentCount,
     supported: conversation.supported,
     canControl: conversation.canControl,
   };
@@ -845,9 +867,9 @@ export function MessageInput({
   };
 
   const handleSend = async () => {
-    // 附件本身就是一条消息：只要有文字**或**至少一个附件就可以发；两者都空时
-    // 才拦住（空 turn 没有意义）。
-    if ((!text.trim() && attachments.length === 0) || disabled) return;
+    // 附件/引用本身就是一条消息：只要有文字**或**至少一个附件/引用就可以发；
+    // 两者都空时才拦住（空 turn 没有意义）。
+    if ((!text.trim() && totalAttachmentCount === 0) || disabled) return;
     const owner = takeLock();
     if (owner === null) return;
     try {
@@ -1008,7 +1030,7 @@ export function MessageInput({
     disabled ||
     compacting ||
     (sending && !isSideView) ||
-    (!text.trim() && attachments.length === 0) ||
+    (!text.trim() && totalAttachmentCount === 0) ||
     policy.action === "stop" ||
     policy.action === "blocked";
   // Stop 只受「这个输入区是否可用」约束：`sending` 表示**这次发送还没回包**，
@@ -1166,6 +1188,12 @@ export function MessageInput({
         }
         data-testid="composer-card"
       >
+        <QuoteChips
+          quotes={quotes}
+          activeQuoteId={activeQuoteId}
+          onSelect={onSelectQuote}
+          onRemove={onRemoveQuote}
+        />
         <AttachmentChips
           attachments={attachments}
           onRemove={onRemoveAttachment}

@@ -658,6 +658,7 @@ mod tests {
                             attachments: Vec::new(),
                             images: Vec::new(),
                             links: Vec::new(),
+                            quotes: Vec::new(),
                         },
                         crate::protocol::Item::AgentMessage {
                             id: "a-1".into(),

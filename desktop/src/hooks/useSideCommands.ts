@@ -17,6 +17,8 @@ export interface UseSideCommandsDeps {
   setSideNotice: (text: string | null) => void;
   setCurrentError: (message: string) => void;
   tr: TranslateFn;
+  /** 打开旁支时收起右侧详情栏（右侧分栏互斥，spec §2.5）。 */
+  closeDetailPanel?: () => void;
 }
 
 export interface SideCommandApi {
@@ -28,11 +30,12 @@ export function useSideCommands({
   setSideNotice,
   setCurrentError,
   tr,
+  closeDetailPanel,
 }: UseSideCommandsDeps): SideCommandApi {
   // 每帧取最新实现，避免下面的闭包冻结在首帧（与 `App` 原写法同构：它们每次
   // 渲染都重建，被调用时读到的就是当帧的 ref）。
-  const depsRef = useRef({ setSideNotice, setCurrentError, tr });
-  depsRef.current = { setSideNotice, setCurrentError, tr };
+  const depsRef = useRef({ setSideNotice, setCurrentError, tr, closeDetailPanel });
+  depsRef.current = { setSideNotice, setCurrentError, tr, closeDetailPanel };
 
   /**
    * 旁支作用域内的状态命令。
@@ -97,6 +100,8 @@ export function useSideCommands({
    * 所以这里不需要再定格一次。
    */
   const openSide = async (question: string): Promise<boolean> => {
+    // 打开侧边聊天前收起详情栏（右侧分栏互斥）。
+    depsRef.current.closeDetailPanel?.();
     // open 阶段失败时 hook 把原因记在自己的 `error` 上，它在渲染期即被读到；
     // 无需额外的全局 tick。
     return await sideSessionRef.current.open(question);

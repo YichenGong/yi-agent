@@ -3,6 +3,7 @@ import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { PendingAttachment } from "../lib/attachmentLimits";
+import type { PendingQuote } from "../lib/textQuoteAnchor";
 import { DRAFT_ATTACHMENT_KEY, type DraftThread } from "../lib/draftThread";
 import type { RpcClient } from "../lib/rpc";
 import { LOCAL_SLOT, type Slot } from "../lib/slots";
@@ -32,6 +33,7 @@ interface Harness {
   store: ThreadStore;
   draftThreadRef: { current: DraftThread | null };
   pending: { current: Record<string, PendingAttachment[]> };
+  pendingQuotes: { current: Record<string, PendingQuote[]> };
   setDraftThread: ReturnType<typeof vi.fn>;
   setDraftError: ReturnType<typeof vi.fn>;
   setPending: ReturnType<typeof vi.fn>;
@@ -49,6 +51,7 @@ function makeHarness(
     current?: ThreadView | null;
     workspaces?: Workspace[];
     initialPending?: Record<string, PendingAttachment[]>;
+    initialPendingQuotes?: Record<string, PendingQuote[]>;
     initialDraft?: DraftThread | null;
     slot?: Slot;
     client?: RpcClient | null;
@@ -57,6 +60,7 @@ function makeHarness(
   const store = new ThreadStore();
   const draftThreadRef = { current: overrides.initialDraft ?? null };
   const pending = { current: overrides.initialPending ?? {} };
+  const pendingQuotes = { current: overrides.initialPendingQuotes ?? {} };
   const setDraftThread = vi.fn();
   const setDraftError = vi.fn();
   const setPending = vi.fn(
@@ -66,6 +70,15 @@ function makeHarness(
       ) => Record<string, PendingAttachment[]>,
     ) => {
       pending.current = update(pending.current);
+    },
+  );
+  const setPendingQuotes = vi.fn(
+    (
+      update: (
+        prev: Record<string, PendingQuote[]>,
+      ) => Record<string, PendingQuote[]>,
+    ) => {
+      pendingQuotes.current = update(pendingQuotes.current);
     },
   );
   const setKanbanProject = vi.fn();
@@ -94,6 +107,7 @@ function makeHarness(
     setDraftThread,
     setKanbanProject,
     setPending,
+    setPendingQuotes,
     sideSessionRef: { current: { closeSide } },
     store,
     trace: { controller: { close: closeTrace } },
@@ -104,6 +118,7 @@ function makeHarness(
     store,
     draftThreadRef,
     pending,
+    pendingQuotes,
     setDraftThread,
     setDraftError,
     setPending,
@@ -269,6 +284,33 @@ describe("useDraftThreadLifecycle", () => {
 
       expect(h.pending.current[DRAFT_ATTACHMENT_KEY]).toEqual([]);
       expect(h.pending.current.t1).toEqual([attachment({ path: "/t1.txt" })]);
+    });
+
+    it("clears the draft pending quotes while preserving other threads' keys", () => {
+      const quote: PendingQuote = {
+        id: "q1",
+        itemId: "a1",
+        text: "draft quote",
+        textOffset: 0,
+      };
+      const other: PendingQuote = {
+        id: "q2",
+        itemId: "a2",
+        text: "other quote",
+        textOffset: 1,
+      };
+      const h = makeHarness({
+        initialPendingQuotes: {
+          [DRAFT_ATTACHMENT_KEY]: [quote],
+          t1: [other],
+        },
+      });
+      const { result } = renderHook(() => useDraftThreadLifecycle(h.deps));
+
+      act(() => result.current.enterDraftThread());
+
+      expect(h.pendingQuotes.current[DRAFT_ATTACHMENT_KEY]).toEqual([]);
+      expect(h.pendingQuotes.current.t1).toEqual([other]);
     });
   });
 
@@ -466,6 +508,33 @@ describe("useDraftThreadLifecycle", () => {
       expect(h.setDraftError).toHaveBeenCalledWith(null);
       expect(h.pending.current[DRAFT_ATTACHMENT_KEY]).toEqual([]);
       expect(h.pending.current.t1).toEqual([attachment({ path: "/t1.txt" })]);
+    });
+
+    it("clears the draft pending quotes on clearDraftState", () => {
+      const quote: PendingQuote = {
+        id: "q1",
+        itemId: "a1",
+        text: "draft quote",
+        textOffset: 0,
+      };
+      const other: PendingQuote = {
+        id: "q2",
+        itemId: "a2",
+        text: "other quote",
+        textOffset: 1,
+      };
+      const h = makeHarness({
+        initialPendingQuotes: {
+          [DRAFT_ATTACHMENT_KEY]: [quote],
+          t1: [other],
+        },
+      });
+      const { result } = renderHook(() => useDraftThreadLifecycle(h.deps));
+
+      act(() => result.current.clearDraftState());
+
+      expect(h.pendingQuotes.current[DRAFT_ATTACHMENT_KEY]).toEqual([]);
+      expect(h.pendingQuotes.current.t1).toEqual([other]);
     });
 
     it("leaves pending untouched (same reference) when no draft attachments exist", () => {

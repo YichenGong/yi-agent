@@ -396,6 +396,22 @@ export const zhShell = {
   "chat.side.back": "返回主会话",
   "chat.side.backTitle": "退出旁问并回到主会话：{title}",
   "chat.side.backTitleNoParent": "退出旁问并回到主会话",
+
+  // —— 文本引用与引用侧边聊天（text selection quote） ——
+  "chat.quote.addToChat": "添加到对话",
+  "chat.quote.askInSideChat": "在侧边聊天中提问",
+  "chat.quote.commentPlaceholder": "添加针对这段内容的评论或要求（可选）…",
+  "chat.quote.delete": "删除引用",
+  "chat.quote.cancel": "取消",
+  "chat.quote.save": "保存",
+  "chat.quote.removeChip": "移除引用：{preview}",
+  "chat.quote.withComment": "已附批注",
+  "chat.quote.sourceUnavailable": "原文不在当前视图中，仍可编辑或删除批注",
+  "chat.quote.sideTitle": "侧边聊天",
+  "chat.quote.sideClose": "关闭侧边聊天",
+  "chat.quote.sideQuoteLabel": "引用内容",
+  "chat.quote.removeSideQuote": "移除引用",
+  "chat.quote.sideInputPlaceholder": "围绕引用内容继续提问…",
   // —— 跨会话来信气泡 ——
   "chat.incoming.leadLabel": "项目组长",
   "chat.incoming.peerAria": "来自会话 {target} 的消息",

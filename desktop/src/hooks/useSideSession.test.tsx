@@ -265,12 +265,194 @@ describe("useSideSession", () => {
     });
     expect(result.current.active?.running).toBe(true);
 
+    let ok = true;
     await act(async () => {
-      await result.current.submit("second");
+      ok = await result.current.submit("second");
     });
-    // 运行中不清稿、不提交新一轮；给出可读提示。
+    // 运行中不清稿、不提交新一轮；给出可读提示，并明确返回 false。
+    expect(ok).toBe(false);
     expect(result.current.active?.notice).toContain("旁问正在回答");
     expect(result.current.active?.draft).toBe("");
+  });
+
+  it("submit resolves true on success and clears the side draft", async () => {
+    const { client } = fakeClient({
+      "side/open": () => ({ side_id: "s1", parent_thread_id: "t1", status: "idle", model: "m", usage }),
+      "side/turnStart": () => ({ side_id: "s1", turn_id: "turn-1" }),
+    });
+    const { result } = renderHook(() =>
+      useSideSession({ resolveTarget: () => target(client), parentId: "t1", navRev: 0 }),
+    );
+    await act(async () => {
+      await result.current.open("");
+    });
+    act(() => {
+      result.current.setDraft("hello side");
+    });
+
+    let ok = false;
+    await act(async () => {
+      ok = await result.current.submit("hello side");
+    });
+
+    expect(ok).toBe(true);
+    expect(result.current.active?.draft).toBe("");
+    expect(result.current.active?.running).toBe(true);
+    expect(result.current.active?.error).toBeNull();
+  });
+
+  it("submit resolves false and reports a visible error when disconnected", async () => {
+    const { client, calls } = fakeClient({
+      "side/open": () => ({ side_id: "s1", parent_thread_id: "t1", status: "idle", model: "m", usage }),
+    });
+    let connected = true;
+    const { result } = renderHook(() =>
+      useSideSession({
+        resolveTarget: () => (connected ? target(client) : null),
+        parentId: "t1",
+        navRev: 0,
+      }),
+    );
+    await act(async () => {
+      await result.current.open("");
+    });
+    connected = false;
+
+    let ok = true;
+    await act(async () => {
+      ok = await result.current.submit("cannot send");
+    });
+
+    expect(ok).toBe(false);
+    expect(calls.some((c) => c.method === "side/turnStart")).toBe(false);
+    expect(result.current.active?.error?.message).toBe(
+      t("common.side.disconnectedCannotAsk"),
+    );
+  });
+
+  it("submit rejects, keeps the text as draft, and explains the failure", async () => {
+    const { client } = fakeClient({
+      "side/open": () => ({ side_id: "s1", parent_thread_id: "t1", status: "idle", model: "m", usage }),
+      "side/turnStart": () => {
+        throw new Error("boom");
+      },
+    });
+    const { result } = renderHook(() =>
+      useSideSession({ resolveTarget: () => target(client), parentId: "t1", navRev: 0 }),
+    );
+    await act(async () => {
+      await result.current.open("");
+    });
+    act(() => {
+      result.current.setDraft("retry me");
+    });
+
+    let ok = true;
+    await act(async () => {
+      ok = await result.current.submit("retry me");
+    });
+
+    expect(ok).toBe(false);
+    expect(result.current.active?.draft).toBe("retry me");
+    expect(result.current.active?.error?.message).toContain("boom");
+  });
+
+  it("submit does not clear a draft edited while turnStart is in flight", async () => {
+    const pending = deferred<unknown>();
+    const { client } = fakeClient({
+      "side/open": () => ({ side_id: "s1", parent_thread_id: "t1", status: "idle", model: "m", usage }),
+      "side/turnStart": () => pending.promise,
+    });
+    const { result } = renderHook(() =>
+      useSideSession({ resolveTarget: () => target(client), parentId: "t1", navRev: 0 }),
+    );
+    await act(async () => {
+      await result.current.open("");
+    });
+    act(() => {
+      result.current.setDraft("first question");
+    });
+
+    let ok: boolean | null = null;
+    act(() => {
+      void result.current.submit("first question").then((v) => (ok = v));
+    });
+    act(() => {
+      result.current.setDraft("next draft");
+    });
+    await act(async () => {
+      pending.resolve({ side_id: "s1", turn_id: "turn-1" });
+      await Promise.resolve();
+    });
+
+    expect(ok).toBe(true);
+    expect(result.current.active?.running).toBe(true);
+    expect(result.current.active?.draft).toBe("next draft");
+  });
+
+  it("submit restores the raw question, not the formatted quoted payload, on failure", async () => {
+    const { client } = fakeClient({
+      "side/open": () => ({ side_id: "s1", parent_thread_id: "t1", status: "idle", model: "m", usage }),
+      "side/turnStart": () => {
+        throw new Error("boom");
+      },
+    });
+    const { result } = renderHook(() =>
+      useSideSession({ resolveTarget: () => target(client), parentId: "t1", navRev: 0 }),
+    );
+    await act(async () => {
+      await result.current.open("");
+    });
+    act(() => {
+      result.current.setDraft("my question");
+    });
+
+    let ok = true;
+    await act(async () => {
+      ok = await result.current.submit("> quoted excerpt\n\nmy question", "my question");
+    });
+
+    expect(ok).toBe(false);
+    expect(result.current.active?.draft).toBe("my question");
+  });
+
+  it("submit restores the raw question after a failure that follows an in-flight edit only if draft is unchanged", async () => {
+    const { client } = fakeClient({
+      "side/open": () => ({ side_id: "s1", parent_thread_id: "t1", status: "idle", model: "m", usage }),
+      "side/turnStart": () => {
+        throw new Error("boom");
+      },
+    });
+    const { result } = renderHook(() =>
+      useSideSession({ resolveTarget: () => target(client), parentId: "t1", navRev: 0 }),
+    );
+    await act(async () => {
+      await result.current.open("");
+    });
+
+    // 用户在提交前已把草稿改成别的内容：失败不能覆盖它。
+    act(() => {
+      result.current.setDraft("newer edit");
+    });
+    let ok = true;
+    await act(async () => {
+      ok = await result.current.submit("old question");
+    });
+    expect(ok).toBe(false);
+    expect(result.current.active?.draft).toBe("newer edit");
+  });
+
+  it("submit resolves false when there is no active side", async () => {
+    const { client } = fakeClient({});
+    const { result } = renderHook(() =>
+      useSideSession({ resolveTarget: () => target(client), parentId: "t1", navRev: 0 }),
+    );
+
+    let ok = true;
+    await act(async () => {
+      ok = await result.current.submit("no side");
+    });
+    expect(ok).toBe(false);
   });
 
   it("resets phase back to idle when open resolves after navRev changes", async () => {
@@ -317,16 +499,18 @@ describe("useSideSession", () => {
       await result.current.open("");
     });
 
-    let first!: Promise<void>;
+    let first!: Promise<boolean>;
+    let second!: Promise<boolean>;
     act(() => {
       first = result.current.submit("one");
-      void result.current.submit("two");
+      second = result.current.submit("two");
     });
     expect(calls.filter((c) => c.method === "side/turnStart")).toHaveLength(1);
 
     await act(async () => {
       resolveTurn({ side_id: "s1", turn_id: "turn-1" });
-      await first;
+      expect(await first).toBe(true);
+      expect(await second).toBe(false);
     });
     expect(result.current.active?.running).toBe(true);
   });

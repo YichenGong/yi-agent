@@ -8,6 +8,7 @@ import { REMOTE_STORAGE_KEY } from "../lib/remoteConfig";
 import type { ThreadSummary } from "../lib/protocol";
 import type { RpcClient } from "../lib/rpc";
 import type { PendingAttachment } from "../lib/attachmentLimits";
+import type { PendingQuote } from "../lib/textQuoteAnchor";
 import { DRAFT_ATTACHMENT_KEY, type DraftThread } from "../lib/draftThread";
 import {
   useComposerActions,
@@ -59,6 +60,8 @@ function makeDeps(
     deleteCachedContent: vi.fn(),
     pending: {},
     setPending: vi.fn(),
+    pendingQuotes: {},
+    setPendingQuotes: vi.fn(),
     sess: { refreshThreads: vi.fn(async () => null) },
     newThread: vi.fn(async () => "t-new"),
     kanbanProject: null,
@@ -1230,6 +1233,7 @@ describe("useComposerActions draft-thread optimistic clearing", () => {
     init: {
       text?: string;
       files?: PendingAttachment[];
+      quotes?: PendingQuote[];
       offline?: boolean;
       newThread?: (input: unknown) => Promise<string | null>;
     } = {},
@@ -1247,19 +1251,38 @@ describe("useComposerActions draft-thread optimistic clearing", () => {
     let pendingState: Record<string, PendingAttachment[]> = init.files
       ? { [DRAFT_ATTACHMENT_KEY]: init.files }
       : {};
+    let pendingQuotesState: Record<string, PendingQuote[]> = init.quotes
+      ? { [DRAFT_ATTACHMENT_KEY]: init.quotes }
+      : {};
     const setDraftError = vi.fn();
+    const setPendingQuotes = vi.fn(
+      (
+        updater: (
+          prev: Record<string, PendingQuote[]>,
+        ) => Record<string, PendingQuote[]>,
+      ) => {
+        pendingQuotesState = updater(pendingQuotesState);
+      },
+    );
     const deps = makeDeps({
       store,
       pending: pendingState,
       setPending: vi.fn((updater) => {
         pendingState = updater(pendingState);
       }),
+      pendingQuotes: pendingQuotesState,
+      setPendingQuotes,
       draftThread: draftState,
       updateDraft: vi.fn((updater) => {
         draftState = updater(draftState);
       }),
       persistNewThreadDefaults: vi.fn(),
-      clearDraft: vi.fn(),
+      // 真实 `clearDraft` 会同时清文本、`__draft__` 附件与草稿桶引用。
+      clearDraft: vi.fn(() => {
+        draftState = { ...draftState, text: "", links: [] };
+        pendingState = { ...pendingState, [DRAFT_ATTACHMENT_KEY]: [] };
+        pendingQuotesState = { ...pendingQuotesState, [DRAFT_ATTACHMENT_KEY]: [] };
+      }),
       setDraftError,
       ...(init.offline ? { offline: true } : {}),
       ...(init.newThread ? { newThread: vi.fn(init.newThread) } : {}),
@@ -1272,18 +1295,29 @@ describe("useComposerActions draft-thread optimistic clearing", () => {
       setDraftError,
       draft: () => draftState,
       pending: () => pendingState,
+      pendingQuotes: () => pendingQuotesState,
       setPendingRaw: (next: Record<string, PendingAttachment[]>) => {
         pendingState = next;
+      },
+      setPendingQuotesRaw: (next: Record<string, PendingQuote[]>) => {
+        pendingQuotesState = next;
       },
     };
   }
 
-  it("clears draft text and __draft__ attachments before listModels/newThread resolves", async () => {
+  it("clears draft text, __draft__ attachments and draft quotes before listModels/newThread resolves", async () => {
     const file = makeFile("doc.md");
+    const quote: PendingQuote = {
+      id: "q1",
+      itemId: "a1",
+      text: "quoted excerpt",
+      textOffset: 0,
+    };
     let resolveNewThread!: (id: string | null) => void;
     const h = makeDraftHarness({
       text: "hello draft",
       files: [file],
+      quotes: [quote],
       newThread: () => new Promise<string | null>((r) => { resolveNewThread = r; }),
     });
     requestSpy(h.deps).mockResolvedValueOnce({ models: [] }).mockResolvedValueOnce({});
@@ -1296,6 +1330,7 @@ describe("useComposerActions draft-thread optimistic clearing", () => {
     expect(h.draft().text).toBe("");
     expect(h.draft().links).toEqual([]);
     expect(h.pending()[DRAFT_ATTACHMENT_KEY]).toEqual([]);
+    expect(h.pendingQuotes()[DRAFT_ATTACHMENT_KEY]).toEqual([]);
 
     // Let `await listModels(...)` settle so `newThread` is actually invoked.
     await act(async () => {
@@ -1383,6 +1418,119 @@ describe("useComposerActions draft-thread optimistic clearing", () => {
 
     // The new text must survive the failure rollback.
     expect(h.draft().text).toBe("second");
+  });
+
+  it("carries draft quotes into the first turn/start and clears the draft bucket", async () => {
+    const quote: PendingQuote = {
+      id: "q1",
+      itemId: "a1",
+      text: "quoted excerpt",
+      comment: "explain",
+      prefix: "pre",
+      suffix: "post",
+      textOffset: 3,
+    };
+    const h = makeDraftHarness({ text: "first turn", quotes: [quote] });
+    requestSpy(h.deps)
+      .mockResolvedValueOnce({ models: [] })
+      .mockResolvedValueOnce({});
+
+    await act(async () => {
+      expect(await h.result.current.send("first turn")).toBe(true);
+    });
+
+    expect(requestSpy(h.deps)).toHaveBeenCalledWith(
+      "turn/start",
+      expect.objectContaining({
+        threadId: "t-new",
+        input: [
+          {
+            type: "quote",
+            id: "q1",
+            itemId: "a1",
+            text: "quoted excerpt",
+            comment: "explain",
+            prefix: "pre",
+            suffix: "post",
+          },
+          { type: "text", text: "first turn" },
+        ],
+      }),
+    );
+    expect(h.pendingQuotes()[DRAFT_ATTACHMENT_KEY]).toEqual([]);
+    expect(h.pendingQuotes()["t-new"]).toBeUndefined();
+  });
+
+  it("allows sending a draft quote-only message with empty text", async () => {
+    const quote: PendingQuote = {
+      id: "q1",
+      itemId: "a1",
+      text: "quoted excerpt",
+      textOffset: 0,
+    };
+    const h = makeDraftHarness({ quotes: [quote] });
+    requestSpy(h.deps)
+      .mockResolvedValueOnce({ models: [] })
+      .mockResolvedValueOnce({});
+
+    await act(async () => {
+      expect(await h.result.current.send("")).toBe(true);
+    });
+
+    expect(requestSpy(h.deps)).toHaveBeenCalledWith(
+      "turn/start",
+      expect.objectContaining({
+        threadId: "t-new",
+        input: [
+          { type: "quote", id: "q1", itemId: "a1", text: "quoted excerpt" },
+          { type: "text", text: "" },
+        ],
+      }),
+    );
+    expect(h.pendingQuotes()[DRAFT_ATTACHMENT_KEY]).toEqual([]);
+  });
+
+  it("keeps draft quotes when newThread returns null", async () => {
+    const quote: PendingQuote = {
+      id: "q1",
+      itemId: "a1",
+      text: "quoted excerpt",
+      textOffset: 0,
+    };
+    const h = makeDraftHarness({
+      text: "keep quotes",
+      quotes: [quote],
+      newThread: async () => null,
+    });
+    requestSpy(h.deps).mockResolvedValueOnce({ models: [] });
+
+    await act(async () => {
+      expect(await h.result.current.send("keep quotes")).toBe(false);
+    });
+
+    expect(h.draft().text).toBe("keep quotes");
+    expect(h.pendingQuotes()[DRAFT_ATTACHMENT_KEY]).toEqual([quote]);
+  });
+
+  it("restores draft quotes onto the new thread if turn/start fails", async () => {
+    const quote: PendingQuote = {
+      id: "q1",
+      itemId: "a1",
+      text: "quoted excerpt",
+      textOffset: 0,
+    };
+    const h = makeDraftHarness({ text: "first turn", quotes: [quote] });
+    requestSpy(h.deps)
+      .mockResolvedValueOnce({ models: [] })
+      .mockRejectedValueOnce({ code: -32000, message: "failed" });
+
+    await act(async () => {
+      expect(await h.result.current.send("first turn")).toBe(false);
+    });
+
+    // 草稿桶已随建会话清空；引用恢复到新线程桶，与新会话草稿一起可重试。
+    expect(h.pendingQuotes()[DRAFT_ATTACHMENT_KEY]).toEqual([]);
+    expect(h.pendingQuotes()["t-new"]).toEqual([quote]);
   });
 
   it("does not overwrite a newly added attachment while newThread is in flight when it fails", async () => {
@@ -1624,5 +1772,173 @@ describe("useComposerActions /persistent", () => {
       threadId: "t1",
       enabled: true,
     });
+  });
+});
+
+describe("useComposerActions quote attachments", () => {
+  function statefulQuotes(initial: Record<string, PendingQuote[]>) {
+    let current = initial;
+    const setPendingQuotes = vi.fn(
+      (update: (prev: Record<string, PendingQuote[]>) => Record<string, PendingQuote[]>) => {
+        current = update(current);
+      },
+    );
+    return {
+      setPendingQuotes,
+      get current() {
+        return current;
+      },
+    };
+  }
+
+  it("sends quote blocks before the text block and omits textOffset", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    const quote: PendingQuote = {
+      id: "q1",
+      itemId: "a1",
+      text: "quoted excerpt",
+      comment: "tighten this",
+      prefix: "before ",
+      suffix: " after",
+      textOffset: 12,
+    };
+    const quotes = statefulQuotes({ t1: [quote] });
+    const deps = makeDeps({
+      store,
+      pendingQuotes: quotes.current,
+      setPendingQuotes: quotes.setPendingQuotes,
+    });
+    requestSpy(deps).mockResolvedValueOnce({});
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    let ok = false;
+    await act(async () => {
+      ok = await result.current.send("please fix it");
+    });
+
+    expect(ok).toBe(true);
+    expect(requestSpy(deps)).toHaveBeenCalledWith(
+      "turn/start",
+      expect.objectContaining({
+        threadId: "t1",
+        input: [
+          {
+            type: "quote",
+            id: "q1",
+            itemId: "a1",
+            text: "quoted excerpt",
+            comment: "tighten this",
+            prefix: "before ",
+            suffix: " after",
+          },
+          { type: "text", text: "please fix it" },
+        ],
+      }),
+    );
+    expect(quotes.current.t1).toEqual([]);
+  });
+
+  it("allows a quote-only send with empty text", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    const quote: PendingQuote = {
+      id: "q1",
+      itemId: "a1",
+      text: "quoted excerpt",
+      textOffset: 0,
+    };
+    const quotes = statefulQuotes({ t1: [quote] });
+    const deps = makeDeps({
+      store,
+      pendingQuotes: quotes.current,
+      setPendingQuotes: quotes.setPendingQuotes,
+    });
+    requestSpy(deps).mockResolvedValueOnce({});
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    let ok = false;
+    await act(async () => {
+      ok = await result.current.send("");
+    });
+
+    expect(ok).toBe(true);
+    expect(requestSpy(deps)).toHaveBeenCalledWith(
+      "turn/start",
+      expect.objectContaining({
+        threadId: "t1",
+        input: [
+          { type: "quote", id: "q1", itemId: "a1", text: "quoted excerpt" },
+          { type: "text", text: "" },
+        ],
+      }),
+    );
+    expect(quotes.current.t1).toEqual([]);
+  });
+
+  it("restores pendingQuotes when turn/start is rejected", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    const quote: PendingQuote = {
+      id: "q1",
+      itemId: "a1",
+      text: "quoted excerpt",
+      textOffset: 4,
+    };
+    const quotes = statefulQuotes({ t1: [quote] });
+    const deps = makeDeps({
+      store,
+      pendingQuotes: quotes.current,
+      setPendingQuotes: quotes.setPendingQuotes,
+    });
+    const pending = deferred<unknown>();
+    requestSpy(deps).mockReturnValue(pending.promise);
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    let pendingSend!: Promise<boolean>;
+    act(() => {
+      pendingSend = result.current.send("will fail");
+    });
+    // Optimistically cleared while the RPC is in flight.
+    expect(quotes.current.t1).toEqual([]);
+
+    await act(async () => {
+      pending.reject(new Error("server down"));
+      await pendingSend;
+    });
+    expect(quotes.current.t1).toEqual([quote]);
+    expect(store.peek("t1")?.session.lastError).toContain("server down");
+  });
+
+  it("blocks a running turn with pending quotes instead of silently interjecting", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    store.setStatus("t1", "running");
+    store.mutateSession("t1", (s) => {
+      s.turnActive = true;
+    });
+    const quote: PendingQuote = {
+      id: "q1",
+      itemId: "a1",
+      text: "quoted excerpt",
+      textOffset: 0,
+    };
+    const quotes = statefulQuotes({ t1: [quote] });
+    const deps = makeDeps({
+      store,
+      pendingQuotes: quotes.current,
+      setPendingQuotes: quotes.setPendingQuotes,
+    });
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    let ok = true;
+    await act(async () => {
+      ok = await result.current.send("with quote");
+    });
+
+    expect(ok).toBe(false);
+    expect(requestSpy(deps)).not.toHaveBeenCalled();
+    expect(store.peek("t1")?.session.lastError).toBe("app.sendBlockedAttachment");
+    expect(quotes.current.t1).toEqual([quote]);
   });
 });

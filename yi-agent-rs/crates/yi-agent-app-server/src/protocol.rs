@@ -1533,6 +1533,21 @@ pub struct InlineLink {
     pub url: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct TextQuote {
+    pub id: String,
+    pub item_id: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suffix: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -1546,6 +1561,8 @@ pub enum Item {
         images: Vec<ImageRef>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         links: Vec<InlineLink>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        quotes: Vec<TextQuote>,
     },
     AgentMessage {
         id: String,
@@ -1593,6 +1610,8 @@ pub enum Item {
         images: Vec<ImageRef>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         links: Vec<InlineLink>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        quotes: Vec<TextQuote>,
     },
     /// 一次推理的展示条目（design §6.1 的「思考」卡片）。**不携带凭证**——
     /// signature / encrypted_content 是服务端回传 API 用的协议数据，前端渲染
@@ -1680,6 +1699,50 @@ pub(crate) fn item_id(item: &Item) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_message_quotes_roundtrip_and_backward_compat() {
+        // Old JSON without `quotes` must deserialize cleanly.
+        let legacy = r#"{"type":"userMessage","id":"u1","text":"hi"}"#;
+        let parsed: Item = serde_json::from_str(legacy).expect("legacy item");
+        match parsed {
+            Item::UserMessage { quotes, .. } => assert!(quotes.is_empty()),
+            other => panic!("expected UserMessage, got {other:?}"),
+        }
+
+        // Empty quotes must be omitted on serialization.
+        let empty = Item::UserMessage {
+            id: "u1".into(),
+            text: "hi".into(),
+            attachments: vec![],
+            images: vec![],
+            links: vec![],
+            quotes: vec![],
+        };
+        let json = serde_json::to_string(&empty).unwrap();
+        assert!(!json.contains("quotes"));
+
+        // Non-empty quotes serialize in camelCase and omit None fields.
+        let with_quote = Item::UserMessage {
+            id: "u2".into(),
+            text: "fix this".into(),
+            attachments: vec![],
+            images: vec![],
+            links: vec![],
+            quotes: vec![TextQuote {
+                id: "q1".into(),
+                item_id: "agent-1".into(),
+                text: "selected excerpt".into(),
+                comment: Some("make it clearer".into()),
+                prefix: Some("before ".into()),
+                suffix: None,
+            }],
+        };
+        let val: serde_json::Value = serde_json::to_value(&with_quote).unwrap();
+        assert_eq!(val["quotes"][0]["itemId"], "agent-1");
+        assert_eq!(val["quotes"][0]["comment"], "make it clearer");
+        assert!(val["quotes"][0].get("suffix").is_none());
+    }
 
     #[test]
     fn request_envelope_parses_numeric_id() {
@@ -1894,6 +1957,7 @@ mod tests {
             attachments: Vec::new(),
             images: Vec::new(),
             links: Vec::new(),
+            quotes: Vec::new(),
         };
         let v: Value = serde_json::to_value(&item).unwrap();
         assert_eq!(v["type"], "userMessage");
@@ -2186,6 +2250,7 @@ mod tests {
                         attachments: Vec::new(),
                         images: Vec::new(),
                         links: Vec::new(),
+                        quotes: Vec::new(),
                     }],
                 },
                 method: "items/completed",
@@ -2314,6 +2379,7 @@ mod tests {
             }],
             images: Vec::new(),
             links: Vec::new(),
+            quotes: Vec::new(),
         };
         let json = serde_json::to_value(&item).unwrap();
         assert_eq!(json["attachments"][0]["name"], "报告.pdf");
@@ -2330,6 +2396,7 @@ mod tests {
             attachments: Vec::new(),
             images: Vec::new(),
             links: Vec::new(),
+            quotes: Vec::new(),
         };
         let json = serde_json::to_value(&item).unwrap();
         assert!(json.get("attachments").is_none(), "got: {json}");
@@ -2355,6 +2422,7 @@ mod tests {
                 detail: Some("high".into()),
             }],
             links: Vec::new(),
+            quotes: Vec::new(),
         };
         let v = serde_json::to_value(&item).unwrap();
         assert_eq!(
@@ -2377,6 +2445,7 @@ mod tests {
             attachments: Vec::new(),
             images: Vec::new(),
             links: Vec::new(),
+            quotes: Vec::new(),
         };
         assert!(serde_json::to_value(&item).unwrap().get("images").is_none());
     }

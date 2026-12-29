@@ -1,6 +1,17 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode, RefObject } from "react";
-import type { Item, RetryCause } from "../lib/protocol";
+import type { Item, RetryCause, TextQuote } from "../lib/protocol";
+import {
+  captureSelectionQuote,
+  computeRelativeRects,
+  resolveQuoteRange,
+  type PendingQuote,
+  type PendingSideQuote,
+  type RelativeRect,
+} from "../lib/textQuoteAnchor";
+import { SelectionPopover } from "./SelectionPopover";
+import { QuoteCommentPopover } from "./QuoteCommentPopover";
+import { UserMessageQuotes } from "./UserMessageQuotes";
 import { fileNameOf } from "../lib/attachmentLimits";
 import type { NoticeItem, ReasoningItem } from "../lib/session";
 import {
@@ -125,11 +136,14 @@ const ChatItem = memo(
     onRetryCompact,
     compactRetryDisabled = false,
     streaming = false,
+    onQuoteSelect,
   }: {
     item: Item | NoticeItem | ReasoningItem;
     text: string;
     threadId: string | null;
     call: ImageReadCall;
+    /** 点击用户消息里的引用卡片：宿主据此定位并短暂高亮原文。 */
+    onQuoteSelect?: (quote: TextQuote) => void;
     /** 展开被截断的 toolCall 时取全文；无会话/桌面端为 `undefined`。 */
     onLoadFullItem?: (itemId: string) => Promise<void>;
     /** 点击跨会话来信气泡的来源徽标时跳转到对应会话。 */
@@ -230,6 +244,9 @@ const ChatItem = memo(
         }
         return (
           <div className="my-1 max-w-[80%] self-end rounded-lg bg-blue-600 px-3 py-2 text-sm whitespace-pre-wrap text-white">
+            {item.quotes && item.quotes.length > 0 && (
+              <UserMessageQuotes quotes={item.quotes} onSelect={(q) => onQuoteSelect?.(q)} />
+            )}
             {item.attachments && item.attachments.length > 0 && (
               <div className="mb-1 flex flex-wrap gap-1">
                 {item.attachments.map((a) => (
@@ -251,12 +268,19 @@ const ChatItem = memo(
                 ))}
               </div>
             )}
-            <UserMessageText text={item.text} links={item.links} query={query} />
+            {/* 可划词区域只包正文：附件/图片/引用卡片都在它之外。 */}
+            <span data-quotable="true" className="block">
+              <UserMessageText text={item.text} links={item.links} query={query} />
+            </span>
           </div>
         );
       }
       case "agentMessage":
-        return <AgentMessage text={text} query={query} />;
+        return (
+          <div data-quotable="true">
+            <AgentMessage text={text} query={query} />
+          </div>
+        );
       case "toolCall":
         return (
           <ToolCallRow
@@ -310,6 +334,8 @@ const ChatItem = memo(
     // 会让失败卡上的「重试」按钮停在旧的可点/不可点状态。
     prev.onRetryCompact === next.onRetryCompact &&
     prev.compactRetryDisabled === next.compactRetryDisabled &&
+    // 引用卡片点击回调（宿主 `useCallback`，稳定引用）。
+    prev.onQuoteSelect === next.onQuoteSelect &&
     // `streaming` 必须比较：`turn/completed` 只把它从 true 翻成 false、文本不变，
     // 不比较的话尾部思考块不会重绘，走马灯就永远收不拢。
     prev.streaming === next.streaming,
@@ -351,6 +377,7 @@ function LiveTail({
   onRetryCompact,
   compactRetryDisabled,
   activeReasoningId = null,
+  onQuoteSelect,
 }: {
   item: Item | NoticeItem | ReasoningItem;
   /** 该条在 `items` 里的绝对 index（tail 恒为 `items.length - 1`）。 */
@@ -364,6 +391,7 @@ function LiveTail({
   compactRetryDisabled?: boolean;
   /** 当前仍在流式接收 delta 的思考块 id；只有它渲染走马灯。 */
   activeReasoningId?: string | null;
+  onQuoteSelect?: (quote: TextQuote) => void;
 }) {
   const streamingAgent = item.type === "agentMessage";
   const throttled = useThrottledText(streamingAgent ? item.text : "");
@@ -381,6 +409,7 @@ function LiveTail({
       onRetryCompact={onRetryCompact}
       compactRetryDisabled={compactRetryDisabled}
       streaming={activeReasoningId !== null && item.id === activeReasoningId}
+      onQuoteSelect={onQuoteSelect}
     />
   );
 }
@@ -422,6 +451,7 @@ const HistoryWindow = memo(
     query,
     onRetryCompact,
     compactRetryDisabled,
+    onQuoteSelect,
   }: {
     items: (Item | NoticeItem | ReasoningItem)[];
     /** `items.length`。数组原地变更，长度变而身份不变，必须单独传。 */
@@ -444,6 +474,7 @@ const HistoryWindow = memo(
     query: string;
     onRetryCompact?: (noticeId: string) => void;
     compactRetryDisabled?: boolean;
+    onQuoteSelect?: (quote: TextQuote) => void;
   }) {
     // `end` 是逻辑终点，**含**尾部那条；尾部恒由 `LiveTail` 单独渲染，
     // 所以这里要 `Math.min(end, total - 1)`。漏掉这个 clamp，`end === total` 时
@@ -470,6 +501,7 @@ const HistoryWindow = memo(
           region="history"
           onRetryCompact={onRetryCompact}
           compactRetryDisabled={compactRetryDisabled}
+          onQuoteSelect={onQuoteSelect}
         />,
       );
     }
@@ -488,7 +520,8 @@ const HistoryWindow = memo(
     prev.onOpenThread === next.onOpenThread &&
     prev.query === next.query &&
     prev.onRetryCompact === next.onRetryCompact &&
-    prev.compactRetryDisabled === next.compactRetryDisabled,
+    prev.compactRetryDisabled === next.compactRetryDisabled &&
+    prev.onQuoteSelect === next.onQuoteSelect,
 );
 
 /**
@@ -523,6 +556,7 @@ function GroupedHistoryWindow({
   onRetryCompact,
   compactRetryDisabled,
   activeReasoningId,
+  onQuoteSelect,
 }: {
   items: (Item | NoticeItem | ReasoningItem)[];
   total: number;
@@ -540,6 +574,7 @@ function GroupedHistoryWindow({
   onRetryCompact?: (noticeId: string) => void;
   compactRetryDisabled?: boolean;
   activeReasoningId?: string | null;
+  onQuoteSelect?: (quote: TextQuote) => void;
 }) {
   const stop = Math.min(end, total - 1);
   const from = Math.min(start, stop);
@@ -564,6 +599,7 @@ function GroupedHistoryWindow({
           onRetryCompact={onRetryCompact}
           compactRetryDisabled={compactRetryDisabled}
           activeReasoningId={activeReasoningId}
+          onQuoteSelect={onQuoteSelect}
         />
       );
     }
@@ -581,6 +617,7 @@ function GroupedHistoryWindow({
         region="history"
         onRetryCompact={onRetryCompact}
         compactRetryDisabled={compactRetryDisabled}
+        onQuoteSelect={onQuoteSelect}
       />
     );
   };
@@ -713,6 +750,16 @@ export function ChatView({
   turnActive = false,
   activeTurnId = null,
   turnTimings,
+  enableTextSelection = false,
+  canAskSide = false,
+  pendingQuotes = [],
+  activeQuoteId = null,
+  onAddQuote,
+  onAskSideQuote,
+  onUpdateQuoteComment,
+  onDeleteQuote,
+  onCloseQuoteComment,
+  quoteFocusRequest = null,
 }: {
   items: (Item | NoticeItem | ReasoningItem)[];
   error?: string | null;
@@ -847,6 +894,35 @@ export function ChatView({
   activeTurnId?: string | null;
   /** 按 `turnId` 索引的耗时表（`Session.turnTimings`）。无记录时折叠区降级为步数文案。 */
   turnTimings?: ReadonlyMap<string, TurnTiming>;
+  /** 是否启用桌面端划词气泡（主会话桌面为 true；旁支 / 移动端为 false）。 */
+  enableTextSelection?: boolean;
+  /** 划词气泡的「在侧边聊天中提问」是否可用。 */
+  canAskSide?: boolean;
+  /** 当前待发引用附件（输入框里的引用芯片同源）。 */
+  pendingQuotes?: PendingQuote[];
+  /** 当前激活高亮的引用 id（打开评论浮层）。 */
+  activeQuoteId?: string | null;
+  /** 划词气泡「添加到对话」：宿主创建一条 `PendingQuote`。 */
+  onAddQuote?: (quote: Omit<PendingQuote, "id" | "comment">) => void;
+  /** 划词气泡「在侧边聊天中提问」。 */
+  onAskSideQuote?: (quote: PendingSideQuote) => void;
+  /** 评论浮层保存：写回（或清空）该引用的 `comment`。 */
+  onUpdateQuoteComment?: (id: string, comment: string | undefined) => void;
+  /** 评论浮层删除该引用附件。 */
+  onDeleteQuote?: (id: string) => void;
+  /** 评论浮层取消 / 关闭。 */
+  onCloseQuoteComment?: () => void;
+  /**
+   * 宿主请求定位/强调某条引用（点击引用芯片、或点击已发送消息里的引用卡片）。
+   * `mode: "edit"` 打开评论浮层；`mode: "flash"` 短暂强调 2000ms。
+   */
+  quoteFocusRequest?: {
+    seq: number;
+    itemId: string;
+    quote: Pick<PendingQuote, "text" | "prefix" | "suffix"> & { textOffset?: number };
+    mode: "edit" | "flash";
+    quoteId?: string;
+  } | null;
 }) {
   const { t } = useI18n();
   // 布局归属 = **只有会话身份**。换会话时上一条的位置不属于这一条（继承它正是
@@ -1751,6 +1827,378 @@ export function ChatView({
     spacerMedian,
   ]);
 
+  // ── 文本引用（划词气泡 / 高亮层 / 评论浮层 / 定位强调） ──────────────────
+  const [selectionPopover, setSelectionPopover] = useState<{
+    anchorRect: { top: number; bottom: number; left: number; width: number; height: number };
+    quote: PendingSideQuote & { textOffset: number; prefix?: string; suffix?: string };
+  } | null>(null);
+  // 会话切换 / 关闭时收起选区气泡，避免把上一条会话的选区带来。
+  useEffect(() => {
+    setSelectionPopover(null);
+  }, [threadId]);
+
+  const [highlightRects, setHighlightRects] = useState<
+    { quoteId: string; rects: RelativeRect[]; active: boolean }[]
+  >([]);
+  const [transientHighlight, setTransientHighlight] = useState<{
+    itemId: string;
+    quote: { text: string; prefix?: string; suffix?: string; textOffset?: number };
+  } | null>(null);
+
+  // `flash` 强调 2000ms 后自动恢复。
+  useEffect(() => {
+    if (transientHighlight === null) return;
+    const timer = window.setTimeout(() => setTransientHighlight(null), 2000);
+    return () => window.clearTimeout(timer);
+  }, [transientHighlight]);
+
+  // 点击用户消息里的引用卡片 / 宿主 flash 请求 → 短暂强调原文（2000ms）。
+  // 通过 ref 读最新的 `items`/`hostApi`，保持回调身份稳定（ChatItem 的 memo 比较该回调）。
+  const scrollToQuoteItemRef = useRef<(itemId: string) => void>(() => {});
+  scrollToQuoteItemRef.current = (itemId: string) => {
+    const idx = items.findIndex((it) => it.id === itemId);
+    if (idx === -1) return;
+    // 统一走 hostApi.requestFocus：它先 releaseFollow（否则流式 delta 会把视口
+    // 拽回底部），已在窗口内则 requestRestore + planLayout，否则开窗后对位。
+    hostApi.requestFocus({
+      index: idx,
+      before: DEFAULT_LIMITS.buffer,
+      after: 3 * DEFAULT_LIMITS.buffer,
+    });
+  };
+  const handleQuoteSelect = useCallback((q: TextQuote) => {
+    setTransientHighlight({
+      itemId: q.itemId,
+      quote: {
+        text: q.text,
+        prefix: q.prefix ?? undefined,
+        suffix: q.suffix ?? undefined,
+      },
+    });
+    scrollToQuoteItemRef.current(q.itemId);
+  }, []);
+
+  // `edit` 模式的定位请求：打开该引用的评论浮层（与 pendingQuotes+activeQuoteId 并行）。
+  const [editFocus, setEditFocus] = useState<{
+    itemId: string;
+    quote: { text: string; prefix?: string; suffix?: string; textOffset?: number };
+    quoteId?: string;
+  } | null>(null);
+
+  // 处理宿主 `quoteFocusRequest`（按 seq 去重）。
+  const handledFocusSeq = useRef<number | null>(null);
+  useEffect(() => {
+    if (quoteFocusRequest === null) {
+      handledFocusSeq.current = null;
+      return;
+    }
+    if (handledFocusSeq.current === quoteFocusRequest.seq) return;
+    handledFocusSeq.current = quoteFocusRequest.seq;
+    const { itemId, quote, mode, quoteId } = quoteFocusRequest;
+    if (mode === "edit") {
+      setEditFocus({ itemId, quote, quoteId });
+      setTransientHighlight(null);
+    } else {
+      setEditFocus(null);
+      setTransientHighlight({ itemId, quote });
+    }
+    scrollToQuoteItemRef.current(itemId);
+  }, [quoteFocusRequest]);
+
+  // 切换会话时清掉上一个会话的编辑/强调态（否则浮层与高亮会残留到新会话）。
+  useEffect(() => {
+    setEditFocus(null);
+    setTransientHighlight(null);
+  }, [threadId]);
+
+  // 被编辑的引用已从 pendingQuotes 消失（芯片 `×` 移除或已发送）时，收起编辑态；
+  // 否则 editFocus 分支会继续为一条不存在的引用渲染高亮与评论浮层。
+  useEffect(() => {
+    if (editFocus === null || editFocus.quoteId === undefined) return;
+    if (pendingQuotes.some((q) => q.id === editFocus.quoteId)) return;
+    setEditFocus(null);
+  }, [pendingQuotes, editFocus]);
+
+  // 撤销 `edit` 模式的临时浮层：关闭时清掉。
+  const closeEditFocus = useCallback(() => {
+    setEditFocus(null);
+    onCloseQuoteComment?.();
+  }, [onCloseQuoteComment]);
+
+  // 计算高亮矩形：所有 pendingQuotes + 当前 transientHighlight。
+  // `structuralVersion`/`textVersion`/窗口边界变化都要重算；再把 ResizeObserver 挂在
+  // content 层，布局变化（字号、展开工具卡）时重算。
+  useLayoutEffect(() => {
+    const scrollerEl = elRef.current;
+    if (!scrollerEl) return;
+    const contentEl = scrollerEl.querySelector<HTMLElement>("[data-transcript-content]");
+    if (!contentEl) return;
+
+    const compute = () => {
+      const next: { quoteId: string; rects: RelativeRect[]; active: boolean }[] = [];
+      // 正在编辑的引用若同时是待发引用，它就是激活态（避免出现两个同名高亮）。
+      for (const q of pendingQuotes) {
+        const itemEl = findMountedItem(scrollerEl, q.itemId);
+        if (!itemEl) continue;
+        const range = resolveQuoteRange(itemEl, {
+          text: q.text,
+          prefix: q.prefix,
+          suffix: q.suffix,
+          textOffset: q.textOffset,
+        });
+        if (!range) continue;
+        const rects = computeRelativeRects(range, contentEl);
+        if (rects.length === 0) continue;
+        const active = q.id === activeQuoteId || (editFocus !== null && editFocus.quoteId === q.id);
+        next.push({ quoteId: q.id, rects, active });
+      }
+      if (
+        editFocus !== null &&
+        !pendingQuotes.some((q) => editFocus.quoteId !== undefined && q.id === editFocus.quoteId)
+      ) {
+        const itemEl = findMountedItem(scrollerEl, editFocus.itemId);
+        if (itemEl) {
+          const range = resolveQuoteRange(itemEl, editFocus.quote);
+          if (range) {
+            const rects = computeRelativeRects(range, contentEl);
+            if (rects.length > 0) {
+              next.push({ quoteId: editFocus.quoteId ?? "__edit__", rects, active: true });
+            }
+          }
+        }
+      }
+      if (transientHighlight !== null) {
+        const itemEl = findMountedItem(scrollerEl, transientHighlight.itemId);
+        if (itemEl) {
+          const range = resolveQuoteRange(itemEl, transientHighlight.quote);
+          if (range) {
+            const rects = computeRelativeRects(range, contentEl);
+            if (rects.length > 0) {
+              next.push({ quoteId: "__transient__", rects, active: true });
+            }
+          }
+        }
+      }
+      setHighlightRects((prev) => {
+        if (prev.length === next.length) {
+          let same = true;
+          for (let i = 0; i < prev.length; i += 1) {
+            if (
+              prev[i].quoteId !== next[i].quoteId ||
+              prev[i].active !== next[i].active ||
+              prev[i].rects.length !== next[i].rects.length
+            ) {
+              same = false;
+              break;
+            }
+            for (let j = 0; j < prev[i].rects.length; j += 1) {
+              const a = prev[i].rects[j];
+              const b = next[i].rects[j];
+              if (a.left !== b.left || a.top !== b.top || a.width !== b.width || a.height !== b.height) {
+                same = false;
+                break;
+              }
+            }
+            if (!same) break;
+          }
+          if (same) return prev;
+        }
+        return next;
+      });
+    };
+
+    compute();
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(() => compute());
+      observer.observe(contentEl);
+    }
+    return () => {
+      observer?.disconnect();
+    };
+  }, [
+    pendingQuotes,
+    activeQuoteId,
+    transientHighlight,
+    editFocus,
+    structuralVersion,
+    textVersion,
+    items.length,
+    win.start,
+    win.end,
+    threadId,
+  ]);
+
+  // 评论浮层的视口锚点：必须用**视口坐标**（浮层是 `fixed`），且随滚动/尺寸
+  // 变化重量。`highlightRects` 是相对 `[data-transcript-content]` 的坐标，若只
+  // 在 render 期读 `getBoundingClientRect()`，滚动后不会重渲染，浮层会停在旧位置。
+  const viewportFallbackAnchor = () => ({
+    left: typeof window === "undefined" ? 0 : window.innerWidth / 2 - 1,
+    top: typeof window === "undefined" ? 0 : window.innerHeight - 140,
+    width: 2,
+    height: 2,
+    bottom: typeof window === "undefined" ? 2 : window.innerHeight - 138,
+  });
+  const activePendingQuote =
+    activeQuoteId !== null ? pendingQuotes.find((q) => q.id === activeQuoteId) ?? null : null;
+  const editPendingQuote =
+    editFocus !== null && editFocus.quoteId !== undefined
+      ? pendingQuotes.find((q) => q.id === editFocus.quoteId) ?? null
+      : null;
+  const commentTarget: {
+    quoteId?: string;
+    itemId: string;
+    excerpt: string;
+    initialComment: string;
+  } | null = (() => {
+    if (activePendingQuote !== null) {
+      return {
+        quoteId: activePendingQuote.id,
+        itemId: activePendingQuote.itemId,
+        excerpt: activePendingQuote.text,
+        initialComment: activePendingQuote.comment ?? "",
+      };
+    }
+    if (editFocus !== null) {
+      return {
+        quoteId: editFocus.quoteId,
+        itemId: editFocus.itemId,
+        excerpt: editPendingQuote?.text ?? editFocus.quote.text,
+        initialComment: editPendingQuote?.comment ?? "",
+      };
+    }
+    return null;
+  })();
+  // 锚点几何在 layout effect 里量，滚动 / 窗口 / 容器尺寸变化时重算并 rAF 合并。
+  // `sourceUnavailable` 只在解析不到高亮矩形时为 true（已 `/compact` 或未加载）。
+  const [commentAnchorRect, setCommentAnchorRect] = useState<{
+    top: number;
+    bottom: number;
+    left: number;
+    width: number;
+    height: number;
+  } | null>(null);
+  const [commentSourceUnavailable, setCommentSourceUnavailable] = useState(false);
+  const commentKey = commentTarget?.quoteId ?? null;
+  const commentItemId = commentTarget?.itemId ?? null;
+  const commentActive = commentTarget !== null;
+  useLayoutEffect(() => {
+    if (!commentActive) {
+      setCommentAnchorRect(null);
+      setCommentSourceUnavailable(false);
+      return;
+    }
+    let frame: number | null = null;
+    const measure = () => {
+      frame = null;
+      const scrollerEl = elRef.current;
+      const contentEl = scrollerEl?.querySelector<HTMLElement>("[data-transcript-content]");
+      const contentRect = contentEl?.getBoundingClientRect();
+      let rect: RelativeRect | undefined;
+      if (activePendingQuote !== null) {
+        rect = highlightRects.find((h) => h.quoteId === activePendingQuote.id)?.rects[0];
+      } else if (editFocus !== null) {
+        const activeId = editFocus.quoteId ?? "__edit__";
+        rect = highlightRects.find((h) => h.quoteId === activeId)?.rects[0];
+      }
+      const next =
+        rect !== undefined && contentRect !== undefined
+          ? {
+              left: contentRect.left + rect.left,
+              top: contentRect.top + rect.top,
+              width: rect.width,
+              height: rect.height,
+              bottom: contentRect.top + rect.top + rect.height,
+            }
+          : viewportFallbackAnchor();
+      const unavailable = rect === undefined;
+      setCommentSourceUnavailable((prev) => (prev === unavailable ? prev : unavailable));
+      setCommentAnchorRect((prev) =>
+        prev !== null &&
+        prev.left === next.left &&
+        prev.top === next.top &&
+        prev.width === next.width &&
+        prev.height === next.height &&
+        prev.bottom === next.bottom
+          ? prev
+          : next,
+      );
+    };
+    const schedule = () => {
+      if (frame !== null) return;
+      frame = requestAnimationFrame(measure);
+    };
+    const scrollerEl = elRef.current;
+    measure();
+    scrollerEl?.addEventListener("scroll", schedule, { passive: true });
+    window.addEventListener("resize", schedule);
+    let observer: ResizeObserver | null = null;
+    const contentEl = scrollerEl?.querySelector<HTMLElement>("[data-transcript-content]");
+    if (contentEl && typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(schedule);
+      observer.observe(contentEl);
+    }
+    return () => {
+      scrollerEl?.removeEventListener("scroll", schedule);
+      window.removeEventListener("resize", schedule);
+      observer?.disconnect();
+      if (frame !== null) cancelAnimationFrame(frame);
+    };
+    // `highlightRects` 变化（窗口翻页/布局变化）与目标身份变化都要重算；
+    // `commentItemId`/`commentKey` 覆盖了摘录文本变化但 id 不变的情形。
+  }, [
+    commentActive,
+    commentKey,
+    commentItemId,
+    activePendingQuote,
+    editFocus,
+    highlightRects,
+  ]);
+
+  // 划词监听：只在启用时挂到滚动容器上。
+  const handleTranscriptMouseUp = useCallback(() => {
+    if (!enableTextSelection) return;
+    const scrollerEl = elRef.current;
+    if (!scrollerEl) return;
+    const captured = captureSelectionQuote(window.getSelection(), scrollerEl);
+    if (captured === null) {
+      setSelectionPopover(null);
+      return;
+    }
+    // jsdom 的 Range 未实现 `getBoundingClientRect`（真实浏览器/WKWebView 有）；
+    // 缺失时退回零矩形，由气泡自带的视口钳制兜底定位。
+    const r =
+      typeof captured.range.getBoundingClientRect === "function"
+        ? captured.range.getBoundingClientRect()
+        : { top: 0, bottom: 0, left: 0, width: 0, height: 0 };
+    setSelectionPopover({
+      anchorRect: { top: r.top, bottom: r.bottom, left: r.left, width: r.width, height: r.height },
+      quote: {
+        itemId: captured.itemId,
+        text: captured.text,
+        textOffset: captured.textOffset,
+        prefix: captured.prefix,
+        suffix: captured.suffix,
+      },
+    });
+  }, [enableTextSelection]);
+
+  // 滚动超过 24px 时关闭选区气泡；Esc 与点击外部由 SelectionPopover 自己监听。
+  useEffect(() => {
+    if (selectionPopover === null) return;
+    const scrollerEl = elRef.current;
+    const startTop = scrollerEl?.scrollTop ?? 0;
+    const onScroll = () => {
+      if (scrollerEl && Math.abs(scrollerEl.scrollTop - startTop) > 24) {
+        setSelectionPopover(null);
+      }
+    };
+    scrollerEl?.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      scrollerEl?.removeEventListener("scroll", onScroll);
+    };
+  }, [selectionPopover]);
+
   return (
     <div
       ref={setScroller}
@@ -1762,12 +2210,13 @@ export function ChatView({
       // `display: flex; flex-direction: column` + `scrollbar-gutter: stable both-edges`
       // 存在布局 bug，会把内层居中正文列往左多推 17px；竖向 flex 布局已由内层 content 承担。
       className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-4 py-3 md:[scrollbar-gutter:stable_both-edges]"
+      onMouseUp={enableTextSelection ? handleTranscriptMouseUp : undefined}
     >
       {/* 居中限宽内容列：滚动容器本身铺满整列以保证滚动条贴右且两侧留白可滚，
           正文/占位/spacer 统一收窄到 max-w-3xl，与空会话首页和底部输入卡对齐。 */}
       <div
         data-transcript-content=""
-        className="mx-auto flex w-full max-w-3xl flex-col"
+        className="relative mx-auto flex w-full max-w-3xl flex-col"
       >
         {/* `structuralVersion` travels as a **prop**, not a `key`. `items` is the
             same array instance for the whole session, so without a changing input
@@ -1856,6 +2305,7 @@ export function ChatView({
             onRetryCompact={onRetryCompact}
             compactRetryDisabled={compactRetryDisabled}
             activeReasoningId={activeReasoningId}
+            onQuoteSelect={handleQuoteSelect}
           />
         ) : (
           <>
@@ -1872,6 +2322,7 @@ export function ChatView({
               query={query}
               onRetryCompact={onRetryCompact}
               compactRetryDisabled={compactRetryDisabled}
+              onQuoteSelect={handleQuoteSelect}
             />
             {tail && (
               <LiveTail
@@ -1886,6 +2337,7 @@ export function ChatView({
                 onRetryCompact={onRetryCompact}
                 compactRetryDisabled={compactRetryDisabled}
                 activeReasoningId={activeReasoningId}
+                onQuoteSelect={handleQuoteSelect}
               />
             )}
           </>
@@ -1914,7 +2366,86 @@ export function ChatView({
             {error}
           </div>
         )}
+        {/*
+          引用高亮层：独立于 ReactMarkdown 的绝对定位覆盖层，只画半透明色块、
+          `pointer-events-none`，绝不改 Markdown 的 DOM 结构。坐标相对 content 列。
+        */}
+        {highlightRects.length > 0 && (
+          <div
+            data-testid="quote-highlight-layer"
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0"
+          >
+            {highlightRects.map((group) =>
+              group.rects.map((rect, i) => (
+                <div
+                  key={`${group.quoteId}-${i}`}
+                  data-testid="quote-highlight-rect"
+                  data-quote-id={group.quoteId}
+                  data-active={group.active ? "true" : undefined}
+                  className={
+                    group.active
+                      ? "pointer-events-none absolute rounded-sm border-b-2 border-quote-highlight-active-border bg-quote-highlight-active-bg/60"
+                      : "pointer-events-none absolute rounded-sm bg-quote-highlight-bg/45"
+                  }
+                  style={{
+                    left: rect.left,
+                    top: rect.top,
+                    width: rect.width,
+                    height: rect.height,
+                  }}
+                />
+              )),
+            )}
+          </div>
+        )}
       </div>
+      {selectionPopover !== null && (
+        <SelectionPopover
+          anchorRect={selectionPopover.anchorRect}
+          canAskSide={canAskSide}
+          onAddToChat={() => {
+            const q = selectionPopover.quote;
+            onAddQuote?.({
+              itemId: q.itemId,
+              text: q.text,
+              prefix: q.prefix,
+              suffix: q.suffix,
+              textOffset: q.textOffset,
+            });
+            window.getSelection()?.removeAllRanges();
+            setSelectionPopover(null);
+          }}
+          onAskInSideChat={() => {
+            const q = selectionPopover.quote;
+            onAskSideQuote?.({ itemId: q.itemId, text: q.text });
+            window.getSelection()?.removeAllRanges();
+            setSelectionPopover(null);
+          }}
+          onDismiss={() => setSelectionPopover(null)}
+        />
+      )}
+      {commentTarget !== null && commentAnchorRect !== null && (
+        <QuoteCommentPopover
+          key={
+            commentTarget.quoteId ??
+            `${commentTarget.itemId}:${commentTarget.excerpt}`
+          }
+          anchorRect={commentAnchorRect}
+          excerpt={commentTarget.excerpt}
+          initialComment={commentTarget.initialComment}
+          sourceUnavailable={commentSourceUnavailable}
+          onSave={(comment) => {
+            if (commentTarget.quoteId) onUpdateQuoteComment?.(commentTarget.quoteId, comment);
+            closeEditFocus();
+          }}
+          onCancel={closeEditFocus}
+          onDelete={() => {
+            if (commentTarget.quoteId) onDeleteQuote?.(commentTarget.quoteId);
+            closeEditFocus();
+          }}
+        />
+      )}
     </div>
   );
 }

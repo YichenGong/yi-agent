@@ -25,6 +25,7 @@ import type { Slot } from "../lib/slots";
 import type { TagId } from "../lib/threadTags";
 import type { ImageReadCall } from "../lib/useImageData";
 import type { PendingAttachment } from "../lib/attachmentLimits";
+import type { PendingQuote, PendingSideQuote } from "../lib/textQuoteAnchor";
 import type { ThreadTelemetrySnapshot } from "../lib/inferenceTelemetry";
 import type { PreviewState } from "../hooks/usePreviewState";
 import type { TranscriptWindowApi } from "../hooks/useTranscriptWindow";
@@ -71,6 +72,7 @@ import { HomeHero } from "./HomeHero";
 import { CacheNotice } from "./CacheNotice";
 import { WorkspaceActionsProvider } from "../contexts/WorkspaceActionsContext";
 import { SideBackBar } from "./SideBackBar";
+import { SideChatPanel } from "./SideChatPanel";
 import { ErrorBoundary } from "../ui/ErrorBoundary";
 import { TranscriptPlaceholder } from "./TranscriptPlaceholder";
 import { ChatView } from "./ChatView";
@@ -259,6 +261,36 @@ export interface MainLayoutModel {
       id?: string | null,
     ) => void;
     pending: Record<string, PendingAttachment[]>;
+    /** 当前会话（或草稿键）的待发引用。 */
+    pendingQuotes: Record<string, PendingQuote[]>;
+    /** 当前激活的引用 id（打开评论浮层 / 芯片高亮）。 */
+    activeQuoteId: string | null;
+    /** 宿主请求定位/编辑某条引用（芯片点击或已发送引用卡点击）。 */
+    quoteFocusRequest: {
+      seq: number;
+      itemId: string;
+      quote: Pick<PendingQuote, "text" | "prefix" | "suffix"> & { textOffset?: number };
+      mode: "edit" | "flash";
+      quoteId?: string;
+    } | null;
+    /** 划词「在侧边聊天中提问」留下的待发引用。 */
+    pendingSideQuote: PendingSideQuote | null;
+    /** 同一引用重复发起时递增，驱动侧边输入框重新聚焦。 */
+    sideQuoteRevision: number;
+    onAddQuote: (quote: Omit<PendingQuote, "id" | "comment">) => void;
+    onAskSideQuote: (quote: PendingSideQuote) => void;
+    onUpdateQuoteComment: (quoteId: string, comment: string | undefined) => void;
+    onDeleteQuote: (quoteId: string) => void;
+    onSelectQuote: (quoteId: string) => void;
+    onClearSideQuote: () => void;
+    /** 旁支会话的中性提示（`/usage` 输出等），侧边面板展示。 */
+    sideNotice: string | null;
+    /** 当前旁支正文的结构版本（桌面右侧面板用；与 mobile 的 map 同源）。 */
+    sideStructuralVersionValue: number;
+    /** 本设备是否可控制旁支（Observe 只读）。 */
+    sideCanControl: boolean;
+    /** 关闭评论浮层（不清引用本身）。 */
+    onCloseQuoteComment: () => void;
     caretSeek: { seq: number; pos: number } | null;
     composerCaret: { current: number };
     composerCardRef: { current: HTMLDivElement | null };
@@ -431,6 +463,21 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     changeDraft,
     changeDraftState,
     pending,
+    pendingQuotes,
+    activeQuoteId,
+    quoteFocusRequest,
+    pendingSideQuote,
+    sideQuoteRevision,
+    onAddQuote,
+    onAskSideQuote,
+    onUpdateQuoteComment,
+    onDeleteQuote,
+    onSelectQuote,
+    onClearSideQuote,
+    sideNotice,
+    sideStructuralVersionValue,
+    sideCanControl,
+    onCloseQuoteComment,
     caretSeek,
     composerCaret,
     composerCardRef,
@@ -497,19 +544,41 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
    * 它挂在主区顶部拖拽条的右端（`[data-main-topbar]`），不再占用状态栏：
    * 状态栏是窗口级信息，面板开关属于会话区。
    */
+  const sidePanelActive =
+    !isMobile &&
+    (activeSide !== null || sideSessionRef.current.phase === "opening");
+  // 桌面端右侧分栏时主区仍是主会话（side 不占整页）：状态栏、徽章、遥测
+  // 都该继续反映主会话，而不是把主视图说成「/side」。只有移动端整页切换才
+  // 把「当前视图 = side」。
+  const sideViewActive = isMobile && activeSide !== null;
   const detailPanelToggleButton: ReactNode =
     sess.currentId && !isMobile ? (
       <button
         type="button"
         aria-label={tr("app.aria.detailPanelToggle")}
-        aria-expanded={sess.panelOpen}
-        title={sess.panelOpen ? tr("app.detail.collapse") : tr("app.detail.expand")}
-        onClick={() => sess.setPanelOpen((v) => !v)}
+        aria-expanded={sidePanelActive ? false : sess.panelOpen}
+        title={
+          sidePanelActive
+            ? tr("app.detail.expand")
+            : sess.panelOpen
+              ? tr("app.detail.collapse")
+              : tr("app.detail.expand")
+        }
+        onClick={() => {
+          if (sidePanelActive) {
+            // 右侧分栏互斥（spec §2.5）：先关掉侧边聊天再展开详情栏。
+            sideSessionRef.current.closeSide("panel-switch");
+            onClearSideQuote();
+            sess.setPanelOpen(true);
+            return;
+          }
+          sess.setPanelOpen((v) => !v);
+        }}
         className={`flex items-center gap-1 rounded p-1 hover:bg-raised/50 hover:text-fg ${
           panelRailRows.length > 0 || proc.processes.length > 0
             ? "text-fg-muted"
             : "text-fg-subtle"
-        } ${sess.panelOpen ? "bg-raised/40" : ""}`}
+        } ${!sidePanelActive && sess.panelOpen ? "bg-raised/40" : ""}`}
       >
         <svg
           viewBox="0 0 16 16"
@@ -708,6 +777,18 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
       }
       onPickAttachments={() => void pickAttachments()}
       onRemoveAttachment={removePendingAttachment}
+      quotes={
+        draftActive
+          ? (pendingQuotes[DRAFT_ATTACHMENT_KEY] ?? [])
+          : conversation.kind === "side"
+            ? []
+            : sess.currentId
+              ? (pendingQuotes[sess.currentId] ?? [])
+              : []
+      }
+      activeQuoteId={conversation.kind === "side" ? null : activeQuoteId}
+      onSelectQuote={onSelectQuote}
+      onRemoveQuote={onDeleteQuote}
       threadId={draftActive ? null : conversation.kind === "side" ? null : sess.currentId}
       // 稳定的 `imageCall`（见上）：待发图片 chip 的缩略图也经它读取，
       // 内联箭头会让每张缩略图每次渲染都重拉。
@@ -770,7 +851,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
        - 只是提示（`/config` 输出、没有可关闭的旁问）时同样占这一行。
        无事件时整行不渲染，不占固定高度（spec §4.1）。
       */}
-      {composerFeedback !== null && (
+      {composerFeedback !== null && !(activeSide !== null && !isMobile) && (
         <p
           role="status"
           className={`flex items-center gap-2 pt-2 text-xs ${
@@ -1249,6 +1330,23 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                                 turnTimings={view?.session.turnTimings}
                                 scrollerRef={transcriptRef}
                                 captureViewRef={captureTranscriptRef}
+                                // 桌面端主会话划词引用（侧边聊天内不启用）。
+                                enableTextSelection={!isMobile}
+                                canAskSide={!isMobile && sideCanControl}
+                                pendingQuotes={
+                                  draftActive
+                                    ? (pendingQuotes[DRAFT_ATTACHMENT_KEY] ?? [])
+                                    : sess.currentId
+                                      ? (pendingQuotes[sess.currentId] ?? [])
+                                      : []
+                                }
+                                activeQuoteId={activeQuoteId}
+                                onAddQuote={onAddQuote}
+                                onAskSideQuote={onAskSideQuote}
+                                onUpdateQuoteComment={onUpdateQuoteComment}
+                                onDeleteQuote={onDeleteQuote}
+                                onCloseQuoteComment={onCloseQuoteComment}
+                                quoteFocusRequest={quoteFocusRequest}
                               />
                             )}
                           </ThreadContentBoundary>
@@ -1384,21 +1482,21 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
               // 旁支有它**自己**的一份用量，绝不与父相加（spec §5.1）。
               totals={sideUsageTotals ?? current?.session.usageTotals ?? null}
               subagentTotals={
-                activeSide !== null
+                sideViewActive
                   ? NO_SUBAGENTS
                   : (current?.session.subagentTotals ?? NO_SUBAGENTS)
               }
-              subagentCount={activeSide !== null ? 0 : sess.railRows.length}
+              subagentCount={sideViewActive ? 0 : sess.railRows.length}
               // 旁支没有「最后一轮快照」这个概念，也不该拿父的去兜底。
-              fallbackUsage={activeSide !== null ? null : (current?.session.usage ?? null)}
+              fallbackUsage={sideViewActive ? null : (current?.session.usage ?? null)}
               // 切换会话（含旁支换代）时数字直接跳终值，不从上一个会话滚过来。
-              usageId={activeSide !== null ? composerConversationKey : sess.currentId}
+              usageId={sideViewActive ? composerConversationKey : sess.currentId}
               // 推理速率徽章：开关打开、且不在旁支视图里才给（旁支没有
               // 自己的遥测，拿父会话的读数会指认错对象）。
               // `tokPerSec` 取本会话展示用的 Decode 速率（跨回合保留上次测出的值）；
               // 从未测出有效速率时为 null，徽章整体不渲染，状态栏不会出现 `-- tok/s`。
               inferenceBadge={
-                inferenceTelemetryEnabled && activeSide === null
+                inferenceTelemetryEnabled && !sideViewActive
                   ? {
                       tokPerSec: telemetrySnapshot?.decodeTokPerSec ?? null,
                       active:
@@ -1412,7 +1510,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
               // 拿父会话的徽章会指认错对象）。休眠中优先于「已开启」显示；
               // 关闭时传 null → 整块不渲染，普通会话状态栏逐像素不变。
               persistentBadge={
-                activeSide !== null || current === null
+                sideViewActive || current === null
                   ? null
                   : current.sleeping !== null
                     ? {
@@ -1437,7 +1535,33 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
           可见性由主区顶部拖拽条右端那颗图标管（`panelOpen`）；手机端不渲染（窄屏
           上它会挤没聊天区，与侧栏同一理由）。
         */}
-          {sess.currentId && sess.panelOpen && !isMobile && (
+          {!isMobile && sidePanelActive ? (
+            <SideChatPanel
+              side={activeSide}
+              phase={sideSessionRef.current.phase}
+              openError={sideSessionRef.current.error}
+              notice={activeSide?.notice ?? sideNotice}
+              pendingSideQuote={pendingSideQuote}
+              quoteRevision={sideQuoteRevision}
+              onClearQuote={onClearSideQuote}
+              onSubmit={(text, rawDraft) =>
+                sideSessionRef.current.submit(text, rawDraft)
+              }
+              onSideCommand={runSideCommand}
+              supported={composerConversation.supported}
+              canControl={sideCanControl}
+              onStop={() => void sideSessionRef.current.stop()}
+              onClose={() => {
+                sideSessionRef.current.closeSide("panel-close");
+                onClearSideQuote();
+              }}
+              onDismissError={() => sideSessionRef.current.dismissError()}
+              draft={activeSide?.draft ?? ""}
+              onDraftChange={(text) => sideSessionRef.current.setDraft(text)}
+              structuralVersion={sideStructuralVersionValue}
+              isRemote={isRemoteClient()}
+            />
+          ) : sess.currentId && sess.panelOpen && !isMobile ? (
             <ThreadDetailPanel
               workspaceTabs={workspaceTabs}
               threadId={sess.currentId}
@@ -1448,7 +1572,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
               // 也不决定何时可用——门控只有一个来源。
               inferenceTelemetryEnabled={inferenceTelemetryEnabled}
               inferenceProps={
-                inferenceTelemetryEnabled && activeSide === null
+                inferenceTelemetryEnabled && !sideViewActive
                   ? {
                       // 旁支没有自己的遥测：快照是主会话的，旁支视图下同样
                       // 不给（与状态栏徽章同一判据，两处不能各说一套）。
@@ -1523,7 +1647,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
               livePreviewEnabled={preview.enabled}
               previewProps={preview.props}
             />
-          )}
+          ) : null}
         </div>
       </div>
       {/*

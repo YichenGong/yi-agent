@@ -173,6 +173,7 @@ struct PreparedTurn {
     user_attachments: Vec<crate::protocol::Attachment>,
     user_image_refs: Vec<crate::protocol::ImageRef>,
     user_links: Vec<crate::protocol::InlineLink>,
+    user_quotes: Vec<crate::protocol::TextQuote>,
     blocks: Vec<yi_agent_core::ContentBlock>,
     completed_items: Vec<crate::protocol::Item>,
     last_usage: Option<crate::thread_store::TurnUsage>,
@@ -459,6 +460,7 @@ impl ThreadDriver {
             image_refs,
             display_text,
             links: turn_links,
+            quotes: turn_quotes,
             started_at: turn_started_at,
             started_instant: turn_started_instant,
             recovery,
@@ -679,6 +681,8 @@ impl ThreadDriver {
         let user_image_refs = image_refs;
         // 本轮行内链接:落盘/checkpoint 时写进开启的 userMessage item 的 `links`。
         let user_links = turn_links;
+        // 本轮划词引用：落盘/checkpoint 时写进开启的 userMessage item 的 `quotes`。
+        let user_quotes = turn_quotes;
         // 送给模型的内容块:文本(若有)在前,图片在后。
         let mut blocks: Vec<yi_agent_core::ContentBlock> = Vec::new();
         if !prompt.is_empty() {
@@ -706,6 +710,7 @@ impl ThreadDriver {
                     user_attachments: &user_attachments,
                     user_image_refs: &user_image_refs,
                     user_links: &user_links,
+                    user_quotes: &user_quotes,
                     started_at: turn_started_at,
                 },
                 &[],
@@ -821,6 +826,7 @@ impl ThreadDriver {
                             &user_attachments,
                             &user_image_refs,
                             &user_links,
+                            user_quotes.as_slice(),
                             agent,
                             std::mem::take(&mut completed_items),
                             last_usage.take(),
@@ -882,6 +888,7 @@ impl ThreadDriver {
             user_attachments,
             user_image_refs,
             user_links,
+            user_quotes,
             blocks,
             completed_items,
             last_usage,
@@ -941,6 +948,7 @@ impl ThreadDriver {
             user_attachments,
             user_image_refs,
             user_links,
+            user_quotes,
             blocks,
             completed_items,
             last_usage,
@@ -983,6 +991,7 @@ impl ThreadDriver {
                     user_attachments,
                     user_image_refs,
                     user_links,
+                    user_quotes,
                     agent,
                     std::mem::take(completed_items),
                     last_usage.take(),
@@ -1466,6 +1475,7 @@ impl ThreadDriver {
                                 user_attachments,
                                 user_image_refs,
                                 user_links,
+                                user_quotes,
                                 started_at: *turn_started_at,
                             },
                             completed_items,
@@ -1668,6 +1678,7 @@ impl ThreadDriver {
             user_attachments,
             user_image_refs,
             user_links,
+            user_quotes,
             mut completed_items,
             mut last_usage,
             mut turn_usage_total,
@@ -1718,6 +1729,7 @@ impl ThreadDriver {
             &user_attachments,
             &user_image_refs,
             &user_links,
+            user_quotes.as_slice(),
             agent,
             std::mem::take(&mut completed_items),
             last_usage.take(),

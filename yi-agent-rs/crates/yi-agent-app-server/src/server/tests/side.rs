@@ -824,6 +824,7 @@ async fn a_cold_parent_opens_through_load_for_activation() {
                     attachments: Vec::new(),
                     images: Vec::new(),
                     links: Vec::new(),
+                    quotes: Vec::new(),
                 }],
                 usage: None,
                 usage_total: None,

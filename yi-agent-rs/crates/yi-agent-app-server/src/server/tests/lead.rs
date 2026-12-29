@@ -3460,6 +3460,7 @@ fn race_turn_prompt(turn_id: &str) -> TurnPrompt {
         image_refs: Vec::new(),
         display_text: "work".into(),
         links: Vec::new(),
+        quotes: Vec::new(),
         started_at: None,
         started_instant: None,
         recovery: None,

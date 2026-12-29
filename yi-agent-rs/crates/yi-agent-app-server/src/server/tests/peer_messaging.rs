@@ -554,6 +554,7 @@ async fn send_to_session_delivers_across_projects_for_hot_idle_and_cold_targets(
                         attachments: Vec::new(),
                         images: Vec::new(),
                         links: Vec::new(),
+                        quotes: Vec::new(),
                     },
                     crate::protocol::Item::AgentMessage {
                         id: "agent-old".into(),

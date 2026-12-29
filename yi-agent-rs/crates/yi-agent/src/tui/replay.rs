@@ -137,6 +137,7 @@ mod tests {
             attachments: Vec::new(),
             images: Vec::new(),
             links: Vec::new(),
+            quotes: Vec::new(),
         }
     }
 
@@ -329,6 +330,7 @@ mod tests {
                 attachments: Vec::new(),
                 images: Vec::new(),
                 links: Vec::new(),
+                quotes: Vec::new(),
             },
         ]);
         assert_eq!(cells.len(), 2);

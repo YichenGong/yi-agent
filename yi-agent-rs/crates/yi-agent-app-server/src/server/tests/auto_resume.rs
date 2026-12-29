@@ -255,6 +255,7 @@ fn seed_interrupted_partial(workdir: &Path, tid: &str) {
                     attachments: Vec::new(),
                     images: Vec::new(),
                     links: Vec::new(),
+                    quotes: Vec::new(),
                 }],
                 messages: vec![yi_agent_core::Message::user("interrupted task")],
                 usage: None,

@@ -47,6 +47,8 @@ pub(crate) enum TurnPrepareError {
     /// 显式路径的图片输入（`{type:"image", path}`）不可用。带 `data.code =
     /// "invalid_image"`，客户端据此指认是哪张图被拒（见 `invalid_image`）。
     InvalidImage(String),
+    /// `input` 里的引用块（`{type:"quote"}`）不合法：条数/原文/批注超限。
+    InvalidQuotes(crate::quotes::QuoteError),
 }
 /// 一个已经「占位」好的 turn,但**尚未向任何客户端发帧**。
 ///
@@ -70,6 +72,9 @@ pub(crate) struct PreparedTurn {
     /// 本轮用户附加的行内链接（UTF-8 字节偏移，相对 `display_text`）。
     /// 回显在开启项上（`Item::UserMessage.links`），并随 `TurnPrompt` 落盘。
     pub(crate) links: Vec<crate::protocol::InlineLink>,
+    /// 本轮用户附加的划词引用；
+    /// 回显在开启项上（`Item::UserMessage.quotes`），并随 `TurnPrompt` 落盘。
+    pub(crate) quotes: Vec<crate::protocol::TextQuote>,
     pub(crate) activate: Option<Arc<ThreadRoot>>,
     pub(crate) status_handle: Arc<std::sync::Mutex<ThreadStatus>>,
     /// 本轮开始时刻（墙钟 epoch 毫秒，spec §3.2.3）。`turn/started` 与落盘共用。
@@ -109,16 +114,19 @@ pub(crate) async fn prepare_turn_core(
         .and_then(|v| v.as_str())
         .ok_or(TurnPrepareError::MissingThreadId)?
         .to_string();
-    // 一次性拆出「文本 + 附件源路径 + 图片输入 + 行内链接」:文本为空但有附件
+    // 一次性拆出「文本 + 附件源路径 + 行内链接」:文本为空但有附件
     // 或图片时仍然放行(附件-only / 图片-only)。
     let (text, source_paths, links) = crate::attachments::parse_input_with_links(params);
     let image_inputs = crate::attachments::parse_image_inputs(params);
+    let quotes =
+        crate::quotes::parse_quote_inputs(params).map_err(TurnPrepareError::InvalidQuotes)?;
     let text_opt = if text.trim().is_empty() {
         None
     } else {
         Some(text)
     };
-    if text_opt.is_none() && source_paths.is_empty() && image_inputs.is_empty() {
+    if text_opt.is_none() && source_paths.is_empty() && image_inputs.is_empty() && quotes.is_empty()
+    {
         return Err(TurnPrepareError::EmptyInput);
     }
 
@@ -333,7 +341,8 @@ pub(crate) async fn prepare_turn_core(
         links
     };
     let prompt_base = crate::inline_links::rewrite_links_for_prompt(&display_text, &links);
-    let prompt = crate::attachments::prompt_with_attachments(&prompt_base, &attachments);
+    let prompt_with_quotes = crate::quotes::prompt_with_quotes(&prompt_base, &quotes);
+    let prompt = crate::attachments::prompt_with_attachments(&prompt_with_quotes, &attachments);
     Ok(PreparedTurn {
         thread_id,
         turn_id,
@@ -344,6 +353,7 @@ pub(crate) async fn prepare_turn_core(
         image_blocks,
         image_refs,
         links,
+        quotes,
         activate,
         status_handle,
         started_at,
@@ -359,6 +369,7 @@ pub(crate) fn turn_prepare_rpc_error(error: TurnPrepareError) -> RpcError {
         TurnPrepareError::TurnInProgress(thread_id) => RpcError::turn_in_progress(&thread_id),
         TurnPrepareError::InvalidAttachment(msg) => RpcError::invalid_params(msg),
         TurnPrepareError::InvalidImage(msg) => RpcError::invalid_image(msg),
+        TurnPrepareError::InvalidQuotes(e) => RpcError::invalid_params(e.to_string()),
     }
 }
 /// The item that opens a turn: the user's own message.
@@ -377,6 +388,7 @@ pub(crate) fn opening_user_item(
     attachments: Vec<crate::protocol::Attachment>,
     images: Vec<crate::protocol::ImageRef>,
     links: Vec<crate::protocol::InlineLink>,
+    quotes: Vec<crate::protocol::TextQuote>,
 ) -> crate::protocol::Item {
     crate::protocol::Item::UserMessage {
         id: format!("user-{turn_id}"),
@@ -384,6 +396,7 @@ pub(crate) fn opening_user_item(
         attachments,
         images,
         links,
+        quotes,
     }
 }
 /// Emit one item as both `item/started` and `item/completed`.
@@ -532,6 +545,7 @@ async fn start_turn_core_inner(
                 prepared.attachments.clone(),
                 prepared.image_refs.clone(),
                 prepared.links.clone(),
+                prepared.quotes.clone(),
             ),
         )
         .await?;
@@ -589,6 +603,7 @@ async fn start_turn_core_inner(
             image_refs: prepared.image_refs,
             display_text: prepared.display_text,
             links: prepared.links,
+            quotes: prepared.quotes,
             started_at: Some(prepared.started_at),
             started_instant: Some(prepared.started_instant),
 

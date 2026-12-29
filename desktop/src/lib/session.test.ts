@@ -2270,6 +2270,36 @@ describe("Session inline links", () => {
   });
 });
 
+describe("Session text quotes", () => {
+  const quotes = [{ id: "q-1", itemId: "a1", text: "quoted excerpt", comment: "my note" }];
+
+  it("preserves quotes when normalising userInterjection in apply()", () => {
+    const s = new Session();
+    s.apply({
+      method: "item/started",
+      params: {
+        thread_id: "t",
+        item: { type: "userInterjection", id: "i-1", text: "re: that", quotes },
+      },
+    } as never);
+    expect(s.items[0]).toMatchObject({ type: "userMessage", id: "i-1", quotes });
+  });
+
+  it("preserves quotes when normalising userInterjection in upsertItems()", () => {
+    const s = new Session();
+    s.upsertItems([
+      { type: "userInterjection", id: "i-1", text: "re: that", quotes },
+    ] as Item[]);
+    expect(s.items[0]).toMatchObject({ type: "userMessage", id: "i-1", quotes });
+  });
+
+  it("omits the quotes field on an interjection when there are none", () => {
+    const s = new Session();
+    s.upsertItems([{ type: "userInterjection", id: "i-1", text: "plain" }] as Item[]);
+    expect((s.items[0] as { quotes?: unknown }).quotes).toBeUndefined();
+  });
+});
+
 describe("Session.turnTimings", () => {
   it("records turn timing from turn/started and turn/completed", () => {
     const s = new Session();

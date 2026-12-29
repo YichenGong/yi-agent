@@ -70,6 +70,7 @@ fn restore_user_item(id: &str, text: &str) -> Item {
         attachments: Vec::new(),
         images: Vec::new(),
         links: Vec::new(),
+        quotes: Vec::new(),
     }
 }
 
@@ -457,6 +458,7 @@ fn append_turn_then_load_returns_items_and_messages() {
         attachments: Vec::new(),
         images: Vec::new(),
         links: Vec::new(),
+        quotes: Vec::new(),
     }];
     let messages = vec![Message::user("hi")];
     s.append_turn("thread-a", &turn(items, messages.clone()))
@@ -480,6 +482,7 @@ fn truncate_drops_the_log_but_keeps_the_thread_identity() {
                 attachments: Vec::new(),
                 images: Vec::new(),
                 links: Vec::new(),
+                quotes: Vec::new(),
             }],
             vec![Message::user("hi")],
         ),
@@ -547,6 +550,7 @@ fn load_concatenates_items_across_turns_and_keeps_last_messages() {
                 attachments: Vec::new(),
                 images: Vec::new(),
                 links: Vec::new(),
+                quotes: Vec::new(),
             }],
             vec![Message::user("one")],
         ),
@@ -565,6 +569,7 @@ fn load_concatenates_items_across_turns_and_keeps_last_messages() {
                 attachments: Vec::new(),
                 images: Vec::new(),
                 links: Vec::new(),
+                quotes: Vec::new(),
             }],
             last_messages.clone(),
         ),
@@ -983,6 +988,7 @@ fn load_skips_corrupt_log_lines() {
             attachments: Vec::new(),
             images: Vec::new(),
             links: Vec::new(),
+            quotes: Vec::new(),
         }],
         vec![Message::user("ok")],
     ))
@@ -994,6 +1000,7 @@ fn load_skips_corrupt_log_lines() {
             attachments: Vec::new(),
             images: Vec::new(),
             links: Vec::new(),
+            quotes: Vec::new(),
         }],
         vec![Message::user("still here")],
     ))
@@ -1054,6 +1061,7 @@ fn load_tolerates_truncated_final_line() {
             attachments: Vec::new(),
             images: Vec::new(),
             links: Vec::new(),
+            quotes: Vec::new(),
         }],
         vec![Message::user("ok")],
     ))
@@ -1647,6 +1655,7 @@ fn fork_copies_items_and_messages() {
                     attachments: Vec::new(),
                     images: Vec::new(),
                     links: Vec::new(),
+                    quotes: Vec::new(),
                 }],
                 usage: None,
                 usage_total: None,
@@ -1926,6 +1935,7 @@ fn fork_copies_the_attachment_directory_and_rewrites_paths() {
                     attachments: vec![doc],
                     images: vec![image],
                     links: Vec::new(),
+                    quotes: Vec::new(),
                 }],
                 usage: None,
                 usage_total: None,
@@ -2010,6 +2020,7 @@ fn fork_does_not_rewrite_paths_that_merely_share_the_id_prefix() {
                     }],
                     images: Vec::new(),
                     links: Vec::new(),
+                    quotes: Vec::new(),
                 }],
                 usage: None,
                 usage_total: None,
@@ -2081,6 +2092,7 @@ fn fork_rewrites_tool_call_and_interjection_image_paths() {
                         }],
                         images: vec![img()],
                         links: Vec::new(),
+                        quotes: Vec::new(),
                     },
                 ],
                 usage: None,
@@ -2221,6 +2233,7 @@ fn user_item(id: &str, text: &str) -> crate::protocol::Item {
         attachments: Vec::new(),
         images: Vec::new(),
         links: Vec::new(),
+        quotes: Vec::new(),
     }
 }
 
@@ -3310,6 +3323,7 @@ fn contains_item_id_does_not_false_positive_on_body_text() {
                 attachments: Vec::new(),
                 images: Vec::new(),
                 links: Vec::new(),
+                quotes: Vec::new(),
             }],
             vec![],
         ),

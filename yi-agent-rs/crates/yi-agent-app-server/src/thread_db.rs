@@ -1185,6 +1185,7 @@ mod tests {
             attachments: vec![],
             images: vec![],
             links: Vec::new(),
+            quotes: Vec::new(),
         }
     }
 

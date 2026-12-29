@@ -50,6 +50,7 @@ pub fn wire_item(item: &SideItem) -> SideResult<crate::protocol::Item> {
             attachments: Vec::new(),
             images: Vec::new(),
             links: Vec::new(),
+            quotes: Vec::new(),
         },
         SideItemContent::AgentMessage { text } => Item::AgentMessage {
             id: item.id.clone(),

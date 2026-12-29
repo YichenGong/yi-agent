@@ -81,6 +81,7 @@ pub(crate) struct PartialTurnInput<'a> {
     pub(crate) user_attachments: &'a [crate::protocol::Attachment],
     pub(crate) user_image_refs: &'a [crate::protocol::ImageRef],
     pub(crate) user_links: &'a [crate::protocol::InlineLink],
+    pub(crate) user_quotes: &'a [crate::protocol::TextQuote],
     /// 本轮开始时刻（墙钟 epoch 毫秒），写进 `.partial.json` 供重连恢复实时计时。
     pub(crate) started_at: Option<i64>,
 }
@@ -485,6 +486,7 @@ where
                 prepared.attachments.clone(),
                 prepared.image_refs.clone(),
                 prepared.links.clone(),
+                prepared.quotes.clone(),
             ),
         )
         .await;
@@ -516,6 +518,7 @@ where
                 image_refs: prepared.image_refs,
                 display_text: prepared.display_text,
                 links: prepared.links,
+                quotes: prepared.quotes,
                 started_at: Some(prepared.started_at),
                 started_instant: Some(prepared.started_instant),
 
@@ -775,6 +778,7 @@ where
             image_refs: Vec::new(),
             display_text: text,
             links: Vec::new(),
+            quotes: Vec::new(),
             started_at: Some(started_at),
             started_instant: Some(started_instant),
 
@@ -944,6 +948,7 @@ where
                     prepared.attachments.clone(),
                     prepared.image_refs.clone(),
                     prepared.links.clone(),
+                    prepared.quotes.clone(),
                 ),
             )
             .await
@@ -976,6 +981,7 @@ where
             image_refs: prepared.image_refs,
             display_text: prepared.display_text,
             links: prepared.links,
+            quotes: prepared.quotes,
             started_at: Some(prepared.started_at),
             started_instant: Some(prepared.started_instant),
 
