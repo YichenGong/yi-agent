@@ -1047,14 +1047,14 @@ export function MessageInput({
       stroke="currentColor"
       strokeWidth={2}
       aria-hidden="true"
-      className="h-3 w-3 shrink-0 animate-spin"
+      className="h-4 w-4 shrink-0 animate-spin"
     >
       <circle cx="8" cy="8" r="5.5" className="opacity-30" />
       <path d="M13.5 8a5.5 5.5 0 0 0-5.5-5.5" strokeLinecap="round" />
     </svg>
   ) : (
-    <svg viewBox="0 0 12 12" aria-hidden="true" className="h-3 w-3 shrink-0">
-      <rect x="2" y="2" width="8" height="8" rx="1.5" fill="currentColor" />
+    <svg viewBox="0 0 16 16" aria-hidden="true" className="h-4 w-4 shrink-0">
+      <rect x="2" y="2" width="12" height="12" rx="2" fill="currentColor" />
     </svg>
   );
   const isHome = variant === "home";
@@ -1103,8 +1103,9 @@ export function MessageInput({
     </button>
   );
 
-  // 停止按钮与发送按钮共享同一 32×32 圆形槽位，仅绘制居中圆角实心方块（浅色黑底白块、
-  // 深色自动反色为白底黑块），通过 `aria-label` / `title` 保留 `"Stop"` 可访问名称。
+  // 停止按钮与发送按钮共享同一 32×32 圆形槽位；槽位内是居中的圆角实心方块（浅色
+  // 黑底白块、深色自动反色为白底黑块），方块 12px（`viewBox 16` 内 12×12、圆角 2），
+  // 与发送按钮图标同尺度。通过 `aria-label` / `title` 保留 `"Stop"` 可访问名称。
   // `stopping`（停止请求在途）时图标换成环形加载动画、文案换成 `input.stopping`
   // 并加 `aria-busy`，仍留在原槽位，避免 Stop 消失或重复点击。
   const stopButton = (
