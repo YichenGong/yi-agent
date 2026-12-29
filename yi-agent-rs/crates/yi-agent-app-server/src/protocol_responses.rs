@@ -1213,6 +1213,16 @@ pub struct ThreadFsReadBinaryResult {
     pub eof: bool,
 }
 
+/// `thread/fs/move` 的响应。
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ThreadFsMoveResult {
+    pub from_path: String,
+    pub to_path: String,
+    pub moved: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

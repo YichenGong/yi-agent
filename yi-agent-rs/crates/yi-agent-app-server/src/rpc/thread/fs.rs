@@ -1,12 +1,12 @@
-//! `thread` 域的 fs 组：`thread/fs/{list,readText,writeText,readBinary}`。
+//! `thread` 域的 fs 组：`thread/fs/{list,readText,writeText,readBinary,move}`。
 //!
-//! 四条方法都是**以 thread 的 cwd 为根的沙箱文件操作**：根只从 `threadId` 经
+//! 五条方法都是**以 thread 的 cwd 为根的沙箱文件操作**：根只从 `threadId` 经
 //! [`thread_cwd`] 解析，绝不信任客户端传入的根路径。所有相对路径先过
 //! [`resolve_confined_path`]（拒绝 NUL、绝对路径、Windows 前缀、`..`，再
 //! canonicalize 并要求落在 canonical 根内），因此符号链接逃逸同样现形。
 //!
 //! 错误走结构化 `error.data`（`file_too_large` / `binary_file` / `conflict` /
-//! `unsupported_binary`），桌面端据此渲染降级卡片与冲突提示。
+//! `unsupported_binary` / `already_exists`），桌面端据此渲染降级卡片与冲突提示。
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -15,7 +15,7 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use crate::protocol::{
-    RequestEnvelope, RequestId, RpcError, ThreadFsEntry, ThreadFsListResult,
+    RequestEnvelope, RequestId, RpcError, ThreadFsEntry, ThreadFsListResult, ThreadFsMoveResult,
     ThreadFsReadBinaryResult, ThreadFsReadTextResult, ThreadFsWriteTextResult,
 };
 use crate::rpc::{AppState, Flow};
@@ -35,10 +35,21 @@ pub(crate) const MAX_BINARY_CHUNK_BYTES: u64 = 256 * 1024;
 /// 注释。PDF 的 `%PDF-` 只有 5 字节。
 const DETECT_BYTES: usize = 8 * 1024;
 
-/// 本组内部的错误类型：携带可选的**结构化错误码**与数值字段，由
+/// `already_exists` 的结构化载荷（单条：`targetPath` + `isDir`；批量：`conflicts`）。
+///
+/// 装箱存放：三个 `Option` 直接铺在 [`FsRpcError`] 里会让它超过 clippy
+/// `result_large_err` 的 128 字节阈值（`thread/fs/*` 的每个函数都返回 `Result<_, FsRpcError>`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AlreadyExistsDetail {
+    target_path: Option<String>,
+    is_dir: Option<bool>,
+    conflicts: Option<Vec<String>>,
+}
+
+/// 本组内部的错误类型：携带可选的**结构化错误码**与字段，由
 /// [`FsRpcError::to_rpc_error`] 统一映射成带 `data` 的 JSON-RPC 错误。
 ///
-/// 只做 `invalid_params`（-32602）一档：四种结构化错误都是「请求指向的文件状态
+/// 只做 `invalid_params`（-32602）一档：五种结构化错误都是「请求指向的文件状态
 /// 不接受本次操作」，不是协议/服务端故障。`code_str()` 给单测断言用。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FsRpcError {
@@ -47,6 +58,7 @@ pub(crate) struct FsRpcError {
     size: Option<u64>,
     max_bytes: Option<u64>,
     current_modified_ms: Option<i64>,
+    already_exists: Option<Box<AlreadyExistsDetail>>,
 }
 
 impl FsRpcError {
@@ -58,6 +70,7 @@ impl FsRpcError {
             size: None,
             max_bytes: None,
             current_modified_ms: None,
+            already_exists: None,
         }
     }
 
@@ -69,6 +82,7 @@ impl FsRpcError {
             size: Some(size),
             max_bytes: Some(max_bytes),
             current_modified_ms: None,
+            already_exists: None,
         }
     }
 
@@ -80,6 +94,7 @@ impl FsRpcError {
             size: Some(size),
             max_bytes: None,
             current_modified_ms: None,
+            already_exists: None,
         }
     }
 
@@ -93,6 +108,7 @@ impl FsRpcError {
             size: None,
             max_bytes: None,
             current_modified_ms: Some(current_modified_ms),
+            already_exists: None,
         }
     }
 
@@ -104,6 +120,43 @@ impl FsRpcError {
             size: Some(size),
             max_bytes: None,
             current_modified_ms: None,
+            already_exists: None,
+        }
+    }
+
+    /// 目标已存在且 `overwrite: false`
+    /// （`data: { code, targetPath, isDir }`，单条操作）。
+    pub(crate) fn already_exists(target_path: String, is_dir: bool) -> Self {
+        Self {
+            message: format!("target already exists: {target_path}"),
+            code: Some("already_exists"),
+            size: None,
+            max_bytes: None,
+            current_modified_ms: None,
+            already_exists: Some(Box::new(AlreadyExistsDetail {
+                target_path: Some(target_path),
+                is_dir: Some(is_dir),
+                conflicts: None,
+            })),
+        }
+    }
+
+    /// 多条目标已存在且 `overwrite: false`
+    /// （`data: { code, conflicts }`，批量操作）。
+    // 由 `thread/fs/importExternal`（后续任务）使用；本任务只带构造器与形状单测。
+    #[allow(dead_code)]
+    pub(crate) fn already_exists_batch(conflicts: Vec<String>) -> Self {
+        Self {
+            message: format!("target already exists: {}", conflicts.join(", ")),
+            code: Some("already_exists"),
+            size: None,
+            max_bytes: None,
+            current_modified_ms: None,
+            already_exists: Some(Box::new(AlreadyExistsDetail {
+                target_path: None,
+                is_dir: None,
+                conflicts: Some(conflicts),
+            })),
         }
     }
 
@@ -114,7 +167,8 @@ impl FsRpcError {
     }
 
     /// 映射成线上 JSON-RPC 错误：`data` 键一律 camelCase（TS 侧读取
-    /// `error.data.code` / `currentModifiedMs` / `size` / `maxBytes`）。
+    /// `error.data.code` / `currentModifiedMs` / `size` / `maxBytes` /
+    /// `targetPath` / `conflicts` / `isDir`）。
     pub(crate) fn to_rpc_error(&self) -> RpcError {
         let data = match self.code {
             Some("file_too_large") => Some(json!({
@@ -134,6 +188,22 @@ impl FsRpcError {
                 "code": "unsupported_binary",
                 "size": self.size.unwrap_or(0),
             })),
+            Some("already_exists") => {
+                let detail = self.already_exists.as_deref();
+                Some(match detail.and_then(|d| d.conflicts.clone()) {
+                    Some(conflicts) => json!({
+                        "code": "already_exists",
+                        "conflicts": conflicts,
+                    }),
+                    None => json!({
+                        "code": "already_exists",
+                        "targetPath": detail
+                            .and_then(|d| d.target_path.clone())
+                            .unwrap_or_default(),
+                        "isDir": detail.and_then(|d| d.is_dir).unwrap_or(false),
+                    }),
+                })
+            }
             _ => None,
         };
         RpcError {
@@ -148,7 +218,11 @@ impl FsRpcError {
 pub(crate) fn owns(method: &str) -> bool {
     matches!(
         method,
-        "thread/fs/list" | "thread/fs/readText" | "thread/fs/writeText" | "thread/fs/readBinary"
+        "thread/fs/list"
+            | "thread/fs/readText"
+            | "thread/fs/writeText"
+            | "thread/fs/readBinary"
+            | "thread/fs/move"
     )
 }
 
@@ -171,6 +245,11 @@ pub(crate) enum FsOp {
         rel: String,
         offset: u64,
         max_bytes: u64,
+    },
+    Move {
+        source_path: String,
+        target_dir: String,
+        overwrite: bool,
     },
 }
 
@@ -258,6 +337,28 @@ pub(crate) fn parse_op(method: &str, params: &Value) -> Result<FsOp, RpcError> {
                 rel,
                 offset,
                 max_bytes,
+            })
+        }
+        "thread/fs/move" => {
+            let source_path = obj
+                .get("sourcePath")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::invalid_params("sourcePath required"))?
+                .to_string();
+            let target_dir = match obj.get("targetDir") {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(s)) => s.clone(),
+                Some(_) => return Err(RpcError::invalid_params("targetDir must be a string")),
+            };
+            let overwrite = match obj.get("overwrite") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(RpcError::invalid_params("overwrite must be a boolean")),
+            };
+            Ok(FsOp::Move {
+                source_path,
+                target_dir,
+                overwrite,
             })
         }
         other => Err(RpcError::invalid_params(format!(
@@ -643,6 +744,87 @@ pub(crate) fn read_binary_inner(
     })
 }
 
+/// 在沙箱内移动一个文件或目录（`rename`；目标已存在时按 `overwrite` 决定）。
+///
+/// `source_rel` 与 `target_dir_rel` 都经 [`resolve_confined_path`] 限定在 `root`
+/// 内（`target_dir_rel` 允许为 `""` 表示根）。`overwrite: false` 且目标已存在时
+/// 返回 `already_exists`（`targetPath` / `isDir`），**不碰磁盘**；`overwrite: true`
+/// 先删掉目标（目录递归删）再 `rename`。源与目标同路径时是 no-op（`moved: false`）。
+/// 目录不能被移进自身或自己的子目录。
+pub(crate) fn move_inner(
+    root: &Path,
+    source_rel: &str,
+    target_dir_rel: &str,
+    overwrite: bool,
+) -> Result<ThreadFsMoveResult, FsRpcError> {
+    let (canonical_root, canonical_source, from_path) =
+        resolve_confined_path(root, source_rel, false)?;
+    let (_dir_root, canonical_target_dir, norm_target_dir) =
+        resolve_confined_path(root, target_dir_rel, true)?;
+    if !canonical_target_dir.is_dir() {
+        return Err(FsRpcError::invalid("target is not a directory"));
+    }
+    let file_name = canonical_source
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| FsRpcError::invalid("source has no file name"))?;
+    let to_path = if norm_target_dir.is_empty() {
+        file_name.to_string()
+    } else {
+        format!("{norm_target_dir}/{file_name}")
+    };
+    if from_path == to_path {
+        return Ok(ThreadFsMoveResult {
+            from_path,
+            to_path,
+            moved: false,
+        });
+    }
+    // 目录移进自身或子目录会让源与目标互相嵌套，直接拒绝。
+    if canonical_source.is_dir()
+        && (canonical_target_dir == canonical_source
+            || canonical_target_dir.starts_with(&canonical_source))
+    {
+        return Err(FsRpcError::invalid(
+            "cannot move a folder into itself or a subfolder",
+        ));
+    }
+    let dest_abs = canonical_target_dir.join(file_name);
+    match std::fs::symlink_metadata(&dest_abs) {
+        Ok(meta) => {
+            if !overwrite {
+                return Err(FsRpcError::already_exists(to_path, meta.is_dir()));
+            }
+            if !dest_abs.starts_with(&canonical_root) || dest_abs == canonical_root {
+                return Err(FsRpcError::invalid("path escapes the workspace"));
+            }
+            // 绝不删除源的祖先目录（否则会连源一起删掉）。
+            if canonical_source.starts_with(&dest_abs) {
+                return Err(FsRpcError::invalid(
+                    "cannot replace an ancestor of the source",
+                ));
+            }
+            if !meta.file_type().is_symlink() && meta.is_dir() {
+                std::fs::remove_dir_all(&dest_abs)
+            } else {
+                std::fs::remove_file(&dest_abs)
+            }
+            .map_err(|e| FsRpcError::invalid(format!("cannot replace `{to_path}`: {e}")))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(FsRpcError::invalid(format!("cannot stat `{to_path}`: {e}")));
+        }
+    }
+    std::fs::rename(&canonical_source, &dest_abs)
+        .map_err(|e| FsRpcError::invalid(format!("cannot move `{from_path}`: {e}")))?;
+    Ok(ThreadFsMoveResult {
+        from_path,
+        to_path,
+        moved: true,
+    })
+}
+
 /// 在阻塞线程里执行一个已解析的操作，产出 JSON 响应体。
 fn run_op(root: &Path, op: &FsOp) -> Result<Value, FsRpcError> {
     let value = match op {
@@ -661,6 +843,11 @@ fn run_op(root: &Path, op: &FsOp) -> Result<Value, FsRpcError> {
             offset,
             max_bytes,
         } => serde_json::to_value(read_binary_inner(root, rel, *offset, *max_bytes)?),
+        FsOp::Move {
+            source_path,
+            target_dir,
+            overwrite,
+        } => serde_json::to_value(move_inner(root, source_path, target_dir, *overwrite)?),
     }
     .map_err(|e| FsRpcError::invalid(format!("cannot encode response: {e}")))?;
     Ok(value)
@@ -1177,6 +1364,28 @@ mod tests {
         assert_eq!(plain.code, -32602);
         assert_eq!(plain.message, "path escapes the workspace");
         assert_eq!(plain.data, None);
+
+        let single_exists = FsRpcError::already_exists("dst/a.txt".into(), false).to_rpc_error();
+        assert_eq!(single_exists.code, -32602);
+        assert_eq!(
+            single_exists.data,
+            Some(json!({
+                "code": "already_exists",
+                "targetPath": "dst/a.txt",
+                "isDir": false,
+            }))
+        );
+
+        let batch_exists =
+            FsRpcError::already_exists_batch(vec!["a.txt".into(), "b/c.txt".into()]).to_rpc_error();
+        assert_eq!(batch_exists.code, -32602);
+        assert_eq!(
+            batch_exists.data,
+            Some(json!({
+                "code": "already_exists",
+                "conflicts": ["a.txt", "b/c.txt"],
+            }))
+        );
     }
 
     #[test]
@@ -1283,6 +1492,46 @@ mod tests {
             .is_err()
         );
         assert!(parse_op("thread/fs/readBinary", &json!({})).is_err());
+
+        assert_eq!(
+            parse_op(
+                "thread/fs/move",
+                &json!({"sourcePath": "a.txt", "targetDir": "dst"})
+            )
+            .unwrap(),
+            FsOp::Move {
+                source_path: "a.txt".into(),
+                target_dir: "dst".into(),
+                overwrite: false,
+            }
+        );
+        assert_eq!(
+            parse_op(
+                "thread/fs/move",
+                &json!({"sourcePath": "a.txt", "overwrite": true}),
+            )
+            .unwrap(),
+            FsOp::Move {
+                source_path: "a.txt".into(),
+                target_dir: String::new(),
+                overwrite: true,
+            }
+        );
+        assert!(parse_op("thread/fs/move", &json!({})).is_err());
+        assert!(
+            parse_op(
+                "thread/fs/move",
+                &json!({"sourcePath": "a.txt", "targetDir": 1})
+            )
+            .is_err()
+        );
+        assert!(
+            parse_op(
+                "thread/fs/move",
+                &json!({"sourcePath": "a.txt", "overwrite": "yes"})
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1335,6 +1584,137 @@ mod tests {
                 "unexpected snake_case key {key}"
             );
         }
+
+        // `thread/fs/move` 响应：camelCase `fromPath` / `toPath` / `moved`。
+        fs::create_dir(dir.path().join("dst")).unwrap();
+        let moved =
+            serde_json::to_value(move_inner(dir.path(), "a.txt", "dst", false).unwrap()).unwrap();
+        assert_eq!(
+            moved,
+            json!({"fromPath": "a.txt", "toPath": "dst/a.txt", "moved": true})
+        );
+        for key in ["from_path", "to_path"] {
+            assert!(moved.get(key).is_none(), "unexpected snake_case key {key}");
+        }
+    }
+
+    #[test]
+    fn move_file_and_dir_within_workspace() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("src/sub")).unwrap();
+        fs::create_dir_all(tmp.path().join("dst")).unwrap();
+        fs::write(tmp.path().join("src/a.txt"), "hello").unwrap();
+
+        // Move file into dst
+        let res = move_inner(tmp.path(), "src/a.txt", "dst", false).unwrap();
+        assert_eq!(res.from_path, "src/a.txt");
+        assert_eq!(res.to_path, "dst/a.txt");
+        assert!(res.moved);
+        assert!(!tmp.path().join("src/a.txt").exists());
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("dst/a.txt")).unwrap(),
+            "hello"
+        );
+
+        // Move file back to workspace root ("")
+        let res_root = move_inner(tmp.path(), "dst/a.txt", "", false).unwrap();
+        assert_eq!(res_root.to_path, "a.txt");
+        assert!(res_root.moved);
+        assert!(tmp.path().join("a.txt").exists());
+
+        // Move folder into dst
+        let res_dir = move_inner(tmp.path(), "src", "dst", false).unwrap();
+        assert_eq!(res_dir.to_path, "dst/src");
+        assert!(res_dir.moved);
+        assert!(tmp.path().join("dst/src/sub").is_dir());
+    }
+
+    #[test]
+    fn move_noop_same_parent_and_rejects_self_or_descendant() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("a/b")).unwrap();
+        fs::write(tmp.path().join("a/f.txt"), "x").unwrap();
+
+        let noop = move_inner(tmp.path(), "a/f.txt", "a", false).unwrap();
+        assert!(!noop.moved);
+        assert_eq!(noop.from_path, "a/f.txt");
+        assert_eq!(noop.to_path, "a/f.txt");
+
+        assert!(move_inner(tmp.path(), "a", "a", false).is_err());
+        assert!(move_inner(tmp.path(), "a", "a/b", false).is_err());
+        assert!(move_inner(tmp.path(), "../outside", "a", false).is_err());
+
+        #[cfg(unix)]
+        {
+            let outside = TempDir::new().unwrap();
+            fs::write(outside.path().join("secret.txt"), "keep").unwrap();
+            std::os::unix::fs::symlink(
+                outside.path().join("secret.txt"),
+                tmp.path().join("escape.txt"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(outside.path(), tmp.path().join("escape_dir")).unwrap();
+            assert!(move_inner(tmp.path(), "escape.txt", "a", false).is_err());
+            assert!(move_inner(tmp.path(), "a/f.txt", "escape_dir", false).is_err());
+            assert_eq!(
+                fs::read_to_string(outside.path().join("secret.txt")).unwrap(),
+                "keep"
+            );
+            assert!(tmp.path().join("a/f.txt").exists());
+        }
+    }
+
+    #[test]
+    fn move_conflict_requires_overwrite() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("dst")).unwrap();
+        fs::write(tmp.path().join("a.txt"), "new").unwrap();
+        fs::write(tmp.path().join("dst/a.txt"), "old").unwrap();
+
+        let err = move_inner(tmp.path(), "a.txt", "dst", false).unwrap_err();
+        assert_eq!(err.code_str(), Some("already_exists"));
+        let rpc = err.to_rpc_error();
+        assert_eq!(rpc.data.as_ref().unwrap()["code"], "already_exists");
+        assert_eq!(rpc.data.as_ref().unwrap()["targetPath"], "dst/a.txt");
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("dst/a.txt")).unwrap(),
+            "old"
+        );
+
+        let ok = move_inner(tmp.path(), "a.txt", "dst", true).unwrap();
+        assert!(ok.moved);
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("dst/a.txt")).unwrap(),
+            "new"
+        );
+        assert!(!tmp.path().join("a.txt").exists());
+    }
+
+    #[test]
+    fn move_overwrite_replaces_existing_directory_and_reports_is_dir() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("src/inner")).unwrap();
+        fs::create_dir_all(tmp.path().join("dst/src/old")).unwrap();
+        fs::write(tmp.path().join("src/inner/f.txt"), "fresh").unwrap();
+
+        // 目标是同名目录：不覆盖时报 already_exists 且 isDir: true，磁盘不变。
+        let err = move_inner(tmp.path(), "src", "dst", false).unwrap_err();
+        assert_eq!(err.code_str(), Some("already_exists"));
+        let rpc = err.to_rpc_error();
+        assert_eq!(rpc.data.as_ref().unwrap()["targetPath"], "dst/src");
+        assert_eq!(rpc.data.as_ref().unwrap()["isDir"], true);
+        assert!(tmp.path().join("dst/src/old").is_dir());
+
+        // 覆盖：旧目录被整体替换成源的树。
+        let ok = move_inner(tmp.path(), "src", "dst", true).unwrap();
+        assert!(ok.moved);
+        assert_eq!(ok.to_path, "dst/src");
+        assert!(!tmp.path().join("dst/src/old").exists());
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("dst/src/inner/f.txt")).unwrap(),
+            "fresh"
+        );
+        assert!(!tmp.path().join("src").exists());
     }
 
     #[test]
@@ -1344,6 +1724,7 @@ mod tests {
             "thread/fs/readText",
             "thread/fs/writeText",
             "thread/fs/readBinary",
+            "thread/fs/move",
         ] {
             assert!(owns(m), "{m} must be owned");
         }
