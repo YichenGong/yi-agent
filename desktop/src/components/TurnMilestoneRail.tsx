@@ -279,14 +279,39 @@ export function TurnMilestoneRail({
     };
   }, []);
 
-  // §3.3.1：浮层打开时把内部列表滚到当前活跃项（无活跃项则滚到最新项）。
+  const activeOrdinalIndex = useMemo(() => {
+    if (activeId === null) return null;
+    const idx = milestones.findIndex((m) => m.id === activeId);
+    return idx >= 0 ? idx : null;
+  }, [milestones, activeId]);
+
+  const sampledIndices = useMemo(
+    () => sampleRailIndices(milestones.length, MAX_RAIL_TICKS, activeOrdinalIndex),
+    [milestones.length, activeOrdinalIndex],
+  );
+
+  // 就近吸附 / 键盘聚焦的刻度：既要驱动左侧刻度状态，也要同步右侧浮层预选与滚入视野。
+  // 放在提前 return 之前，保证后续 useLayoutEffect 能安全依赖（不破坏 Hooks 顺序）。
+  const stridePx = resolveStridePx(ticksRef.current, sampledIndices.length);
+  const nearestTickIndex =
+    pointerY !== null
+      ? findNearestTickIndex(pointerY, sampledIndices.length, stridePx)
+      : focusedTickIndex !== null && focusedTickIndex < sampledIndices.length
+        ? focusedTickIndex
+        : null;
+  const previewedMilestoneId =
+    nearestTickIndex !== null && sampledIndices[nearestTickIndex] !== undefined
+      ? (milestones[sampledIndices[nearestTickIndex]]?.id ?? null)
+      : null;
+
+  // §3.3.1：浮层打开时把内部列表滚到当前预选项（其次活跃项，无则最新项）。
   // 只写浮层列表自身的 scrollTop，绝不触碰 transcript scroller。
   useLayoutEffect(() => {
     if (!open) return;
     const list = listRef.current;
     if (list === null) return;
     const latest = milestones.length > 0 ? milestones[milestones.length - 1] : undefined;
-    const targetId = activeId ?? latest?.id;
+    const targetId = previewedMilestoneId ?? activeId ?? latest?.id;
     if (targetId === undefined) return;
     const item = findByMilestoneAttr(list, "data-turn-milestone-item", targetId);
     if (item === undefined) return;
@@ -299,7 +324,7 @@ export function TurnMilestoneRail({
     } else if (top < list.scrollTop) {
       list.scrollTop = top;
     }
-  }, [open, activeId, milestones]);
+  }, [open, previewedMilestoneId, activeId, milestones]);
 
   const clearCloseTimer = useCallback(() => {
     if (closeTimerRef.current !== null) {
@@ -360,17 +385,6 @@ export function TurnMilestoneRail({
     [clearCloseTimer, onJump],
   );
 
-  const activeOrdinalIndex = useMemo(() => {
-    if (activeId === null) return null;
-    const idx = milestones.findIndex((m) => m.id === activeId);
-    return idx >= 0 ? idx : null;
-  }, [milestones, activeId]);
-
-  const sampledIndices = useMemo(
-    () => sampleRailIndices(milestones.length, MAX_RAIL_TICKS, activeOrdinalIndex),
-    [milestones.length, activeOrdinalIndex],
-  );
-
   /** 指针相对 `[data-turn-milestone-ticks]` 顶部的纵向偏移；未挂载时返回 null。 */
   const resolvePointerY = useCallback((clientY: number): number | null => {
     const ticksEl = ticksRef.current;
@@ -411,14 +425,6 @@ export function TurnMilestoneRail({
   if (isMobile || milestones.length === 0 || leftSlack < MIN_RAIL_SLACK_PX) {
     return null;
   }
-
-  const stridePx = resolveStridePx(ticksRef.current, sampledIndices.length);
-  const nearestTickIndex =
-    pointerY !== null
-      ? findNearestTickIndex(pointerY, sampledIndices.length, stridePx)
-      : focusedTickIndex !== null && focusedTickIndex < sampledIndices.length
-        ? focusedTickIndex
-        : null;
 
   const latest = milestones[milestones.length - 1];
   const railLeftPx = Math.max(8, Math.min(Math.floor(leftSlack / 2) - 10, leftSlack - 28));
@@ -514,6 +520,10 @@ export function TurnMilestoneRail({
         {open && (
           <div
             data-turn-milestone-popover=""
+            onMouseEnter={() => {
+              setPointerY(null);
+              setFocusedTickIndex(null);
+            }}
             className="absolute left-full top-1/2 ml-2 flex max-h-[360px] w-64 -translate-y-1/2 flex-col rounded-lg border border-line-strong bg-panel/95 p-2 shadow-lg backdrop-blur-sm"
           >
             <div className="mb-1.5 flex items-center justify-between gap-2 border-b border-line pb-1.5">
@@ -543,6 +553,7 @@ export function TurnMilestoneRail({
             >
               {milestones.map((m) => {
                 const isActive = m.id === activeId;
+                const isPreviewed = m.id === previewedMilestoneId;
                 const previewText = m.preview || t("chat.milestones.attachmentFallback");
                 const meta =
                   m.durationMs !== null
@@ -555,13 +566,16 @@ export function TurnMilestoneRail({
                     key={m.id}
                     type="button"
                     data-turn-milestone-item={m.id}
+                    data-turn-milestone-previewed={isPreviewed ? "true" : undefined}
                     aria-current={isActive ? "location" : undefined}
                     onClick={() => handleSelect(m)}
                     className={[
                       "flex w-full shrink-0 items-center gap-1.5 rounded-md px-2 py-1 text-left text-xs transition-colors",
-                      isActive
-                        ? "bg-raised text-fg"
-                        : "text-fg-muted hover:bg-raised/60 hover:text-fg",
+                      isPreviewed
+                        ? "bg-raised/90 text-fg ring-1 ring-inset ring-line-strong"
+                        : isActive
+                          ? "bg-raised text-fg"
+                          : "text-fg-muted hover:bg-raised/60 hover:text-fg",
                     ].join(" ")}
                   >
                     {isActive && (

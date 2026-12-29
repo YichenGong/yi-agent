@@ -814,4 +814,68 @@ describe("TurnMilestoneRail", () => {
     // 邻居第 1 根不放大，保持基础宽度 10px
     expect(widths[1]).toBe(10);
   });
+
+  it("syncs the nearest rail tick to the popover highlight and scrolls the popover list without touching the transcript scroller", () => {
+    const { container } = render(
+      <RailHarness milestones={makeMilestones(10)} rows={30} leftSlackOverride={100} />,
+    );
+    const scroller = container.querySelector<HTMLElement>("[data-transcript-scroller]")!;
+    const scrollerWrites: number[] = [];
+    Object.defineProperty(scroller, "scrollTop", {
+      configurable: true,
+      get: () => 0,
+      set: (value: number) => {
+        scrollerWrites.push(value);
+      },
+    });
+
+    stubTicksRect(container, 100, 10);
+    stubPopoverListGeometry();
+
+    const rail = container.querySelector<HTMLElement>("[data-turn-milestone-rail]")!;
+    const track = container.querySelector<HTMLElement>("[data-turn-milestone-track]")!;
+
+    fireEvent.mouseEnter(rail);
+    // 移到第 8 根刻度中心：100 + 7.5 * 16 = 220 → user-t8
+    fireEvent.mouseMove(track, { clientY: 220 });
+
+    const previewedItem = container.querySelector<HTMLElement>(
+      '[data-turn-milestone-item="user-t8"]',
+    )!;
+    expect(previewedItem.getAttribute("data-turn-milestone-previewed")).toBe("true");
+    // 第 8 项 offsetTop = 7 * 28 = 196、底边 224，视口高度 120 → list.scrollTop >= 104
+    const list = container.querySelector<HTMLElement>("[data-turn-milestone-list]")!;
+    expect(list.scrollTop).toBeGreaterThanOrEqual(104);
+    expect(list.scrollTop).toBeLessThanOrEqual(196);
+    expect(scrollerWrites).toEqual([]);
+
+    // 鼠标移入右侧浮层后，交还控制权给浮层自身悬停，清除左侧预选态
+    const popover = container.querySelector<HTMLElement>("[data-turn-milestone-popover]")!;
+    fireEvent.mouseEnter(popover);
+    expect(container.querySelector("[data-turn-milestone-previewed]")).toBeNull();
+    expect(container.querySelector("[data-turn-milestone-nearest]")).toBeNull();
+  });
+
+  it("syncs keyboard-focused tick to nearest state and popover previewed item", () => {
+    const { container } = render(
+      <RailHarness milestones={makeMilestones(4)} leftSlackOverride={100} />,
+    );
+    const tick3 = container.querySelector<HTMLButtonElement>('[data-turn-milestone-tick="user-t3"]')!;
+    const outside = screen.getByRole("button", { name: "外面" });
+
+    act(() => {
+      tick3.focus();
+    });
+    expect(tick3.getAttribute("data-turn-milestone-nearest")).toBe("true");
+    expect(
+      container
+        .querySelector<HTMLElement>('[data-turn-milestone-item="user-t3"]')!
+        .getAttribute("data-turn-milestone-previewed"),
+    ).toBe("true");
+
+    act(() => {
+      outside.focus();
+    });
+    expect(container.querySelector("[data-turn-milestone-nearest]")).toBeNull();
+  });
 });
