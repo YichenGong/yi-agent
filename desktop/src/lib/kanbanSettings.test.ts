@@ -26,6 +26,7 @@ describe("validateKanbanSettings", () => {
   it("accepts zero limits and 24:00 end time", () => {
     expect(
       validateKanbanSettings({
+        auto_merge: false,
         default_max_tasks: 0,
         windows: [
           { days: "Mon-Fri", start: "00:00", end: "09:00", all_day: false, max_tasks: 5 },
@@ -37,22 +38,29 @@ describe("validateKanbanSettings", () => {
 
   it("rejects start >= end, invalid time format, empty days, and out-of-range limits", () => {
     expect(
-      validateKanbanSettings({ default_max_tasks: -1, windows: [] }),
+      validateKanbanSettings({
+        auto_merge: false,
+        default_max_tasks: -1,
+        windows: [],
+      }),
     ).toContain("默认并发数");
     expect(
       validateKanbanSettings({
+        auto_merge: false,
         default_max_tasks: 3,
         windows: [{ days: "", start: "00:00", end: "09:00", all_day: false, max_tasks: 2 }],
       }),
     ).toContain("至少选择一天");
     expect(
       validateKanbanSettings({
+        auto_merge: false,
         default_max_tasks: 3,
         windows: [{ days: "Mon", start: "12:00", end: "09:00", all_day: false, max_tasks: 2 }],
       }),
     ).toContain("早于结束时间");
     expect(
       validateKanbanSettings({
+        auto_merge: false,
         default_max_tasks: 3,
         windows: [{ days: "Mon", start: "24:00", end: "24:00", all_day: false, max_tasks: 2 }],
       }),
@@ -72,10 +80,35 @@ describe("parseKanbanSettings & RPC wrappers", () => {
       ],
     });
     expect(parsed).toEqual({
+      auto_merge: false,
       default_max_tasks: 0,
       effective_limit: 5,
       running_sessions: 2,
       windows: [{ days: "Mon-Fri", start: "00:00", end: "09:00", all_day: false, max_tasks: 5 }],
+    });
+  });
+
+  it("parses auto_merge safely and sends it on write", async () => {
+    expect(parseKanbanSettings({}).auto_merge).toBe(false);
+    expect(parseKanbanSettings({ auto_merge: "yes" }).auto_merge).toBe(false);
+    expect(parseKanbanSettings({ auto_merge: true }).auto_merge).toBe(true);
+
+    const call = vi.fn().mockResolvedValue({
+      default_max_tasks: 3,
+      windows: [],
+      auto_merge: true,
+      effective_limit: 3,
+      running_sessions: 0,
+    });
+    await writeKanbanSettings(call, {
+      default_max_tasks: 3,
+      windows: [],
+      auto_merge: true,
+    });
+    expect(call).toHaveBeenCalledWith("kanban/settingsWrite", {
+      default_max_tasks: 3,
+      windows: [],
+      auto_merge: true,
     });
   });
 
@@ -89,10 +122,11 @@ describe("parseKanbanSettings & RPC wrappers", () => {
     await readKanbanSettings(call);
     expect(call).toHaveBeenCalledWith("kanban/settingsRead", {});
 
-    await writeKanbanSettings(call, { default_max_tasks: 0, windows: [] });
+    await writeKanbanSettings(call, { default_max_tasks: 0, windows: [], auto_merge: false });
     expect(call).toHaveBeenCalledWith("kanban/settingsWrite", {
       default_max_tasks: 0,
       windows: [],
+      auto_merge: false,
     });
   });
 });

@@ -47,6 +47,7 @@ describe("SettingsKanbanTab", () => {
         windows: [
           { days: "Mon-Fri", start: "00:00", end: "09:00", all_day: false, max_tasks: 5 },
         ],
+        auto_merge: false,
       });
     });
   });
@@ -75,6 +76,7 @@ describe("SettingsKanbanTab", () => {
         windows: [
           { days: "Mon-Fri", start: "00:00", end: "09:00", all_day: false, max_tasks: 5 },
         ],
+        auto_merge: false,
       });
     });
   });
@@ -222,6 +224,63 @@ describe("SettingsKanbanTab", () => {
     expect(screen.queryByRole("alert")).toBeNull();
     expect(call).toHaveBeenCalledTimes(2);
   });
+  it("toggles auto_merge and saves it via kanban/settingsWrite", async () => {
+    const call = vi
+      .fn()
+      .mockResolvedValueOnce({
+        default_max_tasks: 3,
+        windows: [],
+        auto_merge: false,
+        effective_limit: 3,
+        running_sessions: 0,
+      })
+      .mockResolvedValueOnce({
+        default_max_tasks: 3,
+        windows: [],
+        auto_merge: true,
+        effective_limit: 3,
+        running_sessions: 0,
+      });
+
+    render(<SettingsKanbanTab call={call} />);
+    const checkbox = (await screen.findByRole("checkbox", {
+      name: "自动合并",
+    })) as HTMLInputElement;
+    expect(checkbox.checked).toBe(false);
+
+    fireEvent.click(checkbox);
+    expect(checkbox.checked).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => {
+      expect(call).toHaveBeenCalledWith("kanban/settingsWrite", {
+        default_max_tasks: 3,
+        windows: [],
+        auto_merge: true,
+      });
+    });
+  });
+
+  it("renders AutoMerge label in English locale", async () => {
+    const call = vi.fn().mockResolvedValueOnce({
+      default_max_tasks: 3,
+      windows: [],
+      auto_merge: true,
+      effective_limit: 3,
+      running_sessions: 0,
+    });
+
+    render(
+      <I18nProvider language="en">
+        <SettingsKanbanTab call={call} />
+      </I18nProvider>,
+    );
+    const checkbox = (await screen.findByRole("checkbox", {
+      name: "AutoMerge",
+    })) as HTMLInputElement;
+    expect(checkbox.checked).toBe(true);
+  });
+
   it("renders the panel in English under an English provider", async () => {
     const call = vi.fn().mockResolvedValue({
       default_max_tasks: 3,
