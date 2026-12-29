@@ -523,6 +523,29 @@ enum WaiterTick {
     Running,
 }
 
+impl ManagedProcess {
+    /// Process group the `ProcessManager::drop` safety net should still
+    /// signal, if any.
+    ///
+    /// `None` once an explicit `kill()` / `shutdown()` already drained the
+    /// group (`Killed`): re-signalling the historical pid would be a PID-reuse
+    /// hazard, because by the time the last owner drops, that number may
+    /// already name an unrelated process group.
+    #[cfg(unix)]
+    fn drop_signal_target(&self) -> Option<u32> {
+        if self.on_exit != OnExitPolicy::Kill || matches!(self.status, ProcessStatus::Killed) {
+            return None;
+        }
+        // Prefer the live handle's pid; fall back to the recorded pid so a
+        // Kill record whose direct child already exited still reaps the
+        // descendants that remain in its process group.
+        self.child
+            .as_ref()
+            .and_then(|child| child.local_pid())
+            .or(self.pid)
+    }
+}
+
 struct ManagedProcess {
     process_id: String,
     name: Option<String>,
@@ -1371,6 +1394,13 @@ impl Drop for ProcessManager {
             if process.on_exit != OnExitPolicy::Kill {
                 continue;
             }
+            // `Killed` means an explicit `kill()` / `shutdown()` already
+            // terminated and drained the group. Signalling the historical pid
+            // again would be a PID-reuse hazard (the number may already belong
+            // to an unrelated process group by the time the last owner drops).
+            if matches!(process.status, ProcessStatus::Killed) {
+                continue;
+            }
             #[cfg(windows)]
             if let Some(job) = process.job.take() {
                 if let Err(err) = job.terminate(1) {
@@ -1378,18 +1408,8 @@ impl Drop for ProcessManager {
                 }
             }
             #[cfg(unix)]
-            {
-                // Prefer the live handle's pid; fall back to the recorded pid so
-                // a Kill record whose direct child already exited still reaps the
-                // descendants that remain in its process group.
-                let pgid = process
-                    .child
-                    .as_ref()
-                    .and_then(|child| child.local_pid())
-                    .or(process.pid);
-                if let Some(pgid) = pgid {
-                    crate::process_group::signal_process_group(pgid, crate::process_group::SIGKILL);
-                }
+            if let Some(pgid) = process.drop_signal_target() {
+                crate::process_group::signal_process_group(pgid, crate::process_group::SIGKILL);
             }
             if let Some(mut child) = process.child.take() {
                 child.force_kill_sync();
@@ -1627,6 +1647,50 @@ mod tests {
             );
             sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// 显式 `kill()` / `shutdown()` 之后记录仍是 `Killed` 且保留历史 pid；
+    /// `Drop` 不得再对它发信号（PID 复用会误杀无关进程组）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drop_does_not_resignal_already_killed_process() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = std::sync::Arc::new(ProcessManager::new(temp.path().to_path_buf()));
+        let started = manager
+            .start(start_options(&sleep_for(30), "killed"))
+            .await
+            .unwrap();
+        let pid = started.pid.expect("pid while running");
+        assert!(
+            manager
+                .lock_processes()
+                .get(&started.process_id)
+                .and_then(|process| process.drop_signal_target())
+                .is_some(),
+            "a live Kill record must still be a drop target"
+        );
+
+        manager.shutdown().await.unwrap();
+
+        let processes = manager.lock_processes();
+        let record = processes
+            .get(&started.process_id)
+            .expect("record stays registered");
+        assert!(
+            matches!(record.status, ProcessStatus::Killed),
+            "shutdown must mark the record Killed, got {:?}",
+            record.status
+        );
+        assert_eq!(
+            record.pid,
+            Some(pid),
+            "the historical pid stays recorded; that is why Drop must skip it"
+        );
+        assert_eq!(
+            record.drop_signal_target(),
+            None,
+            "Drop must not re-signal a group an explicit kill/shutdown already drained"
+        );
     }
 
     /// `Drop` 绝不能碰 `OnExitPolicy::Keep`：进程在 manager 消失后必须继续活着。
