@@ -106,7 +106,10 @@ impl StdioProcessGuard {
     ///
     /// Best effort, mirroring the supervisor's Job wrapper: if the job cannot
     /// be created or assigned, the child is resumed anyway (with a warning) so
-    /// it runs without tree isolation rather than staying suspended forever.
+    /// it runs without tree isolation. If that fallback resume also fails, the
+    /// still-suspended child is terminated directly — leaving it suspended
+    /// would wedge the subsequent `serve(transport)` handshake until
+    /// `CONNECT_TIMEOUT`.
     #[cfg(windows)]
     fn adopt_windows(pid: Option<u32>) -> Self {
         let Some(pid) = pid else {
@@ -119,7 +122,7 @@ impl StdioProcessGuard {
                     %error,
                     "could not create a Job Object for the MCP child; resuming it without one"
                 );
-                let _ = win_job::resume_process_threads(pid);
+                win_job::resume_or_terminate(pid, "job object creation failed");
                 return Self { job: None };
             }
         };
@@ -128,7 +131,7 @@ impl StdioProcessGuard {
                 %error,
                 "could not assign the MCP child to its Job Object; resuming it without one"
             );
-            let _ = win_job::resume_process_threads(pid);
+            win_job::resume_or_terminate(pid, "job assignment failed");
             return Self { job: None };
         }
         if let Err(error) = win_job::resume_process_threads(pid) {
@@ -143,10 +146,17 @@ impl StdioProcessGuard {
     fn reap(&self) {
         #[cfg(unix)]
         if let Some(pgid) = self.pgid {
-            // SAFETY: `-pgid` names the process group led by this session's own
-            // child, created with `setpgid(0, 0)`; kill only sends a signal.
-            unsafe {
-                libc::kill(-(pgid as libc::pid_t), libc::SIGKILL);
+            // `kill(0, ..)` would signal our own process group and `-pgid`
+            // must not overflow `pid_t`; neither is a valid child group leader.
+            if let Ok(pgid) = libc::pid_t::try_from(pgid)
+                && pgid > 0
+            {
+                // SAFETY: `-pgid` names the process group led by this session's
+                // own child, created with `setpgid(0, 0)`; kill only sends a
+                // signal.
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
             }
         }
         #[cfg(windows)]
@@ -176,7 +186,7 @@ fn configure_stdio_process_group(cmd: &mut tokio::process::Command) {
             }
             #[cfg(target_os = "linux")]
             {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
                 if libc::getppid() != parent_pid {
@@ -193,11 +203,24 @@ fn configure_stdio_process_group(cmd: &mut tokio::process::Command) {
 /// lazily-established connection. The `Arc` lets a call clone the client and
 /// release the lock before awaiting the (long) network call; the lock is held
 /// only to (re)connect and to swap the cached handle.
+///
+/// The client slot itself is shared (`Arc<Mutex<..>>`) because `reload()`
+/// builds fresh `ServerEntry` values for every configured server: an unchanged
+/// server carries its old slot over, so its live connection (and the
+/// `StdioProcessGuard` owning the child's process group) survives the reload.
+/// A changed or removed server leaves its old slot exclusive to the stale
+/// entry, which `close_entry_client` then shuts down gracefully.
 struct ServerEntry {
     config: ServerConfig,
     enabled: AtomicBool,
     tools: Vec<CachedTool>,
-    client: Mutex<Option<Arc<Connection>>>,
+    client: Arc<Mutex<Option<Arc<Connection>>>>,
+}
+
+impl ServerEntry {
+    fn new_client_slot() -> Arc<Mutex<Option<Arc<Connection>>>> {
+        Arc::new(Mutex::new(None))
+    }
 }
 
 /// 一次 reload 里单个 server 的结果。
@@ -334,7 +357,7 @@ impl McpManager {
                     config: sc.clone(),
                     enabled: AtomicBool::new(sc.enabled),
                     tools,
-                    client: Mutex::new(None),
+                    client: ServerEntry::new_client_slot(),
                 }),
             );
         }
@@ -504,13 +527,22 @@ impl McpManager {
                     }
                 }
             };
+            // An unchanged server keeps its live connection across the reload:
+            // the same slot is carried into the new entry, so a running call
+            // (or the cached client) is not silently dropped — and a dropped
+            // `Connection` would bypass `close_entry_client`'s graceful
+            // `client.cancel()` and SIGKILL the stdio child immediately.
+            let client = match reusable {
+                Some(e) => Arc::clone(&e.client),
+                None => ServerEntry::new_client_slot(),
+            };
             next.insert(
                 name.clone(),
                 Arc::new(ServerEntry {
                     config: sc.clone(),
                     enabled: AtomicBool::new(enabled),
                     tools,
-                    client: Mutex::new(None),
+                    client,
                 }),
             );
         }
@@ -837,7 +869,7 @@ impl McpManager {
                 config: cfg,
                 enabled: AtomicBool::new(on),
                 tools: vec![],
-                client: Mutex::new(None),
+                client: ServerEntry::new_client_slot(),
             })
         });
         *self.servers.get_mut().unwrap_or_else(|e| e.into_inner()) = Arc::new(map);
@@ -858,7 +890,7 @@ impl McpManager {
                 config: cfg,
                 enabled: AtomicBool::new(on),
                 tools,
-                client: Mutex::new(None),
+                client: ServerEntry::new_client_slot(),
             }),
         );
         *self.servers.get_mut().unwrap_or_else(|e| e.into_inner()) = Arc::new(map);
@@ -882,7 +914,7 @@ impl McpManager {
                     config: entry.config.clone(),
                     enabled: AtomicBool::new(entry.enabled.load(Ordering::Relaxed)),
                     tools,
-                    client: Mutex::new(None),
+                    client: ServerEntry::new_client_slot(),
                 }),
             );
         }
@@ -3156,6 +3188,76 @@ mod tests {
             report.servers[0].probed,
             "内存快照过期后必须重探(否则永远拿不到新工具名)"
         );
+    }
+
+    /// An unchanged server's live connection must survive a `reload()`: the
+    /// entry is rebuilt, but its client slot is carried over, so the next call
+    /// reuses the connection instead of reconnecting (and dropping the old
+    /// `Connection` would bypass `close_entry_client`'s graceful cancel).
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn reload_keeps_an_unchanged_servers_live_connection() {
+        use rmcp::ServiceExt;
+
+        let _serial = seam_guard();
+        let _seam = SeamGuard;
+        let connects = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory: TestConnector = Arc::new({
+            let connects = Arc::clone(&connects);
+            let calls = Arc::clone(&calls);
+            move || {
+                let connects = Arc::clone(&connects);
+                let calls = Arc::clone(&calls);
+                Box::pin(async move {
+                    connects.fetch_add(1, Ordering::SeqCst);
+                    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                    tokio::spawn(async move {
+                        if let Ok(running) = (EchoServer { calls }).serve(server_io).await {
+                            let _ = running.waiting().await;
+                        }
+                    });
+                    let client: Client = ().serve(client_io).await?;
+                    Ok(client)
+                })
+            }
+        });
+        *TEST_CONNECTOR.lock().unwrap() = Some(factory);
+
+        let dir = tempfile::TempDir::new().unwrap();
+        write_mcp(
+            dir.path(),
+            r#"{"mcpServers":{"fs":{"command":"npx","args":["-y","pkg"]}}}"#,
+        );
+        let mgr = manager_in_sync(dir.path()).await;
+        let after_load = connects.load(Ordering::SeqCst);
+        assert_eq!(after_load, 1, "load probes once");
+
+        let res = mgr.call_tool("fs", "echo", serde_json::json!({})).await;
+        assert!(!res.is_error, "first call must connect: {res:?}");
+        let after_call = connects.load(Ordering::SeqCst);
+        assert_eq!(after_call, 2, "first call establishes one connection");
+
+        let report = mgr.reload(dir.path(), now_unix()).await;
+        assert!(
+            report.servers.iter().all(|s| !s.probed),
+            "unchanged reload must not probe: {report:?}"
+        );
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            after_call,
+            "reload must not open a new connection for an unchanged server"
+        );
+
+        let res = mgr.call_tool("fs", "echo", serde_json::json!({})).await;
+        assert!(!res.is_error, "call after reload must succeed: {res:?}");
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            after_call,
+            "call after reload must reuse the carried-over live connection"
+        );
+
+        mgr.shutdown().await;
     }
 
     // ---- process-group / Job isolation for stdio children ----

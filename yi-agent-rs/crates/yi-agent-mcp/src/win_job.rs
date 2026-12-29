@@ -29,7 +29,7 @@ use windows_sys::Win32::System::JobObjects::{
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{
     OpenProcess, OpenThread, PROCESS_SET_QUOTA, PROCESS_TERMINATE, ResumeThread,
-    THREAD_SUSPEND_RESUME,
+    THREAD_SUSPEND_RESUME, TerminateProcess,
 };
 
 /// Resume every thread of `pid` that is still suspended (see the supervisors'
@@ -94,6 +94,50 @@ pub(crate) fn resume_process_threads(pid: u32) -> io::Result<()> {
         }));
     }
     Ok(())
+}
+
+/// Resume a child spawned suspended, terminating it when the resume fails so a
+/// suspended process is never left behind (mirrors the supervisors' helper).
+///
+/// Returns `true` when the child was resumed; `false` when it had to be
+/// terminated (the caller should then drop the connection).
+#[cfg(windows)]
+pub(crate) fn resume_or_terminate(pid: u32, reason: &str) -> bool {
+    match resume_process_threads(pid) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                reason,
+                "could not resume the suspended MCP child; terminating it"
+            );
+            if let Err(err) = terminate_pid(pid) {
+                tracing::warn!(%err, "could not terminate the suspended MCP child");
+            }
+            false
+        }
+    }
+}
+
+/// Terminate a process by pid directly (used for a suspended child that could
+/// not be resumed after a Job Object fallback).
+#[cfg(windows)]
+fn terminate_pid(pid: u32) -> io::Result<()> {
+    // SAFETY: `pid` belongs to a child this process just spawned.
+    let process = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    if process.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `process` is a live handle with PROCESS_TERMINATE access.
+    let ok = unsafe { TerminateProcess(process, 1) };
+    let result = if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    };
+    // SAFETY: `process` is owned by this call and no longer needed.
+    unsafe { CloseHandle(process) };
+    result
 }
 
 /// A Job Object owning a stdio MCP child's process tree.
