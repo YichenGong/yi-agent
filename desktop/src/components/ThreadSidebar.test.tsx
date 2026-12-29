@@ -3101,6 +3101,83 @@ describe("多选右键菜单", () => {
   });
 });
 
+describe("ThreadSidebar 行内浮层 containment 豁免标记", () => {
+  it("打开会话右键菜单或键盘触发菜单时仅目标行带 data-row-popover-open，关闭后移除", () => {
+    const pinnedA = { ...thread("a", "A", "/work/projA"), pinned: true, updated_at: 300 };
+    const groupsWithPinnedA: WorkspaceGroup[] = [
+      {
+        workspace: "/work/projA",
+        exists: true,
+        threads: [pinnedA, { ...thread("b", "B", "/work/projA"), pinned: false, updated_at: 200 }],
+        groups: [{ id: "grp-1", name: "登录模块", description: "", threadIds: ["a"] }],
+      },
+    ];
+    const { container } = renderSidebar({ pinned: [pinnedA], groups: groupsWithPinnedA });
+    // 组框默认折叠，成员行不渲染——展开后才拿到「同一会话的组内行」。
+    fireEvent.click(screen.getByLabelText("展开分组 登录模块"));
+
+    const pinnedRowA = container.querySelector<HTMLElement>('[data-pinned-row][data-thread-row="a"]')!;
+    const groupRowA = container.querySelector<HTMLElement>('[data-group-row][data-thread-row="a"]')!;
+    const rowB = container.querySelector<HTMLElement>('[data-group-row][data-thread-row="b"]')!;
+
+    // 初始状态均不带标记
+    expect(pinnedRowA.hasAttribute("data-row-popover-open")).toBe(false);
+    expect(groupRowA.hasAttribute("data-row-popover-open")).toBe(false);
+    expect(rowB.hasAttribute("data-row-popover-open")).toBe(false);
+
+    // 右键置顶区 A：仅置顶区 A 带标记，分组区 A 与 B 均不带
+    fireEvent.contextMenu(pinnedRowA);
+    expect(pinnedRowA.hasAttribute("data-row-popover-open")).toBe(true);
+    expect(groupRowA.hasAttribute("data-row-popover-open")).toBe(false);
+    expect(rowB.hasAttribute("data-row-popover-open")).toBe(false);
+
+    // 点击遮罩关闭菜单：标记移除
+    fireEvent.click(container.querySelector<HTMLElement>("[data-thread-menu-overlay]")!);
+    expect(pinnedRowA.hasAttribute("data-row-popover-open")).toBe(false);
+
+    // 键盘 Enter 打开组内在组框里的行 B 的菜单：仅 B 带标记；按 Escape 关闭后移除
+    fireEvent.keyDown(rowB, { key: "Enter" });
+    expect(rowB.hasAttribute("data-row-popover-open")).toBe(true);
+    expect(pinnedRowA.hasAttribute("data-row-popover-open")).toBe(false);
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(rowB.hasAttribute("data-row-popover-open")).toBe(false);
+  });
+
+  it("组长行打开头像选择器时带 data-row-popover-open，关闭后移除", () => {
+    const g: WorkspaceGroup[] = [
+      {
+        workspace: "/work/projA",
+        exists: true,
+        threads: [
+          { ...thread("lead-1", "组长", "/work/projA"), role: "lead", updated_at: 300 },
+          { ...thread("t-1", "普通会话", "/work/projA"), updated_at: 200 },
+        ],
+      },
+    ];
+    const onSetLeadAvatar = vi.fn();
+
+    const { container } = renderSidebar({
+      groups: g,
+      leadAgentEnabled: true,
+      onSetLeadAvatar,
+    });
+    const leadRow = container.querySelector<HTMLElement>('[data-thread-row="lead-1"]')!;
+    const normalRow = container.querySelector<HTMLElement>('[data-thread-row="t-1"]')!;
+
+    expect(leadRow.hasAttribute("data-row-popover-open")).toBe(false);
+    expect(normalRow.hasAttribute("data-row-popover-open")).toBe(false);
+
+    const avatarBtn = leadRow.querySelector<HTMLButtonElement>('button[aria-haspopup="dialog"]')!;
+    fireEvent.click(avatarBtn);
+    expect(leadRow.hasAttribute("data-row-popover-open")).toBe(true);
+    expect(normalRow.hasAttribute("data-row-popover-open")).toBe(false);
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(leadRow.hasAttribute("data-row-popover-open")).toBe(false);
+  });
+});
+
 describe("ThreadSidebar Workspaces 区域与图标", () => {
   it("渲染 Workspaces 标题行，默认收起桌面搜索框，点击放大镜展开并聚焦", () => {
     const { container } = renderSidebar();

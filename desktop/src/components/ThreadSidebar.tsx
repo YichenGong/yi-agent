@@ -1516,6 +1516,14 @@ export const ThreadSidebar = memo(function ThreadSidebar({
       menu.anchorRowKind === rowKind &&
       threadMenuState !== null &&
       threadMenuState.count > 0;
+    // 行内浮层（会话菜单 / 组长头像选择器）渲染在行 div 内部，而会话行带
+    // `content-visibility: auto` 会裁掉溢出内容。这里只给「宿主行」打标记，
+    // CSS 侧据此放宽裁切，别的行不受影响。
+    // 注意：标记只落在真正承载浮层的行上——置顶区与组框内可能是同一条会话的
+    // 两行，只有被点击那一行带标记。
+    const isAvatarMenuOpen =
+      isLead && Boolean(onSetLeadAvatar) && avatarMenuId === thread.thread_id;
+    const hasOpenRowPopover = isThreadMenuOpen || isAvatarMenuOpen;
     const dataAttr =
       rowKind === "pinned" ? { "data-pinned-row": "" } : { "data-group-row": "" };
     // 「移出分组」的落点只认会话行：拖动一批组内成员时，悬停到框外任意一行都能
@@ -1526,6 +1534,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
         key={thread.thread_id}
         {...dataAttr}
         {...(isLead ? { "data-lead-row": "" } : {})}
+        {...(hasOpenRowPopover ? { "data-row-popover-open": "" } : {})}
         data-thread-row={thread.thread_id}
         aria-current={active ? "true" : undefined}
         // 指针拖拽：按下先只记起点，越过 4px 阈值才算拖（否则仍是点击）。
