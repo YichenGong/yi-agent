@@ -234,7 +234,7 @@ pub enum RuntimeEvent {
 }
 
 impl RuntimeEvent {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::RuntimeDraining => "runtime_draining",
             Self::RuntimeRecovered => "runtime_recovered",

@@ -5012,3 +5012,243 @@ fn record_turn_finished_performs_exactly_one_atomic_write() {
         "a no-op turn finish must perform zero writes"
     );
 }
+
+// -----------------------------------------------------------------
+// `scan_transcript_readonly`：组长只读视野的唯一入口（零磁盘副作用）。
+// 三条分支：空目录/仅 meta（无 DB）、未迁移 legacy `.jsonl`、已迁移 SQLite。
+// -----------------------------------------------------------------
+
+/// 断言 `threads.db` 及其 WAL/SHM 伴随文件都不存在。
+fn assert_no_db_files(root: &Path, context: &str) {
+    for name in ["threads.db", "threads.db-wal", "threads.db-shm"] {
+        let path = root.join(name);
+        assert!(
+            !path.exists(),
+            "{context}: read-only scan must not create {}",
+            path.display()
+        );
+    }
+}
+
+fn log_line(items: Vec<Item>) -> String {
+    serde_json::to_string(&turn(items, vec![])).unwrap()
+}
+
+fn agent_item(id: &str, text: &str) -> Item {
+    Item::AgentMessage {
+        id: id.into(),
+        text: text.into(),
+    }
+}
+
+#[test]
+fn scan_transcript_readonly_on_an_empty_dir_creates_no_database_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = ThreadStore::new(dir.path());
+
+    // 空目录（连 root 都还没有）：不存在的 thread 不应被凭空「发现」。
+    assert!(s.scan_transcript_readonly("thread-1", 5).unwrap().is_none());
+    assert_no_db_files(s.root(), "empty dir, missing thread");
+
+    // 建好 root 再扫一次：依然什么都不建。
+    std::fs::create_dir_all(s.root()).unwrap();
+    assert!(s.scan_transcript_readonly("thread-1", 5).unwrap().is_none());
+    assert_no_db_files(s.root(), "empty dir, existing root");
+
+    // 只有 `.meta.json`（无 `.jsonl`、无 DB）的极老空会话：`exists` 命中 meta，
+    // 返回空扫描而不是 `None`，但仍然不创建 DB。
+    write_meta(&s, &meta("thread-1"));
+    let scan = s
+        .scan_transcript_readonly("thread-1", 5)
+        .unwrap()
+        .expect("meta-only thread must be known");
+    assert_eq!(scan.total_items, 0);
+    assert!(scan.last_agent_text.is_none());
+    assert!(scan.tail_items.is_empty());
+    assert_no_db_files(s.root(), "meta-only thread");
+}
+
+#[test]
+fn scan_transcript_readonly_streams_a_legacy_log_without_migrating_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = ThreadStore::new(dir.path());
+    std::fs::create_dir_all(s.root()).unwrap();
+
+    let lines = [
+        log_line(vec![
+            restore_user_item("u-1", "question"),
+            agent_item("a-1", "answer one"),
+        ]),
+        log_line(vec![
+            restore_user_item("u-2", "follow up"),
+            agent_item("a-2", "   "),
+            agent_item("a-3", "answer three"),
+        ]),
+    ];
+    let log_bytes = format!("{}\n", lines.join("\n"));
+    write_file(&s.log_path("thread-1"), log_bytes.as_bytes());
+
+    let scan = s
+        .scan_transcript_readonly("thread-1", 2)
+        .unwrap()
+        .expect("legacy thread must be known");
+    assert_eq!(scan.total_items, 5);
+    assert_eq!(scan.last_agent_text.as_deref(), Some("answer three"));
+    let tail_ids: Vec<Option<&str>> = scan
+        .tail_items
+        .iter()
+        .map(crate::protocol::item_id)
+        .collect();
+    assert_eq!(tail_ids, vec![Some("a-2"), Some("a-3")]);
+
+    // 绝不做 `.jsonl -> SQLite` 懒迁移：源文件原样保留，改名目标与 DB 都不出现。
+    assert_eq!(
+        std::fs::read(s.log_path("thread-1")).unwrap(),
+        log_bytes.as_bytes()
+    );
+    assert!(
+        !s.migrated_log_path("thread-1").exists(),
+        "read-only scan must not rename the legacy log"
+    );
+    assert_no_db_files(s.root(), "legacy log scan");
+
+    // keep_tail = 0 只算计数与最后结论，不留窗口。
+    let bare = s.scan_transcript_readonly("thread-1", 0).unwrap().unwrap();
+    assert_eq!(bare.total_items, 5);
+    assert_eq!(bare.last_agent_text.as_deref(), Some("answer three"));
+    assert!(bare.tail_items.is_empty());
+    assert_no_db_files(s.root(), "legacy log scan with keep_tail = 0");
+}
+
+#[test]
+fn scan_transcript_readonly_matches_the_raw_db_scan_on_a_migrated_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = ThreadStore::new(dir.path());
+    s.create(&meta("thread-1")).unwrap();
+    s.append_turn(
+        "thread-1",
+        &turn(
+            vec![
+                restore_user_item("u-1", "hello"),
+                agent_item("a-1", "first reply"),
+            ],
+            vec![],
+        ),
+    )
+    .unwrap();
+    s.append_turn(
+        "thread-1",
+        &turn(
+            vec![
+                restore_user_item("u-2", "again"),
+                agent_item("a-2", "last reply"),
+            ],
+            vec![],
+        ),
+    )
+    .unwrap();
+
+    let db_path = s.root().join("threads.db");
+    assert!(db_path.exists(), "append_turn must have created threads.db");
+
+    // 原路径：`db::open_read_only` + `db::scan`。
+    let conn = super::db::open_read_only(&db_path)
+        .unwrap()
+        .expect("migrated DB must open read-only");
+    let raw = super::db::scan(&conn, "thread-1", 3).unwrap();
+
+    let via_store = s
+        .scan_transcript_readonly("thread-1", 3)
+        .unwrap()
+        .expect("migrated thread must be known");
+
+    assert_eq!(via_store.total_items, raw.total_items);
+    assert_eq!(via_store.total_items, 4);
+    assert_eq!(via_store.last_agent_text, raw.last_agent_text);
+    assert_eq!(via_store.last_agent_text.as_deref(), Some("last reply"));
+    assert_eq!(via_store.tail_items, raw.tail_items);
+    assert_eq!(via_store.tail_items.len(), 3);
+}
+
+/// 断言 `threads.db` 已存在但没有任何 WAL/SHM 伴随文件（干净关闭的库）。
+fn assert_no_wal_sidecars(root: &Path, context: &str) {
+    for name in ["threads.db-wal", "threads.db-shm"] {
+        let path = root.join(name);
+        assert!(
+            !path.exists(),
+            "{context}: read-only scan must not create {}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn scan_transcript_readonly_of_an_unknown_thread_on_a_closed_db_creates_no_sidecars() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = ThreadStore::new(dir.path());
+    s.create(&meta("thread-1")).unwrap();
+    s.append_turn(
+        "thread-1",
+        &turn(
+            vec![
+                restore_user_item("u-1", "hello"),
+                agent_item("a-1", "first reply"),
+            ],
+            vec![],
+        ),
+    )
+    .unwrap();
+
+    // `append_turn` 的写连接已关闭：`threads.db` 存在且 WAL 已 checkpoint 掉。
+    assert!(s.root().join("threads.db").exists());
+    assert_no_wal_sidecars(s.root(), "cleanly closed db before scan");
+
+    // 不存在的 thread id 对着一个真实干净的 `threads.db` 扫描：必须 `Ok(None)`，
+    // 且不得以 live 模式打开库而重新造出 `-wal`/`-shm`。
+    assert!(
+        s.scan_transcript_readonly("no-such-thread", 5)
+            .unwrap()
+            .is_none()
+    );
+    assert_no_wal_sidecars(s.root(), "unknown thread id");
+
+    // 已存在的 thread 仍然正常可读（只读路径未被破坏）。
+    let scan = s
+        .scan_transcript_readonly("thread-1", 2)
+        .unwrap()
+        .expect("existing thread must be known");
+    assert_eq!(scan.total_items, 2);
+    assert_eq!(scan.last_agent_text.as_deref(), Some("first reply"));
+    assert_no_wal_sidecars(s.root(), "known thread id");
+}
+
+#[test]
+fn scan_transcript_readonly_finds_a_db_only_thread_without_meta() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = ThreadStore::new(dir.path());
+    s.create(&meta("thread-1")).unwrap();
+    s.append_turn(
+        "thread-1",
+        &turn(
+            vec![
+                restore_user_item("u-1", "hello"),
+                agent_item("a-1", "first reply"),
+            ],
+            vec![],
+        ),
+    )
+    .unwrap();
+    // 极老会话的形态：SQLite 里有行，但 `.meta.json` 已不在。
+    std::fs::remove_file(s.meta_path("thread-1")).unwrap();
+    assert!(!s.meta_exists("thread-1"));
+    assert_no_wal_sidecars(s.root(), "cleanly closed db before scan");
+
+    let scan = s
+        .scan_transcript_readonly("thread-1", 2)
+        .unwrap()
+        .expect("a thread with rows in the db must be known");
+    assert_eq!(scan.total_items, 2);
+    assert_eq!(scan.last_agent_text.as_deref(), Some("first reply"));
+    assert_eq!(scan.tail_items.len(), 2);
+    assert_no_wal_sidecars(s.root(), "db-only thread");
+}
