@@ -34,7 +34,7 @@
 - Consumes: `DraftThread`, `ComposerActionsDeps` (`draftThread`, `updateDraft`, `setDraftError`, `clearDraft`, `isMobile`, `sideSessionRef`, `ensureRuntimeActiveRef`, `persistentModeFlagEnabled`).
 - Produces: `DraftThread.persistentMode?: boolean`, i18n keys `app.persistentNotReady` and `app.draftSlashNeedsMessage`, draft-aware `onSlashCommand` and `submitDraftThread`, draft-aware `MainLayout` `persistentBadge`.
 
-- [ ] **Step 1: Extend `DraftThread` type with `persistentMode?: boolean`**
+- [x] **Step 1: Extend `DraftThread` type with `persistentMode?: boolean`**
 
 Edit `desktop/src/lib/draftThread.ts`:
 
@@ -49,7 +49,7 @@ Edit `desktop/src/lib/draftThread.ts`:
 }
 ```
 
-- [ ] **Step 2: Write failing tests in `desktop/src/hooks/useComposerActions.test.tsx`**
+- [x] **Step 2: Write failing tests in `desktop/src/hooks/useComposerActions.test.tsx`**
 
 In `describe("useComposerActions /persistent", ...)`, update the existing side-session test to pass `isMobile: true` and add the 5 new test cases right after it:
 
@@ -286,12 +286,12 @@ In `describe("useComposerActions /persistent", ...)`, update the existing side-s
   });
 ```
 
-- [ ] **Step 3: Run tests to verify RED**
+- [x] **Step 3: Run tests to verify RED**
 
 Run: `cd desktop && npx vitest run src/hooks/useComposerActions.test.tsx -t "persistent|草稿态"`
 Expected: FAIL on all 5 newly added tests.
 
-- [ ] **Step 4: Add aligned i18n keys and initialize `persistentMode: false` on new drafts**
+- [x] **Step 4: Add aligned i18n keys and initialize `persistentMode: false` on new drafts**
 
 1. Edit `desktop/src/lib/i18n/messages/zh/shell.ts` after `"app.persistentInSide"`:
 
@@ -321,7 +321,7 @@ Expected: FAIL on all 5 newly added tests.
     };
 ```
 
-- [ ] **Step 5: Implement Desktop fixes in `useComposerActions.ts` and `MainLayout.tsx`**
+- [x] **Step 5: Implement Desktop fixes in `useComposerActions.ts` and `MainLayout.tsx`**
 
 1. In `desktop/src/hooks/useComposerActions.ts` (`onSlashCommand` entry):
 
@@ -426,12 +426,12 @@ Expected: FAIL on all 5 newly added tests.
               }
 ```
 
-- [ ] **Step 6: Run Desktop tests and typecheck**
+- [x] **Step 6: Run Desktop tests and typecheck**
 
 Run: `cd desktop && npx tsc --noEmit && npx vitest run`
 Expected: PASS (0 TS errors, all Desktop tests including i18n alignment green).
 
-- [ ] **Step 7: Commit Task 1**
+- [x] **Step 7: Commit Task 1**
 
 ```bash
 git add desktop/src/lib/draftThread.ts \
@@ -456,7 +456,7 @@ git commit -m "fix(desktop): support /persistent in draft threads and fix side/c
 - Consumes: `SlashCommand::from_name`, `TuiApp::execute_slash_command`, `sync_command_popup`.
 - Produces: Correct `KeyCode::Enter` routing when `CommandPopup` is open with empty filtered candidates.
 
-- [ ] **Step 1: Write failing keypress regression test in `yi-agent-rs/crates/yi-agent/src/tui/app/tests.rs`**
+- [x] **Step 1: Write failing keypress regression test in `yi-agent-rs/crates/yi-agent/src/tui/app/tests.rs`**
 
 Add right after `persistent_slash_is_rejected_when_the_flag_is_off`:
 
@@ -538,12 +538,12 @@ fn persistent_slash_via_keypress_with_popup_when_flag_is_off_shows_flag_notice()
 }
 ```
 
-- [ ] **Step 2: Run test to verify RED**
+- [x] **Step 2: Run test to verify RED**
 
 Run: `cd yi-agent-rs && cargo test -p yi-agent persistent_slash_via_keypress_with_popup_when_flag_is_off_shows_flag_notice`
 Expected: FAIL because `labels` contains `"未知命令: /persistent"` instead of the flag notice.
 
-- [ ] **Step 3: Implement minimal fallback in `yi-agent-rs/crates/yi-agent/src/tui/app/input_routing.rs`**
+- [x] **Step 3: Implement minimal fallback in `yi-agent-rs/crates/yi-agent/src/tui/app/input_routing.rs`**
 
 In the `KeyCode::Enter` arm inside `if popup.is_some()` (around lines 601–634), update the `else` branch when `selected` is `None`:
 
@@ -595,7 +595,7 @@ In the `KeyCode::Enter` arm inside `if popup.is_some()` (around lines 601–634)
                         }
 ```
 
-- [ ] **Step 4: Run TUI tests and formatting / CI-fast verification**
+- [x] **Step 4: Run TUI tests and formatting / CI-fast verification**
 
 Run:
 ```bash
@@ -603,7 +603,7 @@ cd yi-agent-rs && cargo test -p yi-agent persistent_slash && cargo fmt --all && 
 ```
 Expected: PASS.
 
-- [ ] **Step 5: Commit Task 2**
+- [x] **Step 5: Commit Task 2**
 
 ```bash
 git add yi-agent-rs/crates/yi-agent/src/tui/app/input_routing.rs \
