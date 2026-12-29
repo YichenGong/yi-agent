@@ -27,7 +27,7 @@ import { configReadParams } from "../lib/configRequest";
 import { formatActivationError, formatError } from "../lib/errorMessage";
 import { pickImageFiles } from "../lib/imagePicker";
 import { isHeic, uploadImage } from "../lib/imageUpload";
-import type { ImageReadCall } from "../lib/useImageData";
+import type { RpcCall } from "../lib/rpcCall";
 import { superpowersInstallPrompt } from "../lib/kanbanGuide";
 import { draftLinksToWire, type DraftInlineLink } from "../lib/inlineLinks";
 import { DRAFT_ATTACHMENT_KEY, type DraftThread } from "../lib/draftThread";
@@ -170,7 +170,8 @@ export interface ComposerActionsDeps {
   current: ThreadView | null;
   markKanbanGuideSeen: () => void;
   setKanbanGuideOpen: (open: boolean) => void;
-  imageCall: ImageReadCall;
+  /** 转发到当前活动 client 的 RPC 接缝（图片上传走 `image/upload`）。 */
+  rpcCall: RpcCall;
   maybePrewarmRuntime: (id: string) => void;
   tr: TranslateFn;
   /** 当前草稿态（null = 不在草稿态）。草稿提交、附件归属都据它分流。 */
@@ -248,7 +249,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     current,
     markKanbanGuideSeen,
     setKanbanGuideOpen,
-    imageCall,
+    rpcCall,
     maybePrewarmRuntime,
     tr,
     draftThread = null,
@@ -1294,7 +1295,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
       try {
         // 上传成功即以服务端返回的**工作区相对路径**入列：`image/read` 以会话 cwd
         // 为根，只有这个路径能读回缩略图（OS 对话框给的绝对路径做不到）。
-        const { uploadId, path } = await uploadImage(imageCall, id, file);
+        const { uploadId, path } = await uploadImage(rpcCall, id, file);
         accepted.push({
           path,
           name: file.name,

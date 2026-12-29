@@ -16,7 +16,7 @@ import { buildIslandModel, type IslandModel } from "../lib/island/model";
 import { islandModelsEqual } from "../lib/island/report";
 import { writeDynamicIsland } from "../lib/dynamicIsland";
 import { isTauriRuntime, isWindows } from "../lib/platform";
-import type { HostSettingsCall } from "../lib/dynamicIsland";
+import type { RpcCall } from "../lib/rpcCall";
 import type { Slot } from "../lib/slots";
 import type { ThreadStore } from "../lib/threadStore";
 
@@ -26,7 +26,8 @@ export interface UseDynamicIslandDeps {
   setIslandEnabled: (next: boolean) => void;
   /** 用户是否亲手拨过开关：拨过之后，在途的 `ui/settings/read` 必须让位。 */
   islandTouchedRef: { current: boolean };
-  hostCall: HostSettingsCall;
+  /** 转发到当前活动 client 的 RPC 接缝（`ui/settings/write` 落盘开关）。 */
+  rpcCall: RpcCall;
   setCurrentError: (message: string) => void;
   isMobile: boolean;
   store: ThreadStore;
@@ -60,7 +61,7 @@ export function useDynamicIsland({
   islandEnabled,
   setIslandEnabled,
   islandTouchedRef,
-  hostCall,
+  rpcCall,
   setCurrentError,
   isMobile,
   store,
@@ -82,7 +83,7 @@ export function useDynamicIsland({
   const onToggleDynamicIsland = async (next: boolean) => {
     islandTouchedRef.current = true;
     try {
-      await writeDynamicIsland(hostCall, next);
+      await writeDynamicIsland(rpcCall, next);
     } catch (e) {
       // `setCurrentError` 经 `store.setSessionError` 写入并广播，红条会自己出现。
       setCurrentError(formatError(e));

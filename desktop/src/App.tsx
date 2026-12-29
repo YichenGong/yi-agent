@@ -267,7 +267,7 @@ export default function App() {
 
   /**
    * 旁支的图片读取**一律拒绝**：旁支正文已经剥掉媒体引用（`sideItemsForChat`），
-   * 这道函数只是 `ImageReadCall` 类型上必填的那个接缝。绝不传父的 `imageCall`
+   * 这道函数只是 `ImageReadCall` 类型上必填的那个接缝。绝不传父的 `rpcCall`
    * ——那会拿宿主去读一张属于父会话、在旁支进程里根本不存在的图。
    */
   const rejectImageRead = useMemo<ImageReadCall>(
@@ -765,7 +765,7 @@ export default function App() {
   // 整体搬进 hook，见 `hooks/useSettingsState.ts`。跨关注点的编排不在这里：
   // 生命周期 effect 里那几处（跟随 `ui/settings/updated`、采纳首屏 read、4401
   // 进重配、握手成功重新武装提示）与 JSX（`SettingsDialog`/`PairingScreen`/
-  // `OnboardingWizard`，后者的 `onDone` 还要 `restartSidecar`/`modelCall`）都留在
+  // `OnboardingWizard`，后者的 `onDone` 还要 `restartSidecar`/`rpcCall`）都留在
   // App，只把引用改成 `prefs.*`。`changeTheme` 的写失败要落一条对话红字并强制
   // 重渲染，故 `force`/`setCurrentError` 作为参数注入。
   //
@@ -1390,25 +1390,17 @@ export default function App() {
   // 下面这组接缝要用当前会话 id（异步回写时的防串写守卫），取别名与 `sess` 同源。
   const currentIdRef = sess.currentIdRef;
 
-  // 一组「只闭合 clientRef 的转发接缝」统一由 `useAppServices` 构造，理由见该文件
-  // 头注释：每个都是设置面板的 effect 依赖，身份必须恒定。
-  const {
-    hostCall,
-    modelCall,
-    skillsCall,
-    mcpCall,
-    websearchCall,
-    runtimeSettingsCall,
-    kanbanCall,
-    kanbanSettingsCall,
-    imageCall,
-    remoteCall,
-    loadFullToolItem,
-  } = useAppRpcSeams({ clientRef, currentIdRef, store });
-
+  // 一组「只闭合 clientRef 的转发接缝」统一由 `useAppRpcSeams` 构造，理由见该文件
+  // 头注释：每个都是设置面板的 effect 依赖，身份必须恒定。原本 9 个同形别名
+  // （`hostCall`/`modelCall`/...）现已收敛成一个 `rpcCall`。
+  const { rpcCall, kanbanSettingsCall, loadFullToolItem } = useAppRpcSeams({
+    clientRef,
+    currentIdRef,
+    store,
+  });
 
   /**
-   * 「实验功能」Tab 的宿主接缝。理由同 `hostCall`：只闭合 `clientRef`，空依赖
+   * 「实验功能」Tab 的宿主接缝。理由同 `rpcCall`：只闭合 `clientRef`，空依赖
    * 即稳定；换新身份会让面板的读取 effect 重跑。
    *
    * **写入成功后必须把开关值回灌到这里**。这些值原本只在握手时读一次，而用户
@@ -1502,7 +1494,7 @@ export default function App() {
   const onToggleInferenceTelemetry = useCallback(
     (next: boolean) => {
       inferenceTelemetryTouchedRef.current = true;
-      void writeInferenceTelemetry(hostCall, next)
+      void writeInferenceTelemetry(rpcCall, next)
         .then(() => {
           setInferenceTelemetryEnabled(next);
           if (!next) telemetryStoreRef.current?.clearAll();
@@ -1511,7 +1503,7 @@ export default function App() {
           // 落盘失败保持原状态，避免出现「看着开着、其实没存下来」的开关。
         });
     },
-    [hostCall],
+    [rpcCall],
   );
 
   /**
@@ -1524,7 +1516,7 @@ export default function App() {
   const onToggleLiveStage = useCallback(
     (next: boolean) => {
       liveStageTouchedRef.current = true;
-      void writeLiveStage(hostCall, next)
+      void writeLiveStage(rpcCall, next)
         .then(() => {
           setLivePreviewEnabled(next);
         })
@@ -1532,7 +1524,7 @@ export default function App() {
           // 落盘失败保持原状态，避免出现「看着开着、其实没存下来」的开关。
         });
     },
-    [hostCall],
+    [rpcCall],
   );
 
   /**
@@ -1543,7 +1535,7 @@ export default function App() {
   const onToggleCesDemo = useCallback(
     (next: boolean) => {
       cesDemoTouchedRef.current = true;
-      void writeCesDemo(hostCall, next)
+      void writeCesDemo(rpcCall, next)
         .then(() => {
           setCesDemoEnabled(next);
         })
@@ -1551,7 +1543,7 @@ export default function App() {
           // 落盘失败保持原状态，避免出现「看着开着、其实没存下来」的开关。
         });
     },
-    [hostCall],
+    [rpcCall],
   );
 
   // Context 里的「宿主能力」表：只放稳定引用（store / registry / 已稳定的接缝）。
@@ -1565,17 +1557,11 @@ export default function App() {
       registry: registryRef.current,
       rpc,
       localRpc,
-      remoteCall,
+      rpcCall,
       hostInvoke: defaultHostInvoke,
-      modelCall,
-      skillsCall,
-      mcpCall,
-      websearchCall,
-      runtimeSettingsCall,
       runtimeSettingsSubscribe,
       kanbanSettingsCall,
       flagsCall,
-      imageCall,
       loadFullToolItem,
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 见上：引用恒定
@@ -2010,7 +1996,7 @@ export default function App() {
     current,
     markKanbanGuideSeen,
     setKanbanGuideOpen,
-    imageCall,
+    rpcCall,
     maybePrewarmRuntime,
     tr,
     draftThread,
@@ -2543,7 +2529,7 @@ export default function App() {
     islandEnabled,
     setIslandEnabled,
     islandTouchedRef,
-    hostCall,
+    rpcCall,
     setCurrentError,
     isMobile,
     store,
@@ -3193,7 +3179,7 @@ export default function App() {
       changeThreadEffort,
       setThreadMode,
     },
-    seams: { modelCall, skillsCall, kanbanCall, imageCall, loadFullToolItem, hostCall },
+    seams: { rpcCall, loadFullToolItem },
     composer: {
       send,
       onSlashCommand,

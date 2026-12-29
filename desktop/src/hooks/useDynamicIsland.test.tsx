@@ -16,7 +16,7 @@ function makeDeps(overrides: Partial<UseDynamicIslandDeps> = {}): UseDynamicIsla
     islandEnabled: true,
     setIslandEnabled: vi.fn(),
     islandTouchedRef: { current: false },
-    hostCall: vi.fn(async () => ({})),
+    rpcCall: vi.fn(async () => ({})) as never,
     setCurrentError: vi.fn(),
     isMobile: false,
     store: new ThreadStore(),

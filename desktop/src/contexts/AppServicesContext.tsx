@@ -7,20 +7,11 @@ import {
 
 import type { ClientRegistry } from "../lib/clientRegistry";
 import type { KanbanSettingsCall } from "../lib/kanbanSettings";
-import type { McpCall } from "../lib/mcp";
 import type { RpcClient } from "../lib/rpc";
-import type { RuntimeSettingsCall } from "../lib/runtimeSettings";
-import type { SkillsCall } from "../lib/skills";
+import type { RpcCall } from "../lib/rpcCall";
 import type { SubagentRailStore } from "../lib/subagents";
 import type { ThreadStore } from "../lib/threadStore";
-import type { ImageReadCall } from "../lib/useImageData";
-import type { WebSearchCall } from "../lib/websearch";
 import type { FlagsCall } from "../components/SettingsFlagsTab";
-// 规格里叫 `ModelCall`，仓库里同形状的类型定义在「模型」Tab 旁（`SettingsModelsTab`
-// 的 `ModelsCall`）。按「从实际定义文件导入精确类型」的要求别名过来，字段名仍沿用
-// 规格里的 `modelCall`。
-import type { ModelsCall as ModelCall } from "../components/SettingsModelsTab";
-import type { RemoteCall } from "../components/SettingsRemoteTab";
 import type { RemoteInvoke } from "../RemoteSettings";
 
 /**
@@ -51,28 +42,16 @@ export interface AppServices {
   rpc: () => RpcClient | null;
   /** 取**本机**槽位的客户端：全局偏好只写本机。 */
   localRpc: () => RpcClient | null;
-  /** 「远程访问」Tab 的 RPC 接缝。 */
-  remoteCall: RemoteCall;
+  /** 宿主 RPC 接缝：转发到当前活动槽位的 client（各设置 Tab 与图片读取共用）。 */
+  rpcCall: RpcCall;
   /** 宿主 IPC 接缝（走 Tauri 命令而非 RPC）。 */
   hostInvoke: RemoteInvoke;
-  /** 「模型」Tab 的 RPC 接缝。 */
-  modelCall: ModelCall;
-  /** 「技能」Tab 的 RPC 接缝。 */
-  skillsCall: SkillsCall;
-  /** 「MCP」Tab 的 RPC 接缝。 */
-  mcpCall: McpCall;
-  /** 「网页搜索」Tab 的 RPC 接缝。 */
-  websearchCall: WebSearchCall;
-  /** 「运行参数」Tab 的 RPC 接缝。 */
-  runtimeSettingsCall: RuntimeSettingsCall;
   /** 「运行参数」Tab 的失效订阅接缝。 */
   runtimeSettingsSubscribe: RuntimeSettingsSubscribe;
   /** 「看板」设置页的 RPC 接缝。 */
   kanbanSettingsCall: KanbanSettingsCall;
   /** 「实验功能」Tab 的 RPC 接缝。 */
   flagsCall: FlagsCall;
-  /** 图片分片读取接缝（`image/read`）。 */
-  imageCall: ImageReadCall;
   /**
    * 按需取回一条被截断的 toolCall 的全文（`thread/readItem`）。
    *

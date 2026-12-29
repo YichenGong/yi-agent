@@ -34,7 +34,7 @@ describe("KanbanGuideModal", () => {
       <KanbanGuideModal
         open={false}
         project="/proj"
-        skillsCall={call}
+        rpcCall={call}
         onClose={() => {}}
         onInstallSuperpowers={async () => {}}
       />,
@@ -50,7 +50,7 @@ describe("KanbanGuideModal", () => {
       <KanbanGuideModal
         open
         project="/proj"
-        skillsCall={call}
+        rpcCall={call}
         onClose={onClose}
         onInstallSuperpowers={async () => {}}
       />,
@@ -91,7 +91,7 @@ describe("KanbanGuideModal", () => {
       <KanbanGuideModal
         open
         project="/proj"
-        skillsCall={call}
+        rpcCall={call}
         onClose={() => {}}
         onInstallSuperpowers={onInstall}
       />,
@@ -129,7 +129,7 @@ describe("KanbanGuideModal", () => {
       <KanbanGuideModal
         open
         project="/proj"
-        skillsCall={call}
+        rpcCall={call}
         onClose={() => {}}
         onInstallSuperpowers={async () => {}}
       />,
@@ -157,7 +157,7 @@ describe("KanbanGuideModal", () => {
       <KanbanGuideModal
         open
         project="/proj"
-        skillsCall={call}
+        rpcCall={call}
         onClose={() => {}}
         onInstallSuperpowers={async () => {}}
       />,
