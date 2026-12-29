@@ -1971,7 +1971,7 @@ impl SidecarChild {
                     }
                     #[cfg(target_os = "linux")]
                     {
-                        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) == -1 {
                             return Err(std::io::Error::last_os_error());
                         }
                         // fork 与 prctl 之间父进程若已消失，PDEATHSIG 不会补发；自查一次。
