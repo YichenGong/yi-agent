@@ -6,7 +6,9 @@
  *
  * 标签状态由 `useWorkspaceTabs` 持有（按会话隔离），本组件只负责渲染与交互：
  * - `new_tab` → `WorkspaceNewTab` 启动器；
- * - `files` → `FileExplorerPane`；
+ * - `files` → `FileExplorerPane`，只要「文件」标签存在就保持挂载（非当前标签 `hidden`），
+ *   展开目录、过滤词、隐藏开关、目录缓存与滚动位置在切换标签时不丢；关掉标签才卸载，
+ *   换会话由 `files-${threadId}` key 重建；
  * - `file` → `FileTabView`，**所有已打开的文件标签保持挂载**（非当前标签 `hidden`），
  *   草稿、冲突状态与命令式保存回调在切换标签时都不丢；
  * - `subagents` / `processes` / `inference` → 既有对应视图；

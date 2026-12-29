@@ -27,7 +27,7 @@
 - Consumes: `useDragDropTarget` from `desktop/src/contexts/DragDropContext.tsx`
 - Produces: `FileExplorerPaneProps.active?: boolean` (defaults to `true`) on `FileExplorerPane` in `desktop/src/components/files/FileExplorerPane.tsx`
 
-- [ ] **Step 1: Inspect existing drag-drop tests in `FileExplorerPane.test.tsx`**
+- [x] **Step 1: Inspect existing drag-drop tests in `FileExplorerPane.test.tsx`**
 
 Read the external drag-drop test section of `desktop/src/components/files/FileExplorerPane.test.tsx` to match the existing `DragDropProvider` helper and assertions:
 
@@ -35,7 +35,7 @@ Read the external drag-drop test section of `desktop/src/components/files/FileEx
 rg -n "DragDropProvider|importExternal|onDrop" desktop/src/components/files/FileExplorerPane.test.tsx
 ```
 
-- [ ] **Step 2: Write the failing test in `desktop/src/components/files/FileExplorerPane.test.tsx`**
+- [x] **Step 2: Write the failing test in `desktop/src/components/files/FileExplorerPane.test.tsx`**
 
 Add a test case inside the external drag-drop `describe` block (reusing the file's existing mock backend / `DragDropProvider` setup) asserting that when `FileExplorerPane` is rendered with `active={false}`, dispatching a window drop event over the tree surface does **not** invoke `thread/fs/importExternal`:
 
@@ -51,7 +51,7 @@ it("active 为 false 时禁用窗口级外部拖放目标，不触发导入", as
 
 *(Note to implementer: match the exact helper names already defined in `FileExplorerPane.test.tsx` from Step 1 so the test compiles cleanly with zero new helpers.)*
 
-- [ ] **Step 3: Run test to verify it fails**
+- [x] **Step 3: Run test to verify it fails**
 
 Run:
 ```bash
@@ -59,7 +59,7 @@ cd desktop && npx vitest run src/components/files/FileExplorerPane.test.tsx -t "
 ```
 Expected: FAIL because `active` is not yet accepted/checked in `FileExplorerPane` and `thread/fs/importExternal` is called.
 
-- [ ] **Step 4: Implement `active?: boolean` in `FileExplorerPane.tsx`**
+- [x] **Step 4: Implement `active?: boolean` in `FileExplorerPane.tsx`**
 
 1. In `desktop/src/components/files/FileExplorerPane.tsx:53-65`, add `active?: boolean` to `FileExplorerPaneProps`:
 
@@ -102,7 +102,7 @@ export function FileExplorerPane({
   const dragDropEnabled = active && !noWorkspace && error === null && threadId !== "";
 ```
 
-- [ ] **Step 5: Run `FileExplorerPane.test.tsx` to verify it passes**
+- [x] **Step 5: Run `FileExplorerPane.test.tsx` to verify it passes**
 
 Run:
 ```bash
@@ -110,7 +110,7 @@ cd desktop && npx vitest run src/components/files/FileExplorerPane.test.tsx
 ```
 Expected: PASS (all tests in `FileExplorerPane.test.tsx`, 0 failures).
 
-- [ ] **Step 6: Commit Task 1**
+- [x] **Step 6: Commit Task 1**
 
 ```bash
 git add desktop/src/components/files/FileExplorerPane.tsx desktop/src/components/files/FileExplorerPane.test.tsx
@@ -129,7 +129,7 @@ git commit -m "fix(desktop): gate FileExplorerPane drag-drop target on active pr
 - Consumes: `FileExplorerPane` with `active?: boolean` from Task 1 (`desktop/src/components/files/FileExplorerPane.tsx`)
 - Produces: `[data-files-pane-host]` keep-alive wrapper in `ThreadDetailPanel` (`desktop/src/components/ThreadDetailPanel.tsx`)
 
-- [ ] **Step 1: Write failing tests in `desktop/src/components/ThreadDetailPanel.test.tsx`**
+- [x] **Step 1: Write failing tests in `desktop/src/components/ThreadDetailPanel.test.tsx`**
 
 Add a new `describe` (or test cases in section 3 of `ThreadDetailPanel.test.tsx`) covering:
 1. **State preserved across tab switches**:
@@ -253,7 +253,7 @@ it("关闭「文件」标签时卸载文件树，再次打开时重新挂载并�
 
 *(Note to implementer: verify the filter input role in `FileExplorerPane.tsx` — if it is `type="text"` rather than `type="search"`, use `getByRole("textbox")` or `querySelector('input[placeholder]')` accordingly.)*
 
-- [ ] **Step 2: Run the new tests to verify they fail**
+- [x] **Step 2: Run the new tests to verify they fail**
 
 Run:
 ```bash
@@ -261,7 +261,7 @@ cd desktop && npx vitest run src/components/ThreadDetailPanel.test.tsx -t "保�
 ```
 Expected: FAIL because `[data-files-pane-host]` does not exist and `FileExplorerPane` currently unmounts on tab switch.
 
-- [ ] **Step 3: Implement keep-alive host in `ThreadDetailPanel.tsx`**
+- [x] **Step 3: Implement keep-alive host in `ThreadDetailPanel.tsx`**
 
 1. Near `desktop/src/components/ThreadDetailPanel.tsx:398-401`, derive `filesTabOpen`:
 
@@ -316,7 +316,7 @@ Expected: FAIL because `[data-files-pane-host]` does not exist and `FileExplorer
    With:
    `// 打开文件后活动标签变成文件标签、文件树隐藏保活；切回「文件」标签后继续拖拽。`
 
-- [ ] **Step 4: Run tests and typecheck to verify everything passes**
+- [x] **Step 4: Run tests and typecheck to verify everything passes**
 
 Run:
 ```bash
@@ -324,7 +324,7 @@ cd desktop && npx vitest run src/components/ThreadDetailPanel.test.tsx src/compo
 ```
 Expected: All Vitest suites pass with 0 failures and `tsc --noEmit` exits 0.
 
-- [ ] **Step 5: Commit Task 2**
+- [x] **Step 5: Commit Task 2**
 
 ```bash
 git add desktop/src/components/ThreadDetailPanel.tsx desktop/src/components/ThreadDetailPanel.test.tsx
