@@ -225,6 +225,35 @@ describe("useTranscriptWindow", () => {
     expect(last.following).toBe(true);
   });
 
+  it("synchronously clamps window on render when itemCount shrinks before rAF runs", async () => {
+    const book = createHeightBook(40);
+    const seen: WindowState[] = [];
+    function Probe({ count }: { count: number }) {
+      const api = useTranscriptWindow({
+        itemCount: count,
+        threadId: "t-shrink",
+        measure: () => null,
+        book,
+        following: () => true,
+      });
+      seen.push(api.window);
+      return null;
+    }
+
+    const { rerender } = render(<Probe count={200} />);
+    await tick(2);
+    expect(seen[seen.length - 1]).toEqual({ start: 140, end: 200, following: true });
+
+    // 收起活跃回合：itemCount 瞬间从 200 降到 1，在 rAF 之前首帧就必须钳制到 [0, 1)。
+    rerender(<Probe count={1} />);
+    expect(seen[seen.length - 1]).toEqual({ start: 0, end: 1, following: true });
+
+    // 回到 197 条后再降到 97 条（start=137 >= 97 -> [37, 97)）。
+    rerender(<Probe count={197} />);
+    rerender(<Probe count={97} />);
+    expect(seen[seen.length - 1]).toEqual({ start: 37, end: 97, following: true });
+  });
+
   it("requestFocus 开窗到指定 index", async () => {
     render(<Harness itemCount={3000} />);
     await tick();

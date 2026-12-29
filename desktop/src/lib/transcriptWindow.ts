@@ -197,8 +197,17 @@ export function nextWindow(input: NextWindowInput): WindowState {
       start = clamp(focus.index - focus.before, 0, itemCount - 1);
       end = clamp(focus.index + focus.after + 1, start + 1, itemCount);
     } else {
-      // 跟随尾部：itemCount 增长时 end 跟上，start 不动。
-      if (following) end = itemCount;
+      // 跟随尾部：itemCount 增长时 end 跟上，start 不动；
+      // itemCount 收缩（如收起折叠回合）导致窗口短于 initialSize 时回拉 start，
+      // 否则在 `input.following === true` 禁止 `up` 的保护下，窗口会永久停在几条残片上、
+      // 上方留下大片 spacerTop 空白。
+      if (following) {
+        end = itemCount;
+        const minWindow = Math.min(itemCount, limits.initialSize);
+        if (end - start < minWindow) {
+          start = Math.max(end - minWindow, 0);
+        }
+      }
 
       const wanted = input.direction ?? null;
       // 调用方显式传入权威 `input.following === true`（滚动协调器确认用户正贴底跟随）时，

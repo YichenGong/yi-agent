@@ -374,15 +374,38 @@ export function useTranscriptWindow({
     recompute("user");
   }, [recompute]);
 
-  return {
-    // 首帧同步给一个合法窗口，避免渲染出空列表再跳。用**调用方**的
-    // `initialSize`（已解出），否则传了自定义值时首帧会是 60 条、下一帧再跳成
-    // 目标值，产生一次可见闪烁。
-    window: state ?? {
+  // 首帧与条数收缩（如收起折叠回合 / `/clear` / `/compact`）同步给一个合法窗口，
+  // 避免在下一帧 rAF 到达前用过期的 `state.start >= itemCount` 算出上万像素的空白 spacer。
+  let effectiveWindow: WindowState;
+  if (state === null) {
+    effectiveWindow = {
       start: Math.max(itemCount - initialSize, 0),
       end: itemCount,
       following: true,
-    },
+    };
+  } else if (state.start >= itemCount) {
+    effectiveWindow = {
+      start: Math.max(itemCount - initialSize, 0),
+      end: itemCount,
+      following: state.following,
+    };
+  } else if (state.end > itemCount) {
+    const clampedEnd = itemCount;
+    const minWindow = Math.min(itemCount, initialSize);
+    const clampedStart = state.following
+      ? Math.min(state.start, Math.max(clampedEnd - minWindow, 0))
+      : Math.min(state.start, clampedEnd);
+    effectiveWindow = {
+      start: clampedStart,
+      end: clampedEnd,
+      following: state.following,
+    };
+  } else {
+    effectiveWindow = state;
+  }
+
+  return {
+    window: effectiveWindow,
     requestFocus,
     clearFocus,
     nudge,
