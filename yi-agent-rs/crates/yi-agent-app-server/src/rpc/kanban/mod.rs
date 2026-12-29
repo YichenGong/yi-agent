@@ -509,6 +509,7 @@ fn settings_payload(
     serde_json::json!({
         "default_max_tasks": default_max_tasks,
         "windows": windows,
+        "auto_merge": calendar.auto_merge,
         "effective_limit": calendar.limit_at(now),
         "running_sessions": running_sessions,
     })
@@ -1505,6 +1506,78 @@ mod tests {
         assert_eq!(value["windows"].as_array().unwrap().len(), 0);
         assert_eq!(value["effective_limit"], 3);
         assert_eq!(value["running_sessions"], 2);
+        assert_eq!(value["auto_merge"], false);
+    }
+
+    #[test]
+    fn settings_write_updates_auto_merge_preserves_when_omitted_and_rejects_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = chrono::Local::now();
+
+        // Enable auto_merge
+        let written = write_global_settings_in(
+            Some(dir.path()),
+            &serde_json::json!({
+                "default_max_tasks": 3,
+                "windows": [],
+                "auto_merge": true
+            }),
+            now,
+            0,
+        )
+        .unwrap();
+        assert_eq!(written["auto_merge"], true);
+
+        let reloaded = read_global_settings_in(Some(dir.path()), now, 0);
+        assert_eq!(reloaded["auto_merge"], true);
+
+        // Omitting auto_merge preserves true
+        let preserved = write_global_settings_in(
+            Some(dir.path()),
+            &serde_json::json!({
+                "default_max_tasks": 4,
+                "windows": []
+            }),
+            now,
+            0,
+        )
+        .unwrap();
+        assert_eq!(preserved["auto_merge"], true);
+
+        // Invalid type is rejected with invalid_params (-32602) and does not overwrite
+        let err = write_global_settings_in(
+            Some(dir.path()),
+            &serde_json::json!({
+                "default_max_tasks": 9,
+                "windows": [],
+                "auto_merge": "true"
+            }),
+            now,
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, -32602);
+        let after_invalid = read_global_settings_in(Some(dir.path()), now, 0);
+        assert_eq!(after_invalid["default_max_tasks"], 4);
+        assert_eq!(after_invalid["auto_merge"], true);
+
+        // Valid write can toggle auto_merge back off
+        let disabled = write_global_settings_in(
+            Some(dir.path()),
+            &serde_json::json!({
+                "default_max_tasks": 4,
+                "windows": [],
+                "auto_merge": false
+            }),
+            now,
+            0,
+        )
+        .unwrap();
+        assert_eq!(disabled["auto_merge"], false);
+        assert_eq!(
+            read_global_settings_in(Some(dir.path()), now, 0)["auto_merge"],
+            false
+        );
     }
 
     #[test]
@@ -1516,6 +1589,7 @@ mod tests {
             interval_secs: 45,
             archive_grace_hours: 72,
             instance_wait_secs: 20,
+            auto_merge: false,
             windows: Vec::new(),
         };
         initial.save_global_in(dir.path()).unwrap();

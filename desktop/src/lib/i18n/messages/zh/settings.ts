@@ -459,6 +459,10 @@ export const zhSettings = {
   "settings.kanban.weekday.4": "五",
   "settings.kanban.weekday.5": "六",
   "settings.kanban.weekday.6": "日",
+  "settings.kanban.autoMerge.title": "自动合并",
+  "settings.kanban.autoMerge.label": "自动合并",
+  "settings.kanban.autoMerge.hint":
+    "开启后，待合并的卡片会自动加入合并队列；关闭时需手动加入合并队列。",
   "settings.kanban.invalid.default": "默认并发数必须是 0 到 65535 之间的整数",
   "settings.kanban.invalid.days": "第 {n} 个时段至少选择一天",
   "settings.kanban.invalid.maxTasks": "第 {n} 个时段的并发数必须是 0 到 65535 之间的整数",

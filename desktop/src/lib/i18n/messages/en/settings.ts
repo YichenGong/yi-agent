@@ -471,6 +471,10 @@ export const enSettings: Record<keyof typeof zhSettings, string> = {
   "settings.kanban.weekday.4": "Fri",
   "settings.kanban.weekday.5": "Sat",
   "settings.kanban.weekday.6": "Sun",
+  "settings.kanban.autoMerge.title": "AutoMerge",
+  "settings.kanban.autoMerge.label": "AutoMerge",
+  "settings.kanban.autoMerge.hint":
+    "When enabled, cards awaiting merge are automatically added to the merge queue. When disabled, you add them manually.",
   "settings.kanban.invalid.default": "Default concurrency must be an integer between 0 and 65535",
   "settings.kanban.invalid.days": "Window {n} must select at least one day",
   "settings.kanban.invalid.maxTasks":

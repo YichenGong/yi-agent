@@ -246,7 +246,8 @@ impl BoardService {
         // 扣减基准是宿主下发的全机计数，不是本看板自己的卡片状态：看板内那几张卡
         // 也在全机计数里，再减一次就是双重扣减；反过来，一张标了 `done` 但会话
         // 仍在跑回合的卡在租约里照样占着一个名额——状态只描述进展，不描述流量。
-        let limit = self.calendar().limit_at(chrono::Local::now());
+        let calendar = self.calendar();
+        let limit = calendar.limit_at(chrono::Local::now());
         // 先把本进程此刻的会话数**发布**到整机活动表，再算余量。顺序不能反：
         // 反了的话本拍读到的是上一拍的自己，刚起的会话会少算一个名额。
         self.publish_activity(sessions_running.unwrap_or(0));
@@ -263,6 +264,9 @@ impl BoardService {
         // 这不是"失败"，宿主会拿到 `{"action": null}`，正是契约里"正常空闲"的形状。
         if !enabled {
             return Ok(None);
+        }
+        if calendar.auto_merge {
+            self.enqueue_auto_merges();
         }
         // 3) 合并队列：用户确认过的卡在这里排到队。放在启动之前——合并优先，
         //    且它一拍最多开一个、开完即返回，本拍不会再起新会话。

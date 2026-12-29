@@ -137,6 +137,15 @@ pub struct Card {
     /// 旧版 board.json 缺失此字段时反序列化为空数组。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<CardId>,
+    /// 用户在自动合并开启期间手动取消合并后置 `true`，daemon 不再自动将其拉回合并队列。
+    /// 手动再次请求合并或重新进入 `Running` 开发后清零。旧版 board.json 缺失时默认 `false`。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_merge_opt_out: bool,
+}
+
+/// `skip_serializing_if` 谓词：`false` 不落盘，旧形状保持不变。
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Card {
@@ -347,5 +356,20 @@ mod tests {
         assert!(!CardState::MergeQueued.is_terminal());
         assert!(CardState::AwaitingMerge.can_transition_to(CardState::MergeQueued));
         assert!(CardState::MergeQueued.can_transition_to(CardState::AwaitingMerge));
+    }
+
+    #[test]
+    fn auto_merge_opt_out_defaults_false_and_skips_serializing_when_false() {
+        const BASE: &str = r#"{"id":"a","spec_path":"a.spec.md","plan_path":"a.plan.md","state":"awaiting_merge","enqueued_at":"2026-10-01T00:00:00+08:00","order":0}"#;
+        let mut card: Card = serde_json::from_str(BASE).unwrap();
+        assert!(!card.auto_merge_opt_out);
+        let serialized = serde_json::to_string(&card).unwrap();
+        assert!(!serialized.contains("auto_merge_opt_out"));
+
+        card.auto_merge_opt_out = true;
+        let serialized_true = serde_json::to_string(&card).unwrap();
+        assert!(serialized_true.contains(r#""auto_merge_opt_out":true"#));
+        let roundtripped: Card = serde_json::from_str(&serialized_true).unwrap();
+        assert!(roundtripped.auto_merge_opt_out);
     }
 }

@@ -72,6 +72,7 @@ impl Board {
             title: None,
             merge_queued_at: None,
             depends_on: Vec::new(),
+            auto_merge_opt_out: false,
         });
         &self.cards[index]
     }
@@ -115,6 +116,7 @@ impl Board {
             title: None,
             merge_queued_at: Some(now),
             depends_on: Vec::new(),
+            auto_merge_opt_out: false,
         });
         &self.cards[index]
     }
@@ -152,6 +154,7 @@ impl Board {
             title: Some(title),
             merge_queued_at: None,
             depends_on: Vec::new(),
+            auto_merge_opt_out: false,
         });
         &self.cards[index]
     }
