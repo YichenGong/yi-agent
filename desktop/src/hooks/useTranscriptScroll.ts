@@ -39,7 +39,15 @@ export interface UseTranscriptScrollArgs {
 export interface TranscriptScrollApi {
   /** 交给滚动容器的 ref。 */
   ref: (el: HTMLDivElement | null) => void;
-  scrollToBottom: () => void;
+  /**
+   * 显式「回到最新」。
+   *
+   * 传 `{ smooth: true }` 且容器支持原生 `scrollTo`、系统未开启
+   * `prefers-reduced-motion` 时走原生平滑滚动；否则立即写入。平滑期间由
+   * `smoothTargetRef` 接管 `scroll` 事件，布局决策会为其让路（不覆写位置），
+   * 用户的真实交互（上滑、滚轮向上、触碰/按下）会打断它。
+   */
+  scrollToBottom: (options?: { smooth?: boolean }) => void;
   followIfAtBottom: () => void;
   releaseFollow: () => void;
   isFollowing: () => boolean;
@@ -57,6 +65,14 @@ export interface TranscriptScrollApi {
   currentTop: () => number;
   /** 是否还有未完成的锚点恢复（`false` = 最近一次 `requestRestore` 已落地）。 */
   hasPendingRestore: () => boolean;
+  /**
+   * 是否正在执行原生平滑回到底部动画。
+   *
+   * 平滑期间 `scroll` 事件由动画接管（只向下推进），调用方不应把中途事件
+   * 误判成「用户离开了底部」——例如 `ChatView` 的「回到底部」悬浮按钮在此
+   * 期间必须保持隐藏，等动画收尾（落底）后再按真实几何重新求值。
+   */
+  isSmoothScrolling: () => boolean;
 }
 
 /**
@@ -104,6 +120,18 @@ function readAnchor(el: HTMLElement): {
 /** 尺寸变化小于该阈值视为亚像素噪声，不触发重决策。 */
 const RESIZE_EPSILON_PX = 0.5;
 
+/** 原生平滑滚动的保险丝：超过该时长仍未见底就强制落位，避免状态永远卡在动画中。 */
+const SMOOTH_SCROLL_TIMEOUT_MS = 650;
+
+/** 系统是否要求减少动效（jsdom 下 `matchMedia` 可能不存在，需守卫）。 */
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
+}
+
 export function useTranscriptScroll({
   ownerKey,
   onUserScroll,
@@ -134,6 +162,17 @@ export function useTranscriptScroll({
    * 实测的重复派发，同时保留「用户随后滚到别处再回来」的识别能力。
    */
   const echoRef = useRef<{ top: number; budget: number } | null>(null);
+  /**
+   * 进行中的平滑回到底部动画：记录最近一次观察到的位置与保险丝定时器。
+   *
+   * `null` = 没有动画。非 `null` 时 `scroll` 事件由动画逻辑接管（只更新
+   * `lastTop` / 判断是否到底），`planLayout` 也不得覆写位置——否则流式内容和
+   * 布局决策会在动画中途把视口拽回。
+   */
+  const smoothTargetRef = useRef<{
+    lastTop: number;
+    timer: ReturnType<typeof setTimeout> | null;
+  } | null>(null);
   /** 每次 `planLayout` 递增，作为「这一次布局」的代次。 */
   const layoutGenerationRef = useRef(0);
   const userScrollRef = useRef(onUserScroll);
@@ -158,12 +197,67 @@ export function useTranscriptScroll({
     return actual;
   }, []);
 
-  const scrollToBottom = useCallback(() => {
-    const el = elRef.current;
-    coordRef.current?.requestLatest();
-    if (!el) return;
-    write({ kind: "write", top: el.scrollHeight - el.clientHeight, following: true });
-  }, [write]);
+  /** 结束（或取消）平滑动画：清掉保险丝定时器并归还 `scroll` 事件的控制权。 */
+  const clearSmoothTarget = useCallback(() => {
+    const smooth = smoothTargetRef.current;
+    if (smooth !== null && smooth.timer !== null) clearTimeout(smooth.timer);
+    smoothTargetRef.current = null;
+  }, []);
+
+  /**
+   * 平滑动画收尾：恢复跟随并确保最终贴底。
+   *
+   * 已在底部时只记账（`acknowledgeWrite` 不改变意图，跟随由 `requestLatest`
+   * 显式恢复）；还差一点则补一次瞬时写入，避免动画末帧停在半路。
+   */
+  const finishSmoothScroll = useCallback(
+    (el: HTMLDivElement) => {
+      clearSmoothTarget();
+      coordRef.current?.requestLatest();
+      const max = Math.max(0, el.scrollHeight - el.clientHeight);
+      if (max - el.scrollTop <= 2) {
+        coordRef.current?.acknowledgeWrite(el.scrollTop, max);
+      } else {
+        write({ kind: "write", top: max, following: true });
+      }
+    },
+    [clearSmoothTarget, write],
+  );
+
+  const scrollToBottom = useCallback(
+    (options?: { smooth?: boolean }) => {
+      const el = elRef.current;
+      clearSmoothTarget();
+      if (!el) {
+        coordRef.current?.requestLatest();
+        return;
+      }
+      const wantsSmooth =
+        Boolean(options?.smooth) &&
+        !prefersReducedMotion() &&
+        typeof el.scrollTo === "function";
+      if (!wantsSmooth) {
+        coordRef.current?.requestLatest();
+        write({ kind: "write", top: el.scrollHeight - el.clientHeight, following: true });
+        return;
+      }
+      const max = Math.max(0, el.scrollHeight - el.clientHeight);
+      if (max - el.scrollTop <= 1) {
+        // 已经在底部：没有可做的动画，直接恢复跟随。
+        coordRef.current?.requestLatest();
+        coordRef.current?.acknowledgeWrite(el.scrollTop, max);
+        return;
+      }
+      const timer = setTimeout(() => {
+        const current = elRef.current;
+        if (!current || smoothTargetRef.current === null) return;
+        finishSmoothScroll(current);
+      }, SMOOTH_SCROLL_TIMEOUT_MS);
+      smoothTargetRef.current = { lastTop: el.scrollTop, timer };
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    },
+    [clearSmoothTarget, finishSmoothScroll, write],
+  );
 
   const followIfAtBottom = useCallback(() => {
     const el = elRef.current;
@@ -190,6 +284,8 @@ export function useTranscriptScroll({
     const el = elRef.current;
     const coord = coordRef.current;
     if (!el || !coord) return null;
+    // 平滑回到底部动画进行中：布局决策一律让路，避免流式内容把视口从动画中途拽走。
+    if (smoothTargetRef.current !== null) return null;
     layoutGenerationRef.current += 1;
     const maxTop = el.scrollHeight - el.clientHeight;
     const scrollTop = el.scrollTop;
@@ -248,6 +344,7 @@ export function useTranscriptScroll({
   const observedHeightsRef = useRef<WeakMap<Element, number>>(new WeakMap());
   const currentTop = useCallback(() => elRef.current?.scrollTop ?? 0, []);
   const hasPendingRestore = useCallback(() => coordRef.current?.hasPendingRestore() ?? false, []);
+  const isSmoothScrolling = useCallback(() => smoothTargetRef.current !== null, []);
 
   const ref = useCallback((el: HTMLDivElement | null) => {
     elRef.current = el;
@@ -262,6 +359,23 @@ export function useTranscriptScroll({
       const coord = coordRef.current;
       const top = el.scrollTop;
       const max = el.scrollHeight - el.clientHeight;
+      // 平滑回到底部动画进行中：由动画接管 scroll 事件。
+      // 向上滚动 = 用户夺回控制权，取消动画并落回正常路径；向下推进只记账，
+      // 到底则立即收尾恢复跟随。绝不能让下面的 `acceptUserScroll` 把动画中途的
+      // 向下事件读成用户接管而清掉跟随意图。
+      const smooth = smoothTargetRef.current;
+      if (smooth !== null) {
+        if (top < smooth.lastTop - 2) {
+          // 用户动画中途向上滚动 -> 取消平滑滚动并把控制权交还给用户。
+          clearSmoothTarget();
+        } else {
+          smooth.lastTop = top;
+          if (max - top <= 1) {
+            finishSmoothScroll(el);
+          }
+          return;
+        }
+      }
       // 落点正是自己刚写的值 ⇒ 这是程序化写入的回声，不是用户意图。
       // 只吞有限次（见 `echoRef`），用户随后真实滚动照常识别。
       const echo = echoRef.current;
@@ -289,6 +403,27 @@ export function useTranscriptScroll({
       userScrollRef.current?.();
     };
     el.addEventListener("scroll", onScroll, { passive: true });
+
+    // 平滑动画的中断与完成：用户反向滚轮、触碰/指针按下立即取消；原生
+    // `scrollend` 且已在底部则收尾（超时保险丝兜底不派发 `scrollend` 的环境）。
+    const onWheel = (e: WheelEvent) => {
+      if (smoothTargetRef.current !== null && e.deltaY < 0) clearSmoothTarget();
+    };
+    const onPointerInterrupt = () => {
+      if (smoothTargetRef.current !== null) clearSmoothTarget();
+    };
+    const onScrollEnd = () => {
+      if (
+        smoothTargetRef.current !== null &&
+        el.scrollHeight - el.clientHeight - el.scrollTop <= 2
+      ) {
+        finishSmoothScroll(el);
+      }
+    };
+    el.addEventListener("wheel", onWheel, { passive: true });
+    el.addEventListener("touchstart", onPointerInterrupt, { passive: true });
+    el.addEventListener("pointerdown", onPointerInterrupt, { passive: true });
+    el.addEventListener("scrollend", onScrollEnd, { passive: true });
 
     let observer: ResizeObserver | null = null;
     let frame: number | null = null;
@@ -325,6 +460,12 @@ export function useTranscriptScroll({
 
     return () => {
       el.removeEventListener("scroll", onScroll);
+      el.removeEventListener("wheel", onWheel);
+      el.removeEventListener("touchstart", onPointerInterrupt);
+      el.removeEventListener("pointerdown", onPointerInterrupt);
+      el.removeEventListener("scrollend", onScrollEnd);
+      // 卸载/换 owner 时取消进行中的动画并清掉保险丝定时器。
+      clearSmoothTarget();
       observer?.disconnect();
       observerRef.current = null;
       observed.clear();
@@ -392,5 +533,6 @@ export function useTranscriptScroll({
     planLayout,
     currentTop,
     hasPendingRestore,
+    isSmoothScrolling,
   };
 }

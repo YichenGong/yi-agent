@@ -373,6 +373,7 @@ export const zhShell = {
   "chat.imageLoadFailed": "图片读取失败：{error}",
   "chat.loadOlder": "正在加载更早消息…",
   "chat.loadOlderButton": "加载更早消息",
+  "chat.scrollToBottom": "回到底部",
   "chat.retry": "重试",
   "chat.cache.syncing": "正在同步…",
   "chat.cache.failed": "内容加载失败 · 可重试",

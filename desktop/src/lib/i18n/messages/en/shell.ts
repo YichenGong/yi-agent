@@ -355,6 +355,7 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "chat.imageLoadFailed": "Failed to load image: {error}",
   "chat.loadOlder": "Loading earlier messages…",
   "chat.loadOlderButton": "Load earlier messages",
+  "chat.scrollToBottom": "Scroll to bottom",
   "chat.retry": "Retry",
   "chat.cache.syncing": "Syncing…",
   "chat.cache.failed": "Content failed to load · retry available",

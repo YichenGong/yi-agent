@@ -5,6 +5,10 @@ import type { Item } from "../lib/protocol";
 import type { TranscriptWindowApi } from "../hooks/useTranscriptWindow";
 import type { NoticeItem, ReasoningItem } from "../lib/session";
 import { Session } from "../lib/session";
+import type { ViewAnchor } from "../lib/viewAnchor";
+
+const getScroller = (container: HTMLElement) =>
+  container.querySelector("[data-transcript-scroller]") as HTMLElement;
 
 // Count how often the settled tool card's component body runs. A streamed delta
 // on the trailing agent message must not touch items that cannot have changed.
@@ -166,7 +170,7 @@ describe("ChatView search highlighting", () => {
     // ChatView 内部这个节点，不是 App 外层容器。借不出去就只能永远选中第一个。
     const ref: { current: HTMLDivElement | null } = { current: null };
     const { container } = render(<ChatView items={userItems()} scrollerRef={ref} />);
-    expect(ref.current).toBe(container.firstElementChild);
+    expect(ref.current).toBe(getScroller(container));
   });
 });
 
@@ -974,7 +978,7 @@ describe("ChatView remembers the reading position", () => {
     const { container } = render(
       <ChatView items={list} threadId="t1" onRememberView={(id, a) => seen.push([id, a])} />,
     );
-    const scroller = container.firstElementChild as HTMLElement;
+    const scroller = getScroller(container);
     const state = installLayout(scroller, [0, 1000, 2000]);
     state.scrollTop = 1200;
     fireEvent.scroll(scroller);
@@ -992,7 +996,7 @@ describe("ChatView remembers the reading position", () => {
     const { container, rerender } = render(
       <ChatView items={list} threadId="t1" onRememberView={(id, a) => seen.push([id, a])} />,
     );
-    const scroller = container.firstElementChild as HTMLElement;
+    const scroller = getScroller(container);
     const state = installLayout(scroller, [12, 112, 212]);
     state.scrollTop = 1200;
     fireEvent.scroll(scroller);
@@ -1009,7 +1013,7 @@ describe("ChatView remembers the reading position", () => {
     const { container } = render(
       <ChatView items={items()} threadId="t1" onRememberView={(id, a) => seen.push([id, a])} />,
     );
-    const scroller = container.firstElementChild as HTMLElement;
+    const scroller = getScroller(container);
     const state = installLayout(scroller, [12, 112, 212]);
     state.scrollTop = 0;
     fireEvent.scroll(scroller);
@@ -1022,7 +1026,7 @@ describe("ChatView remembers the reading position", () => {
     const { container } = render(
       <ChatView items={items()} threadId="t1" onRememberView={(id, a) => seen.push([id, a])} />,
     );
-    const scroller = container.firstElementChild as HTMLElement;
+    const scroller = getScroller(container);
     const state = installLayout(scroller, [0, 1000, 2000]);
     state.scrollTop = 2400; // scrollHeight 3000 - clientHeight 600
     fireEvent.scroll(scroller);
@@ -1037,7 +1041,7 @@ describe("ChatView remembers the reading position", () => {
     const { container, rerender } = render(
       <ChatView items={list} threadId="t1" onRememberView={(id, a) => seen.push([id, a])} />,
     );
-    const scroller = container.firstElementChild as HTMLElement;
+    const scroller = getScroller(container);
     const state = installLayout(scroller, [0, 1000, 2000]);
     state.scrollTop = 1200;
     fireEvent.scroll(scroller);
@@ -1080,7 +1084,7 @@ describe("ChatView auto-scroll", () => {
   function setup(init: { scrollTop?: number } = {}) {
     const list = items();
     const { container, rerender } = render(<ChatView items={list} threadId="t1" />);
-    const scroller = container.firstElementChild as HTMLElement;
+    const scroller = getScroller(container);
     const state = installMetrics(scroller, {
       scrollHeight: 1000,
       clientHeight: 400,
@@ -1122,7 +1126,7 @@ describe("ChatView auto-scroll", () => {
       { type: "reasoning", id: "local-r1", text: "thinking" },
     ];
     const { container, rerender } = render(<ChatView items={list} threadId="t1" textVersion={0} />);
-    const scroller = container.firstElementChild as HTMLElement;
+    const scroller = getScroller(container);
     const state = installMetrics(scroller, { scrollHeight: 1000, clientHeight: 400, scrollTop: 600 });
     fireEvent.scroll(scroller);
 
@@ -1196,7 +1200,7 @@ describe("ChatView auto-scroll", () => {
     // A → B → A：A 有记录，回来必须停在那条消息上，而不是被拽到底部。
     const list = items();
     const { container, rerender } = render(<ChatView items={list} threadId="t2" />);
-    const scroller = container.firstElementChild as HTMLElement;
+    const scroller = getScroller(container);
     const state = installMetrics(scroller, {
       scrollHeight: 3000,
       clientHeight: 400,
@@ -1253,7 +1257,7 @@ describe("ChatView auto-scroll", () => {
     try {
       const list = items();
       const { container, rerender } = render(<ChatView items={list} threadId="t2" />);
-      scroller = container.firstElementChild as HTMLElement;
+      scroller = getScroller(container);
 
       // 切到 t1，内容还在补齐。
       rerender(<ChatView items={[]} threadId="t1" anchor={{ itemId: "tc1", offset: -100 }} syncing />);
@@ -1330,7 +1334,7 @@ describe("ChatView auto-scroll", () => {
       const { container, rerender } = render(
         <ChatView items={B} threadId="B" anchor={null} />,
       );
-      scroller = container.firstElementChild as HTMLElement;
+      scroller = getScroller(container);
 
       // 切回 A：冷，内容还没到，正在补齐。
       rerender(<ChatView items={[]} threadId="A" anchor={anchorA} syncing />);
@@ -1416,7 +1420,7 @@ describe("ChatView auto-scroll", () => {
 
       const anchorA = { itemId: "a10", offset: 0 };
       const { container, rerender } = render(<ChatView items={list} threadId="B" anchor={null} />);
-      scroller = container.firstElementChild as HTMLElement;
+      scroller = getScroller(container);
 
       rerender(<ChatView items={list} threadId="A" anchor={anchorA} />);
       // 首行图片加载完成：高 100 -> 400，锚点上方多出 300px。
@@ -1498,7 +1502,7 @@ describe("ChatView auto-scroll", () => {
 
       const anchorA = { itemId: "a10", offset: 0 };
       const { container, rerender } = render(<ChatView items={list} threadId="B" anchor={null} />);
-      scroller = container.firstElementChild as HTMLElement;
+      scroller = getScroller(container);
       rerender(<ChatView items={list} threadId="A" anchor={anchorA} />);
       await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
 
@@ -1573,7 +1577,7 @@ describe("ChatView auto-scroll", () => {
 
       const anchorA = { itemId: "a10", offset: 0 };
       const { container, rerender } = render(<ChatView items={list} threadId="B" anchor={null} />);
-      scroller = container.firstElementChild as HTMLElement;
+      scroller = getScroller(container);
       rerender(<ChatView items={list} threadId="A" anchor={anchorA} />);
 
       // 用户自己往上翻到 500（放弃了原恢复锚点 a10）。
@@ -1602,7 +1606,7 @@ describe("ChatView auto-scroll", () => {
   it("falls back to the bottom when the anchored message is gone", () => {
     const list = items();
     const { container, rerender } = render(<ChatView items={list} threadId="t2" />);
-    const scroller = container.firstElementChild as HTMLElement;
+    const scroller = getScroller(container);
     const state = installMetrics(scroller, { scrollHeight: 2000, clientHeight: 400, scrollTop: 0 });
     rerender(
       <ChatView
@@ -1618,7 +1622,7 @@ describe("ChatView auto-scroll", () => {
     // 恢复后必须放弃跟随；否则下一条 delta 就把人拽回底部。
     const list = items();
     const { container, rerender } = render(<ChatView items={list} threadId="t2" />);
-    const scroller = container.firstElementChild as HTMLElement;
+    const scroller = getScroller(container);
     const state = installMetrics(scroller, { scrollHeight: 3000, clientHeight: 400, scrollTop: 0 });
     const rect = (top: number, height = 0) =>
       ({ top, left: 0, bottom: top + height, right: 0, width: 0, height, x: 0, y: top, toJSON() {} }) as DOMRect;
@@ -1678,7 +1682,7 @@ describe("ChatView auto-scroll", () => {
       const { container, rerender } = render(
         <ChatView items={list} threadId="A" anchor={anchorA} />,
       );
-      scroller = container.firstElementChild as HTMLElement;
+      scroller = getScroller(container);
       // A 已恢复，用户主动滚动，随后切 B 再返回 A。
       state.scrollTop = 500;
       fireEvent.scroll(scroller);
@@ -1723,7 +1727,7 @@ describe("ChatView keeps reporting 'bottom' while the stream grows", () => {
     const { container } = render(
       <ChatView items={list} threadId="t1" onRememberView={(id, a) => seen.push([id, a])} />,
     );
-    const scroller = container.firstElementChild as HTMLElement;
+    const scroller = getScroller(container);
     const state = { scrollTop: 0, scrollHeight: 3000 };
     Object.defineProperty(scroller, "scrollHeight", {
       configurable: true,
@@ -2167,7 +2171,7 @@ describe("anchor restore with windowing", () => {
       const { container, rerender } = render(
         <ChatView items={list} threadId="B" anchor={null} />,
       );
-      scroller = container.firstElementChild as HTMLElement;
+      scroller = getScroller(container);
 
       rerender(<ChatView items={list} threadId="A" anchor={anchorA} />);
       // 开窗走 rAF，锚点行在下一个 commit 才挂上，再等挂载后 effect 对位。
@@ -2272,7 +2276,7 @@ describe("anchor restore with windowing", () => {
         );
 
       const { container, rerender } = render(<ChatView items={listA} threadId="A" anchor={null} />);
-      state.scroller = container.firstElementChild as HTMLElement;
+      state.scroller = getScroller(container);
       await act(async () => {
         await new Promise((r) => setTimeout(r, 100));
       });
@@ -3849,5 +3853,217 @@ describe("ChatView text selection quotes", () => {
     } finally {
       window.getSelection = origGetSelection;
     }
+  });
+});
+
+describe("ChatView floating scroll-to-bottom button", () => {
+  it("hides at bottom or < 1 viewport up, appears >= 1 viewport up, and smoothly scrolls to bottom on click", () => {
+    const list: Item[] = Array.from({ length: 20 }, (_, i) => ({
+      type: "agentMessage",
+      id: `m-${i}`,
+      text: `message ${i}`,
+    }));
+    const remembered: Array<[string, ViewAnchor | null]> = [];
+    const { container, queryByTestId } = render(
+      <ChatView
+        items={list}
+        threadId="t-scroll-btn"
+        onRememberView={(id, anchor) => remembered.push([id, anchor])}
+      />,
+    );
+    const scroller = getScroller(container);
+
+    Object.defineProperty(scroller, "scrollHeight", { value: 2400, configurable: true });
+    Object.defineProperty(scroller, "clientHeight", { value: 600, configurable: true });
+    let top = 1800;
+    Object.defineProperty(scroller, "scrollTop", {
+      get: () => top,
+      set: (v: number) => { top = v; },
+      configurable: true,
+    });
+    const scrollToSpy = vi.fn();
+    scroller.scrollTo = scrollToSpy;
+
+    // At bottom -> hidden
+    fireEvent.scroll(scroller);
+    expect(queryByTestId("scroll-to-bottom-button")).toBeNull();
+
+    // Scrolled up less than 1 viewport (distance = 1800 - 1201 = 599 < 600) -> hidden
+    top = 1201;
+    fireEvent.scroll(scroller);
+    expect(queryByTestId("scroll-to-bottom-button")).toBeNull();
+
+    // Scrolled up 1 full viewport (distance = 1800 - 1200 = 600 >= 600) -> visible
+    top = 1200;
+    fireEvent.scroll(scroller);
+    const btn = queryByTestId("scroll-to-bottom-button")!;
+    expect(btn).not.toBeNull();
+
+    // Clicking button hides it immediately, triggers smooth scroll, and clears view anchor
+    fireEvent.click(btn);
+    expect(queryByTestId("scroll-to-bottom-button")).toBeNull();
+    expect(scrollToSpy).toHaveBeenCalledWith({ top: 2400, behavior: "smooth" });
+    expect(remembered[remembered.length - 1]).toEqual(["t-scroll-btn", null]);
+  });
+
+  it("hides button when switching to a different thread at bottom", () => {
+    const list: Item[] = Array.from({ length: 10 }, (_, i) => ({
+      type: "agentMessage",
+      id: `m-${i}`,
+      text: `msg ${i}`,
+    }));
+    const { container, queryByTestId, rerender } = render(
+      <ChatView items={list} threadId="t-a" />,
+    );
+    const scroller = getScroller(container);
+    Object.defineProperty(scroller, "scrollHeight", { value: 2400, configurable: true });
+    Object.defineProperty(scroller, "clientHeight", { value: 600, configurable: true });
+    let top = 200;
+    Object.defineProperty(scroller, "scrollTop", {
+      get: () => top,
+      set: (v: number) => { top = v; },
+      configurable: true,
+    });
+
+    fireEvent.scroll(scroller);
+    expect(queryByTestId("scroll-to-bottom-button")).not.toBeNull();
+
+    top = 1800;
+    rerender(<ChatView items={list} threadId="t-b" />);
+    expect(queryByTestId("scroll-to-bottom-button")).toBeNull();
+  });
+
+  it("keeps the button hidden during smooth scroll's downward scroll events and resumes after arrival or interruption", () => {
+    // 真实浏览器在 `scrollTo({ behavior: "smooth" })` 期间连续派发向下的 scroll
+    // 事件；若把它们当作普通位置变化求值，视口离底仍 >= 1 屏时按钮会在动画途中
+    // 重新弹出（点击后立刻闪回来）。jsdom 下 `scrollTo` 只是 spy，必须手动补
+    // 这些中间事件才能钉住这条行为（Spec §2.2 即时隐藏）。
+    //
+    // 从离底 3 屏处点击：动画前段的中间事件（top=800/1500）仍离底 >= 1 屏，
+    // 去掉平滑守卫时它们会把按钮重新算成可见 —— 本用例因此有判别力。
+    const list: Item[] = Array.from({ length: 20 }, (_, i) => ({
+      type: "agentMessage",
+      id: `m-${i}`,
+      text: `message ${i}`,
+    }));
+    const { container, queryByTestId } = render(
+      <ChatView items={list} threadId="t-smooth-btn" />,
+    );
+    const scroller = getScroller(container);
+    Object.defineProperty(scroller, "scrollHeight", { value: 3000, configurable: true });
+    Object.defineProperty(scroller, "clientHeight", { value: 600, configurable: true });
+    let top = 600;
+    Object.defineProperty(scroller, "scrollTop", {
+      get: () => top,
+      set: (v: number) => {
+        top = v;
+      },
+      configurable: true,
+    });
+    const scrollToSpy = vi.fn();
+    scroller.scrollTo = scrollToSpy;
+
+    fireEvent.scroll(scroller);
+    const btn = queryByTestId("scroll-to-bottom-button")!;
+    expect(btn).not.toBeNull();
+
+    fireEvent.click(btn);
+    expect(queryByTestId("scroll-to-bottom-button")).toBeNull();
+    expect(scrollToSpy).toHaveBeenCalledWith({ top: 3000, behavior: "smooth" });
+
+    // 动画前段的向下 scroll 事件：此时离底仍有 1600 / 900px（>= 600），
+    // 但用户刚点了按钮 —— 必须保持隐藏。
+    top = 800;
+    fireEvent.scroll(scroller);
+    expect(queryByTestId("scroll-to-bottom-button")).toBeNull();
+    top = 1500;
+    fireEvent.scroll(scroller);
+    expect(queryByTestId("scroll-to-bottom-button")).toBeNull();
+
+    // 到达底部（maxTop = 3000 - 600 = 2400）：动画收尾，仍保持隐藏。
+    top = 2400;
+    fireEvent.scroll(scroller);
+    expect(queryByTestId("scroll-to-bottom-button")).toBeNull();
+
+    // 动画已结束：用户再次上翻满一屏，按钮照常重新出现（同步没有被永久冻结）。
+    top = 600;
+    fireEvent.scroll(scroller);
+    expect(queryByTestId("scroll-to-bottom-button")).not.toBeNull();
+
+    // 用户中途以滚轮向上打断平滑动画：清掉动画后按钮立即按真实位置重新求值。
+    const again = queryByTestId("scroll-to-bottom-button")!;
+    fireEvent.click(again);
+    expect(queryByTestId("scroll-to-bottom-button")).toBeNull();
+    top = 1200;
+    fireEvent.scroll(scroller);
+    expect(queryByTestId("scroll-to-bottom-button")).toBeNull();
+    fireEvent.wheel(scroller, { deltaY: -40 });
+    fireEvent.scroll(scroller);
+    // 中断后离底 = 3000 - 600 - 1200 = 1200 >= 600：动画已让位，按钮恢复显示。
+    expect(queryByTestId("scroll-to-bottom-button")).not.toBeNull();
+  });
+
+  it("jumps to the tail and bottom without smooth scroll when bottomSpacerCount > 0", async () => {
+    // Spec §5：超长虚拟化会话里尾部窗口被卸载（`bottomSpacerCount > 0`）时，
+    // 点击按钮必须把窗口直接拉回尾部并瞬时贴底（不走跨 spacer 的平滑动画），
+    // 同时清掉持久化的阅读锚点。
+    const list: Item[] = Array.from({ length: 3000 }, (_, i) => ({
+      type: "agentMessage",
+      id: `m${i}`,
+      text: `row ${i}`,
+    }));
+    const remembered: Array<[string, ViewAnchor | null]> = [];
+    const { container, queryByTestId } = render(
+      <ChatView
+        items={list}
+        threadId="t-spacer-btn"
+        structuralVersion={1}
+        query=""
+        anchor={{ itemId: "m1500", offset: 0 }}
+        onRememberView={(id, anchor) => remembered.push([id, anchor])}
+      />,
+    );
+    const scroller = getScroller(container);
+    const mountedIds = () =>
+      Array.from(container.querySelectorAll("[data-item-id]")).map((n) =>
+        n.getAttribute("data-item-id"),
+      );
+    const bottomSpacerHeight = () =>
+      parseFloat(
+        (container.querySelector("[data-spacer='bottom']") as HTMLElement | null)?.style.height ??
+          "0",
+      ) || 0;
+
+    // 锚点开窗走 rAF，等 m1500 挂载、窗口落在中段（尾部下方有 spacer 占位）。
+    await waitFor(() => expect(mountedIds()).toContain("m1500"));
+    expect(bottomSpacerHeight()).toBeGreaterThan(0);
+    expect(mountedIds()).not.toContain("m2998");
+
+    // 装几何让按钮可见：离底 >= 1 屏。
+    Object.defineProperty(scroller, "scrollHeight", { value: 100_000, configurable: true });
+    Object.defineProperty(scroller, "clientHeight", { value: 600, configurable: true });
+    let top = 0;
+    Object.defineProperty(scroller, "scrollTop", {
+      get: () => top,
+      set: (v: number) => {
+        top = v;
+      },
+      configurable: true,
+    });
+    const scrollToSpy = vi.fn();
+    scroller.scrollTo = scrollToSpy;
+    fireEvent.scroll(scroller);
+    const btn = queryByTestId("scroll-to-bottom-button")!;
+    expect(btn).not.toBeNull();
+
+    fireEvent.click(btn);
+    expect(queryByTestId("scroll-to-bottom-button")).toBeNull();
+    expect(remembered[remembered.length - 1]).toEqual(["t-spacer-btn", null]);
+
+    // 窗口被拉回尾部：底部 spacer 清零，尾部历史行重新挂载，且没有走平滑
+    // `scrollTo`（瞬时贴底路径写的是 scrollTop）。
+    await waitFor(() => expect(bottomSpacerHeight()).toBe(0));
+    expect(mountedIds()).toContain("m2998");
+    expect(scrollToSpy).not.toHaveBeenCalled();
   });
 });
