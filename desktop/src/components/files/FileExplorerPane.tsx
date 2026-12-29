@@ -70,8 +70,8 @@ const DRAG_THRESHOLD_PX = 4;
 const AUTO_EXPAND_MS = 600;
 /** 拖拽收尾后吞掉紧随其后的那次 click 的时限（与长按的吞 click 同口径）。 */
 const CLICK_SUPPRESS_MS = 400;
-/** 冲突弹窗里直接列出的路径条数，其余折成「以及另外 N 项」。 */
-const CONFLICT_PREVIEW_LIMIT = 3;
+/** 冲突弹窗里直接列出的路径条数，其余折成「以及另外 N 项」（规格：前 5 项）。 */
+const CONFLICT_PREVIEW_LIMIT = 5;
 
 /** 排序口径：目录在前，再按小写名称升序（与后端同口径）。 */
 function sortEntries(entries: ThreadFsEntry[]): ThreadFsEntry[] {
@@ -211,8 +211,8 @@ export function FileExplorerPane({
    * 代数已变就丢弃，避免旧线程 / 旧隐藏开关的结果污染当前树。
    */
   const generationRef = useRef(0);
-  /** 正在请求的目录（`代数:路径`）：挡住同一目录的并发重复请求。 */
-  const inFlightRef = useRef<Set<string>>(new Set());
+  /** 正在请求的目录（`代数:路径` → 本次请求的令牌）：挡住同一目录的并发重复请求。 */
+  const inFlightRef = useRef<Map<string, symbol>>(new Map());
   /**
    * 最新 `call` 放 ref：调用方常传一个每次渲染都新建的闭包，若把它放进
    * effect 依赖，父组件每次重渲染都会触发整棵缓存重置（甚至自激循环）。
@@ -242,8 +242,11 @@ export function FileExplorerPane({
   const [actionError, setActionError] = useState<string | null>(null);
   const [pendingConflict, setPendingConflict] = useState<PendingConflict | null>(null);
   const conflictTitleId = useId();
-  /** 拖拽收尾后吞掉紧随其后的 click（否则「拖回原位松手」会顺带打开文件）。 */
-  const suppressClickRef = useRef(false);
+  /**
+   * 拖拽收尾后吞掉紧随其后的那次 click（否则「拖回原位松手」会顺带打开文件）。
+   * 按被拖条目的路径限定：只在同一条目上吞，别的行的快速点击照常生效。
+   */
+  const suppressClickPathRef = useRef<string | null>(null);
   const suppressTimerRef = useRef<number | null>(null);
   /** 覆盖重试在途：挡住同一 tick 里的重复点击。 */
   const overwriteInFlightRef = useRef(false);
@@ -267,26 +270,48 @@ export function FileExplorerPane({
     setHoveredCollapsedDir(null);
   }, [setDropTarget]);
 
-  const suppressNextClick = useCallback(() => {
-    suppressClickRef.current = true;
-    if (suppressTimerRef.current !== null) window.clearTimeout(suppressTimerRef.current);
-    suppressTimerRef.current = window.setTimeout(() => {
+  const clearSuppress = useCallback(() => {
+    suppressClickPathRef.current = null;
+    if (suppressTimerRef.current !== null) {
+      window.clearTimeout(suppressTimerRef.current);
       suppressTimerRef.current = null;
-      suppressClickRef.current = false;
-    }, CLICK_SUPPRESS_MS);
+    }
   }, []);
+
+  const suppressNextClick = useCallback(
+    (path: string) => {
+      suppressClickPathRef.current = path;
+      if (suppressTimerRef.current !== null) window.clearTimeout(suppressTimerRef.current);
+      suppressTimerRef.current = window.setTimeout(() => {
+        suppressTimerRef.current = null;
+        suppressClickPathRef.current = null;
+      }, CLICK_SUPPRESS_MS);
+    },
+    [],
+  );
 
   // ---- 目录列举 ------------------------------------------------------------
 
+  /**
+   * 拉取目录条目。`force` 为真时作废该目录在途的请求并无视去重——搬动/导入
+   * 完成后必须看到服务端最新结果，不能被 600ms 自动展开留下的在途请求顶掉。
+   */
   const loadDir = useCallback(
-    async (path: string, generation: number) => {
+    async (path: string, generation: number, force = false) => {
       const key = `${generation}:${path}`;
-      if (inFlightRef.current.has(key)) return;
-      inFlightRef.current.add(key);
+      if (force) {
+        // 作废本代数下该目录的在途请求：它回来时令牌校验会把它丢弃。
+        inFlightRef.current.delete(key);
+      } else if (inFlightRef.current.has(key)) {
+        return;
+      }
+      const token = Symbol(key);
+      inFlightRef.current.set(key, token);
       setLoadingDirs((prev) => new Set(prev).add(path));
       try {
         const result = await listThreadDir(callRef.current, threadId, path, includeHidden);
         if (generationRef.current !== generation) return;
+        if (inFlightRef.current.get(key) !== token) return;
         setEntriesByDir((prev) => ({ ...prev, [path]: sortEntries(result.entries) }));
         if (path === "") {
           setRootPath(result.root);
@@ -295,6 +320,7 @@ export function FileExplorerPane({
         }
       } catch (thrown) {
         if (generationRef.current !== generation) return;
+        if (inFlightRef.current.get(key) !== token) return;
         // 只有根目录失败才替换整棵树；子目录失败时把该目录收起——用户再点一次
         // 就会重新请求（缓存里没有它的条目），不会停在「展开却空白」的状态。
         if (path === "") {
@@ -314,14 +340,17 @@ export function FileExplorerPane({
           });
         }
       } finally {
-        inFlightRef.current.delete(key);
-        if (generationRef.current === generation) {
-          setLoadingDirs((prev) => {
-            if (!prev.has(path)) return prev;
-            const next = new Set(prev);
-            next.delete(path);
-            return next;
-          });
+        // 只有当前令牌仍在位时才收尾：被强制刷新顶替的旧请求不得提前摘掉加载态。
+        if (inFlightRef.current.get(key) === token) {
+          inFlightRef.current.delete(key);
+          if (generationRef.current === generation) {
+            setLoadingDirs((prev) => {
+              if (!prev.has(path)) return prev;
+              const next = new Set(prev);
+              next.delete(path);
+              return next;
+            });
+          }
         }
       }
     },
@@ -341,15 +370,22 @@ export function FileExplorerPane({
   }, []);
 
   // 换线程 / 切隐藏开关：整棵重置回「只展开根目录」的初始态，再拉根目录。
+  // 同时清掉上一线程的冲突弹窗、错误横幅与拖拽态——否则切线程后仍停在弹窗上
+  // 点「覆盖」，会把 overwrite: true 提交到新线程的工作区。
   useEffect(() => {
     const generation = beginReset();
     setExpandedDirs(new Set());
+    setPendingConflict(null);
+    setActionError(null);
+    overwriteInFlightRef.current = false;
+    clearDrag();
+    clearSuppress();
     if (!threadId) {
       setNoWorkspace(true);
       return;
     }
     void loadDir("", generation);
-  }, [threadId, includeHidden, beginReset, loadDir]);
+  }, [threadId, includeHidden, beginReset, loadDir, clearDrag, clearSuppress]);
 
   /**
    * 刷新：清空目录缓存，保留展开集合，重拉根目录与所有已展开目录。
@@ -417,6 +453,7 @@ export function FileExplorerPane({
 
   const runMove = useCallback(
     async (sourcePath: string, sourceIsDir: boolean, targetDir: string, overwrite: boolean) => {
+      const generation = generationRef.current;
       setActionError(null);
       try {
         const result = await moveThreadFsEntry(
@@ -426,6 +463,8 @@ export function FileExplorerPane({
           targetDir,
           overwrite,
         );
+        // 在途期间换了线程 / 刷新过：这次结果属于旧树，一律丢弃。
+        if (generationRef.current !== generation) return;
         if (!result.moved) return;
         onEntryMoved?.(result.fromPath, result.toPath);
         if (sourceIsDir) {
@@ -435,11 +474,12 @@ export function FileExplorerPane({
         ensureExpanded(targetDir);
         // 旧父目录里还挂着被搬走的条目、落点目录少了新条目：两处都以服务端为准
         // 重拉一次（目录搬动时 `remap*` 只改了前缀，缓存里仍然没有新父目录的对位）。
-        const generation = generationRef.current;
+        // 强制重拉：600ms 自动展开留下的在途请求不能把这次刷新去重掉。
         for (const dir of new Set<string>([parentDir(result.fromPath), targetDir])) {
-          void loadDir(dir, generation);
+          void loadDir(dir, generation, true);
         }
       } catch (thrown) {
+        if (generationRef.current !== generation) return;
         const failure = ThreadFsError.from(thrown);
         if (failure.code === "already_exists") {
           // 宿主总会带 `targetPath`；缺口时按落点目录推一个，别让弹窗里出现空引号。
@@ -462,12 +502,15 @@ export function FileExplorerPane({
 
   const runImport = useCallback(
     async (sourcePaths: string[], targetDir: string, overwrite: boolean) => {
+      const generation = generationRef.current;
       setActionError(null);
       try {
         await importExternalFiles(callRef.current, threadId, sourcePaths, targetDir, overwrite);
+        if (generationRef.current !== generation) return;
         ensureExpanded(targetDir);
-        void loadDir(targetDir, generationRef.current);
+        void loadDir(targetDir, generation, true);
       } catch (thrown) {
+        if (generationRef.current !== generation) return;
         const failure = ThreadFsError.from(thrown);
         if (failure.code === "already_exists") {
           // 宿主批量冲突会带完整 `conflicts`；缺省时退回源文件的末段名，别让弹窗空着。
@@ -509,7 +552,7 @@ export function FileExplorerPane({
       // 启动原生 NSDragging 会话，Tauri 装的原生处理器会把它判为「已消费」，后续
       // pointermove / pointerup 一个都不再派发到页面——拖拽永远走不到 4px 阈值。
       event.preventDefault();
-      suppressClickRef.current = false;
+      clearSuppress();
       setPress({
         entry,
         startX: event.clientX,
@@ -517,7 +560,7 @@ export function FileExplorerPane({
         pointerId: event.pointerId,
       });
     },
-    [],
+    [clearSuppress],
   );
 
   useEffect(() => {
@@ -546,7 +589,7 @@ export function FileExplorerPane({
       const wasActive = active;
       clearDrag();
       if (!wasActive) return;
-      suppressNextClick();
+      suppressNextClick(entry.path);
       if (targetDir !== null) {
         void runMoveRef.current(entry.path, entry.isDir, targetDir, false);
       }
@@ -554,13 +597,13 @@ export function FileExplorerPane({
 
     const onCancel = (event: PointerEvent) => {
       if (event.pointerId !== pointerId) return;
-      if (active) suppressNextClick();
+      if (active) suppressNextClick(entry.path);
       clearDrag();
     };
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
-      if (active) suppressNextClick();
+      if (active) suppressNextClick(entry.path);
       clearDrag();
     };
 
@@ -620,9 +663,10 @@ export function FileExplorerPane({
 
   const handleRowClick = useCallback(
     (entry: ThreadFsEntry) => {
-      // 刚结束一次拖拽：这次 click 是手势的尾巴，不是「打开」。
-      if (suppressClickRef.current) {
-        suppressClickRef.current = false;
+      // 刚结束一次拖拽：这条被拖动行紧跟的 click 是手势的尾巴，不是「打开」。
+      // 只吞被拖条目的那次 click——其它行的快速点击照常生效。
+      if (suppressClickPathRef.current === entry.path) {
+        clearSuppress();
         return;
       }
       if (entry.isDir) {
@@ -631,7 +675,7 @@ export function FileExplorerPane({
         onOpenFile(entry.path);
       }
     },
-    [toggleDir, onOpenFile],
+    [toggleDir, onOpenFile, clearSuppress],
   );
 
   const confirmOverwrite = useCallback(() => {
@@ -754,7 +798,7 @@ export function FileExplorerPane({
         data-fs-drop-root={dropTargetDir === "" ? "true" : undefined}
         className={`min-h-0 flex-1 overflow-auto py-1 ${
           dropTargetDir === "" ? "bg-accent-soft" : ""
-        }`}
+        } ${draggingEntry !== null ? "select-none" : ""}`}
       >
         {noWorkspace ? (
           <p className="px-3 py-4 text-center text-xs text-fg-subtle">

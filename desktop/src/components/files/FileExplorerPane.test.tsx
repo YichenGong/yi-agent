@@ -810,8 +810,16 @@ describe("FileExplorerPane", () => {
     });
   });
 
-  it("lists multiple import conflicts in the modal and retries with overwrite on Replace", async () => {
-    const conflicts = ["docs/pic.png", "docs/a.txt", "docs/b.txt", "docs/c.txt"];
+  it("lists the first five import conflicts in the modal, counts the rest, and retries with overwrite on Replace", async () => {
+    const conflicts = [
+      "docs/pic1.png",
+      "docs/pic2.png",
+      "docs/pic3.png",
+      "docs/pic4.png",
+      "docs/pic5.png",
+      "docs/pic6.png",
+      "docs/pic7.png",
+    ];
     const backend = makeDndBackend(
       { "": [entry("docs", true)], docs: [] },
       {
@@ -828,16 +836,21 @@ describe("FileExplorerPane", () => {
     act(() => {
       fireDrop({
         type: "drop",
-        paths: ["/Users/me/pic.png", "/Users/me/a.txt", "/Users/me/b.txt", "/Users/me/c.txt"],
+        paths: conflicts.map((path) => `/Users/me/${nameOf(path)}`),
         position: layout.pointOn("docs"),
       });
     });
 
     const dialog = await screen.findByRole("dialog");
     expect(
-      within(dialog).getByText("4 items already exist at the destination. Replace all?"),
+      within(dialog).getByText("7 items already exist at the destination. Replace all?"),
     ).toBeTruthy();
-    expect(within(dialog).getByText("and 1 more")).toBeTruthy();
+    // 规格：前 5 项逐条列出，其余折成「以及另外 N 项」。
+    for (const shown of conflicts.slice(0, 5)) {
+      expect(within(dialog).getByText(shown)).toBeTruthy();
+    }
+    expect(within(dialog).queryByText("docs/pic6.png")).toBeNull();
+    expect(within(dialog).getByText("and 2 more")).toBeTruthy();
 
     fireEvent.click(within(dialog).getByRole("button", { name: "Replace" }));
     await waitFor(() => expect(backend.callsOf("thread/fs/importExternal")).toHaveLength(2));
@@ -845,6 +858,274 @@ describe("FileExplorerPane", () => {
       overwrite: true,
       targetDir: "docs",
     });
+  });
+
+  it("adds select-none to the tree surface only while a drag is active", async () => {
+    const backend = makeDndBackend({
+      "": [entry("a.txt", false), entry("docs", true)],
+      docs: [],
+    });
+    const { container } = renderPane(backend.call);
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(2));
+    const surface = container.querySelector<HTMLElement>("[data-fs-tree-surface]");
+    if (surface === null) throw new Error("tree surface is not rendered");
+    expect(surface.classList.contains("select-none")).toBe(false);
+
+    const layout = layoutTree(container);
+    beginDrag(layout, "a.txt", layout.pointOn("docs"));
+    expect(surface.classList.contains("select-none")).toBe(true);
+
+    dropDrag();
+    await waitFor(() => expect(surface.classList.contains("select-none")).toBe(false));
+  });
+
+  it("scopes post-drag click suppression to the dragged row so another row still opens", async () => {
+    const backend = makeDndBackend({
+      "": [entry("a.txt", false), entry("b.txt", false), entry("docs", true)],
+      docs: [],
+    });
+    const onOpenFile = vi.fn();
+    const { container } = renderPane(backend.call, { onOpenFile });
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(3));
+
+    // 拖到非法落点（自身所在目录）：越过阈值成拖，但不触发 move。
+    const layout = layoutTree(container);
+    const offsetFromA = layout.pointOn("a.txt");
+    dragTo(layout, "a.txt", { x: offsetFromA.x + 10, y: offsetFromA.y });
+    // 被拖行紧跟的 click 被吞。
+    fireEvent.click(rowByPath(container, "a.txt"));
+    expect(onOpenFile).not.toHaveBeenCalled();
+
+    // 再拖一次，紧接着点在另一行上：不得被 400ms 窗口误吞。
+    const nextLayout = layoutTree(container);
+    const nextOffset = nextLayout.pointOn("a.txt");
+    dragTo(nextLayout, "a.txt", { x: nextOffset.x + 10, y: nextOffset.y });
+    fireEvent.click(rowByPath(container, "b.txt"));
+    expect(onOpenFile).toHaveBeenCalledWith("b.txt");
+  });
+
+  it("clears the conflict modal, error banner and active drag when threadId changes", async () => {
+    const t1 = makeDndBackend(
+      { "": [entry("a.txt", false), entry("docs", true)], docs: [entry("docs/a.txt", false)] },
+      {
+        moveError: () => ({
+          code: -32602,
+          message: "already exists",
+          data: { code: "already_exists", targetPath: "docs/a.txt", isDir: false },
+        }),
+      },
+    );
+    const t2 = makeDndBackend(
+      { "": [entry("b.txt", false), entry("sub", true)], sub: [] },
+      { moveError: () => new Error("permission denied") },
+    );
+    const t3 = makeDndBackend({ "": [entry("c.txt", false)] });
+    const backends: Record<string, ReturnType<typeof makeDndBackend>> = { t1, t2, t3 };
+    const call: RpcCall = (method, params) => {
+      const thread = String((params as { threadId?: string }).threadId ?? "t1");
+      return (backends[thread] ?? t1).call(method, params);
+    };
+
+    const view = render(
+      <I18nProvider language="en">
+        <FileExplorerPane threadId="t1" call={call} onOpenFile={vi.fn()} />
+      </I18nProvider>,
+    );
+    const { container } = view;
+    const switchTo = async (thread: string, shown: string) => {
+      view.rerender(
+        <I18nProvider language="en">
+          <FileExplorerPane threadId={thread} call={call} onOpenFile={vi.fn()} />
+        </I18nProvider>,
+      );
+      await waitFor(() =>
+        expect(container.querySelector(`[data-fs-path="${shown}"]`)).not.toBeNull(),
+      );
+    };
+
+    // 1) t1：拖出冲突弹窗。
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(2));
+    const layout = layoutTree(container);
+    dragTo(layout, "a.txt", layout.pointOn("docs"));
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+
+    // 切到 t2：弹窗必须立刻关闭，不能把「覆盖」提交到新线程。
+    await switchTo("t2", "b.txt");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(container.querySelector('[data-fs-path="a.txt"]')).toBeNull();
+
+    // 2) t2：拖出错误横幅，再起一次未松手的拖拽。
+    const t2Layout = layoutTree(container);
+    dragTo(t2Layout, "b.txt", t2Layout.pointOn("sub"));
+    expect(await screen.findByText("permission denied")).toBeTruthy();
+
+    const dragLayout = layoutTree(container);
+    beginDrag(dragLayout, "b.txt", dragLayout.pointOn("sub"));
+    expect(container.querySelector("[data-fs-drag-ghost]")).not.toBeNull();
+    expect(container.querySelector("[data-fs-drop-target]")).not.toBeNull();
+
+    // 切到 t3：横幅与拖拽态（ghost、高亮、select-none）一并清掉。
+    await switchTo("t3", "c.txt");
+    await waitFor(() => expect(screen.queryByText("permission denied")).toBeNull());
+    expect(container.querySelector("[data-fs-drag-ghost]")).toBeNull();
+    expect(container.querySelector("[data-fs-drop-target]")).toBeNull();
+    expect(
+      container.querySelector("[data-fs-tree-surface]")?.classList.contains("select-none"),
+    ).toBe(false);
+    // 旧拖拽的 pointerup 不再触发任何 move。
+    dropDrag();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(t2.callsOf("thread/fs/move")).toHaveLength(1);
+  });
+
+  it("discards a move that resolves after threadId changes instead of mutating the new thread's tree", async () => {
+    const releaseMove: Array<() => void> = [];
+    const t2 = makeDndBackend({ "": [entry("other.txt", false)] });
+    const onEntryMoved = vi.fn();
+    const call: RpcCall = async <T,>(method: string, params: unknown): Promise<T> => {
+      const record = params as Record<string, unknown>;
+      const thread = String(record.threadId ?? "");
+      if (method === "thread/fs/move") {
+        await new Promise<void>((resolve) => releaseMove.push(resolve));
+        return { fromPath: "a.txt", toPath: "docs/a.txt", moved: true } as unknown as T;
+      }
+      if (thread === "t2") return t2.call(method, params);
+      if (method === "thread/fs/list") {
+        const path = String(record.path ?? "");
+        const items =
+          path === "" ? [entry("a.txt", false), entry("docs", true)] : [];
+        return listResult("/t1", path, items) as unknown as T;
+      }
+      throw new Error(`unexpected method ${method}`);
+    };
+
+    const view = render(
+      <I18nProvider language="en">
+        <FileExplorerPane threadId="t1" call={call} onOpenFile={vi.fn()} onEntryMoved={onEntryMoved} />
+      </I18nProvider>,
+    );
+    const { container } = view;
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(2));
+    const layout = layoutTree(container);
+    dragTo(layout, "a.txt", layout.pointOn("docs"));
+    await waitFor(() => expect(releaseMove).toHaveLength(1));
+
+    // 移动还在途时切线程。
+    view.rerender(
+      <I18nProvider language="en">
+        <FileExplorerPane threadId="t2" call={call} onOpenFile={vi.fn()} onEntryMoved={onEntryMoved} />
+      </I18nProvider>,
+    );
+    await waitFor(() =>
+      expect(container.querySelector('[data-fs-path="other.txt"]')).not.toBeNull(),
+    );
+    const t2CallsBefore = t2.calls.length;
+
+    releaseMove.shift()?.();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    // 结果属于旧线程：不通知上层、不改新线程的树、不触发 t2 的列表刷新。
+    expect(onEntryMoved).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-fs-path="other.txt"]')).not.toBeNull();
+    expect(container.querySelector('[data-fs-path="docs/a.txt"]')).toBeNull();
+    expect(container.querySelector('[data-fs-path="docs"]')).toBeNull();
+    expect(t2.calls.length).toBe(t2CallsBefore);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(container.querySelector("[data-fs-action-error]")).toBeNull();
+  });
+
+  it("does not open a conflict modal from a move/import that fails after threadId changes", async () => {
+    const release: Array<() => void> = [];
+    const t2 = makeDndBackend({ "": [entry("other.txt", false)] });
+    const call: RpcCall = async <T,>(method: string, params: unknown): Promise<T> => {
+      const record = params as Record<string, unknown>;
+      if (method === "thread/fs/move" || method === "thread/fs/importExternal") {
+        await new Promise<void>((resolve) => release.push(resolve));
+        throw {
+          code: -32602,
+          message: "already exists",
+          data: { code: "already_exists", targetPath: "docs/a.txt", conflicts: ["docs/a.txt"] },
+        };
+      }
+      if (String(record.threadId ?? "") === "t2") return t2.call(method, params);
+      const path = String(record.path ?? "");
+      const items = path === "" ? [entry("a.txt", false), entry("docs", true)] : [];
+      return listResult("/t1", path, items) as unknown as T;
+    };
+
+    const view = render(
+      <I18nProvider language="en">
+        <DragDropProvider subscribe={async () => () => {}} isRemote={false}>
+          <FileExplorerPane threadId="t1" call={call} onOpenFile={vi.fn()} />
+        </DragDropProvider>
+      </I18nProvider>,
+    );
+    const { container } = view;
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(2));
+    const layout = layoutTree(container);
+    dragTo(layout, "a.txt", layout.pointOn("docs"));
+    await waitFor(() => expect(release).toHaveLength(1));
+
+    view.rerender(
+      <I18nProvider language="en">
+        <DragDropProvider subscribe={async () => () => {}} isRemote={false}>
+          <FileExplorerPane threadId="t2" call={call} onOpenFile={vi.fn()} />
+        </DragDropProvider>
+      </I18nProvider>,
+    );
+    await waitFor(() =>
+      expect(container.querySelector('[data-fs-path="other.txt"]')).not.toBeNull(),
+    );
+
+    release.shift()?.();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(container.querySelector("[data-fs-action-error]")).toBeNull();
+  });
+
+  it("forces a post-move reload even when a 600ms auto-expand list is still in flight for the target dir", async () => {
+    const staleList: Array<() => void> = [];
+    const dirs: Record<string, ThreadFsEntry[]> = {
+      "": [entry("a.txt", false), entry("docs", true)],
+      docs: [],
+    };
+    const listPaths: string[] = [];
+    const call: RpcCall = async <T,>(method: string, params: unknown): Promise<T> => {
+      const record = params as Record<string, unknown>;
+      const path = String(record.path ?? "");
+      if (method === "thread/fs/list") {
+        listPaths.push(path);
+        if (path === "docs" && staleList.length === 0) {
+          // 第一次列 docs 故意挂起：模拟自动展开的懒加载尚未返回。
+          await new Promise<void>((resolve) => staleList.push(resolve));
+        }
+        return listResult("/r", path, dirs[path] ?? []) as unknown as T;
+      }
+      if (method === "thread/fs/move") {
+        applyMoveToDirs(dirs, "a.txt", "docs/a.txt");
+        return { fromPath: "a.txt", toPath: "docs/a.txt", moved: true } as unknown as T;
+      }
+      throw new Error(`unexpected method ${method}`);
+    };
+
+    const { container } = renderPane(call);
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(2));
+    fireEvent.click(rowByPath(container, "docs"));
+    await waitFor(() => expect(staleList).toHaveLength(1));
+
+    const layout = layoutTree(container);
+    dragTo(layout, "a.txt", layout.pointOn("docs"));
+
+    // 强制重拉 docs：服务端此时已有搬入项，树必须立刻反映，而不是等旧请求。
+    await waitFor(() =>
+      expect(container.querySelector('[data-fs-path="docs/a.txt"]')).not.toBeNull(),
+    );
+    expect(listPaths.filter((p) => p === "docs")).toHaveLength(2);
+
+    // 旧的挂起请求最后才回来（里面的列表是过期的空目录）：必须被丢弃。
+    staleList.shift()?.();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(container.querySelector('[data-fs-path="docs/a.txt"]')).not.toBeNull();
   });
 });
 
