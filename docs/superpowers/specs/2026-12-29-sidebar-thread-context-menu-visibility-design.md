@@ -1,7 +1,7 @@
 # 侧栏会话行右键菜单被 `content-visibility: auto` 裁剪修复设计
 
 - **日期**：2026-12-29
-- **状态**：Proposed（待实施）
+- **状态**：已实现（自动验证通过；真实 WKWebView 手工/截图验收见 §3.3，待发布前完成）
 - **范围**：`desktop/src/components/ThreadSidebar.tsx`、`desktop/src/index.css`、`desktop/src/components/ThreadSidebar.test.tsx`
 - **非目标**：不改写 `Popover` 为 Portal 定位架构；不改变右键菜单的选项集合、多选交互规则或快捷键；不移除未展开会话行的 `content-visibility: auto` 性能优化。
 

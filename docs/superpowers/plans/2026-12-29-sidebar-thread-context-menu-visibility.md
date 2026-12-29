@@ -28,7 +28,7 @@
 - Consumes: existing `isThreadMenuOpen`, `isLead`, `onSetLeadAvatar`, `avatarMenuId`, `thread.thread_id` inside `renderThread` in `desktop/src/components/ThreadSidebar.tsx`.
 - Produces: DOM attribute `data-row-popover-open=""` on `<div data-thread-row={thread.thread_id}>` whenever `isThreadMenuOpen || (isLead && Boolean(onSetLeadAvatar) && avatarMenuId === thread.thread_id)` is true, and omitted otherwise.
 
-- [ ] **Step 1: Write the failing unit tests in `desktop/src/components/ThreadSidebar.test.tsx`**
+- [x] **Step 1: Write the failing unit tests in `desktop/src/components/ThreadSidebar.test.tsx`**
 
 Locate the end of the `describe("ThreadSidebar 多选右键菜单", ...)` block in `desktop/src/components/ThreadSidebar.test.tsx` (around line 3090, right after the test `"置顶且在组框里的会话，右键其中一行只弹出一个菜单"`). Add the following tests inside that `describe` block (or a dedicated `describe("ThreadSidebar 行内浮层 containment 豁免标记", ...)` right after it):
 
@@ -113,7 +113,7 @@ describe("ThreadSidebar 行内浮层 containment 豁免标记", () => {
 });
 ```
 
-- [ ] **Step 2: Run the new tests to verify they fail**
+- [x] **Step 2: Run the new tests to verify they fail**
 
 Run:
 ```bash
@@ -121,7 +121,7 @@ cd desktop && npx vitest run src/components/ThreadSidebar.test.tsx -t "行内浮
 ```
 Expected: FAIL because `data-row-popover-open` is not yet rendered on `[data-thread-row]`.
 
-- [ ] **Step 3: Implement `data-row-popover-open` in `desktop/src/components/ThreadSidebar.tsx`**
+- [x] **Step 3: Implement `data-row-popover-open` in `desktop/src/components/ThreadSidebar.tsx`**
 
 In `desktop/src/components/ThreadSidebar.tsx` inside `renderThread` (around lines 1511-1531), compute `isAvatarMenuOpen` and `hasOpenRowPopover` and spread the attribute onto `<div data-thread-row={thread.thread_id}>`:
 
@@ -151,7 +151,7 @@ In `desktop/src/components/ThreadSidebar.tsx` inside `renderThread` (around line
         data-thread-row={thread.thread_id}
 ```
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run:
 ```bash
@@ -159,7 +159,7 @@ cd desktop && npx vitest run src/components/ThreadSidebar.test.tsx -t "行内浮
 ```
 Expected: PASS (2 tests passed).
 
-- [ ] **Step 5: Commit Task 1**
+- [x] **Step 5: Commit Task 1**
 
 ```bash
 git add desktop/src/components/ThreadSidebar.tsx desktop/src/components/ThreadSidebar.test.tsx
@@ -178,7 +178,7 @@ git commit -m "fix(desktop): mark thread row when inner popover is open"
 - Consumes: `data-row-popover-open` attribute produced by Task 1 on `[data-thread-row]`.
 - Produces: CSS rule `[data-thread-row][data-row-popover-open]` setting `content-visibility: visible; contain-intrinsic-size: auto none;` immediately after `[data-thread-row]` in `desktop/src/index.css`.
 
-- [ ] **Step 1: Write the failing CSS contract test in `desktop/src/components/ThreadSidebar.test.tsx`**
+- [x] **Step 1: Write the failing CSS contract test in `desktop/src/components/ThreadSidebar.test.tsx`**
 
 At the top of `desktop/src/components/ThreadSidebar.test.tsx`, import `readFileSync` from `"node:fs"` and `resolve` from `"node:path"` (if not already imported). Inside `describe("ThreadSidebar 行内浮层 containment 豁免标记", ...)`, add:
 
@@ -194,7 +194,7 @@ At the top of `desktop/src/components/ThreadSidebar.test.tsx`, import `readFileS
   });
 ```
 
-- [ ] **Step 2: Run the CSS contract test to verify it fails**
+- [x] **Step 2: Run the CSS contract test to verify it fails**
 
 Run:
 ```bash
@@ -202,7 +202,7 @@ cd desktop && npx vitest run src/components/ThreadSidebar.test.tsx -t "index.css
 ```
 Expected: FAIL because `[data-thread-row][data-row-popover-open]` is not yet in `desktop/src/index.css`.
 
-- [ ] **Step 3: Add the CSS override rule in `desktop/src/index.css`**
+- [x] **Step 3: Add the CSS override rule in `desktop/src/index.css`**
 
 In `desktop/src/index.css` immediately after lines 580-583 (`[data-thread-row] { ... }`), add:
 
@@ -220,7 +220,7 @@ In `desktop/src/index.css` immediately after lines 580-583 (`[data-thread-row] {
 }
 ```
 
-- [ ] **Step 4: Run full `ThreadSidebar` test suite, typecheck, and build**
+- [x] **Step 4: Run full `ThreadSidebar` test suite, typecheck, and build**
 
 Run:
 ```bash
@@ -228,7 +228,7 @@ cd desktop && npx vitest run src/components/ThreadSidebar.test.tsx && npm run ty
 ```
 Expected: All tests in `ThreadSidebar.test.tsx` PASS, `typecheck` exits 0, and `build` exits 0.
 
-- [ ] **Step 5: Commit Task 2**
+- [x] **Step 5: Commit Task 2**
 
 ```bash
 git add desktop/src/index.css desktop/src/components/ThreadSidebar.test.tsx
