@@ -1,6 +1,5 @@
 # GitLab CI 配置
 # push 到分支时在 Mac mini self-hosted runner 上跑
-# MR 走云端 runner(不进 Mac mini,安全考虑)
 
 stages:
   - check
@@ -69,20 +68,6 @@ ci-push:
     # `--workspace`）跑过一遍，不再单独重复执行。
     - just desktop-rust-check 2>&1 | tee "$CI_LOG_DIR/3-desktop-rust.log"
 
-# MR(Merge Request)走云端 runner
-ci-mr:
-  stage: check
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-  image: rust:latest
-  before_script:
-    - cd yi-agent-rs
-    - curl -sSf https://just.systems/install.sh | sh -s -- --to /usr/local/bin
-    # rust:latest 自带 rustup；再装声明的 MSRV，供 msrv-check 使用。
-    - rustup toolchain install 1.89.0 --profile minimal
-  script:
-    - just ci
-
 # 桌面端类型检查 + 单元测试。
 #
 # 为什么跑在 Mac mini 而不是云端 Docker runner：本项目**没有可用的云端 Docker
@@ -103,10 +88,6 @@ ci-mr:
 #   - Node 22（与 GitHub 侧 ci.yml 的 `node-version: "22"` 一致）→ 3460/3460 全绿。
 # Homebrew 归 landry 所有、agenticlabs 无写权限，故不改 brew，改为自举下载到
 # `~/ci-tools/node22`（存在即跳过），nodejs.org 可达已实测。
-#
-# 仍然**不进 Mac mini 的只有 MR 路径**：`ci-mr` 用云端 `rust:latest`，服务不可信
-# MR 的通用 Rust 门禁；本 job 的规则只匹配 push（含 tag pipeline，其 source 也是
-# push），签名私钥只在受保护环境的 release job 里，这里碰不到。
 .node22:
   before_script:
     - export PATH="/opt/homebrew/bin:$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"
