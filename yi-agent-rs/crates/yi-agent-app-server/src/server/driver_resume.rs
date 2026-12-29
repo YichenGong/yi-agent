@@ -174,7 +174,6 @@ where
             }
         };
 
-        let mode = loaded.meta.permission_mode;
         // cwd 用**落盘 meta 的**值:它是这个会话的真实归属(严格读已核过它与本次
         // workdir 一致,故这里两者等价;取 meta 是为了让后续所有路径用同一个字符串)。
         let cwd = loaded.meta.cwd.clone();
@@ -186,129 +185,43 @@ where
             .filter(|path| path.is_dir())
             .collect();
 
-        // Captured before the messages move into the session: this decides whether a
-        // missing baseline is "never ran" (safe to adopt today's default) or "ran under
-        // unrecorded values" (must fall back to read-only).
-        let has_history = !loaded.messages.is_empty();
-        let mut session = yi_agent_core::Session::new();
-        // 恢复上次用量,使 auto-compact 在恢复后的首轮即生效(与 RPC resume 同源)。
-        if let Some(usage) = &loaded.usage {
-            session.set_last_input_tokens(Some(
-                usage.prompt_total_tokens.unwrap_or(usage.input_tokens),
-            ));
-            session.set_last_output_tokens(Some(usage.output_tokens));
-        }
-        session.replace_messages(loaded.messages);
-
-        let ctx = SessionAssembleContext::default()
-            .with_model_ref(loaded.meta.model_ref.clone())
-            .with_extra_roots(extra_roots.clone())
-            .with_reasoning_effort(loaded.meta.reasoning_effort.clone())
-            .with_preserve_thinking(Some(loaded.meta.preserve_thinking))
-            .with_is_lead(
-                crate::feature_gates::is_enabled(Some(self.lead_gate))
-                    && crate::thread_store::is_lead_meta(&loaded.meta),
-            )
-            // 与下方 `attach_delegation_async` 的 defer 判据一致：只有工厂会延迟
-            // （持有运行期设置绑定）且没有必须保住的注入 env 时才延迟；带 env 的
-            // 冷装配失败必须硬拒绝，不值得先延迟再回退。
-            .with_defer_tool_setup(self.live_settings.is_some() && env.is_empty());
-        let built =
-            (self.build_agent)(Some(session), Path::new(&cwd), mode, &ctx).map_err(|error| {
-                failed(
-                    DriverErrorCode::RestoreFailed,
-                    format!("could not rebuild the agent for thread {thread_id}: {error}"),
-                )
-            })?;
-        let model = built.agent.config().model.clone();
-
-        let runtime_dir = yi_agent_subagent::attach::project_runtime_directory(Path::new(&cwd));
-        let hub = Arc::clone(self.hub);
-        // Resolve the sandbox from this conversation's own record, never from
-        // `self.cfg.sandbox` (today's default for new conversations). This path
-        // restores a conversation that is not in `threads` yet, so there is no
-        // live controller to consult: the persisted baseline is the evidence,
-        // and a pre-baseline meta with real history falls back to read-only.
-        let resolved_baseline = crate::session_sandbox::resolve_activation_baseline_for_role(
-            loaded.meta.sandbox_baseline,
-            None,
-            None,
-            crate::session_sandbox::SandboxBaseline::from_parts(
-                self.cfg.sandbox,
-                self.cfg.sandbox_promotable,
-            ),
-            has_history,
-            crate::thread_store::is_lead_meta(&loaded.meta),
-        );
-        if let Some(warning) = resolved_baseline.warning {
-            tracing::warn!(
+        // 共享冷装配内核：恢复 Session、建 agent、解析并落盘沙箱基线、attach 委派、
+        // attach persistent_mode（与 RPC resume 同一份实现，避免两处行为漂移）。
+        let activation = crate::server::cold_activation::assemble_cold_agent(
+            crate::server::cold_activation::ColdActivationInput {
                 thread_id,
-                ?warning,
-                "sandbox baseline resolved without full evidence"
-            );
-        }
-        // Same policy as the RPC resume path: record the decision, but never
-        // fail the restore because recording it failed.
-        if resolved_baseline.should_persist()
-            && let Err(error) = store.set_sandbox_baseline(thread_id, resolved_baseline.baseline)
-        {
-            tracing::warn!(thread_id, %error, "could not persist the resolved sandbox baseline");
-        }
-        let sandbox_baseline = Some(resolved_baseline.baseline);
-        let activation = attach_delegation_async(
-            self.runtimes,
-            self.thread_roots,
-            &runtime_dir,
-            self.models_path,
-            self.cfg,
-            &cwd,
-            thread_id,
-            self.theme,
-            extra_roots.clone(),
-            self.lead_inbox,
-            self.lead_action_inbox,
-            Some(self.lead_gate),
-            env.clone(),
-            self.workspaces,
-            self.live_settings,
-            sandbox_baseline,
-            self.peer_inbox,
-            self.peer_gate,
-            self.live_sessions,
-            self.live_settings.is_some() && env.is_empty(),
-            built,
+                cwd: &cwd,
+                meta: &loaded.meta,
+                messages: loaded.messages,
+                usage: loaded.usage.as_ref(),
+                extra_roots: extra_roots.clone(),
+                env: env.clone(),
+                require_env_injection: !env.is_empty(),
+                store: &store,
+                build_agent: self.build_agent,
+                runtimes: self.runtimes,
+                thread_roots: self.thread_roots,
+                models_path: self.models_path,
+                cfg: self.cfg,
+                theme: self.theme,
+                lead_inbox: self.lead_inbox,
+                lead_action_inbox: self.lead_action_inbox,
+                lead_gate: self.lead_gate,
+                workspaces: self.workspaces,
+                live_settings: self.live_settings,
+                peer_inbox: self.peer_inbox,
+                peer_gate: self.peer_gate,
+                live_sessions: self.live_sessions,
+                persistent_gate: self.persistent_gate,
+            },
         )
         .await
-        .map_err(|error| failed(DriverErrorCode::RestoreFailed, error))?;
-        // spec §5.1:冷装配必须在**实际构造 bash 工具**时应用 env;装配失败就
-        // 不得降级成「遗漏 env 的 BuiltAgent」再宣称成功。调用方带了 env 时,
-        // 降级等于让合并命令落在一个拿不到卡片句柄的 shell 里,必须报错。
-        //
-        // 这是**唯一**保留的硬失败:没有 env 的冷恢复可以降级(没有委派也能
-        // 执行 objective),带了 env 的不行。
-        if !env.is_empty()
-            && let Some(reason) = &activation.tooling_error
-        {
-            // Root publication/rollback belongs to attach_delegation; do not
-            // remove a previous session's registered root on failed reassembly.
-            return Err(failed(
-                DriverErrorCode::RestoreFailed,
-                format!(
-                    "thread {thread_id} cannot receive its session environment: {reason}; \
-                     refusing to merge in a shell without it"
-                ),
-            ));
-        }
-
-        // Whatever survives the env guard above is a degradation this host can
-        // accept: the objective is still carried out, without delegation. Kept
-        // until the driver is spawned, then announced, so the client learns the
-        // session is real *and* cannot spawn subagents.
-        let delegation_error = activation.tooling_error;
-        // 根会话专属：挂 persistent_mode controller + SleepTool；subagent 与 side
-        // 不挂。冷恢复每个会话都拿到全新的关闭态 controller，不继承。
-        let (built, persistent_mode) =
-            crate::server::attach_persistent_mode(activation.built, self.persistent_gate);
+        .map_err(|error| failed(DriverErrorCode::RestoreFailed, error.message(thread_id)))?;
+        let hub = Arc::clone(self.hub);
+        let model = activation.model;
+        let delegation_error = activation.delegation_error;
+        let sandbox_baseline = activation.sandbox_baseline;
+        let (built, persistent_mode) = (activation.built, activation.persistent_mode);
         // `persistent_mode` 随后被移进 `ThreadSession`；driver 也要一份同源句柄。
         let driver_persistent_mode = persistent_mode.clone();
         let BuiltAgent {

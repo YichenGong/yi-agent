@@ -474,6 +474,8 @@ mod resident_rpc_tests;
 
 mod driver_resume;
 
+pub(crate) mod cold_activation;
+
 pub(crate) mod auto_resume;
 
 #[cfg(test)]

@@ -8,11 +8,10 @@ use crate::protocol::{
 };
 use crate::rpc::{AppState, Flow};
 use crate::server::{
-    BuiltAgent, DriverChannels, DriverRuntime, DriverServices, ProcessWatch,
-    SessionAssembleContext, SessionDriverCtx, attach_delegation_async, chunk_items_for_replay,
-    interrupt_and_wait_for_persist, notify_delegation_unavailable, replace_children_watch,
-    require_thread_id, run_thread_driver, store_lookup, watch_processes, write_notification,
-    write_notification_await,
+    BuiltAgent, DriverChannels, DriverRuntime, DriverServices, ProcessWatch, SessionDriverCtx,
+    chunk_items_for_replay, interrupt_and_wait_for_persist, notify_delegation_unavailable,
+    replace_children_watch, require_thread_id, run_thread_driver, store_lookup, watch_processes,
+    write_notification, write_notification_await,
 };
 use crate::session::{InterjectionRequest, SessionCommand, ThreadSession, TurnPrompt};
 use serde_json::json;
@@ -157,9 +156,6 @@ pub(crate) async fn handle(
                 crate::server::thread_index::register_thread_dir(&thread_id, dir);
             }
 
-            // 该 thread 持久化的自主权模式:决定重建 agent 时的 yolo 初值。
-            let mode = loaded.meta.permission_mode;
-
             // meta 缺 cwd/model 时(损坏重建)用当前配置兜底。
             let cwd = if loaded.meta.cwd.is_empty() {
                 state.cfg.workdir.display().to_string()
@@ -167,18 +163,9 @@ pub(crate) async fn handle(
                 loaded.meta.cwd.clone()
             };
 
-            // Captured before the messages move into the session: this decides whether a
-            // missing baseline is "never ran" (safe to adopt today's default) or "ran under
-            // unrecorded values" (must fall back to read-only).
-            let has_history = !loaded.messages.is_empty();
-            let mut session = yi_agent_core::Session::new();
-            // 恢复上次用量,使 auto-compact 在 resume 后的首轮即生效。
-            if let Some(u) = &loaded.usage {
-                session
-                    .set_last_input_tokens(Some(u.prompt_total_tokens.unwrap_or(u.input_tokens)));
-                session.set_last_output_tokens(Some(u.output_tokens));
-            }
-            session.replace_messages(std::mem::take(&mut loaded.messages));
+            // 早回放（historyFirst）会用 `take` 取走 `loaded.usage` 发用量帧；
+            // 冷装配内核仍需要同一份用量来恢复 auto-compact 判据，故先留快照。
+            let usage = loaded.usage.clone();
 
             // 按 cwd(`meta.cwd`,损坏时用 cfg.workdir 兜底)重建本 thread
             // 的 store,让 agent 与 driver 都跑在对话真实目录,而非全局
@@ -248,122 +235,76 @@ pub(crate) async fn handle(
                 tokio::task::yield_now().await;
             }
 
-            // 组长身份取自**落盘 meta**(唯一权威),不是标题或 cwd,且必须
-            // 与 `lead_gate` 实时状态做「与」运算(spec §4.3/§4.5):开关关闭时
-            // 既有组长按普通会话恢复,不注册组长工具,也不应再拿到组长角色提示词。
-            let ctx = SessionAssembleContext::default()
-                .with_model_ref(loaded.meta.model_ref.clone())
-                .with_extra_roots(extra_roots.clone())
-                .with_reasoning_effort(loaded.meta.reasoning_effort.clone())
-                .with_preserve_thinking(Some(loaded.meta.preserve_thinking))
-                .with_is_lead(
-                    crate::feature_gates::is_enabled(Some(state.lead_gate))
-                        && crate::thread_store::is_lead_meta(&loaded.meta),
-                )
-                // 与 `production_factory_with_binding` 同一判据：仅在持有进程级
-                // 绑定时工厂才走延迟工具装配，下面紧接 `attach_delegation_async`。
-                .with_defer_tool_setup(state.live_settings.is_some());
-            let built = match (state.build_agent)(Some(session), Path::new(&cwd), mode, &ctx) {
-                Ok(a) => a,
-                Err(e) => {
-                    state.err(id, RpcError::internal(e.to_string())).await?;
-                    return Ok(Flow::Continue);
-                }
-            };
-            // 与 `thread/start` 同款:上报/落盘的生效串取自**实际建出的 agent**
-            // (`agent.config().model`),而非按清单再解析一次。工厂持有的是启动时
-            // 快照,运行期新增的条目会让「另解析一次」与实际运行不一致
-            // (任务 7 评审 Finding 1);不照抄 meta.model 也是为了让旧库/异常库里
-            // 一个与当前清单不符的陈旧串被本次实际生效值取代。
-            let model = built.agent.config().model.clone();
-            // 与 `model` 同源:上报**实际建出**的 agent 的生效档位。清除覆盖
-            // 后的 meta 是 `None`,但工厂此时已回落到条目默认,故响应必须报
-            // 该实际值,而非照抄 meta 的 null(否则客户端挂着的控件会骗人)。
-            let reasoning_effort = built.agent.config().gen_params.reasoning_effort.clone();
-            // 与 `reasoning_effort` 同源:上报**实际建出**的 agent 的开关
-            // 值(取自 meta,经工厂落到 config),让重开的客户端立刻拿到
-            // 初始状态,而不必等一次广播。
-            let preserve_thinking = built.agent.config().preserve_thinking;
-            let runtime_dir = yi_agent_subagent::attach::project_runtime_directory(Path::new(&cwd));
-            // This conversation's sandbox comes from its own record, never from
-            // today's defaults: `state.cfg.sandbox` is what *new* conversations
-            // start with, and applying it here would silently widen a session
-            // resumed after an unrelated settings change.
-            // 组长是唯一「历史不等于未记录证据」的会话：它是懒建出来的，
-            // 建的时候可能还没有基线机制。见 `resolve_activation_baseline_for_role`。
-            let resolved_baseline = crate::session_sandbox::resolve_activation_baseline_for_role(
-                loaded.meta.sandbox_baseline,
-                None,
-                None,
-                crate::session_sandbox::SandboxBaseline::from_parts(
-                    state.cfg.sandbox,
-                    state.cfg.sandbox_promotable,
-                ),
-                has_history,
-                crate::thread_store::is_lead_meta(&loaded.meta),
-            );
-            if let Some(warning) = resolved_baseline.warning {
-                tracing::warn!(
-                    thread_id,
-                    ?warning,
-                    "sandbox baseline resolved without full evidence"
-                );
-            }
-            // Persist the decision so this conversation stops looking like "no
-            // evidence". A failure here is only a warning: the in-memory
-            // baseline below is what this run uses, and refusing to open the
-            // conversation over a failed bookkeeping write would turn a
-            // degraded record into an outage.
-            if resolved_baseline.should_persist()
-                && let Err(error) =
-                    thread_store.set_sandbox_baseline(&thread_id, resolved_baseline.baseline)
-            {
-                tracing::warn!(thread_id, %error, "could not persist the resolved sandbox baseline");
-            }
-            let activation = match attach_delegation_async(
-                state.runtimes,
-                state.thread_roots,
-                &runtime_dir,
-                state.models_path,
-                state.cfg,
-                &cwd,
-                &thread_id,
-                state.theme_handle,
-                // 与工厂槽位**同一个值**：resume 侧的委派路径必须与
-                // 重建 agent 时下发到工厂的根集一致。
-                extra_roots.clone(),
-                state.lead_inbox,
-                state.lead_action_inbox,
-                Some(state.lead_gate),
-                // resume 不重注环境变量：`session_env` 在会话装配期定值，
-                // 重开时沿用同一口径（空集），与 `thread/start` 一致。
-                Vec::new(),
-                state.workspaces,
-                state.live_settings,
-                Some(resolved_baseline.baseline),
-                state.peer_inbox,
-                state.peer_gate,
-                state.live_sessions,
-                state.live_settings.is_some(),
-                built,
+            // 共享冷装配内核：恢复 Session、建 agent、解析并落盘沙箱基线、attach
+            // 委派、attach persistent_mode（与驱动侧冷恢复同一份实现）。
+            // resume 不重注环境变量：`session_env` 在会话装配期定值，重开时沿用同一
+            // 口径（空集），因此不要求 env 注入。
+            let activation = match crate::server::cold_activation::assemble_cold_agent(
+                crate::server::cold_activation::ColdActivationInput {
+                    thread_id: &thread_id,
+                    cwd: &cwd,
+                    meta: &loaded.meta,
+                    messages: std::mem::take(&mut loaded.messages),
+                    usage: usage.as_ref(),
+                    extra_roots: extra_roots.clone(),
+                    env: Vec::new(),
+                    require_env_injection: false,
+                    store: &thread_store,
+                    build_agent: state.build_agent,
+                    runtimes: state.runtimes,
+                    thread_roots: state.thread_roots,
+                    models_path: state.models_path,
+                    cfg: state.cfg,
+                    theme: state.theme_handle,
+                    lead_inbox: state.lead_inbox,
+                    lead_action_inbox: state.lead_action_inbox,
+                    lead_gate: state.lead_gate,
+                    workspaces: state.workspaces,
+                    live_settings: state.live_settings,
+                    peer_inbox: state.peer_inbox,
+                    peer_gate: state.peer_gate,
+                    live_sessions: state.live_sessions,
+                    persistent_gate: state.persistent_gate,
+                },
             )
             .await
             {
                 Ok(activation) => activation,
                 Err(error) => {
-                    state.err(id, RpcError::internal(error)).await?;
+                    let rpc_error = match error {
+                        crate::server::cold_activation::ColdActivationError::BuildAgent(error) => {
+                            RpcError::internal(error.to_string())
+                        }
+                        crate::server::cold_activation::ColdActivationError::AttachDelegation(
+                            error,
+                        ) => RpcError::internal(error),
+                        crate::server::cold_activation::ColdActivationError::EnvInjectionUnavailable(
+                            reason,
+                        ) => RpcError::internal(reason),
+                    };
+                    state.err(id, rpc_error).await?;
                     return Ok(Flow::Continue);
                 }
             };
+            // 与 `thread/start` 同款:上报/落盘的生效串取自**实际建出的 agent**
+            // (`agent.config().model`),而非按清单再解析一次。
+            let model = activation.model;
+            // 与 `model` 同源:上报**实际建出**的 agent 的生效档位与开关值。
+            let reasoning_effort = activation
+                .built
+                .agent
+                .config()
+                .gen_params
+                .reasoning_effort
+                .clone();
+            let preserve_thinking = activation.built.agent.config().preserve_thinking;
             // Re-opening a conversation whose delegation did not attach is still a
             // re-open: history replays, the user can read and type. The missing
             // capability is announced after `thread/started`, not turned into a
             // refusal the user can only retry into the same closed daemon.
-            let delegation_error = activation.tooling_error;
-            // 根会话专属：挂 persistent_mode controller + SleepTool；subagent 与
-            // side 不挂。resume 每个会话都拿到全新的关闭态 controller，不继承。
-            let (built, persistent_mode) =
-                crate::server::attach_persistent_mode(activation.built, state.persistent_gate);
+            let delegation_error = activation.delegation_error;
+            let sandbox_baseline = activation.sandbox_baseline;
+            let (built, persistent_mode) = (activation.built, activation.persistent_mode);
             // `persistent_mode` 随后被移进 `ThreadSession`；driver 也要一份同源句柄。
             let driver_persistent_mode = persistent_mode.clone();
             let BuiltAgent {
@@ -577,7 +518,7 @@ pub(crate) async fn handle(
                         &thread_id,
                         &extra_roots,
                         state.live_settings,
-                        Some(resolved_baseline.baseline),
+                        sandbox_baseline,
                     )),
                     context_inspector,
                     active_ledger: Some(Arc::clone(state.active_ledger)),
