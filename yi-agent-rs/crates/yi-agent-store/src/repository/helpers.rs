@@ -782,6 +782,38 @@ pub(super) fn migrate(connection: &Connection) -> Result<(), RepositoryError> {
         transaction.execute("INSERT INTO schema_migrations (version) VALUES (21)", [])?;
         transaction.commit()?;
     }
+
+    // v22：清理 11 张零生产读写的表。
+    //
+    // 这些表由 v1/v16/v17/v18/v19 的历史分支创建，但它们对应的生产路径早已
+    // 删除（remove-managed-runtime、会话回合栅栏、前台驱动仲裁），现存版本
+    // 没有任何读写。保留它们只为历史兼容；v22 在同一个事务里 `DROP TABLE
+    // IF EXISTS` 把它们移除——先删带外键的子表、再删父表，`PRAGMA foreign_keys
+    // = ON` 下不报错（11 张表之间互不引用，父表 `tasks`/`deliveries` 保留）。
+    //
+    // 历史分支**不做任何改动**：从任意旧库（v0..v21）升级都会按序跑完旧分支，
+    // 最后一步由 v22 收口，`schema_migrations(22)` 与 DDL 同事务提交。
+    //
+    // `session_migration_errors` 是 v19 回填的诊断记录，仍被 `container.rs`
+    // 读取，**不**在清理之列。
+    if current_version < 22 {
+        let transaction = connection.unchecked_transaction()?;
+        transaction.execute_batch(
+            "DROP TABLE IF EXISTS foreground_frozen_executions;
+             DROP TABLE IF EXISTS foreground_freeze;
+             DROP TABLE IF EXISTS foreground_stop_evidence;
+             DROP TABLE IF EXISTS foreground_recovery_operations;
+             DROP TABLE IF EXISTS foreground_root_state;
+             DROP TABLE IF EXISTS session_host_executions;
+             DROP TABLE IF EXISTS session_binding_operations;
+             DROP TABLE IF EXISTS root_owners;
+             DROP TABLE IF EXISTS reviews;
+             DROP TABLE IF EXISTS contract_amendments;
+             DROP TABLE IF EXISTS contracts;",
+        )?;
+        transaction.execute("INSERT INTO schema_migrations (version) VALUES (22)", [])?;
+        transaction.commit()?;
+    }
     Ok(())
 }
 

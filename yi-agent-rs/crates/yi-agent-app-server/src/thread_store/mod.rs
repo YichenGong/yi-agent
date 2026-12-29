@@ -55,7 +55,7 @@ pub struct ThreadStore {
     /// 运行中拨开关立即生效。挂在 store 上而不是 `AppState`/`ThreadSession`：store
     /// 的 `Arc` 同时被 driver（工具录制钩子、`turn/start` 自动回正）与 RPC 层
     /// （`preview/*`）持有，是唯一一处两条路径都能零参数触达的共享状态。
-    preview_gate: crate::preview_gate::PreviewGate,
+    preview_gate: crate::feature_gates::FeatureGate,
     /// 每个 thread 一份、跨 RPC 与 driver **共享**的快照仓库（内部已串行化）。
     ///
     /// 必须共享同一实例：旧流程里 RPC 与 driver 各 `new` 一个，两个 `Mutex`
@@ -74,18 +74,20 @@ impl ThreadStore {
             meta_lock: std::sync::Mutex::new(()),
             migrate_lock: std::sync::Mutex::new(()),
             migrated_checked: std::sync::Mutex::new(std::collections::HashSet::new()),
-            // 生产入口读真实 `flags.json` + 构建类型硬闸（`release` 恒关）。
-            preview_gate: crate::preview_gate::from_process_environment(),
+            // 生产入口读进程级 `live_preview` 闸门（`preferences.json` 的
+            // `live_stage_enabled` 经 `ui/settings/write` 热切换）。
+            preview_gate: crate::feature_gates::live_preview_gate(),
             preview_stores: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
     /// 替换实时预览台的开关判定（测试注入，或将来做运行期热切换入口）。
     ///
-    /// 生产不调它——`new` 已装好 `from_process_environment`。测试用它把开关钉成
-    /// 固定值，避免依赖进程级 `YI_AGENT_HOME` 与恒为 `release` 的 build kind。
+    /// 生产不调它——`new` 已装好 `feature_gates::live_preview_gate()`（进程级
+    /// `AtomicBool`，由启动载入与 `ui/settings/write` 热切换）。测试用它把开关钉成
+    /// 固定值，避免依赖其他测试对进程级 `preferences.json` / 原子闸门的改动。
     #[must_use]
-    pub fn with_preview_gate(mut self, gate: crate::preview_gate::PreviewGate) -> Self {
+    pub fn with_preview_gate(mut self, gate: crate::feature_gates::FeatureGate) -> Self {
         self.preview_gate = gate;
         self
     }

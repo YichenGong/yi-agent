@@ -450,7 +450,7 @@ pub(crate) async fn handle(
                     state.err(id, RpcError::internal(error.to_string())).await?;
                     return Ok(Flow::Continue);
                 }
-                crate::preview_gate::set_live_preview_enabled(enabled);
+                crate::feature_gates::set_live_preview_enabled(enabled);
                 if !enabled {
                     restore_cached_previews_to_live(state.threads).await;
                 }
@@ -464,7 +464,7 @@ pub(crate) async fn handle(
                     state.err(id, RpcError::internal(error.to_string())).await?;
                     return Ok(Flow::Continue);
                 }
-                crate::ces_demo_gate::set_ces_demo_enabled(enabled);
+                crate::feature_gates::set_ces_demo_enabled(enabled);
             }
 
             if let Some(theme) = requested_theme {
@@ -570,7 +570,7 @@ mod tests {
         let storage = tempfile::TempDir::new().unwrap();
         let store = Arc::new(
             crate::thread_store::ThreadStore::new(workdir.path())
-                .with_preview_gate(crate::preview_gate::constant(true)),
+                .with_preview_gate(crate::feature_gates::constant(true)),
         );
         std::fs::write(workdir.path().join("a.txt"), "v0").unwrap();
         let snapshot = store.preview_store("thread-1", storage.path());

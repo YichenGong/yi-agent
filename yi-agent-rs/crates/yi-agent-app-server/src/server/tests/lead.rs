@@ -112,7 +112,7 @@ fn only_the_lead_sees_the_memory_tools() {
             &crate::test_support::empty_workspace_index(),
             // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
             // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-            Some(&crate::lead_gate::constant(true)),
+            Some(&crate::feature_gates::constant(true)),
             Vec::new(),
             crate::peer_messaging::PeerInbox::new(),
             None,
@@ -241,7 +241,7 @@ fn only_the_lead_sees_the_view_tools() {
             &crate::test_support::empty_workspace_index(),
             // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
             // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-            Some(&crate::lead_gate::constant(true)),
+            Some(&crate::feature_gates::constant(true)),
             Vec::new(),
             crate::peer_messaging::PeerInbox::new(),
             None,
@@ -365,7 +365,7 @@ fn a_lead_in_a_repo_subdirectory_sees_the_memory_tools() {
         &crate::test_support::empty_workspace_index(),
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-        Some(&crate::lead_gate::constant(true)),
+        Some(&crate::feature_gates::constant(true)),
         Vec::new(),
         crate::peer_messaging::PeerInbox::new(),
         None,
@@ -1065,7 +1065,7 @@ fn a_card_session_does_not_get_ask_lead() {
         &crate::test_support::empty_workspace_index(),
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-        Some(&crate::lead_gate::constant(true)),
+        Some(&crate::feature_gates::constant(true)),
         Vec::new(),
         crate::peer_messaging::PeerInbox::new(),
         None,
@@ -1093,7 +1093,7 @@ fn a_card_session_does_not_get_ask_lead() {
         &crate::test_support::empty_workspace_index(),
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-        Some(&crate::lead_gate::constant(true)),
+        Some(&crate::feature_gates::constant(true)),
         Vec::new(),
         crate::peer_messaging::PeerInbox::new(),
         None,
@@ -1159,7 +1159,7 @@ fn a_merge_round_session_does_not_get_ask_lead() {
         &crate::test_support::empty_workspace_index(),
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-        Some(&crate::lead_gate::constant(true)),
+        Some(&crate::feature_gates::constant(true)),
         Vec::new(),
         crate::peer_messaging::PeerInbox::new(),
         None,
@@ -1234,7 +1234,7 @@ fn the_lead_does_not_get_ask_lead() {
             &crate::test_support::empty_workspace_index(),
             // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
             // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-            Some(&crate::lead_gate::constant(true)),
+            Some(&crate::feature_gates::constant(true)),
             Vec::new(),
             crate::peer_messaging::PeerInbox::new(),
             None,
@@ -1310,7 +1310,8 @@ async fn thread_lead_follows_a_live_flag_flip() {
     // 用例自己持有载体：flip 与闭包读的是同一个 `AtomicBool`。
     let switch = Arc::new(AtomicBool::new(false));
     let observed = Arc::clone(&switch);
-    let gate: crate::lead_gate::LeadGate = Arc::new(move || observed.load(Ordering::Relaxed));
+    let gate: crate::feature_gates::FeatureGate =
+        Arc::new(move || observed.load(Ordering::Relaxed));
     let mut h = Harness::with_cfg_and_lead_gate(cfg, gate).await;
     initialize(&mut h).await;
 
@@ -1369,7 +1370,8 @@ async fn list_all_seeds_lead_for_non_empty_project_when_flag_on() {
 
     let switch = Arc::new(AtomicBool::new(true));
     let observed = Arc::clone(&switch);
-    let gate: crate::lead_gate::LeadGate = Arc::new(move || observed.load(Ordering::Relaxed));
+    let gate: crate::feature_gates::FeatureGate =
+        Arc::new(move || observed.load(Ordering::Relaxed));
     let mut cfg = test_config();
     cfg.workdir = dir.path().to_path_buf();
     cfg.sandbox = yi_agent_tools::SandboxMode::WorkspaceWrite;
@@ -1607,7 +1609,8 @@ async fn lead_inbox_delivery_is_dropped_when_gate_flips_off() {
 
     let switch = Arc::new(AtomicBool::new(false));
     let gate_flag = Arc::clone(&switch);
-    let gate: crate::lead_gate::LeadGate = Arc::new(move || gate_flag.load(Ordering::Relaxed));
+    let gate: crate::feature_gates::FeatureGate =
+        Arc::new(move || gate_flag.load(Ordering::Relaxed));
 
     let mut cfg = test_config();
     cfg.workdir = project.clone();

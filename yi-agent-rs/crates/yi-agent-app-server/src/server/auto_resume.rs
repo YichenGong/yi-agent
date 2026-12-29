@@ -90,10 +90,10 @@ pub(crate) struct BootAutoResumeCtx<'a, F: ?Sized> {
     pub(crate) build_agent: &'a F,
     pub(crate) lead_inbox: &'a crate::lead::LeadInbox,
     pub(crate) lead_action_inbox: &'a crate::lead::LeadActionInbox,
-    pub(crate) lead_gate: &'a crate::lead_gate::LeadGate,
+    pub(crate) lead_gate: &'a crate::feature_gates::FeatureGate,
     pub(crate) peer_inbox: &'a crate::peer_messaging::PeerInbox,
-    pub(crate) peer_gate: &'a crate::peer_gate::PeerMessagingGate,
-    pub(crate) persistent_gate: &'a crate::persistent_gate::PersistentGate,
+    pub(crate) peer_gate: &'a crate::feature_gates::FeatureGate,
+    pub(crate) persistent_gate: &'a crate::feature_gates::FeatureGate,
     pub(crate) active_ledger: &'a Arc<ActiveSessionLedger>,
     pub(crate) auto_resume_gate: &'a AutoResumeGate,
 }

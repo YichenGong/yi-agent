@@ -53,7 +53,7 @@ mod watchdog;
 /// any migration, task recovery, or orphan reclamation. The old check
 /// (`current_version >= LATEST` means success) silently accepted a future schema
 /// and then ran statements against columns that may not mean what it assumes.
-pub const LATEST_SCHEMA_VERSION: i64 = 21;
+pub const LATEST_SCHEMA_VERSION: i64 = 22;
 
 /// Hard ceiling on the trace rows a single task may retain. A worker's trace is
 /// observation data, not history: it must stay bounded no matter how long the
@@ -756,6 +756,134 @@ impl RuntimeRepository {
 mod tests {
     use super::*;
 
+    /// The eleven tables the v22 migration drops: every one was created by a
+    /// historical migration branch (v1 / v16 / v17 / v18 / v19) for a production
+    /// path that no longer exists. Listed child-first — the order the migration
+    /// uses so `PRAGMA foreign_keys = ON` never refuses a parent drop while a
+    /// child still references it.
+    pub(super) const V22_DROPPED_TABLES: [&str; 11] = [
+        "foreground_frozen_executions",
+        "foreground_freeze",
+        "foreground_stop_evidence",
+        "foreground_recovery_operations",
+        "foreground_root_state",
+        "session_host_executions",
+        "session_binding_operations",
+        "root_owners",
+        "reviews",
+        "contract_amendments",
+        "contracts",
+    ];
+
+    /// A trigger that aborts the `schema_migrations(22)` insert, so a migration
+    /// run stops at v21 with the historic tables still in place. Rollback tests
+    /// install it to observe the intermediate steps (v16 / v18 / v19) that v22
+    /// then cleans up, without touching any historic migration branch.
+    pub(super) const STOP_BEFORE_V22_TRIGGER: &str = "CREATE TRIGGER stop_before_v22
+        BEFORE INSERT ON schema_migrations
+        WHEN NEW.version = 22
+        BEGIN
+            SELECT RAISE(ABORT, 'stopped before v22');
+        END;";
+
+    pub(super) fn table_present(connection: &Connection, table: &str) -> bool {
+        connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                params![table],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// The historic DDL (verbatim from the v1 / v16 / v17 / v18 / v19 branches of
+    /// `helpers.rs::migrate`) for the eleven tables v22 drops. A v21 database
+    /// fixture needs them back after a fresh v22 open already removed them.
+    pub(super) const LEGACY_V22_TABLE_DDL: &str = "
+        CREATE TABLE IF NOT EXISTS contracts (
+            task_id TEXT NOT NULL REFERENCES tasks(id), version INTEGER NOT NULL, payload_json TEXT NOT NULL,
+            digest TEXT NOT NULL, created_event_id INTEGER NOT NULL, PRIMARY KEY(task_id, version)
+        );
+        CREATE TABLE IF NOT EXISTS contract_amendments (
+            id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), from_version INTEGER NOT NULL,
+            to_version INTEGER NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS reviews (
+            id TEXT PRIMARY KEY, delivery_id TEXT NOT NULL REFERENCES deliveries(id), actor_json TEXT NOT NULL,
+            decision TEXT NOT NULL, evidence_json TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS root_owners (
+            root TEXT PRIMARY KEY,
+            owner TEXT NOT NULL,
+            generation TEXT NOT NULL,
+            ended_reason TEXT,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS foreground_root_state (
+            root_task_id TEXT PRIMARY KEY REFERENCES tasks(id),
+            binding_epoch INTEGER NOT NULL CHECK(binding_epoch >= 0),
+            driver_epoch INTEGER NOT NULL CHECK(driver_epoch >= 0),
+            owner_client_id TEXT,
+            admission_state TEXT NOT NULL CHECK(admission_state IN ('closed', 'frozen')),
+            driver_bind_operation_id TEXT,
+            activity_json TEXT,
+            classification TEXT NOT NULL CHECK(classification IN ('legacy', 'pending', 'managed'))
+        );
+        CREATE TABLE IF NOT EXISTS foreground_recovery_operations (
+            root_task_id TEXT NOT NULL REFERENCES tasks(id),
+            operation_id TEXT NOT NULL,
+            expected_attempt_id TEXT NOT NULL REFERENCES attempts(id),
+            request_fingerprint TEXT NOT NULL,
+            original_request_json TEXT NOT NULL,
+            phase TEXT NOT NULL CHECK(phase IN ('preparing','needs_preview','blocked','ready','committed')),
+            impact_json TEXT,
+            result_json TEXT,
+            PRIMARY KEY(root_task_id, operation_id),
+            CHECK((phase = 'committed') = (result_json IS NOT NULL))
+        );
+        CREATE TABLE IF NOT EXISTS foreground_stop_evidence (
+            root_task_id TEXT NOT NULL REFERENCES tasks(id),
+            attempt_id TEXT NOT NULL REFERENCES attempts(id),
+            execution_id TEXT NOT NULL,
+            evidence_json TEXT NOT NULL,
+            PRIMARY KEY(root_task_id, attempt_id, execution_id)
+        );
+        CREATE TABLE IF NOT EXISTS foreground_freeze (
+            root_task_id TEXT PRIMARY KEY REFERENCES tasks(id),
+            execution_set_version INTEGER NOT NULL CHECK(execution_set_version > 0),
+            frozen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS foreground_frozen_executions (
+            root_task_id TEXT NOT NULL REFERENCES tasks(id),
+            execution_set_version INTEGER NOT NULL,
+            execution_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            attempt_id TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK(kind IN ('driver', 'worker')),
+            PRIMARY KEY(root_task_id, execution_set_version, execution_id)
+        );
+        CREATE TABLE IF NOT EXISTS session_binding_operations (
+            root_task_id TEXT NOT NULL REFERENCES tasks(id),
+            operation_id TEXT NOT NULL,
+            request_digest TEXT NOT NULL,
+            generation TEXT NOT NULL,
+            binding_epoch INTEGER NOT NULL,
+            driver_epoch INTEGER NOT NULL,
+            PRIMARY KEY(root_task_id, operation_id)
+        );
+        CREATE TABLE IF NOT EXISTS session_host_executions (
+            execution_id TEXT PRIMARY KEY,
+            root_task_id TEXT NOT NULL REFERENCES tasks(id),
+            generation TEXT NOT NULL,
+            binding_epoch INTEGER NOT NULL,
+            driver_epoch INTEGER NOT NULL,
+            turn_id TEXT NOT NULL,
+            identity_json TEXT NOT NULL,
+            phase TEXT NOT NULL CHECK(phase IN ('starting','running','unknown','stopped')),
+            evidence_json TEXT,
+            execution_set_version INTEGER NOT NULL
+        );";
+
     #[test]
     fn schema_thirteen_adds_the_trace_table_and_thread_id() {
         let directory = tempfile::tempdir().unwrap();
@@ -1307,6 +1435,9 @@ mod tests {
 
 #[cfg(test)]
 mod extra_roots_tests {
+    use super::tests::{
+        LEGACY_V22_TABLE_DDL, STOP_BEFORE_V22_TRIGGER, V22_DROPPED_TABLES, table_present,
+    };
     use super::*;
 
     fn repository_with_one_task() -> (RuntimeRepository, TaskId, tempfile::TempDir) {
@@ -1537,46 +1668,74 @@ mod extra_roots_tests {
         assert_eq!(repository.task_subagent_role(&task).unwrap(), None);
     }
 
-    /// v16 records who last owned a root and why it ended.
+    /// Runs `migrate` on a raw connection with a trigger that aborts the
+    /// `schema_migrations(22)` insert. The chain therefore performs v>=2..v21
+    /// (including whatever historic branches the caller rolled the database
+    /// back to) and then stops at v21, leaving the eleven tables v22 drops in
+    /// place for the test to observe. `PRAGMA foreign_keys = ON` matches
+    /// `RuntimeRepository::open`.
+    fn migrate_until_v21(connection: &Connection) -> Result<(), RepositoryError> {
+        connection.execute_batch("PRAGMA foreign_keys = ON;")?;
+        connection.execute_batch(STOP_BEFORE_V22_TRIGGER)?;
+        migrate(connection)
+    }
+
+    fn max_schema_version(connection: &Connection) -> i64 {
+        connection
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// v16's `root_owners` table is still created by the historic branch when a
+    /// v15 database upgrades — and v22 then removes it again.
+    ///
+    /// The migration chain always runs to the latest version, so the test halts
+    /// it at v21 with a trigger: v16 has to genuinely run (not be skipped because
+    /// the v22 build no longer creates the table). A normal reopen then lands on
+    /// v22 with the table gone.
     #[test]
-    fn a_version_fifteen_database_gains_the_root_owners_table() {
+    fn a_version_fifteen_database_gains_root_owners_then_v22_drops_it() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("runtime.sqlite");
         RuntimeRepository::open(&path).unwrap();
         let connection = rusqlite::Connection::open(&path).unwrap();
-        // Roll back to the v15 shape. `migrate` gates on `MAX(version)`, so deleting
-        // only the v16 row would leave a higher row behind and v16 would never re-run;
-        // every later version must go too. Written relative to the ceiling so each
-        // future migration does not have to edit this test.
+        // Roll back to the v15 shape: no v16 table, no version >= 16 row.
         connection
             .execute_batch(
                 "DROP TABLE IF EXISTS root_owners;
                  DELETE FROM schema_migrations WHERE version >= 16;",
             )
             .unwrap();
+        assert!(
+            migrate_until_v21(&connection).is_err(),
+            "the trigger must abort the v22 version row"
+        );
+        assert_eq!(max_schema_version(&connection), 21);
+        assert!(
+            table_present(&connection, "root_owners"),
+            "v16 must create root_owners"
+        );
+        connection
+            .execute_batch("DROP TRIGGER stop_before_v22;")
+            .unwrap();
         drop(connection);
 
         let repository = RuntimeRepository::open(&path).unwrap();
-        let version = repository.schema_version().unwrap();
-        assert_eq!(version, LATEST_SCHEMA_VERSION);
-        let connection = rusqlite::Connection::open(&path).unwrap();
-        let has_table: bool = connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='root_owners')",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert!(has_table, "v16 must create root_owners");
+        assert_eq!(repository.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        assert!(
+            !repository.has_table("root_owners").unwrap(),
+            "v22 must drop root_owners"
+        );
     }
 
-    /// v18 adds the freeze tables, and they survive a reopen.
-    ///
-    /// The point is not "the DDL ran" but "a restarted daemon can still learn what a
-    /// freeze covered": after a crash the in-memory set is gone, and without this the
-    /// only available answer would be "nothing was frozen", which reads as stopped.
+    /// v18's freeze tables are still created by the historic branch when a v17
+    /// database upgrades — and v22 then removes them again.
     #[test]
-    fn a_version_seventeen_database_gains_the_freeze_tables() {
+    fn a_version_seventeen_database_gains_the_freeze_tables_then_v22_drops_them() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("runtime.sqlite");
         RuntimeRepository::open(&path).unwrap();
@@ -1588,29 +1747,35 @@ mod extra_roots_tests {
                  DELETE FROM schema_migrations WHERE version >= 18;",
             )
             .unwrap();
+        assert!(
+            migrate_until_v21(&connection).is_err(),
+            "the trigger must abort the v22 version row"
+        );
+        assert_eq!(max_schema_version(&connection), 21);
+        for table in ["foreground_freeze", "foreground_frozen_executions"] {
+            assert!(table_present(&connection, table), "v18 must create {table}");
+        }
+        connection
+            .execute_batch("DROP TRIGGER stop_before_v22;")
+            .unwrap();
         drop(connection);
 
         let repository = RuntimeRepository::open(&path).unwrap();
         assert_eq!(repository.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
-        let connection = rusqlite::Connection::open(&path).unwrap();
         for table in ["foreground_freeze", "foreground_frozen_executions"] {
-            let present: bool = connection
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-                    params![table],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert!(present, "v18 must create {table}");
+            assert!(
+                !repository.has_table(table).unwrap(),
+                "v22 must drop {table}"
+            );
         }
     }
 
-    /// v19 persists the container role and its admission record.
-    ///
-    /// Rolled back to the v18 shape so this exercises the real upgrade an existing
-    /// installation performs, not a fresh database that was never anything else.
+    /// v19 persists the container role and its admission record; v22 keeps the
+    /// two tables still in use (`session_containers`,
+    /// `session_migration_errors`) and drops the two turn-fencing tables.
     #[test]
-    fn a_version_eighteen_database_gains_session_container_tables() {
+    fn a_version_eighteen_database_gains_session_container_tables_then_v22_drops_the_fencing_tables()
+     {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("runtime.sqlite");
         RuntimeRepository::open(&path).unwrap();
@@ -1625,25 +1790,37 @@ mod extra_roots_tests {
                  DELETE FROM schema_migrations WHERE version >= 19;",
             )
             .unwrap();
-        drop(connection);
-
-        let repository = RuntimeRepository::open(&path).unwrap();
-        assert_eq!(repository.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
-        let connection = rusqlite::Connection::open(&path).unwrap();
+        assert!(
+            migrate_until_v21(&connection).is_err(),
+            "the trigger must abort the v22 version row"
+        );
+        assert_eq!(max_schema_version(&connection), 21);
         for table in [
             "session_containers",
             "session_binding_operations",
             "session_migration_errors",
             "session_host_executions",
         ] {
-            let present: bool = connection
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-                    params![table],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert!(present, "v19 must create {table}");
+            assert!(table_present(&connection, table), "v19 must create {table}");
+        }
+        connection
+            .execute_batch("DROP TRIGGER stop_before_v22;")
+            .unwrap();
+        drop(connection);
+
+        let repository = RuntimeRepository::open(&path).unwrap();
+        assert_eq!(repository.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        for table in ["session_containers", "session_migration_errors"] {
+            assert!(
+                repository.has_table(table).unwrap(),
+                "{table} is still in use and must survive v22"
+            );
+        }
+        for table in ["session_binding_operations", "session_host_executions"] {
+            assert!(
+                !repository.has_table(table).unwrap(),
+                "v22 must drop {table}"
+            );
         }
     }
 
@@ -1659,14 +1836,205 @@ mod extra_roots_tests {
         let path = directory.path().join("runtime.sqlite");
         RuntimeRepository::open(&path).unwrap();
         let connection = rusqlite::Connection::open(&path).unwrap();
-        // Simulate "DDL landed, version row did not".
+        // Roll back to v15 and simulate "DDL landed, version row did not":
+        // `root_owners` already exists but no version >= 16 row is recorded.
         connection
-            .execute_batch("DELETE FROM schema_migrations WHERE version = 16;")
+            .execute_batch(
+                "DELETE FROM schema_migrations WHERE version >= 16;
+                 CREATE TABLE IF NOT EXISTS root_owners (
+                     root TEXT PRIMARY KEY,
+                     owner TEXT NOT NULL,
+                     generation TEXT NOT NULL,
+                     ended_reason TEXT,
+                     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                 );",
+            )
+            .unwrap();
+        // Replaying v16 over the already-created table must succeed; the chain
+        // reaches v21 before the trigger stops it.
+        assert!(migrate_until_v21(&connection).is_err());
+        assert_eq!(max_schema_version(&connection), 21);
+        assert!(table_present(&connection, "root_owners"));
+        connection
+            .execute_batch("DROP TRIGGER stop_before_v22;")
             .unwrap();
         drop(connection);
 
-        // Reopening replays v16 over the already-created table.
+        let repository = RuntimeRepository::open(&path).unwrap();
+        assert_eq!(repository.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        assert!(!repository.has_table("root_owners").unwrap());
+    }
+
+    /// v22 drops all eleven tables that no production path reads or writes.
+    ///
+    /// A v21 database carries every one of them (the historic branches created
+    /// them). Opening it must remove all eleven while leaving the live schema
+    /// and the rows in live tables untouched.
+    #[test]
+    fn a_version_twenty_one_database_drops_the_eleven_dead_tables() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("runtime.sqlite");
+        let session = RootSessionId::new();
+        let root = TaskId::new();
+        let attempt = AttemptId::new();
+        {
+            let mut repository = RuntimeRepository::open(&path).unwrap();
+            repository
+                .create_task_with_attempt(&root, &session, &attempt, 1, "running")
+                .unwrap();
+            repository
+                .record_application_root_attachment(
+                    "thread:v21",
+                    &session,
+                    &root,
+                    "digest",
+                    "secret",
+                    "/tmp/workspace",
+                )
+                .unwrap();
+        }
+        {
+            let connection = rusqlite::Connection::open(&path).unwrap();
+            connection.execute_batch(LEGACY_V22_TABLE_DDL).unwrap();
+            // Rows referencing live tables: the drop must not stop on a foreign
+            // key constraint under `PRAGMA foreign_keys = ON`.
+            connection
+                .execute(
+                    "INSERT INTO foreground_frozen_executions
+                        (root_task_id, execution_set_version, execution_id, task_id, attempt_id, kind)
+                     VALUES (?1, 1, 'exec-1', ?2, ?3, 'worker')",
+                    params![root.to_string(), root.to_string(), attempt.to_string()],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO root_owners (root, owner, generation) VALUES ('r', 'c', 'g')",
+                    [],
+                )
+                .unwrap();
+            // Back to the v21 shape: the eleven tables present, no v22 row.
+            connection
+                .execute_batch("DELETE FROM schema_migrations WHERE version >= 22;")
+                .unwrap();
+        }
+
+        let repository = RuntimeRepository::open(&path).unwrap();
+        assert_eq!(repository.schema_version().unwrap(), 22);
+        for table in V22_DROPPED_TABLES {
+            assert!(
+                !repository.has_table(table).unwrap(),
+                "v22 must drop {table}"
+            );
+        }
+        for table in [
+            "schema_migrations",
+            "sessions",
+            "tasks",
+            "attempts",
+            "mailbox_messages",
+            "resource_leases",
+            "deliveries",
+            "permission_requests",
+            "schedules",
+            "schedule_occurrences",
+            "events",
+            "runtime_metadata",
+            "resource_admission_cursors",
+            "attempt_watchdogs",
+            "application_root_attachments",
+            "task_trace_events",
+            "session_containers",
+            "session_migration_errors",
+        ] {
+            assert!(
+                repository.has_table(table).unwrap(),
+                "the live table {table} must survive v22"
+            );
+        }
+        // Live rows are intact and readable through the normal APIs.
+        assert_eq!(repository.task_state(&root).unwrap(), "running");
+        let container = repository
+            .session_container(&root)
+            .unwrap()
+            .expect("the container row must survive v22");
+        assert_eq!(container.session_id, session.to_string());
+        assert!(!container.closed);
+        assert!(
+            repository
+                .application_root_attachment("thread:v21")
+                .unwrap()
+                .is_some(),
+            "the attachment row must survive v22"
+        );
+        // Reopening is idempotent.
+        drop(repository);
+        let reopened = RuntimeRepository::open(&path).unwrap();
+        assert_eq!(reopened.schema_version().unwrap(), 22);
+    }
+
+    /// A database that has never been migrated runs v1 through v22 in one open:
+    /// v1 creates `contracts`/`contract_amendments`/`reviews` and v22 removes
+    /// them again, leaving every live table in place.
+    #[test]
+    fn a_pre_migration_database_ends_at_v22_without_the_dead_tables() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("runtime.sqlite");
+        let repository = RuntimeRepository::open(&path).unwrap();
+        assert_eq!(repository.schema_version().unwrap(), 22);
+        for table in V22_DROPPED_TABLES {
+            assert!(
+                !repository.has_table(table).unwrap(),
+                "v22 must drop {table} after the full chain"
+            );
+        }
+        for table in [
+            "sessions",
+            "tasks",
+            "attempts",
+            "session_containers",
+            "session_migration_errors",
+            "task_trace_events",
+            "application_root_attachments",
+            "attempt_watchdogs",
+        ] {
+            assert!(
+                repository.has_table(table).unwrap(),
+                "the live table {table} must exist after the full chain"
+            );
+        }
+    }
+
+    /// A v10 database reopened on this build runs v11..v22 in order: the
+    /// historic v16..v19 branches recreate their tables and v22 drops them.
+    #[test]
+    fn a_version_ten_database_upgrades_to_v22_without_the_dead_tables() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("runtime.sqlite");
         RuntimeRepository::open(&path).unwrap();
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch("DELETE FROM schema_migrations WHERE version >= 11;")
+            .unwrap();
+        drop(connection);
+
+        let repository = RuntimeRepository::open(&path).unwrap();
+        assert_eq!(repository.schema_version().unwrap(), 22);
+        for table in V22_DROPPED_TABLES {
+            assert!(
+                !repository.has_table(table).unwrap(),
+                "v22 must drop {table} after upgrading a v10 database"
+            );
+        }
+        for table in [
+            "session_containers",
+            "session_migration_errors",
+            "application_root_attachments",
+        ] {
+            assert!(
+                repository.has_table(table).unwrap(),
+                "the live table {table} must exist after upgrading a v10 database"
+            );
+        }
     }
 
     /// The fresh-open tests never exercise the upgrade an existing install
@@ -1735,59 +2103,5 @@ mod read_only_checkpoint_tests {
             error.to_string().contains("worktree lease is missing"),
             "{error}"
         );
-    }
-}
-
-impl RuntimeRepository {
-    /// Record which client last attached `root`, and in which generation.
-    ///
-    /// `ended_reason` of `None` clears a previous terminal reason: a root that is
-    /// being rebound in a new generation is live again, and a stale "client left"
-    /// row would make the next restart refuse to reuse it.
-    pub fn record_root_owner(
-        &self,
-        root: &str,
-        owner: &str,
-        generation: &str,
-        ended_reason: Option<&str>,
-    ) -> Result<(), RepositoryError> {
-        self.connection.execute(
-            "INSERT INTO root_owners (root, owner, generation, ended_reason)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(root) DO UPDATE SET
-                 owner = excluded.owner,
-                 generation = excluded.generation,
-                 ended_reason = excluded.ended_reason,
-                 updated_at = CURRENT_TIMESTAMP",
-            params![root, owner, generation, ended_reason],
-        )?;
-        Ok(())
-    }
-
-    /// Record that `root` stopped accepting work, keeping the first reason.
-    pub fn mark_root_exited(&self, root: &str, reason: &str) -> Result<(), RepositoryError> {
-        self.connection.execute(
-            "UPDATE root_owners
-                SET ended_reason = COALESCE(ended_reason, ?2),
-                    updated_at = CURRENT_TIMESTAMP
-              WHERE root = ?1",
-            params![root, reason],
-        )?;
-        Ok(())
-    }
-
-    /// The last recorded owner and reason for a root, if any.
-    pub fn root_owner(
-        &self,
-        root: &str,
-    ) -> Result<Option<(String, String, Option<String>)>, RepositoryError> {
-        let mut statement = self
-            .connection
-            .prepare("SELECT owner, generation, ended_reason FROM root_owners WHERE root = ?1")?;
-        let mut rows = statement.query(params![root])?;
-        match rows.next()? {
-            Some(row) => Ok(Some((row.get(0)?, row.get(1)?, row.get(2)?))),
-            None => Ok(None),
-        }
     }
 }

@@ -115,12 +115,18 @@ pub use thread_index::saturate_u32;
 
 pub(crate) mod migration;
 pub(crate) mod resident_watch;
+pub(crate) mod startup;
 pub(crate) mod watchman;
 
 #[allow(unused_imports)]
 pub(crate) use migration::{
     cleanup_legacy_watchman_on_startup, migrate_legacy_model_keys_on_startup,
     migrate_legacy_registry_file, migrate_legacy_resident_requests_on_startup,
+};
+#[allow(unused_imports)]
+pub(crate) use startup::{
+    AgentFactory, ProductionRuntime, build_production_runtime, production_attachments,
+    run_production_startup,
 };
 #[allow(unused_imports)]
 pub(crate) use watchman::{
@@ -149,9 +155,7 @@ pub(crate) use transport::{
 // 这条链路必须一路 `pub`。`cargo fix` 会把它当"未用"删掉（lib target 里确实没
 // 有用到它的地方，用的是 lib.rs 的再导出），故放行。
 #[allow(unused_imports)]
-pub use transport::{
-    run, run_with_binding, serve_stdio_with_relay, serve_stdio_with_relay_and_binding,
-};
+pub use transport::{run, serve_stdio_with_relay};
 
 #[allow(unused_imports)]
 pub(crate) use driver::{
@@ -298,25 +302,25 @@ pub(crate) struct RuntimeAttachments {
     /// 组长开关。**判定函数**而不是 `bool`：用户会在运行中拨开关，装配时算
     /// 一次的快照会让「关掉」在已运行的宿主上无效（spec §4.5）。
     ///
-    /// 生产构造点统一调 [`crate::lead_gate::from_process_environment`]（每次调用
-    /// 重读 `flags.json` + 构建类型硬闸）；测试直接给 [`crate::lead_gate::constant`]
+    /// 生产构造点统一调 `crate::feature_gates::flag_gate(LEAD_AGENT_FLAG)`（每次调用
+    /// 重读 `flags.json` + 构建类型硬闸）；测试直接给 [`crate::feature_gates::constant`]
     /// 或自己的闭包，避免依赖进程级 `YI_AGENT_HOME` 与恒为 `release` 的 build kind。
-    pub(crate) lead_gate: crate::lead_gate::LeadGate,
+    pub(crate) lead_gate: crate::feature_gates::FeatureGate,
     /// 旁问开关。**判定函数**而不是 `bool`：用户会在运行中拨开关，装配时算
     /// 一次的快照会让「关掉」在已运行的宿主上无效（spec §3.2）。
     ///
-    /// 生产构造点统一调 [`crate::side_gate::from_process_environment`]；测试直接
+    /// 生产构造点统一调 [`crate::feature_gates::always_on`]；测试直接
     /// 给闭包，避免依赖进程级 `YI_AGENT_HOME` 与恒为 `release` 的 build kind。
-    pub(crate) side_gate: crate::side_gate::SideGate,
+    pub(crate) side_gate: crate::feature_gates::FeatureGate,
     /// 看板开关。用**判定函数**而不是 `bool`，理由与 `side_gate` 相同：每请求
     /// 现读，装配时的快照会让「关掉」在已运行的宿主上失效。
     ///
-    /// 生产构造点统一传 [`crate::kanban_gate::from_process_environment`]，它恒为
+    /// 生产构造点统一传 [`crate::feature_gates::always_on`]，它恒为
     /// `true`——看板已是默认功能，不再有 `build_kind` 或 `flags.json` 门控。
     /// 留成可注入的闭包只为测试：注入 `false` 走「用户显式关掉」那条防御分支
     /// （[`crate::rpc::kanban::ops::UnavailableReason::Disabled`]），以及验证判定是
     /// 每请求现读而非装配快照。
-    pub(crate) kanban_gate: crate::kanban_gate::KanbanGate,
+    pub(crate) kanban_gate: crate::feature_gates::FeatureGate,
     /// 普通会话跨项目互聊的信箱（spec `session_messaging`）。与 `lead_inbox` 同
     /// 手法：主循环启动时 `take_receiver()` 取走唯一接收端，工具侧经 clone 投递。
     /// 测试注入同一实例即可直接驱动主循环的 `peer_rx` 分支。
@@ -324,13 +328,13 @@ pub(crate) struct RuntimeAttachments {
     /// 互聊开关。**判定函数**而不是 `bool`，理由与 `side_gate` 相同：每请求现读，
     /// 装配时的快照会让「关掉」在已运行的宿主上失效。
     ///
-    /// 生产构造点统一调 [`crate::peer_gate::from_process_environment`]；测试直接给
-    /// [`crate::peer_gate::constant`] 或自己的闭包。
-    pub(crate) peer_gate: crate::peer_gate::PeerMessagingGate,
+    /// 生产构造点统一调 `crate::feature_gates::flag_gate(SESSION_MESSAGING_FLAG)`；测试直接给
+    /// [`crate::feature_gates::constant`] 或自己的闭包。
+    pub(crate) peer_gate: crate::feature_gates::FeatureGate,
     /// 主会话持久模式总开关。**判定函数**而不是 `bool`，理由同 `peer_gate`：
     /// `initialize` 能力位与 `thread/setPersistentMode` 门控、以及每次 `sleep`
     /// 前的自动退场检查都现读它。
-    pub(crate) persistent_gate: crate::persistent_gate::PersistentGate,
+    pub(crate) persistent_gate: crate::feature_gates::FeatureGate,
     /// 重启自动续跑实验开关。**判定函数**而不是 `bool`，理由同 `persistent_gate`：
     /// 运行期账本写盘与 `initialize` 能力位都每请求现读它。生产构造点统一调
     /// [`crate::auto_resume_gate::from_process_environment`]，测试注入

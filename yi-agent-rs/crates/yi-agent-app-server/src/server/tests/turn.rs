@@ -5715,7 +5715,7 @@ async fn driver_preserves_tool_events_and_records_preview_when_live_preview_enab
     // against `store.workdir()`, which must be the directory the fake tools write.
     let store = Arc::new(
         crate::thread_store::ThreadStore::new(workspace.path())
-            .with_preview_gate(crate::preview_gate::constant(true)),
+            .with_preview_gate(crate::feature_gates::constant(true)),
     );
     let now = crate::thread_store::now_millis();
     store
@@ -6155,7 +6155,7 @@ async fn driver_records_preview_snapshot_for_bash_file_changes() {
 
     let store = Arc::new(
         crate::thread_store::ThreadStore::new(workspace.path())
-            .with_preview_gate(crate::preview_gate::constant(true)),
+            .with_preview_gate(crate::feature_gates::constant(true)),
     );
     let now = crate::thread_store::now_millis();
     store
@@ -6510,7 +6510,7 @@ async fn preview_write_summary_uses_the_workspace_relative_path() {
 
     let store = Arc::new(
         crate::thread_store::ThreadStore::new(workspace.path())
-            .with_preview_gate(crate::preview_gate::constant(true)),
+            .with_preview_gate(crate::feature_gates::constant(true)),
     );
     let now = crate::thread_store::now_millis();
     store
@@ -7154,16 +7154,15 @@ async fn turn_interrupt_rpc_result(
     let lead_inbox = crate::lead::LeadInbox::new();
     let lead_action_inbox = crate::lead::LeadActionInbox::new();
     let build_agent = build_test_agent;
-    let side_gate: crate::side_gate::SideGate = Arc::new(|| true);
-    let lead_gate: crate::lead_gate::LeadGate = crate::lead_gate::constant(false);
-    let kanban_gate: crate::kanban_gate::KanbanGate = Arc::new(|| false);
+    let side_gate: crate::feature_gates::FeatureGate = Arc::new(|| true);
+    let lead_gate: crate::feature_gates::FeatureGate = crate::feature_gates::constant(false);
+    let kanban_gate: crate::feature_gates::FeatureGate = Arc::new(|| false);
     let kanban_wakes = crate::kanban_wake::KanbanWakeRegistry::new();
     let mut lead_exchange_guard = crate::server::driver::lead::LeadExchangeGuard::default();
     let mut peer_exchange_guard = crate::peer_messaging::PeerExchangeGuard::default();
     let peer_inbox = crate::peer_messaging::PeerInbox::new();
-    let peer_gate: crate::peer_gate::PeerMessagingGate = crate::peer_gate::constant(false);
-    let persistent_gate: crate::persistent_gate::PersistentGate =
-        crate::persistent_gate::constant(false);
+    let peer_gate: crate::feature_gates::FeatureGate = crate::feature_gates::constant(false);
+    let persistent_gate: crate::feature_gates::FeatureGate = crate::feature_gates::constant(false);
     let active_ledger =
         std::sync::Arc::new(crate::active_session_ledger::ActiveSessionLedger::new(
             std::path::Path::new(""),

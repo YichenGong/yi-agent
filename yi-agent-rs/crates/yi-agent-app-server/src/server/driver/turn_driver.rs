@@ -758,7 +758,7 @@ impl ThreadDriver {
             match store.touch(thread_id, Some(&user_prompt)) {
                 Ok(true) => {
                     let fallback = crate::thread_store::title_from(&user_prompt);
-                    if crate::ces_demo_gate::is_process_ces_demo_enabled() {
+                    if crate::feature_gates::is_process_ces_demo_enabled() {
                         deferred_title_fallback = Some(fallback);
                     } else {
                         tokio::spawn(generate_title_for_first_input(

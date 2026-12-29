@@ -117,9 +117,6 @@ mod tests {
 
     #[async_trait]
     impl WebSearchProvider for MockProvider {
-        fn name(&self) -> &str {
-            "mock"
-        }
         async fn search(
             &self,
             _query: &str,

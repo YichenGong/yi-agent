@@ -409,7 +409,7 @@ fn run_app_server(cli: Cli) -> Result<()> {
     let (config, settings_binding) = config::load_lenient_with_binding(&cli)?;
     let rt = tokio::runtime::Runtime::new()?;
     let res = match mode {
-        AppServerMode::Stdio => rt.block_on(yi_agent_app_server::run_with_binding(
+        AppServerMode::Stdio => rt.block_on(yi_agent_app_server::run(
             tokio::io::stdin(),
             tokio::io::stdout(),
             config,
@@ -436,19 +436,22 @@ fn run_app_server(cli: Cli) -> Result<()> {
                     yi_agent_app_server::device_store::default_path(),
                 ),
             ));
-            yi_agent_app_server::ws::serve_ws_with_binding(
+            yi_agent_app_server::ws::serve_ws(
                 listener,
                 config,
                 workspaces,
                 pairing,
-                Some(settings_binding),
+                yi_agent_app_server::ws::WsServerConfig {
+                    binding: Some(settings_binding),
+                    ..Default::default()
+                },
             )
             .await
         }),
         AppServerMode::PureRelay(url) => rt.block_on(run_relay_mode(config, url, settings_binding)),
         // stdio 与中继共用一个 serve():桌面 stdout/stdin 照旧,手机经中继接入。
         AppServerMode::StdioWithRelay(url) => {
-            rt.block_on(yi_agent_app_server::serve_stdio_with_relay_and_binding(
+            rt.block_on(yi_agent_app_server::serve_stdio_with_relay(
                 tokio::io::stdin(),
                 tokio::io::stdout(),
                 config,
@@ -495,12 +498,15 @@ async fn run_relay_mode(
 
     let serve_pairing = std::sync::Arc::clone(&pairing);
     tokio::spawn(async move {
-        if let Err(e) = yi_agent_app_server::ws::serve_ws_with_binding(
+        if let Err(e) = yi_agent_app_server::ws::serve_ws(
             listener,
             config,
             workspaces,
             serve_pairing,
-            Some(binding),
+            yi_agent_app_server::ws::WsServerConfig {
+                binding: Some(binding),
+                ..Default::default()
+            },
         )
         .await
         {

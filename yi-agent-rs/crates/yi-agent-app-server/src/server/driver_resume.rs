@@ -206,7 +206,7 @@ where
             .with_reasoning_effort(loaded.meta.reasoning_effort.clone())
             .with_preserve_thinking(Some(loaded.meta.preserve_thinking))
             .with_is_lead(
-                crate::lead_gate::is_lead_agent_enabled(Some(self.lead_gate))
+                crate::feature_gates::is_enabled(Some(self.lead_gate))
                     && crate::thread_store::is_lead_meta(&loaded.meta),
             )
             // 与下方 `attach_delegation_async` 的 defer 判据一致：只有工厂会延迟

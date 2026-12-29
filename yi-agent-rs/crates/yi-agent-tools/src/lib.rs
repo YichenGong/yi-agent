@@ -229,7 +229,7 @@ pub fn register_web_search_from(registry: &mut ToolRegistry, path: &Path) {
     if !cfg.enabled {
         return;
     }
-    let engine = cfg.active().cloned().unwrap_or_default();
+    let engine = &cfg.bocha;
     let default_count = engine.clamped_count();
     let provider: Arc<dyn WebSearchProvider> = match engine.resolved_api_key() {
         Some(key) => Arc::new(BochaSearchProvider::with_options(

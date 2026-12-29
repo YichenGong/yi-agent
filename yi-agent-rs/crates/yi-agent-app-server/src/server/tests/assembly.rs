@@ -87,7 +87,7 @@ async fn a_git_project_gets_the_delegation_tools() {
         &crate::test_support::empty_workspace_index(),
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-        Some(&crate::lead_gate::constant(true)),
+        Some(&crate::feature_gates::constant(true)),
         Vec::new(),
         crate::peer_messaging::PeerInbox::new(),
         None,
@@ -182,7 +182,7 @@ fn delegation_tooling_uses_the_threads_live_yolo_switch() {
         &crate::test_support::empty_workspace_index(),
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-        Some(&crate::lead_gate::constant(true)),
+        Some(&crate::feature_gates::constant(true)),
         Vec::new(),
         crate::peer_messaging::PeerInbox::new(),
         None,
@@ -250,7 +250,7 @@ async fn the_session_env_reaches_the_bash_child() {
         crate::lead::LeadInbox::new(),
         crate::lead::LeadActionInbox::new(),
         &crate::test_support::empty_workspace_index(),
-        Some(&crate::lead_gate::constant(false)),
+        Some(&crate::feature_gates::constant(false)),
         vec![("SUPERPOWERS_KANBAN_CARD".to_string(), "card-1".to_string())],
         crate::peer_messaging::PeerInbox::new(),
         None,
@@ -319,7 +319,7 @@ async fn a_non_git_cwd_attaches_in_place_with_the_delegation_tools() {
         &crate::test_support::empty_workspace_index(),
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-        Some(&crate::lead_gate::constant(true)),
+        Some(&crate::feature_gates::constant(true)),
         Vec::new(),
         crate::peer_messaging::PeerInbox::new(),
         None,
@@ -479,7 +479,7 @@ async fn two_threads_in_one_cwd_share_the_daemon_but_not_the_root() {
         // the configured defaults from `cfg`.
         None,
         &crate::peer_messaging::PeerInbox::new(),
-        &crate::peer_gate::constant(false),
+        &crate::feature_gates::constant(false),
         None,
         // 这些用例不涉延迟装配：工厂建完整工具集后再委派覆盖。
         false,
@@ -517,7 +517,7 @@ async fn two_threads_in_one_cwd_share_the_daemon_but_not_the_root() {
         // the configured defaults from `cfg`.
         None,
         &crate::peer_messaging::PeerInbox::new(),
-        &crate::peer_gate::constant(false),
+        &crate::feature_gates::constant(false),
         None,
         // 这些用例不涉延迟装配：工厂建完整工具集后再委派覆盖。
         false,
@@ -591,7 +591,7 @@ async fn a_read_only_baseline_wins_over_todays_default_sandbox() {
         None,
         Some(baseline),
         &crate::peer_messaging::PeerInbox::new(),
-        &crate::peer_gate::constant(false),
+        &crate::feature_gates::constant(false),
         None,
         // 这些用例不涉延迟装配：工厂建完整工具集后再委派覆盖。
         false,
@@ -1141,7 +1141,7 @@ fn delegation_tooling_carries_the_theme_tool() {
         &crate::test_support::empty_workspace_index(),
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-        Some(&crate::lead_gate::constant(true)),
+        Some(&crate::feature_gates::constant(true)),
         Vec::new(),
         crate::peer_messaging::PeerInbox::new(),
         None,
@@ -1449,13 +1449,13 @@ async fn deferred_attach_success_ends_with_full_tools_and_real_checker() {
         Vec::new(),
         &crate::lead::LeadInbox::new(),
         &crate::lead::LeadActionInbox::new(),
-        Some(&crate::lead_gate::constant(true)),
+        Some(&crate::feature_gates::constant(true)),
         Vec::new(),
         &crate::test_support::empty_workspace_index(),
         Some(&binding),
         None,
         &crate::peer_messaging::PeerInbox::new(),
-        &crate::peer_gate::constant(false),
+        &crate::feature_gates::constant(false),
         None,
         true,
         built,
@@ -1546,7 +1546,7 @@ async fn deferred_attach_failure_falls_back_to_full_tools() {
         Some(&binding),
         None,
         &crate::peer_messaging::PeerInbox::new(),
-        &crate::peer_gate::constant(false),
+        &crate::feature_gates::constant(false),
         None,
         true,
         built,

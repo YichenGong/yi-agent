@@ -122,7 +122,7 @@ pub(crate) async fn handle(
         let effective_user_cap = state
             .live_settings
             .map(|b| b.max_history_images())
-            .unwrap_or_else(|| crate::ces_demo_gate::effective_max_history_images(None));
+            .unwrap_or_else(|| crate::feature_gates::effective_max_history_images(None));
         if let Some(user_cap) = effective_user_cap {
             status.request_max_images = match status.request_max_images {
                 Some(current) => Some(current.min(user_cap)),
@@ -157,7 +157,7 @@ pub(crate) async fn handle(
         .live_settings
         .map(|binding| binding.max_history_images())
         .unwrap_or_else(|| {
-            crate::ces_demo_gate::effective_max_history_images(cfg.max_history_images)
+            crate::feature_gates::effective_max_history_images(cfg.max_history_images)
         });
     // 软上限与压缩比例同一口径：有绑定就以绑定为准（`None` 也是有效值——用户
     // 清空了软上限），没有绑定才回落到启动配置。必须在 `spawn_blocking` 之前

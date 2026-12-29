@@ -24,7 +24,7 @@ const MANIFEST_NAME: &str = "superpowers-kanban";
 /// 这里的 `switch_key` 只为兼容旧清单与显式关闭态的查询路径。
 const SWITCH_KEY: &str = "superpowers_kanban";
 
-/// 开关名。与 [`crate::kanban_gate::KANBAN_FLAG`] 同源，供 gate 的对照测试引用。
+/// 开关名。与 [`crate::feature_gates::KANBAN_FLAG`] 同源，供 gate 的对照测试引用。
 #[cfg(test)]
 pub(crate) fn switch_key() -> &'static str {
     SWITCH_KEY

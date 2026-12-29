@@ -1,6 +1,6 @@
 //! app-server 重启自动续跑（`auto_resume_on_restart`）的实时开关判定。
 //!
-//! 形状与 [`crate::persistent_gate`] 一致：判定是闭包而非装配时算一次的 `bool`，
+//! 形状与 [`crate::feature_gates`] 一致：判定是闭包而非装配时算一次的 `bool`，
 //! 生产从 `flags.json` + 构建类型实时解析，测试注入常量或 `Arc<AtomicBool>`。
 
 use std::path::Path;

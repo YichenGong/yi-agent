@@ -20,7 +20,7 @@ use crate::pairing::PairingState;
 use crate::protocol::MAX_FRAME_BYTES;
 use crate::server::{
     ClientInitialized, ClientScopes, PERMISSION_TIMEOUT, RuntimeAttachments, WsDeviceRegistry,
-    install_device_registry, production_factory_with_binding, serve,
+    install_device_registry, serve,
 };
 use crate::workspace_index::WorkspaceIndex;
 use yi_agent_runtime::config::RuntimeConfig;
@@ -111,161 +111,78 @@ pub fn is_same_origin(headers: &HeaderMap) -> bool {
     host_port == origin_port
 }
 
-/// 用一个已绑定的 listener 跑 ws 传输(生产:注入 `production_factory`)。
+/// ws 生产入口的配置：运行期设置绑定、前端选项与 fallback 路由。
+///
+/// 三者都带默认值（[`WsServerConfig::default()`]），与历史行为逐字一致：
+/// 不绑定、不校验 Origin、无 fallback。
+#[derive(Default)]
+pub struct WsServerConfig {
+    /// 进程级运行期设置绑定；`None` 走历史静态装配。
+    pub binding: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
+    /// 前端行为开关（同源校验等）。
+    pub options: WsFrontendOptions,
+    /// 非 `/ws` 路径的 fallback 路由（`yi-agent web` 用它挂静态资源与 SPA）。
+    pub fallback: Option<axum::Router>,
+}
+
+/// 用一个已绑定的 listener 跑 ws 传输（生产入口）。
 ///
 /// `pairing` 由调用方注入,必须与桌面 stdio 主循环是**同一个** `Arc`:桌面铸的
 /// 配对码、手机兑现出的设备 token,都要落在同一张设备表上,ws 侧才能用它认证。
+///
+/// 本函数先做启动期一次性工作（[`crate::server::run_production_startup`]），再
+/// 进入测试接缝同款的 [`serve_ws_body`]。启动工作**只**放在这里,不放进
+/// `serve_ws_body`/`serve_ws_inner`:测试跑在 libtest 二进制里,`current_exe()`
+/// 指向那个二进制,而 `ensure_running` 会以 `current_exe() daemon serve` 拉起
+/// 子进程——接缝里起常驻循环,等于让每个 ws 测试递归地把自己当 daemon 跑起来
+/// (实测 200% CPU/个,并写用户真实的 `~/.yi-agent`)。
 pub async fn serve_ws(
     listener: tokio::net::TcpListener,
     cfg: RuntimeConfig,
     workspaces: Arc<WorkspaceIndex>,
     pairing: Arc<PairingState>,
-) -> anyhow::Result<()> {
-    serve_ws_with_binding(listener, cfg, workspaces, pairing, None).await
-}
-
-/// [`serve_ws`]，并把进程级运行期设置绑定交给每个会话。
-///
-/// `None` 与历史行为逐字一致；生产入口传 `Some`（见 `run_with_binding`），让
-/// 这条入口创建的会话也随保存立即生效。
-pub async fn serve_ws_with_binding(
-    listener: tokio::net::TcpListener,
-    cfg: RuntimeConfig,
-    workspaces: Arc<WorkspaceIndex>,
-    pairing: Arc<PairingState>,
-    binding: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
-) -> anyhow::Result<()> {
-    serve_ws_with_fallback(
-        listener,
-        cfg,
-        workspaces,
-        pairing,
-        binding,
-        WsFrontendOptions::default(),
-        None,
-    )
-    .await
-}
-
-/// [`serve_ws_with_binding`] 加上可组合的前端选项与 fallback 路由。
-///
-/// 启动期一次性工作（迁移、历史值守清理、常驻自愈循环）仍在本函数内完成，
-/// 与 [`serve_ws_with_binding`] 同构；测试接缝 [`serve_ws_body`] 不做这些工作。
-/// 当 `fallback` 为 `Some(r)` 时，`/ws` 仍由本前端处理，其余 HTTP 路径落入
-/// `r`（`yi-agent web` 用它同端口挂静态资源与 SPA fallback）。
-#[allow(clippy::too_many_arguments)]
-pub async fn serve_ws_with_fallback(
-    listener: tokio::net::TcpListener,
-    cfg: RuntimeConfig,
-    workspaces: Arc<WorkspaceIndex>,
-    pairing: Arc<PairingState>,
-    binding: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
-    options: WsFrontendOptions,
-    fallback: Option<axum::Router>,
+    config: WsServerConfig,
 ) -> anyhow::Result<()> {
     // 启动期一次性工作。ws 是第三条生产入口,与 `run` / `serve_stdio_with_relay`
     // 同构:漏了它,`app-server --listen ws://`(以及 `--relay` 的环回桥)的首次
     // 运行就不迁移旧登记表,也没有会话期自愈循环——验收 §6.6 在这条路径上不成立。
-    //
-    // **放在这里而不是 `serve_ws_inner`**:后者是测试接缝,和 `serve_stdio` 同一
-    // 角色。测试跑在 libtest 二进制里,`current_exe()` 指向那个二进制,而
-    // `ensure_running` 会以 `current_exe() daemon serve` 拉起子进程——接缝里起
-    // 常驻循环,等于让每个 ws 测试递归地把自己当 daemon 跑起来(实测 200% CPU/
-    // 个,并写用户真实的 `~/.yi-agent`)。`run` 与 `serve_stdio` 的分工正是这样:
-    // 启动工作只在生产入口做。
     let resident_dir = yi_agent_store::resident::default_dir().unwrap_or_default();
-    crate::server::migrate_legacy_model_keys_on_startup();
-    crate::server::migrate_legacy_resident_requests_on_startup(&resident_dir);
-    // 启动期静默清理历史后台值守 LaunchAgent（一次性、幂等；非阻塞；失败只 warn）。
-    crate::server::cleanup_legacy_watchman_on_startup();
-    crate::server::spawn_resident_watch_loop(resident_dir);
-    serve_ws_body_with_options(
-        listener, cfg, workspaces, pairing, binding, options, fallback,
-    )
-    .await
+    crate::server::run_production_startup(&resident_dir);
+    serve_ws_body(listener, cfg, workspaces, pairing, config).await
 }
 
 /// [`serve_ws`] 去掉启动期工作的本体:可被测试直接调用(测试入参是隔离
 /// tempdir,不该迁移真实 `$HOME` 的登记表,更不该拉起真实 daemon)。
-#[allow(dead_code)] // Test seam; `serve_ws_with_binding` is the production path.
+///
+/// 运行期装配走统一的 [`crate::server::build_production_runtime`]（主题、3 个
+/// 设置闸门、`CatalogWatcher`、`RuntimeAttachments`、`production_factory_with_binding`）。
 pub(crate) async fn serve_ws_body(
     listener: tokio::net::TcpListener,
     cfg: RuntimeConfig,
     workspaces: Arc<WorkspaceIndex>,
     pairing: Arc<PairingState>,
+    config: WsServerConfig,
 ) -> anyhow::Result<()> {
-    serve_ws_body_inner(listener, cfg, workspaces, pairing, None).await
-}
-
-/// [`serve_ws_body`] 加上运行期设置绑定；`None` 走历史静态装配。
-pub(crate) async fn serve_ws_body_inner(
-    listener: tokio::net::TcpListener,
-    cfg: RuntimeConfig,
-    workspaces: Arc<WorkspaceIndex>,
-    pairing: Arc<PairingState>,
-    binding: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
-) -> anyhow::Result<()> {
-    serve_ws_body_with_options(
+    let resident_dir = yi_agent_store::resident::default_dir().unwrap_or_default();
+    let runtime = crate::server::build_production_runtime(&cfg, config.binding, resident_dir);
+    serve_ws_core(
         listener,
         cfg,
         workspaces,
         pairing,
-        binding,
-        WsFrontendOptions::default(),
-        None,
+        runtime.attachments,
+        runtime.factory,
+        config.options,
+        config.fallback,
     )
     .await
 }
 
-/// [`serve_ws_body_inner`] 的可组合版本：附带前端选项与 fallback 路由。
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn serve_ws_body_with_options(
-    listener: tokio::net::TcpListener,
-    cfg: RuntimeConfig,
-    workspaces: Arc<WorkspaceIndex>,
-    pairing: Arc<PairingState>,
-    binding: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
-    options: WsFrontendOptions,
-    fallback: Option<axum::Router>,
-) -> anyhow::Result<()> {
-    // 主题句柄:`ui/settings/read|write` 与每个 thread 的 `set_theme` 工具共用,
-    // 与 stdio 路径同构——工厂闭包是 `'static`,拿不到 `serve_ws_inner` 里的
-    // `theme`,故先克隆一份专供工厂。
-    let theme = crate::theme_tool::ThemeHandle::new(cfg.workdir.clone());
-    let theme_for_factory = theme.clone();
-    crate::translate::set_inference_telemetry_enabled(
-        crate::settings_store::load_inference_telemetry_enabled(&cfg.workdir),
-    );
-    crate::preview_gate::set_live_preview_enabled(crate::settings_store::load_live_stage_enabled(
-        &cfg.workdir,
-    ));
-    crate::ces_demo_gate::set_ces_demo_enabled(crate::settings_store::load_ces_demo_enabled(
-        &cfg.workdir,
-    ));
-    // 清单按指纹跟随 `models.json`;工厂闭包逐会话取当前值解析 provider。
-    let catalog =
-        yi_agent_runtime::models::CatalogWatcher::new(yi_agent_runtime::models::models_path());
-    let build_agent =
-        production_factory_with_binding(cfg.clone(), theme_for_factory, catalog, binding.clone());
-    serve_ws_inner_with_options(
-        listener,
-        cfg,
-        workspaces,
-        pairing,
-        theme,
-        binding,
-        build_agent,
-        options,
-        fallback,
-    )
-    .await
-}
-
-/// [`serve_ws`] 的可注入 agent 工厂版本:测试用 mock provider(如审批 E2E)。
+/// [`serve_ws_body`] 的可注入 agent 工厂版本:测试用 mock provider(如审批 E2E)。
 ///
-/// 参数多是因为装配期各自独立的输入都在这里汇合（主题句柄、设置绑定、工厂）；
-/// 合并成一个结构体只会让"哪些组合真的存在"更难读，与文件内其它装配点保持一致。
-#[allow(dead_code)] // Test seam; production goes through `serve_ws_body_with_options`.
+/// 除工厂外，附件仍用统一生产装配 [`crate::server::production_attachments`]，
+/// 与 [`serve_ws_body`] 同一来源，避免测试装配与生产装配漂移。
+#[allow(dead_code)] // Test seam; production goes through `serve_ws`/`serve_ws_body`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_ws_inner<F>(
     listener: tokio::net::TcpListener,
@@ -287,46 +204,37 @@ where
         + Sync
         + 'static,
 {
-    serve_ws_inner_with_options(
+    let resident_dir = yi_agent_store::resident::default_dir().unwrap_or_default();
+    let attachments = crate::server::production_attachments(theme, live_settings, resident_dir);
+    serve_ws_core(
         listener,
         cfg,
         workspaces,
         pairing,
-        theme,
-        live_settings,
-        build_agent,
+        attachments,
+        Box::new(build_agent),
         WsFrontendOptions::default(),
         None,
     )
     .await
 }
 
-/// [`serve_ws_inner`] 的可组合版本：附带前端选项与 fallback 路由。
+/// ws 前端的共享本体（生产入口与测试接缝共用）：起共享主循环、挂 axum 前端。
+///
+/// 启动期工作不在这里做:本函数在测试接缝的调用路径上(见 [`serve_ws`] 的说明),真起
+/// 常驻循环会让 libtest 二进制把 `current_exe()` 当 daemon 拉起来。`resident_dir`
+/// 已由调用方装配进 `attachments`，供主循环的常驻登记 RPC 使用。
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn serve_ws_inner_with_options<F>(
+async fn serve_ws_core(
     listener: tokio::net::TcpListener,
     cfg: RuntimeConfig,
     workspaces: Arc<WorkspaceIndex>,
     pairing: Arc<PairingState>,
-    theme: crate::theme_tool::ThemeHandle,
-    // 进程级运行期设置绑定。它**不是**给 `build_agent` 的（那个由调用方闭包
-    // 决定，本函数不重新构造工厂），而是给内嵌项目 daemon 的 worker 工厂用。
-    live_settings: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
-    build_agent: F,
+    attachments: RuntimeAttachments,
+    build_agent: crate::server::AgentFactory,
     options: WsFrontendOptions,
     fallback: Option<axum::Router>,
-) -> anyhow::Result<()>
-where
-    F: Fn(
-            Option<yi_agent_core::Session>,
-            &std::path::Path,
-            crate::thread_store::ThreadMode,
-            &crate::server::SessionAssembleContext,
-        ) -> anyhow::Result<crate::server::BuiltAgent>
-        + Send
-        + Sync
-        + 'static,
-{
+) -> anyhow::Result<()> {
     let hub = Arc::new(Broadcaster::new());
     let (inbound_tx, inbound_rx) = mpsc::channel::<(ClientId, anyhow::Result<String>)>(64);
     // 每连接一次登记的 scope(共享、可增长):ws 在握手时插入、断连时摘除,主
@@ -341,11 +249,6 @@ where
     // 主循环(见 `server::install_device_registry`),避免 `ws → server → ws` 的
     // 反向依赖成环。
     let device_clients = install_device_registry(Arc::new(std::sync::Mutex::new(HashMap::new())));
-
-    // 启动期工作不在这里做:本函数是测试接缝(见 [`serve_ws`] 的说明),真起
-    // 常驻循环会让 libtest 二进制把 `current_exe()` 当 daemon 拉起来。`resident_dir`
-    // 仍在此解析,供主循环的常驻登记 RPC 使用。
-    let resident_dir = yi_agent_store::resident::default_dir().unwrap_or_default();
 
     // 局域网直连地址：监听在非环回地址上才通告 `lanUrls`（`app-server --listen
     // ws://0.0.0.0:<port>` 是真实的纯 ws 生产入口）。取 `!is_loopback()` 也正好让
@@ -364,7 +267,6 @@ where
     let serve_initialized = Arc::clone(&client_initialized);
     let serve_pairing = Arc::clone(&pairing);
     let serve_task = tokio::spawn(async move {
-        use std::sync::Mutex as StdMutex;
         serve(
             inbound_rx,
             serve_hub,
@@ -372,33 +274,7 @@ where
             PERMISSION_TIMEOUT,
             workspaces,
             serve_pairing,
-            RuntimeAttachments {
-                runtimes: Arc::new(StdMutex::new(HashMap::new())),
-                thread_roots: Arc::new(StdMutex::new(HashMap::new())),
-                models_path: yi_agent_runtime::models::models_path(),
-                websearch_path: yi_agent_tools::websearch_path(),
-                settings_path: yi_agent_runtime::settings::settings_path(),
-                // 与 stdio 路径同一来源:内嵌项目 daemon 的 worker 工厂据此
-                // 跟随保存;`None` = 历史静态行为。
-                live_settings,
-                // 与 stdio 路径同一来源：每请求重读的闭包，不在 `serve()` 里解析。
-                lead_gate: crate::lead_gate::from_process_environment(),
-                peer_inbox: crate::peer_messaging::PeerInbox::new(),
-                peer_gate: crate::peer_gate::from_process_environment(),
-                persistent_gate: crate::persistent_gate::from_process_environment(),
-                auto_resume_gate: crate::auto_resume_gate::from_process_environment(),
-                side_gate: Arc::new(crate::side_gate::from_process_environment),
-                kanban_gate: Arc::new(crate::kanban_gate::from_process_environment),
-                onboarding_preferences_path: crate::server::instance_home_dir()
-                    .join("preferences.json"),
-                resident_dir: resident_dir.clone(),
-                skills_home: crate::server::skills_home_dir(),
-                live_side_parents: None,
-                side_bridge: None,
-                theme,
-                lead_inbox: crate::lead::LeadInbox::new(),
-                lead_action_inbox: crate::lead::LeadActionInbox::new(),
-            },
+            attachments,
             build_agent,
             serve_scopes,
             serve_initialized,
@@ -918,6 +794,7 @@ mod tests {
             cfg,
             workspaces,
             Arc::clone(&pairing),
+            WsServerConfig::default(),
         ));
         WsFixture {
             addr,
@@ -1480,7 +1357,13 @@ mod tests {
         )));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let handle = tokio::spawn(serve_ws_body(listener, cfg, workspaces, Arc::clone(&relay)));
+        let handle = tokio::spawn(serve_ws_body(
+            listener,
+            cfg,
+            workspaces,
+            Arc::clone(&relay),
+            WsServerConfig::default(),
+        ));
 
         // 手机用桌面铸出的码连接 ws 兑换,必须成功拿到 token。
         let (mut ws, _) = tokio_tungstenite::connect_async(format!(
@@ -2021,16 +1904,18 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let fallback = Router::new().route("/health", get(|| async { axum::http::StatusCode::OK }));
-        let handle = tokio::spawn(serve_ws_body_with_options(
+        let handle = tokio::spawn(serve_ws_body(
             listener,
             cfg,
             workspaces,
             pairing,
-            None,
-            WsFrontendOptions {
-                require_same_origin: true,
+            WsServerConfig {
+                binding: None,
+                options: WsFrontendOptions {
+                    require_same_origin: true,
+                },
+                fallback: Some(fallback),
             },
-            Some(fallback),
         ));
 
         let health = format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");

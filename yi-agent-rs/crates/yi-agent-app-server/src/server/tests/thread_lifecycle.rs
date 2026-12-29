@@ -2070,7 +2070,7 @@ fn rebuilding_a_thread_agent_keeps_one_session_handle() {
         &crate::test_support::empty_workspace_index(),
         // 组长开关：这些用例钉的是「组长之外的判定」（卡片会话、worktree、
         // 谁是谁的组长），开关必须开着它们才测得到目标逻辑。
-        Some(&crate::lead_gate::constant(true)),
+        Some(&crate::feature_gates::constant(true)),
         Vec::new(),
         crate::peer_messaging::PeerInbox::new(),
         None,

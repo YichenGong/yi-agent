@@ -59,15 +59,10 @@ async fn handle_websearch_request(
 
 fn get(path: &Path) -> Result<Value, RpcError> {
     let cfg = load_websearch_config_from(path);
-    let engines: serde_json::Map<String, Value> = cfg
-        .engines
-        .iter()
-        .map(|(id, e)| (id.clone(), engine_view(e)))
-        .collect();
     Ok(json!({
         "enabled": cfg.enabled,
-        "active_engine": cfg.active_engine,
-        "engines": Value::Object(engines),
+        "active_engine": "bocha",
+        "engines": { "bocha": engine_view(&cfg.bocha) },
         "path": path.to_string_lossy(),
     }))
 }
@@ -89,16 +84,11 @@ fn set(path: &Path, params: &Value) -> Result<Value, RpcError> {
     if let Some(enabled) = params.get("enabled").and_then(Value::as_bool) {
         cfg.enabled = enabled;
     }
-    if let Some(id) = params.get("active_engine").and_then(Value::as_str)
-        && cfg.engines.contains_key(id)
+    if let Some(patch) = params
+        .get("engines")
+        .and_then(|engines| engines.get("bocha"))
     {
-        cfg.active_engine = id.to_string();
-    }
-    if let Some(engines) = params.get("engines").and_then(Value::as_object) {
-        for (id, patch) in engines {
-            let entry = cfg.engines.entry(id.clone()).or_default();
-            apply_engine_patch(entry, patch);
-        }
+        apply_engine_patch(&mut cfg.bocha, patch);
     }
 
     save_config(path, &cfg)
@@ -156,7 +146,7 @@ fn save_config(path: &Path, cfg: &WebSearchConfig) -> std::io::Result<()> {
 
 async fn test(path: &Path, params: &Value) -> Result<Value, RpcError> {
     let cfg = load_websearch_config_from(path);
-    let engine = cfg.active().cloned().unwrap_or_default();
+    let engine = cfg.bocha;
 
     // 参数里的明文 key 优先（用户刚填还没保存）；否则按磁盘上的值 + 环境变量兜底。
     let explicit = params
@@ -324,6 +314,38 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.message.contains("no api key"), "got: {}", err.message);
+    }
+
+    #[tokio::test]
+    async fn set_ignores_active_engine_and_unknown_engines() {
+        let (_d, p) = tmp_cfg("");
+        handle_websearch_request(
+            &p,
+            "websearch/set",
+            &json!({
+                "enabled": true,
+                "active_engine": "tavily",
+                "engines": {
+                    "tavily": {"api_key": "tv-key", "count": 3},
+                    "bocha": {"count": 11}
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let out = handle_websearch_request(&p, "websearch/get", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(out["active_engine"], "bocha");
+        assert_eq!(out["engines"]["bocha"]["count"], 11);
+        assert!(out["engines"].get("tavily").is_none());
+        let saved = std::fs::read_to_string(&p).unwrap();
+        assert!(
+            !saved.contains("tv-key"),
+            "unknown engine persisted: {saved}"
+        );
+        let saved_json: Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(saved_json["active_engine"], "bocha");
     }
 
     #[tokio::test]

@@ -107,10 +107,6 @@ struct WebPageValue {
 
 #[async_trait]
 impl WebSearchProvider for BochaSearchProvider {
-    fn name(&self) -> &str {
-        "bocha"
-    }
-
     async fn search(&self, query: &str, count: usize) -> Result<Vec<SearchResult>, ToolsError> {
         let req_body = BochaRequest {
             query: query.to_string(),

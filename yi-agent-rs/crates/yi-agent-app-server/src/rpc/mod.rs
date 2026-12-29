@@ -416,7 +416,7 @@ pub(crate) struct AppState<'a> {
     /// 组长开关的判定函数。`thread/lead` 与 `thread/listAll` 每次请求现调一次，
     /// 决定「这个能力此刻存在不存在」。与 [`AppState::side_gate`] 同形状、同理由：
     /// 用户会在运行中拨开关，装配快照会让「关掉」在已运行的宿主上失效。
-    pub(crate) lead_gate: &'a crate::lead_gate::LeadGate,
+    pub(crate) lead_gate: &'a crate::feature_gates::FeatureGate,
     /// 「连续自动双向交互」计数表的唯一实例(主循环独占)。按 `&mut` 借用:
     /// `turn/start` 与 `thread/delete` 的用户动作要就地清理对应计数(见
     /// `crate::server::driver::lead::reset_for_user_turn`)。不另设第二份——
@@ -430,21 +430,21 @@ pub(crate) struct AppState<'a> {
     /// / `attach_delegation`，使 RPC 起的会话与主循环共享同一份信箱、开关按
     /// 当前值现读（与 `lead_inbox` / `lead_gate` 同一注入理由）。
     pub(crate) peer_inbox: &'a crate::peer_messaging::PeerInbox,
-    pub(crate) peer_gate: &'a crate::peer_gate::PeerMessagingGate,
+    pub(crate) peer_gate: &'a crate::feature_gates::FeatureGate,
     /// 主会话持久模式总开关（每请求现读）。`thread/setPersistentMode` 门控用它。
     /// 与 `peer_gate` 同形：宿主按 `&` 借用，测试可传 `constant(false)` 走关闭分支。
-    pub(crate) persistent_gate: &'a crate::persistent_gate::PersistentGate,
+    pub(crate) persistent_gate: &'a crate::feature_gates::FeatureGate,
     /// 实时运行态账本（重启自动续跑）。`thread/start` / `thread/resume` 把它交给
     /// `start_thread_core` / driver；`thread/setPersistentMode` 用它同步
     /// `persistent_mode` 字段。
     pub(crate) active_ledger: &'a Arc<crate::active_session_ledger::ActiveSessionLedger>,
     /// 旁问开关的判定函数。每请求调一次，见 `RuntimeAttachments::side_gate`。
-    pub(crate) side_gate: &'a crate::side_gate::SideGate,
+    pub(crate) side_gate: &'a crate::feature_gates::FeatureGate,
     /// 看板开关的判定函数。`kanban/board` 的读板臂、`kanban/add`、
     /// `kanban/mergeRequest` / `kanban/mergeCancel` 的转发臂共用这一个判定，
     /// 免得几处各自展开后给出互相矛盾的答案（生产恒为开；测试注入 `false`
     /// 走显式关闭的防御分支）。
-    pub(crate) kanban_gate: &'a crate::kanban_gate::KanbanGate,
+    pub(crate) kanban_gate: &'a crate::feature_gates::FeatureGate,
 
     // ---- 旁支会话(spec §8) ----
     /// 本进程正在驱动的父会话表（旁问来源）。`thread/start` 与 `thread/resume`

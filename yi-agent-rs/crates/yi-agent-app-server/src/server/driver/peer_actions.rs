@@ -19,7 +19,7 @@ use yi_agent_core::permission::Decision;
 use yi_agent_runtime::config::RuntimeConfig;
 use yi_agent_subagent::thread_root::ThreadRoot;
 
-use crate::peer_gate::PeerMessagingGate;
+use crate::feature_gates::FeatureGate;
 use crate::peer_messaging::{
     PEER_MAX_AUTO_EXCHANGES, PeerExchangeGuard, PeerInbox, PeerMessageRequest, format_peer_message,
 };
@@ -61,12 +61,12 @@ pub(crate) struct PeerActionCtx<'a> {
     pub(crate) build_agent: crate::rpc::BuildAgent<'a>,
     pub(crate) lead_inbox: &'a crate::lead::LeadInbox,
     pub(crate) lead_action_inbox: &'a crate::lead::LeadActionInbox,
-    pub(crate) lead_gate: &'a crate::lead_gate::LeadGate,
+    pub(crate) lead_gate: &'a crate::feature_gates::FeatureGate,
     /// 互聊开关。每请求现读（与其余实验功能开关同形），运行期关掉后旧会话也
     /// 不能再经主循环投递——工具侧的门控只是第一道。
-    pub(crate) peer_gate: &'a PeerMessagingGate,
+    pub(crate) peer_gate: &'a FeatureGate,
     /// 主会话持久模式总开关：每请求现读（与其余实验功能开关同形）。
-    pub(crate) persistent_gate: &'a crate::persistent_gate::PersistentGate,
+    pub(crate) persistent_gate: &'a crate::feature_gates::FeatureGate,
     /// 实时运行态账本：转交 `ServeLauncher` → `start_thread_core`。
     pub(crate) active_ledger: Option<&'a Arc<crate::active_session_ledger::ActiveSessionLedger>>,
     /// 双向防循环熔断计数表（主循环独占）。
@@ -88,7 +88,7 @@ impl PeerActionCtx<'_> {
         req: &PeerMessageRequest,
     ) -> Result<String, String> {
         // 1. 实时开关：与 `ask_lead` 同一判定，运行期关掉开关后旧会话也不能再投。
-        if !crate::peer_gate::is_session_messaging_enabled(Some(self.peer_gate)) {
+        if !crate::feature_gates::is_enabled(Some(self.peer_gate)) {
             return Err("会话互聊实验功能未开启。".to_string());
         }
         // 2. 参数与自发校验。空白消息与自投在工具侧已挡过一次；主循环再挡一次是

@@ -155,10 +155,10 @@ pub async fn serve_single_project_driver(
     crate::translate::set_inference_telemetry_enabled(
         crate::settings_store::load_inference_telemetry_enabled(&cfg.workdir),
     );
-    crate::preview_gate::set_live_preview_enabled(crate::settings_store::load_live_stage_enabled(
+    crate::feature_gates::set_live_preview_enabled(crate::settings_store::load_live_stage_enabled(
         &cfg.workdir,
     ));
-    crate::ces_demo_gate::set_ces_demo_enabled(crate::settings_store::load_ces_demo_enabled(
+    crate::feature_gates::set_ces_demo_enabled(crate::settings_store::load_ces_demo_enabled(
         &cfg.workdir,
     ));
     let workspaces = Arc::new(crate::workspace_index::WorkspaceIndex::new(
@@ -166,15 +166,16 @@ pub async fn serve_single_project_driver(
     ));
     let lead_inbox = crate::lead::LeadInbox::new();
     let lead_action_inbox = crate::lead::LeadActionInbox::new();
-    let lead_gate = crate::lead_gate::from_process_environment();
+    let lead_gate = crate::feature_gates::flag_gate(crate::feature_gates::LEAD_AGENT_FLAG);
     // 普通会话跨项目互聊：本宿主没有主循环 `peer_rx` 消费端（见 `serve_single_project_driver`
     // 只镜像了 turn 事件泵），故工具一律不注册——恒关判定是诚实取值，而不是
     // 开着一个没人收的信箱。
     let peer_inbox = crate::peer_messaging::PeerInbox::new();
-    let peer_gate = crate::peer_gate::constant(false);
+    let peer_gate = crate::feature_gates::constant(false);
     // 单项目宿主没有长驻主循环，但根会话仍需要挂关闭态 controller：
     // persistent_mode 开关正常门控（关时不可开启）。
-    let persistent_gate = crate::persistent_gate::from_process_environment();
+    let persistent_gate =
+        crate::feature_gates::flag_gate(crate::feature_gates::PERSISTENT_MODE_FLAG);
     // 实时运行态账本：单项目宿主（看板无头驱动）起/续的卡片会话同样记录。
     // 不在此做启动自动续跑（那是 `serve()` 的职责）。
     let auto_resume_gate = crate::auto_resume_gate::from_process_environment();

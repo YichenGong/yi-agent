@@ -136,9 +136,9 @@ pub(crate) struct ServeLauncher<'a, F: ?Sized> {
     /// 把同一份主循环实例交给新装配的会话,使 `send_to_session` 投进本主循环消费
     /// 的同一通道、且开关按当前值生效。
     pub(crate) peer_inbox: &'a crate::peer_messaging::PeerInbox,
-    pub(crate) peer_gate: &'a crate::peer_gate::PeerMessagingGate,
+    pub(crate) peer_gate: &'a crate::feature_gates::FeatureGate,
     /// 主会话持久模式总开关：交给 `start_thread_core`，每请求现读。
-    pub(crate) persistent_gate: &'a crate::persistent_gate::PersistentGate,
+    pub(crate) persistent_gate: &'a crate::feature_gates::FeatureGate,
     /// 实时运行态账本：交给 `start_thread_core` → driver 生命周期钩子。
     /// `None` = 该 launcher 不接账本（裸测试）。生产路径传 `Some`。
     pub(crate) active_ledger: Option<&'a Arc<crate::active_session_ledger::ActiveSessionLedger>>,
@@ -149,7 +149,7 @@ pub(crate) struct ServeLauncher<'a, F: ?Sized> {
     pub(crate) lead_target: Option<LeadTarget>,
     /// 组长开关的判定函数。交给 `start_thread_core`，使被驱动的会话与手工会话
     /// 用同一个判定；每请求现读（spec §4.5），不在装配时冻结。
-    pub(crate) lead_gate: &'a crate::lead_gate::LeadGate,
+    pub(crate) lead_gate: &'a crate::feature_gates::FeatureGate,
     /// 测试专用：在**真实** prepare 完成之后、**真实** send 之前插入一次实例级
     /// 回调。回调只替换本次 `prepared` 的发送端为「接收端已关闭」的真实 mpsc，
     /// 让 `send` 自己失败——不模拟 `send` 的结果，也不替换 prepare / launcher
@@ -616,7 +616,7 @@ where
     ) -> anyhow::Result<String> {
         // 组长提示词只在开关开着且目标确实是组长时注入。
         let inject_lead_prompt =
-            is_lead_target && crate::lead_gate::is_lead_agent_enabled(Some(self.lead_gate));
+            is_lead_target && crate::feature_gates::is_enabled(Some(self.lead_gate));
         // 冷启动需要的历史与关联根。热路径用不到,故先不读盘。
         if self.threads.contains_key(thread_id) {
             if is_lead_target {

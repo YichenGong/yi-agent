@@ -10,7 +10,7 @@
 
 `yi-agent web` 在单端口同源托管浏览器 Web UI 静态资源与 `/ws` JSON-RPC 服务：
 静态资源来自 `--dist <dir>` 或编译期 `embed-web-ui` 内嵌产物（`crates/yi-agent/src/web/assets.rs`），
-后端传输复用 `yi-agent-app-server::ws::serve_ws_with_fallback`（与
+后端传输复用 `yi-agent-app-server::ws::serve_ws`（与
 `app-server --listen ws://...` 同一套 ws 主循环、会话与配置），启动时按实际监听地址
 铸造一次性配对码并打印带 `?pair=` 的首次打开地址。浏览器端复用 `desktop/` 的同一份
 React 源码，按 `isTauriRuntime()` / `isRemoteClient()` / `useIsMobile()` 区分宿主与布局。
@@ -37,7 +37,7 @@ React 源码，按 `isTauriRuntime()` / `isRemoteClient()` / `useIsMobile()` 区
 
 - [x] `yi-agent web` CLI 与启动横幅 — `crates/yi-agent/src/config.rs::Command::Web`（`--host` 默认 `127.0.0.1`、`--port` 默认 `7292`、`--dist`、`--open`），`crates/yi-agent/src/web/mod.rs::serve` / `print_banner` / `banner_urls` 打印首次打开 `?pair=` 地址与常规地址
   - 判据：`cd yi-agent-rs && cargo nextest run --all-features -p yi-agent -E 'test(web::tests::cli_parses_web_flags_dist_and_open)'`
-- [x] 单端口同源 `/ws` + 静态 fallback + 同源 `Origin` 校验 — `yi-agent-app-server/src/ws.rs::serve_ws_with_fallback` / `WsFrontendOptions { require_same_origin: true }` / `is_same_origin`；`yi-agent web` 用 `Some(assets::static_router(source))` 挂 fallback
+- [x] 单端口同源 `/ws` + 静态 fallback + 同源 `Origin` 校验 — `yi-agent-app-server/src/ws.rs::serve_ws`（`WsServerConfig { options: WsFrontendOptions { require_same_origin: true }, fallback, .. }`，2026-12-28 由 `serve_ws_with_fallback` 改名收口） / `is_same_origin`；`yi-agent web` 用 `Some(assets::static_router(source))` 挂 fallback
   - 判据：`cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-app-server -E 'test(ws::)'`（21 passed，含 `ws::tests::same_origin_allows_missing_origin_and_matching_host_rejects_cross_origin` 与 `ws::tests::ws_with_require_same_origin_rejects_cross_origin_upgrade_with_403`）
 - [x] 静态资源托管（`--dist` 与内嵌同构）— `crates/yi-agent/src/web/assets.rs::resolve_asset_source` / `static_router` / `serve_static`：按扩展名返回 MIME，`index.html`/SPA fallback 为 `no-cache`，`/assets/*` 为 `public, max-age=31536000, immutable`；拒绝 `..`/百分号编码穿越/符号链接逃逸与 `island.html`
   - 判据：`cd yi-agent-rs && cargo nextest run --all-features -p yi-agent -E 'test(web::tests::disk_static_router_serves_index_assets_spa_fallback_and_blocks_traversal)'`

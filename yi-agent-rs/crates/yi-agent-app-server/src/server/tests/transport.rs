@@ -96,10 +96,10 @@ async fn agent_factory_failure_returns_internal_error() {
             settings_path: PathBuf::new(),
             // 这些用例不涉运行期设置：静态装配。
             live_settings: None,
-            lead_gate: crate::lead_gate::constant(false),
+            lead_gate: crate::feature_gates::constant(false),
             peer_inbox: crate::peer_messaging::PeerInbox::new(),
-            peer_gate: crate::peer_gate::constant(false),
-            persistent_gate: crate::persistent_gate::constant(false),
+            peer_gate: crate::feature_gates::constant(false),
+            persistent_gate: crate::feature_gates::constant(false),
             auto_resume_gate: crate::auto_resume_gate::constant(false),
             onboarding_preferences_path: PathBuf::new(),
             resident_dir: PathBuf::new(),
