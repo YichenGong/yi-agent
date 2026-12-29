@@ -316,4 +316,68 @@ describe("TurnProcessFold", () => {
     const bottomBtn = container.querySelector<HTMLButtonElement>("[data-turn-process-bottom-toggle]")!;
     expect(bottomBtn.textContent).toContain("Collapse process");
   });
+
+  it("renders frameless body-sized top and bottom toggles with hover foreground transition", () => {
+    const { container } = renderFold({
+      isActive: false,
+      expanded: true,
+      timing: { turnId: "t1", startedAt: 1_000, durationMs: 66_000 },
+      stepCount: 4,
+      toolCallCount: 2,
+    });
+
+    const topBtn = container.querySelector<HTMLButtonElement>("[data-turn-process-top-toggle]")!;
+    const bottomBtn = container.querySelector<HTMLButtonElement>("[data-turn-process-bottom-toggle]")!;
+
+    for (const btn of [topBtn, bottomBtn]) {
+      expect(btn.className).toContain("inline-flex");
+      expect(btn.className).toContain("text-base");
+      expect(btn.className).toContain("text-fg-muted");
+      expect(btn.className).toContain("hover:text-fg");
+      expect(btn.className).toContain("bg-transparent");
+      expect(btn.className).not.toContain("border-line");
+      expect(btn.className).not.toContain("bg-raised");
+      expect(btn.className).not.toContain("rounded-md");
+      expect(btn.className).not.toContain("text-xs");
+    }
+
+    const stepsMeta = topBtn.querySelector<HTMLElement>("[data-turn-process-steps]")!;
+    expect(stepsMeta.className).toContain("text-base");
+    expect(stepsMeta.className).toContain("group-hover:text-fg");
+  });
+
+  it("places inline SVG chevrons on the right and rotates the top chevron when expanded", () => {
+    const { container, rerender, props } = renderFold({
+      isActive: false,
+      expanded: false,
+      timing: { turnId: "t1", startedAt: 1_000, durationMs: 66_000 },
+      stepCount: 4,
+      toolCallCount: 2,
+    });
+
+    const topBtn = container.querySelector<HTMLButtonElement>("[data-turn-process-top-toggle]")!;
+    const topChevronCollapsed = topBtn.querySelector<SVGSVGElement>(
+      'svg[data-turn-process-chevron="top"]',
+    )!;
+    expect(topChevronCollapsed).toBeTruthy();
+    expect(topChevronCollapsed.getAttribute("aria-hidden")).toBe("true");
+    // Chevron must be the last element inside the top toggle (right side of text + steps meta).
+    expect(topBtn.lastElementChild).toBe(topChevronCollapsed);
+    expect(topChevronCollapsed.getAttribute("class") ?? "").not.toContain("rotate-90");
+
+    rerender(<TurnProcessFold {...props} expanded={true} />);
+
+    const topChevronExpanded = topBtn.querySelector<SVGSVGElement>(
+      'svg[data-turn-process-chevron="top"]',
+    )!;
+    expect(topChevronExpanded.getAttribute("class") ?? "").toContain("rotate-90");
+
+    const bottomBtn = container.querySelector<HTMLButtonElement>("[data-turn-process-bottom-toggle]")!;
+    const bottomChevron = bottomBtn.querySelector<SVGSVGElement>(
+      'svg[data-turn-process-chevron="bottom"]',
+    )!;
+    expect(bottomChevron).toBeTruthy();
+    expect(bottomChevron.getAttribute("aria-hidden")).toBe("true");
+    expect(bottomBtn.lastElementChild).toBe(bottomChevron);
+  });
 });
