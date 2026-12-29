@@ -1,17 +1,5 @@
-import type { SessionGroup, ThreadSummary, WorkspaceGroup } from "./protocol";
+import type { ThreadSummary } from "./protocol";
 import { isValidTagId, type TagId } from "./threadTags";
-
-export interface ThreadMenuLeaveGroup {
-  workspace: string;
-  group: SessionGroup;
-  removeIds: string[];
-}
-
-export interface ThreadMenuJoinGroup {
-  workspace: string;
-  group: SessionGroup;
-  addIds: string[];
-}
 
 export interface ThreadMenuPinAction {
   nextPinned: boolean;
@@ -27,8 +15,6 @@ export interface ThreadMenuState {
   targetIds: string[];
   /** 全同色时为该 TagId，全无标签时为 "none"，混合态（或空目标）为 null。 */
   checkedTag: TagId | "none" | null;
-  leaveGroups: ThreadMenuLeaveGroup[];
-  joinableGroups: ThreadMenuJoinGroup[];
   canRename: boolean;
   pinAction: ThreadMenuPinAction | null;
   deleteTargetIds: string[];
@@ -71,12 +57,9 @@ export function resolveContextMenuTargets(
 export function buildThreadMenuState(params: {
   targetIds: readonly string[];
   threadsById: ReadonlyMap<string, ThreadSummary>;
-  workspaceOf: (id: string) => string | null;
-  groupsFor: (id: string) => { workspace: string; group: SessionGroup }[];
-  workspaceGroups: readonly WorkspaceGroup[];
   leadIds: ReadonlySet<string>;
 }): ThreadMenuState {
-  const { threadsById, workspaceOf, groupsFor, workspaceGroups, leadIds } = params;
+  const { threadsById, leadIds } = params;
   const targets: ThreadSummary[] = [];
   const seen = new Set<string>();
   for (const id of params.targetIds) {
@@ -96,54 +79,6 @@ export function buildThreadMenuState(params: {
     const first: TagId | "none" = isValidTagId(targets[0].tag) ? targets[0].tag : "none";
     const allSame = targets.every((t) => (isValidTagId(t.tag) ? t.tag : "none") === first);
     checkedTag = allSame ? first : null;
-  }
-
-  // 移出分组：单选沿用既有规则（只取所在第一个组），多选聚合所有涉及的组。
-  const leaveGroups: ThreadMenuLeaveGroup[] = [];
-  if (!isMulti && count === 1) {
-    const first = groupsFor(targetIds[0])[0];
-    if (first) {
-      leaveGroups.push({
-        workspace: first.workspace,
-        group: first.group,
-        removeIds: [targetIds[0]],
-      });
-    }
-  } else if (isMulti) {
-    const byGroup = new Map<string, ThreadMenuLeaveGroup>();
-    for (const id of targetIds) {
-      for (const entry of groupsFor(id)) {
-        const key = `${entry.workspace}\0${entry.group.id}`;
-        const existing = byGroup.get(key);
-        if (existing) {
-          existing.removeIds.push(id);
-        } else {
-          const item: ThreadMenuLeaveGroup = {
-            workspace: entry.workspace,
-            group: entry.group,
-            removeIds: [id],
-          };
-          byGroup.set(key, item);
-          leaveGroups.push(item);
-        }
-      }
-    }
-  }
-
-  // 加入分组：仅所有目标同属同一个 workspace 时展示，且只列出「还有目标未加入」的组。
-  const joinableGroups: ThreadMenuJoinGroup[] = [];
-  if (count > 0) {
-    const owner = workspaceOf(targetIds[0]);
-    if (owner !== null && targetIds.every((id) => workspaceOf(id) === owner)) {
-      const ws = workspaceGroups.find((g) => g.workspace === owner);
-      for (const group of ws?.groups ?? []) {
-        const members = new Set(group.threadIds);
-        const addIds = targetIds.filter((id) => !members.has(id));
-        if (addIds.length > 0) {
-          joinableGroups.push({ workspace: owner, group, addIds });
-        }
-      }
-    }
   }
 
   // 多选时跳过 lead 会话的置顶与删除；单选保持既有行为。
@@ -171,8 +106,6 @@ export function buildThreadMenuState(params: {
     count,
     targetIds,
     checkedTag,
-    leaveGroups,
-    joinableGroups,
     canRename: !isMulti && count === 1,
     pinAction,
     deleteTargetIds: eligible.map((t) => t.thread_id),
