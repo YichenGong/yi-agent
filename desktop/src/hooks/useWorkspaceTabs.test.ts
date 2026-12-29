@@ -17,6 +17,7 @@ import {
   openFileTab,
   openNewTab,
   openSingletonTab,
+  remapFileTabPathsInState,
   removeSingletonTab,
   removeSingletonTabEverywhere,
   setFileTabDirty,
@@ -188,6 +189,68 @@ describe("closeTab", () => {
     expect(afterClosingLauncher.tabs[0].kind).toBe("new_tab");
     expect(afterClosingLauncher.tabs[0].id).not.toBe(initial.tabs[0].id);
     expect(afterClosingLauncher.activeTabId).toBe(afterClosingLauncher.tabs[0].id);
+  });
+});
+
+describe("remapFileTabPathsInState", () => {
+  it("remaps single file tab and directory descendant file tabs on move", () => {
+    let state = createInitialWorkspaceState();
+    state = openFileTab(state, "src/a.ts");
+    state = openFileTab(state, "src/nested/b.ts");
+    state = openFileTab(state, "src2/c.ts");
+
+    const afterFileMove = remapFileTabPathsInState(state, "src/a.ts", "dst/a.ts");
+    expect(
+      afterFileMove.tabs.filter((t) => t.kind === "file").map((t) => [t.path, t.title]),
+    ).toEqual([
+      ["dst/a.ts", "a.ts"],
+      ["src/nested/b.ts", "b.ts"],
+      ["src2/c.ts", "c.ts"],
+    ]);
+
+    const afterDirMove = remapFileTabPathsInState(afterFileMove, "src", "pkg/src");
+    expect(
+      afterDirMove.tabs.filter((t) => t.kind === "file").map((t) => [t.path, t.title]),
+    ).toEqual([
+      ["dst/a.ts", "a.ts"],
+      ["pkg/src/nested/b.ts", "b.ts"],
+      ["src2/c.ts", "c.ts"],
+    ]);
+  });
+
+  it("preserves tab identity and dirty flag and returns the same state when nothing matches", () => {
+    let state = createInitialWorkspaceState();
+    state = openFileTab(state, "src/a.ts");
+    const original = state.tabs.find((t) => t.kind === "file")!;
+    state = setFileTabDirty(state, original.id, true);
+
+    const remapped = remapFileTabPathsInState(state, "src/a.ts", "dst/a.ts");
+    const next = remapped.tabs.find((t) => t.kind === "file")!;
+    expect(next.id).toBe(original.id);
+    expect(next).toMatchObject({ kind: "file", path: "dst/a.ts", title: "a.ts", dirty: true });
+
+    expect(remapFileTabPathsInState(state, "src", "dst")).not.toBe(state);
+    expect(remapFileTabPathsInState(state, "missing.ts", "dst/missing.ts")).toBe(state);
+  });
+
+  it("hook action remaps the bucket of the passed threadId regardless of the active thread", () => {
+    const { result, rerender } = renderHook(
+      ({ threadId }: { threadId: string }) => useWorkspaceTabs(threadId),
+      { initialProps: { threadId: "thread-remap-a" } },
+    );
+
+    act(() => result.current.openFileTab("src/a.ts"));
+    rerender({ threadId: "thread-remap-b" });
+    act(() => result.current.openFileTab("src/a.ts"));
+
+    // Calls out to thread-remap-a while thread-remap-b is active must only touch the
+    // target bucket.
+    act(() => result.current.remapFileTabPaths("thread-remap-a", "src/a.ts", "dst/a.ts"));
+    rerender({ threadId: "thread-remap-a" });
+    expect(result.current.activeTab).toMatchObject({ kind: "file", path: "dst/a.ts", title: "a.ts" });
+
+    rerender({ threadId: "thread-remap-b" });
+    expect(result.current.activeTab).toMatchObject({ kind: "file", path: "src/a.ts", title: "a.ts" });
   });
 });
 

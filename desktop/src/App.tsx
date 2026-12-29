@@ -111,7 +111,8 @@ import {
   type AppServices,
 } from "./contexts/AppServicesContext";
 import { defaultHostInvoke } from "./RemoteSettings";
-import { useDragDropPaths } from "./hooks/useDragDropPaths";
+import { createDragDropRouter, type DragDropRouter } from "./lib/dragDropRouter";
+import { DragDropProvider, useDragDropTarget } from "./contexts/DragDropContext";
 import { useRemoteEnvironments } from "./hooks/useRemoteEnvironments";
 import { useWorkspaceActions } from "./hooks/useWorkspaceActions";
 import { useDynamicIsland } from "./hooks/useDynamicIsland";
@@ -2471,11 +2472,16 @@ export default function App() {
     }
   };
 
-  const dragDrop = useDragDropPaths({
-    subscribe: subscribeDragDrop,
-    isRemote: isRemoteClient(),
-    targetRef: composerCardRef,
-    onDrop: dropPathsIntoDraft,
+  // 窗口级拖放路由由 App 持有：Provider 包在 App 返回的树上，App 自身隔着
+  // Provider 读不到 Context，故显式把这个 router 交给 Provider 与输入框目标共用。
+  const dragDropRouterRef = useRef<DragDropRouter | null>(null);
+  if (dragDropRouterRef.current === null) dragDropRouterRef.current = createDragDropRouter();
+
+  const dragDrop = useDragDropTarget({
+    id: "composer",
+    elementRef: composerCardRef,
+    onDrop: (paths) => dropPathsIntoDraft(paths),
+    router: dragDropRouterRef.current,
   });
 
 
@@ -3356,13 +3362,19 @@ export default function App() {
         都要能读设置页，也得让 App 自己的子树统一走 Context 取接缝，不必逐层透传。
       */}
       <AppServicesProvider value={appServices}>
-        {browserPairing.checking ? (
-          <div className="flex h-screen items-center justify-center bg-surface p-4 text-fg">
-            <p role="status" className="text-xs text-fg-muted">
-              {tr("pairing.bootstrap")}
-            </p>
-          </div>
-        ) : needsPairing(isIos()) || prefs.repairing ? shell : body}
+        <DragDropProvider
+          subscribe={subscribeDragDrop}
+          isRemote={isRemoteClient()}
+          router={dragDropRouterRef.current}
+        >
+          {browserPairing.checking ? (
+            <div className="flex h-screen items-center justify-center bg-surface p-4 text-fg">
+              <p role="status" className="text-xs text-fg-muted">
+                {tr("pairing.bootstrap")}
+              </p>
+            </div>
+          ) : needsPairing(isIos()) || prefs.repairing ? shell : body}
+        </DragDropProvider>
       </AppServicesProvider>
     </I18nProvider>
   );

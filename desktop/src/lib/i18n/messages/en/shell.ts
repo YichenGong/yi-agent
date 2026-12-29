@@ -167,6 +167,13 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "app.files.fallback.tooLarge": "File exceeds the inline preview size limit ({size}).",
   "app.files.zoom.fit": "Fit",
   "app.files.pdf.pageOf": "{page} / {total}",
+  "app.files.overwrite.title": "Replace existing items?",
+  "app.files.overwrite.bodySingle": "\"{path}\" already exists at the destination. Replace it?",
+  "app.files.overwrite.bodyMultiple": "{count} items already exist at the destination. Replace all?",
+  "app.files.overwrite.more": "and {count} more",
+  "app.files.overwrite.confirm": "Replace",
+  "app.files.overwrite.cancel": "Cancel",
+  "app.files.dnd.errorDismiss": "Dismiss error",
 
   // ══════════════════════════════════════════════════════════════════════════
   // app.preview.* — Live Stage (Settings → Features `live_stage_enabled`, off by default)

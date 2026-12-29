@@ -20,7 +20,7 @@ export type DragDropPayload =
 export type DragDropSubscribe = (handler: (event: DragDropPayload) => void) => Promise<() => void>;
 
 /**
- * 拖拽点是否落在 `el` 的矩形内。
+ * 把 Tauri 交来的拖拽坐标换算成 CSS 像素。
  *
  * `position` 来自 Tauri 的 `DragDropEvent`，类型标注为 `PhysicalPosition`，但实际单位因平台而异
  * （已核对 `wry 0.55.1` 与 `tauri-runtime-wry 2.11.4` 源码，升级 Tauri / wry 时需复核）：
@@ -29,6 +29,20 @@ export type DragDropSubscribe = (handler: (event: DragDropPayload) => void) => P
  *   Linux（`wry/src/webkitgtk/drag_drop.rs`）：GTK 回调同样给逻辑像素。
  *   `tauri-runtime-wry 2.11.4`（`src/lib.rs`）直接把 `(x, y)` 装进 `PhysicalPosition` 而未乘 `scale_factor`，
  *   因此在 macOS / Linux Retina/HiDPI 屏上不能再除以 `devicePixelRatio`，否则坐标减半导致落点完全偏移。
+ *
+ * 端到端只有这一处做除法：`dragHitsTarget` 与窗口级路由都调用它，保证平台规则一致。
+ * `ratio` 非正（坏值）时退回 1。
+ */
+export function toCssDropPosition(
+  position: DragDropPosition,
+  ratio: number = isWindows() ? (globalThis.devicePixelRatio || 1) : 1,
+): DragDropPosition {
+  const scale = ratio > 0 ? ratio : 1;
+  return { x: position.x / scale, y: position.y / scale };
+}
+
+/**
+ * 拖拽点是否落在 `el` 的矩形内（坐标先经 `toCssDropPosition` 换算）。
  *
  * 边界取「左闭右开」：与 `elementFromPoint` 一类的命中语义一致，且矩形相邻时
  * 不会出现一个点同时命中两个框。
@@ -39,10 +53,8 @@ export function dragHitsTarget(
   ratio: number = isWindows() ? (globalThis.devicePixelRatio || 1) : 1,
 ): boolean {
   if (el === null) return false;
+  const { x, y } = toCssDropPosition(position, ratio);
   const r = el.getBoundingClientRect();
-  const scale = ratio > 0 ? ratio : 1;
-  const x = position.x / scale;
-  const y = position.y / scale;
   return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
 }
 
