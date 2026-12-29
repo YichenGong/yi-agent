@@ -8,6 +8,7 @@ pub mod lease;
 pub mod managed;
 pub mod merge;
 pub mod merge_attempt;
+pub mod merge_journal;
 pub mod merge_lock;
 pub mod observation;
 pub mod operations;

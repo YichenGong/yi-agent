@@ -58,7 +58,7 @@ fn holder_path(state_dir: &Path) -> PathBuf {
 
 /// 读 holder 记录。文件缺失或写坏了都回 `None`——记录只是**说明**，
 /// 真实性由 `flock` 本身保证。
-pub fn read_holder(state_dir: &Path) -> Option<Holder> {
+pub(crate) fn read_holder(state_dir: &Path) -> Option<Holder> {
     let text = std::fs::read_to_string(holder_path(state_dir)).ok()?;
     serde_json::from_str(&text).ok()
 }
@@ -69,7 +69,7 @@ pub fn read_holder(state_dir: &Path) -> Option<Holder> {
 /// 可能是「有东西正在合并」,把它读成「没有」就等于放行第二个合并。宽松的
 /// [`read_holder`] 只留给**只做显示**的地方(CLI 状态输出),它吞错是因为
 /// 一行说明文字不该让命令失败。
-pub fn read_holder_strict(state_dir: &Path) -> Result<Option<Holder>, String> {
+pub(crate) fn read_holder_strict(state_dir: &Path) -> Result<Option<Holder>, String> {
     let path = holder_path(state_dir);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -118,7 +118,7 @@ fn write_holder(state_dir: &Path, holder: &Holder) -> Result<(), String> {
 /// 为什么需要 pid:同一张卡可能先后被两个进程登记。只按卡号比较,后一个进程
 /// 就会把前一个仍在持有的记录删掉,留下一把"没人认领的锁"——显示上看不出谁在
 /// 合并,旧版恢复逻辑也无从判断。带上 pid,删除就只可能是"我自己的记录"。
-pub fn clear_holder_if_matches(state_dir: &Path, card_id: &str, pid: u32) -> bool {
+pub(crate) fn clear_holder_if_matches(state_dir: &Path, card_id: &str, pid: u32) -> bool {
     match read_holder(state_dir) {
         Some(holder) if holder.card_id == card_id && holder.pid == pid => {
             clear_holder(state_dir);
@@ -129,7 +129,7 @@ pub fn clear_holder_if_matches(state_dir: &Path, card_id: &str, pid: u32) -> boo
 }
 
 /// 删掉 holder 记录。文件本就不在也算成功。
-pub fn clear_holder(state_dir: &Path) {
+pub(crate) fn clear_holder(state_dir: &Path) {
     let _ = std::fs::remove_file(holder_path(state_dir));
 }
 
@@ -180,7 +180,7 @@ fn pid_alive(pid: u32) -> bool {
 }
 
 /// holder 记录里的进程还活着吗。给「记录在、但没人真持有」的残留判定用。
-pub fn holder_alive(holder: &Holder) -> bool {
+pub(crate) fn holder_alive(holder: &Holder) -> bool {
     pid_alive(holder.pid)
 }
 
@@ -188,7 +188,7 @@ pub fn holder_alive(holder: &Holder) -> bool {
 ///
 /// 拿到 `flock` 说明没有活着的进程在合并；此时若 holder 记录里的 pid 已经消失，
 /// 说明上一位持有者崩在两次写之间——记录被接管，回 `Reclaimed`。
-pub fn acquire_with_holder(state_dir: &Path, card_id: &str) -> Result<MergeAttempt, String> {
+pub(crate) fn acquire_with_holder(state_dir: &Path, card_id: &str) -> Result<MergeAttempt, String> {
     // 先读记录再取锁:锁一旦拿到,记录就只可能是上一任留下的。
     let previous = read_holder_strict(state_dir)?;
     let lock = match acquire(state_dir) {
@@ -238,7 +238,7 @@ pub fn acquire_with_holder(state_dir: &Path, card_id: &str) -> Result<MergeAttem
 /// 锁随 fd 关闭由内核释放（含 `SIGKILL`），所以**不在 drop 时 unlink**：删除
 /// 文件会让另一个进程在旧 inode 上持锁、在新 inode 上再取到锁，等于没锁。
 /// 父目录由 [`yi_agent_paths::flock::try_lock`] 负责创建。
-pub fn acquire(state_dir: &Path) -> Option<MergeLock> {
+pub(crate) fn acquire(state_dir: &Path) -> Option<MergeLock> {
     let path = state_dir.join("merge.lock");
     match yi_agent_paths::flock::try_lock(&path) {
         Ok(yi_agent_paths::flock::TryLockOutcome::Acquired(lock)) => {
