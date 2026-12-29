@@ -3083,7 +3083,7 @@ describe("collapsibleTurnProcess experimental mode", () => {
         })),
         { type: "agentMessage", id: "final-t0", text: "final report" },
       ];
-      const { container } = render(
+      const { container, rerender } = render(
         <ChatView
           items={items}
           error={null}
@@ -3109,40 +3109,79 @@ describe("collapsibleTurnProcess experimental mode", () => {
         },
       });
 
-      // The trailing window mounts the tail 60 items: user-t0 is clipped out while
-      // the turn's process items (mid-12..mid-69) remain mounted, so the fold shows.
-      expect(container.querySelector('[data-item-id="user-t0"]')).toBeNull();
+      const settleFrame = () =>
+        act(async () => {
+          await new Promise((r) => setTimeout(r, 10));
+        });
+
+      // Settled turn starts collapsed (visible: user-t0 + final-t0). Expand it from
+      // the top button so the bottom collapse button exists, then append 60 trailing
+      // turns: the visible count becomes 72 + 120 = 192 > maxMounted (160), so the
+      // tail-trimmed window [32, 192) clips user-t0 out while the fold's process
+      // items (visible positions 32..70) remain mounted.
       const fold = foldOf(container, "user-t0")!;
       expect(fold).not.toBeNull();
       expect(fold.getAttribute("data-collapsed")).toBe("true");
+      await settleFrame();
+      fireEvent.click(fold.querySelector<HTMLButtonElement>("[data-turn-process-top-toggle]")!);
+      expect(fold.getAttribute("data-collapsed")).toBe("false");
+      // Let the window settle on the 72-item expanded visible projection first, so
+      // the 192-item trim below happens from a real prior window rather than a
+      // cold-start trailing 60.
+      await settleFrame();
+      for (let i = 0; i < 60; i += 1) {
+        items.push(
+          { type: "userMessage", id: `ut-${i}`, text: `turn ${i}` },
+          { type: "agentMessage", id: `at-${i}`, text: `reply ${i}` },
+        );
+      }
+      rerender(
+        <ChatView
+          items={items}
+          error={null}
+          threadId="t-bottom-focus"
+          structuralVersion={1}
+          collapsibleTurnProcess={true}
+          turnActive={false}
+        />,
+      );
+      await waitFor(() => expect(container.querySelector('[data-item-id="user-t0"]')).toBeNull(), {
+        timeout: 3000,
+      });
+      expect(foldOf(container, "user-t0")!.getAttribute("data-collapsed")).toBe("false");
 
-      // Reader scrolled away from the bottom.
+      // Reader scrolled away from the bottom (layout writes have already parked
+      // scrollTop at maxTop, so move away explicitly before dispatching scroll).
+      state.scrollTop = 500;
       fireEvent.scroll(scroller);
       await act(async () => {
         await new Promise((r) => setTimeout(r, 10));
       });
 
-      // Expand from the top button so the bottom collapse button exists.
-      fireEvent.click(fold.querySelector<HTMLButtonElement>("[data-turn-process-top-toggle]")!);
-      expect(fold.getAttribute("data-collapsed")).toBe("false");
+      // Bottom collapse hides the 70 process items: visible count drops to 122 and
+      // the window stays at [32, 122), so user-t0 (and with it the fold shell) is
+      // clipped out; the collapse handler falls back to hostApi.requestFocus (raw
+      // index 0) because the anchor user message is not mounted.
+      const liveFold = foldOf(container, "user-t0")!;
+      fireEvent.click(liveFold.querySelector<HTMLButtonElement>("[data-turn-process-bottom-toggle]")!);
+      expect(foldOf(container, "user-t0")).toBeNull();
       expect(container.querySelector('[data-item-id="user-t0"]')).toBeNull();
-      const bottomBtn = fold.querySelector<HTMLButtonElement>("[data-turn-process-bottom-toggle]")!;
-      expect(bottomBtn).not.toBeNull();
 
-      fireEvent.click(bottomBtn);
-      expect(fold.getAttribute("data-collapsed")).toBe("true");
-
-      // requestFocus remounts the turn's opening user message and pendingJump
-      // restores the viewport to it (top 300 minus the shared 12px focus offset).
+      // requestFocus maps raw index 0 -> visible 0, opens the focus window [0, 61),
+      // remounts the turn's opening user message, and pendingJump restores the
+      // viewport to it (top 300 minus the shared 12px focus offset).
       await waitFor(
-        () => expect(container.querySelector('[data-item-id="user-t0"]')).not.toBeNull(),
+        () => {
+          expect(container.querySelector('[data-item-id="user-t0"]')).not.toBeNull();
+          expect(state.scrollTop).toBe(288);
+        },
         { timeout: 3000 },
       );
-      expect(state.scrollTop).toBe(288);
+      expect(foldOf(container, "user-t0")!.getAttribute("data-collapsed")).toBe("true");
       // The focus window is `[0, 61)` (after = 3*buffer): after expanding the fold
       // the mounted history is user-t0 + mid-0..mid-59 (mid-60 excluded), so an
       // unrelated upward page-fill cannot satisfy this test.
-      fireEvent.click(fold.querySelector<HTMLButtonElement>("[data-turn-process-top-toggle]")!);
+      fireEvent.click(foldOf(container, "user-t0")!.querySelector<HTMLButtonElement>("[data-turn-process-top-toggle]")!);
       expect(mountedIds(container)).toContain("user-t0");
       expect(mountedIds(container)).toContain("mid-59");
       expect(mountedIds(container)).not.toContain("mid-60");
@@ -3150,6 +3189,128 @@ describe("collapsibleTurnProcess experimental mode", () => {
       proto.getBoundingClientRect = savedRect;
       vi.unstubAllGlobals();
     }
+  });
+
+  it("collapsing a long active turn leaves zero blank spacerTop/spacerBottom and mounts userMessage", () => {
+    // 复现看板运行中长会话：1 条 userMessage + 200 条过程项（共 201 条 > initialSize 60）。
+    const items: AnyItem[] = [
+      { type: "userMessage", id: "user-t1", text: "implement sidebar file drag drop" },
+      ...Array.from({ length: 200 }, (_, i) => ({
+        type: "toolCall" as const,
+        id: `tc-${i}`,
+        call_id: `call-${i}`,
+        name: "bash",
+        input: { cmd: `step ${i}` },
+        status: "completed" as const,
+      })),
+    ];
+
+    const { container, rerender } = render(
+      <ChatView
+        items={items}
+        error={null}
+        threadId="t-kanban-running"
+        collapsibleTurnProcess={true}
+        turnActive={true}
+        activeTurnId="t1"
+      />,
+    );
+
+    const topSpacer = () => container.querySelector<HTMLElement>('[data-spacer="top"]')!;
+    const bottomSpacer = () => container.querySelector<HTMLElement>('[data-spacer="bottom"]')!;
+    const fold = () => foldOf(container, "user-t1")!;
+
+    // 展开态：末尾窗口挂 60 条，上方 spacerTop 非零（代表前面 141 条可见过程项）。
+    expect(fold().getAttribute("data-collapsed")).toBe("false");
+    expect(parseFloat(topSpacer().style.height)).toBeGreaterThan(0);
+
+    // 点击底部收起按钮：所有 200 条过程项隐藏，可见条目只剩 user-t1（1 条）。
+    fireEvent.click(fold().querySelector<HTMLButtonElement>("[data-turn-process-bottom-toggle]")!);
+    expect(fold().getAttribute("data-collapsed")).toBe("true");
+    expect(parseFloat(topSpacer().style.height)).toBe(0);
+    expect(parseFloat(bottomSpacer().style.height)).toBe(0);
+    expect(container.querySelector('[data-item-id="user-t1"]')).not.toBeNull();
+
+    // 收起期间服务端继续追加过程项：spacer 仍保持 0px，不重新长出空白。
+    items.push({
+      type: "toolCall",
+      id: "tc-200",
+      call_id: "call-200",
+      name: "bash",
+      input: { cmd: "step 200" },
+      status: "running",
+    });
+    rerender(
+      <ChatView
+        items={items}
+        error={null}
+        threadId="t-kanban-running"
+        structuralVersion={1}
+        collapsibleTurnProcess={true}
+        turnActive={true}
+        activeTurnId="t1"
+      />,
+    );
+    expect(fold().getAttribute("data-collapsed")).toBe("true");
+    expect(parseFloat(topSpacer().style.height)).toBe(0);
+    expect(parseFloat(bottomSpacer().style.height)).toBe(0);
+    expect(container.querySelector('[data-item-id="user-t1"]')).not.toBeNull();
+
+    // 再次点击顶部展开：重新挂载末尾窗口，spacerTop 恢复为非零。
+    fireEvent.click(fold().querySelector<HTMLButtonElement>("[data-turn-process-top-toggle]")!);
+    expect(fold().getAttribute("data-collapsed")).toBe("false");
+    expect(parseFloat(topSpacer().style.height)).toBeGreaterThan(0);
+  });
+
+  it("collapsing the active turn in a multi-turn session with long collapsed history leaves zero blank spacerTop", () => {
+    const items: AnyItem[] = [
+      { type: "userMessage", id: "user-t1", text: "turn 1" },
+      ...Array.from({ length: 100 }, (_, i) => ({
+        type: "reasoning" as const,
+        id: `r1-${i}`,
+        text: `r1 ${i}`,
+      })),
+      { type: "agentMessage", id: "a1", text: "report 1" },
+      { type: "userMessage", id: "user-t2", text: "turn 2" },
+      ...Array.from({ length: 100 }, (_, i) => ({
+        type: "reasoning" as const,
+        id: `r2-${i}`,
+        text: `r2 ${i}`,
+      })),
+      { type: "agentMessage", id: "a2", text: "report 2" },
+      { type: "userMessage", id: "user-t3", text: "turn 3" },
+      ...Array.from({ length: 80 }, (_, i) => ({
+        type: "reasoning" as const,
+        id: `r3-${i}`,
+        text: `r3 ${i}`,
+      })),
+    ];
+
+    const { container } = render(
+      <ChatView
+        items={items}
+        error={null}
+        threadId="t-multi-turn"
+        collapsibleTurnProcess={true}
+        turnActive={true}
+        activeTurnId="t3"
+      />,
+    );
+
+    const fold3 = foldOf(container, "user-t3")!;
+    fireEvent.click(fold3.querySelector<HTMLButtonElement>("[data-turn-process-top-toggle]")!);
+    expect(fold3.getAttribute("data-collapsed")).toBe("true");
+
+    const topSpacer = container.querySelector<HTMLElement>('[data-spacer="top"]')!;
+    const bottomSpacer = container.querySelector<HTMLElement>('[data-spacer="bottom"]')!;
+    expect(parseFloat(topSpacer.style.height)).toBe(0);
+    expect(parseFloat(bottomSpacer.style.height)).toBe(0);
+    // 全部 3 个回合的用户消息与已完结报告均已挂载，无空白占位。
+    expect(container.querySelector('[data-item-id="user-t1"]')).not.toBeNull();
+    expect(container.querySelector('[data-item-id="a1"]')).not.toBeNull();
+    expect(container.querySelector('[data-item-id="user-t2"]')).not.toBeNull();
+    expect(container.querySelector('[data-item-id="a2"]')).not.toBeNull();
+    expect(container.querySelector('[data-item-id="user-t3"]')).not.toBeNull();
   });
 });
 
@@ -3317,7 +3478,10 @@ describe("ChatView transcript window flicker & echo guard", () => {
   }
 
   it("stays anchored at tail without ping-pong when collapsibleTurnProcess collapses older turns", async () => {
-    // 构造 232 条消息：3 个回合，前 2 个回合已完结（共 176 条），第 3 个回合在尾部。
+    // 构造 248 条原始消息（可见条目 76 条 = 2 个已收起回合各 1 条用户消息/报告 +
+    // 活跃回合 1 条用户消息 + 70 条过程项 + 尾部最终消息）：前 2 个回合已完结并
+    // 折叠，第 3 个回合在尾部且仍在执行。可见条数 76 > initialSize(60) 才让 Turn 0
+    // 真正落在尾部 60 条可见窗口之外。
     const items: TranscriptItem[] = [];
     items.push({ type: "userMessage", id: "u0", text: "turn 0" });
     for (let i = 1; i <= 153; i += 1) {
@@ -3330,7 +3494,7 @@ describe("ChatView transcript window flicker & echo guard", () => {
     }
     items.push({ type: "agentMessage", id: "a1", text: "turn 1 done" });
     items.push({ type: "userMessage", id: "u2", text: "turn 2" });
-    for (let i = 1; i <= 54; i += 1) {
+    for (let i = 1; i <= 70; i += 1) {
       items.push({ type: "reasoning", id: `r2-${i}`, text: `step2 ${i}` });
     }
     items.push({ type: "agentMessage", id: "a2", text: "latest tail message" });
@@ -3343,6 +3507,9 @@ describe("ChatView transcript window flicker & echo guard", () => {
       );
       const scroller = container.querySelector<HTMLElement>("[data-transcript-scroller]")!;
       expect(scroller).toBeTruthy();
+
+      // 尾部 60 条可见窗口 [16, 76) 里 Turn 0 的用户消息（可见位置 0）确实被裁掉。
+      expect(container.querySelector('[data-item-id="u0"]')).toBeNull();
 
       // 仅渲染层演练（未安装 `installScrollGeometry`）：连发几次 scroll，走真实
       // 的回声过滤与尾部锚定路径；带布局度量的回归覆盖由后面两个用例承担。
