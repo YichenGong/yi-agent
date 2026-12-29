@@ -262,6 +262,47 @@ fn driver_restore_rejects_items_without_restorable_messages() {
 }
 
 #[test]
+fn restore_for_driver_does_not_mutate_disk_when_partial_has_items_without_messages() {
+    // partial 自身不合法（有 items 却没有 messages）时，严格恢复必须在改盘之前
+    // 就拒绝：不能先把 partial 升格进库、删掉 checkpoint，再回头报错。
+    let dir = tempfile::tempdir().unwrap();
+    let store = ThreadStore::new(dir.path());
+    write_meta(&store, &dir_meta("thread-1", dir.path()));
+    store
+        .write_partial(
+            "thread-1",
+            &PartialTurn {
+                turn_id: "t1".into(),
+                items: vec![restore_user_item("user-t1", "hi")],
+                messages: Vec::new(),
+                usage: None,
+                usage_total: None,
+                started_at: Some(1_000),
+            },
+        )
+        .unwrap();
+    let partial_path = store.partial_path("thread-1");
+    let before = std::fs::read(&partial_path).unwrap();
+
+    let err = store
+        .restore_for_driver("thread-1", dir.path())
+        .expect_err("items without messages must fail strict restore");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        partial_path.exists(),
+        "the checkpoint must survive a rejected restore"
+    );
+    assert_eq!(
+        std::fs::read(&partial_path).expect("partial must remain untouched on error"),
+        before
+    );
+    assert!(
+        !store.db().has_thread_data("thread-1").unwrap(),
+        "failed restore must not promote partial into sqlite"
+    );
+}
+
+#[test]
 fn driver_restore_accepts_a_valid_partial_only_session() {
     let dir = tempfile::tempdir().unwrap();
     let store = ThreadStore::new(dir.path());

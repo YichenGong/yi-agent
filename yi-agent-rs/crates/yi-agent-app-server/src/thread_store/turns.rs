@@ -501,14 +501,15 @@ impl ThreadStore {
             }
         }
 
-        // partial：存在就必须是合法的，而且要先可靠升格，再交出新 turn。
+        // partial：先在内存中严格解析与合流，不写盘；等所有合法性校验全部通过
+        // 后再执行 `promote_partial_strict`，兑现「失败时不改写任何文件」契约。
         let mut pending_turn = false;
         let mut pending_timing: Option<TurnTimingRecord> = None;
+        let mut pending_promote: Option<bool> = None;
         if let Some(text) = &partial_text {
             let partial: PartialTurn = serde_json::from_str(text).map_err(io_err)?;
             if !partial.items.is_empty() {
-                // 升格（append 主日志 + 清 partial）。先算是否已收尾：
-                // 已收尾只清 partial，绝不重复 append。
+                // 升格前先算是否已收尾：已收尾只清 partial，绝不重复 append。
                 let committed = Self::partial_is_committed(&partial, &items);
                 if !committed {
                     pending_timing =
@@ -534,7 +535,7 @@ impl ThreadStore {
                     }
                     pending_turn = true;
                 }
-                self.promote_partial_strict(id, committed)?;
+                pending_promote = Some(committed);
             }
         }
 
@@ -562,6 +563,11 @@ impl ThreadStore {
                 io::ErrorKind::InvalidData,
                 format!("thread {id} has items but no restorable messages"),
             ));
+        }
+
+        // 全部只读校验通过后才改盘：升格未提交 partial 并清理文件。
+        if let Some(committed) = pending_promote {
+            self.promote_partial_strict(id, committed)?;
         }
 
         Ok(Some(LoadedThread {
