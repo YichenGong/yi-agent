@@ -166,8 +166,13 @@ export interface ThreadSelectionDeps
     pinned: ThreadSummary[],
     id: string,
   ) => ThreadMode | null;
-  /** 选中已有会话时退出新建草稿态（可选，省略时等同无草稿）。 */
-  onClearDraft?: () => void;
+  /**
+   * 选中已有会话时离开新建草稿视图（可选，省略时等同无草稿）。
+   *
+   * 与彻底清空不同：非空的草稿会被暂存到内存，下次「+ 新建会话」或
+   * `Cmd/Ctrl + N` 可原样恢复；空草稿在此路径里自行清理。
+   */
+  onLeaveDraft?: () => void;
 }
 
 export interface ThreadSelection {
@@ -187,7 +192,7 @@ export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
     proc, residencyRef, revealNonce, selectionRevision, sess, setKanbanProject,
     setRevealRequest, sideSessionRef, store, subWindow, syncMetaIndex,
     modeForThread, syncPlanRef, syncWatchdogs, toppedUp, tr, trace, warm,
-    onClearDraft,
+    onLeaveDraft,
   } = deps;
 
 
@@ -870,9 +875,9 @@ export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
     // 放在这个唯一入口而不是侧栏每个点击处：旁支切换、搜索跳转、看板卡片跳转
     // 都复用 `selectThread`，不会漏掉某条路径。
     if (kanbanProject !== null) setKanbanProject(null);
-    // 草稿态没有真实当前会话（`prevId === null`）：选中已有会话必须显式退出草稿，
-    // 否则草稿会盖在刚选中的会话上。
-    onClearDraft?.();
+    // 草稿态没有真实当前会话（`prevId === null`）：选中已有会话必须显式离开草稿视图，
+    // 否则草稿会盖在刚选中的会话上。非空草稿由 `leaveDraftThread` 暂存、切回可恢复。
+    onLeaveDraft?.();
     const prevId = store.currentId;
     if (prevId !== id) {
       selectionRevision.current += 1;

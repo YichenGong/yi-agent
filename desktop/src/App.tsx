@@ -1572,6 +1572,7 @@ export default function App() {
   );
   const {
     clearDraftState,
+    leaveDraftThread,
     enterDraftThread,
     dismissDraftError,
     updateDraft,
@@ -1594,6 +1595,8 @@ export default function App() {
     setKanbanProject,
     setPending,
     setPendingQuotes,
+    draftAttachments: pending[DRAFT_ATTACHMENT_KEY],
+    draftQuotes: pendingQuotes[DRAFT_ATTACHMENT_KEY],
     sideSessionRef,
     store,
     trace,
@@ -1906,7 +1909,7 @@ export default function App() {
     revealNonce,
     sess,
     setKanbanProject: setKanbanProjectSafe,
-    onClearDraft: clearDraftState,
+    onLeaveDraft: leaveDraftThread,
     setRevealRequest,
     sideSessionRef,
   });

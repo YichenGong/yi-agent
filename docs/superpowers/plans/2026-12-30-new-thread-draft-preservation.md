@@ -29,7 +29,7 @@
 - Consumes: `PendingAttachment` from `desktop/src/lib/attachmentLimits.ts`, `PendingQuote` from `desktop/src/lib/textQuoteAnchor.ts`, `DraftThread` from `desktop/src/lib/draftThread.ts`
 - Produces: `hasDraftContent(draft: DraftThread | null, attachments?: readonly PendingAttachment[], quotes?: readonly PendingQuote[]): boolean` exported from `desktop/src/lib/draftThread.ts`
 
-- [ ] **Step 1: Write the failing test in `desktop/src/lib/draftThread.test.ts`**
+- [x] **Step 1: Write the failing test in `desktop/src/lib/draftThread.test.ts`**
 
 Create `desktop/src/lib/draftThread.test.ts`:
 
@@ -101,7 +101,7 @@ describe("hasDraftContent", () => {
 });
 ```
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run:
 ```bash
@@ -109,7 +109,7 @@ cd desktop && npx vitest run src/lib/draftThread.test.ts
 ```
 Expected: FAIL because `hasDraftContent` is not exported from `desktop/src/lib/draftThread.ts`.
 
-- [ ] **Step 3: Implement `hasDraftContent` in `desktop/src/lib/draftThread.ts`**
+- [x] **Step 3: Implement `hasDraftContent` in `desktop/src/lib/draftThread.ts`**
 
 Update `desktop/src/lib/draftThread.ts`:
 
@@ -141,7 +141,7 @@ export function hasDraftContent(
 }
 ```
 
-- [ ] **Step 4: Run test to verify it passes**
+- [x] **Step 4: Run test to verify it passes**
 
 Run:
 ```bash
@@ -149,7 +149,7 @@ cd desktop && npx vitest run src/lib/draftThread.test.ts
 ```
 Expected: PASS (6 tests passed).
 
-- [ ] **Step 5: Commit Task 1**
+- [x] **Step 5: Commit Task 1**
 
 ```bash
 git add desktop/src/lib/draftThread.ts desktop/src/lib/draftThread.test.ts
@@ -172,7 +172,7 @@ git commit -m "feat(desktop): add hasDraftContent helper for new-thread draft pr
   - `leaveDraftThread: () => void` returned from `useDraftThreadLifecycle`
   - Updated `enterDraftThread(preferredCwd?: string | null): void`, `clearDraftState(): void`, and `setKanbanProjectSafe(cwd: string | null): void`
 
-- [ ] **Step 1: Write failing tests in `desktop/src/hooks/useDraftThreadLifecycle.test.tsx`**
+- [x] **Step 1: Write failing tests in `desktop/src/hooks/useDraftThreadLifecycle.test.tsx`**
 
 1. Extend `makeHarness` in `desktop/src/hooks/useDraftThreadLifecycle.test.tsx` so `deps` passes `draftAttachments` / `draftQuotes` backed by `pending.current[DRAFT_ATTACHMENT_KEY]` / `pendingQuotes.current[DRAFT_ATTACHMENT_KEY]` (reading dynamically via getters on `deps` or via updated props on rerender — using getters on `deps` or passing `initialPending` / `initialPendingQuotes` into `deps` so `renderHook(({ deps }) => useDraftThreadLifecycle(deps))` works cleanly). Specifically, in `makeHarness`:
 ```ts
@@ -401,7 +401,7 @@ git commit -m "feat(desktop): add hasDraftContent helper for new-thread draft pr
      - **Empty draft** (`text: ""`, no links/attachments/quotes): opening kanban with a non-null `cwd` clears the draft (`draftThreadRef.current === null`), does not stash it, and sets kanban project to `cwd`.
      - **Non-empty draft** (with text or `initialPending: { [DRAFT_ATTACHMENT_KEY]: [attachment()] }`): opening kanban with a non-null `cwd` stashes the draft and preserves `pending[DRAFT_ATTACHMENT_KEY]`, sets kanban project to `cwd`, and a subsequent `enterDraftThread()` restores the draft and its attachments intact.
 
-- [ ] **Step 2: Run test to verify it fails**
+- [x] **Step 2: Run test to verify it fails**
 
 Run:
 ```bash
@@ -409,7 +409,7 @@ cd desktop && npx vitest run src/hooks/useDraftThreadLifecycle.test.tsx
 ```
 Expected: FAIL because `leaveDraftThread` is not implemented yet.
 
-- [ ] **Step 3: Implement stashing and restoration in `desktop/src/hooks/useDraftThreadLifecycle.ts`**
+- [x] **Step 3: Implement stashing and restoration in `desktop/src/hooks/useDraftThreadLifecycle.ts`**
 
 In `desktop/src/hooks/useDraftThreadLifecycle.ts`:
 1. Import `useRef` from `"react"` and `hasDraftContent` from `"../lib/draftThread"`.
@@ -506,7 +506,7 @@ In `desktop/src/hooks/useDraftThreadLifecycle.ts`:
 ```
 9. Return `leaveDraftThread` alongside existing returned functions.
 
-- [ ] **Step 4: Run `useDraftThreadLifecycle.test.tsx` to verify it passes**
+- [x] **Step 4: Run `useDraftThreadLifecycle.test.tsx` to verify it passes**
 
 Run:
 ```bash
@@ -514,7 +514,7 @@ cd desktop && npx vitest run src/hooks/useDraftThreadLifecycle.test.tsx
 ```
 Expected: PASS (all tests in `useDraftThreadLifecycle.test.tsx` pass).
 
-- [ ] **Step 5: Commit Task 2**
+- [x] **Step 5: Commit Task 2**
 
 ```bash
 git add desktop/src/hooks/useDraftThreadLifecycle.ts desktop/src/hooks/useDraftThreadLifecycle.test.tsx
@@ -534,7 +534,7 @@ git commit -m "feat(desktop): stash and restore non-empty new-thread drafts on v
 - Consumes: `leaveDraftThread` and `draftAttachments`/`draftQuotes` deps from `useDraftThreadLifecycle` (Task 2)
 - Produces: `ThreadSelectionDeps.onLeaveDraft?: () => void` on `useThreadSelection`, wired to `leaveDraftThread` in `App.tsx`
 
-- [ ] **Step 1: Write the failing integration test in `desktop/src/App.test.tsx`**
+- [x] **Step 1: Write the failing integration test in `desktop/src/App.test.tsx`**
 
 Inside `describe("App 新建会话草稿态", ...)` in `desktop/src/App.test.tsx` (near line 14050), add:
 
@@ -590,7 +590,7 @@ Inside `describe("App 新建会话草稿态", ...)` in `desktop/src/App.test.tsx
   });
 ```
 
-- [ ] **Step 2: Run the new integration test to verify it fails**
+- [x] **Step 2: Run the new integration test to verify it fails**
 
 Run:
 ```bash
@@ -598,7 +598,7 @@ cd desktop && npx vitest run src/App.test.tsx -t "preserves draft text and attac
 ```
 Expected: FAIL because `App.tsx` still passes `onClearDraft: clearDraftState` to `useThreadSelection` and `draftTextBox().value` is `""`.
 
-- [ ] **Step 3: Update `useThreadSelection.ts` and `App.tsx`**
+- [x] **Step 3: Update `useThreadSelection.ts` and `App.tsx`**
 
 1. In `desktop/src/hooks/useThreadSelection.ts`:
    - Rename `onClearDraft?: () => void;` to `onLeaveDraft?: () => void;` in `ThreadSelectionDeps` (update doc comment to note leaving draft view stashes non-empty drafts).
@@ -613,7 +613,7 @@ Expected: FAIL because `App.tsx` still passes `onClearDraft: clearDraftState` to
      - Replace `onClearDraft: clearDraftState,` with `onLeaveDraft: leaveDraftThread,`.
    - Confirm `useSlotSwitching` (~line 3088) still passes `onClearDraft: clearDraftState` and `useComposerActions` (~line 2037) still passes `clearDraft: clearDraftState`.
 
-- [ ] **Step 4: Run targeted tests, typecheck, and full desktop test suite**
+- [x] **Step 4: Run targeted tests, typecheck, and full desktop test suite**
 
 Run:
 ```bash
@@ -621,7 +621,7 @@ cd desktop && npx vitest run src/lib/draftThread.test.ts src/hooks/useDraftThrea
 ```
 Expected: PASS (0 type errors, all desktop tests pass, including `re-entering draft (workspace right-click New thread here) clears previous draft attachments` and the new preservation test).
 
-- [ ] **Step 5: Commit Task 3**
+- [x] **Step 5: Commit Task 3**
 
 ```bash
 git add desktop/src/hooks/useThreadSelection.ts desktop/src/App.tsx desktop/src/App.test.tsx

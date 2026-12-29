@@ -5,7 +5,9 @@
  * 不占侧栏会话行。`App` 持有 `draftThread` 状态，`MainLayout` / `useComposerActions`
  * 等共享这里的类型与待发附件键。
  */
+import type { PendingAttachment } from "./attachmentLimits";
 import type { DraftInlineLink } from "./inlineLinks";
+import type { PendingQuote } from "./textQuoteAnchor";
 import type { ThreadMode } from "./threadPermissionMode";
 
 /**
@@ -29,4 +31,21 @@ export interface DraftThread {
   text: string;
   /** 行内链接状态。 */
   links: DraftInlineLink[];
+}
+
+/**
+ * 判断草稿是否含有值得在切换会话时保留的未发送内容。
+ *
+ * 与发送闸门同口径：非空白文本、行内链接、待发附件或待发引用任一非空即视为有内容；
+ * 仅空白字符且无附件/引用视为空草稿，离开时不暂存，避免抢占下次新建时的默认 cwd。
+ */
+export function hasDraftContent(
+  draft: DraftThread | null,
+  attachments: readonly PendingAttachment[] = [],
+  quotes: readonly PendingQuote[] = [],
+): boolean {
+  if (draft !== null && (draft.text.trim().length > 0 || draft.links.length > 0)) {
+    return true;
+  }
+  return attachments.length > 0 || quotes.length > 0;
 }

@@ -14049,6 +14049,56 @@ describe("App 新建会话草稿态", () => {
 
     await waitFor(() => expect(screen.queryByTestId("attachment-chips")).toBeNull());
   });
+
+  it("preserves draft text and attachments across switching to existing threads and kanban, then clears after send", async () => {
+    seedThread();
+    defaultWorkspaces();
+    state.dataSources["kanban/installed"] = () => ({ installed: ["/w"] });
+    state.dataSources["kanban/board"] = () => ({
+      state: "ok",
+      board: { cards: [{ id: "p1", title: "项目卡", state: "queued" }] },
+    });
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+
+    // 1. 进入新建会话草稿页，输入多句话并拖入附件。
+    await clickNewThread();
+    fireEvent.change(draftTextBox(), { target: { value: "第一句\n第二句" } });
+    const card = screen.getByTestId("composer-card");
+    stubRect(card, { left: 0, top: 0, right: 400, bottom: 120 });
+    await act(async () => {
+      dragDrop.fn?.({
+        payload: { type: "drop", paths: ["/tmp/spec.pdf"], position: { x: 10, y: 10 } },
+      });
+    });
+    expect(draftTextBox().value).toBe("第一句\n第二句");
+    expect(screen.getByTestId("attachment-chips").textContent).toContain("spec.pdf");
+
+    // 2. 切到已有会话查阅信息。
+    fireEvent.click(screen.getByText("one"));
+    await waitFor(() => expect(screen.queryByTestId("workspace-bubble")).toBeNull());
+
+    // 3. 再切去项目看板（连续跳转不得冲掉暂存草稿）。
+    fireEvent.click(document.querySelector('[data-kanban-row="/w"]')!);
+    expect(await screen.findByText("项目卡")).toBeTruthy();
+
+    // 4. 点回「+ 新建会话」：此前输入与附件原样恢复。
+    await clickNewThread();
+    expect(screen.getByTestId("workspace-bubble")).toBeTruthy();
+    expect(draftTextBox().value).toBe("第一句\n第二句");
+    expect(screen.getByTestId("attachment-chips").textContent).toContain("spec.pdf");
+
+    // 5. 真正发送首条消息后，再点「+ 新建会话」应为空白。
+    await submitDraft("第一句\n第二句");
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(true),
+    );
+    await clickNewThread();
+    expect(draftTextBox().value).toBe("");
+    expect(screen.queryByTestId("attachment-chips")).toBeNull();
+  });
 });
 
 /**
