@@ -13,8 +13,8 @@ import { useIsMobile } from "./lib/useIsMobile";
 import { useMobileViewport } from "./hooks/useMobileViewport";
 import { useInThreadSearch } from "./hooks/useInThreadSearch";
 import { useAppRpcSeams } from "./hooks/useAppServices";
-import { createNotificationRouter } from "./hooks/useNotificationRouter";
-import { createHandshakeRecovery } from "./hooks/useHandshakeRecovery";
+import { createNotificationRouter } from "./hooks/notificationRouter";
+import { createHandshakeRecovery } from "./hooks/handshakeRecovery";
 import { createConnectionLifecycle } from "./hooks/connectionLifecycle";
 import { useProcessState } from "./hooks/useProcessState";
 import { usePreviewState } from "./hooks/usePreviewState";
@@ -2057,7 +2057,7 @@ export default function App() {
     let scheduleReconnectRef: () => void = () => {};
 
     // 通知/审批/状态回调与整段握手逻辑见
-    // `hooks/useNotificationRouter.ts` / `hooks/useHandshakeRecovery.ts`。
+    // `hooks/notificationRouter.ts` / `hooks/handshakeRecovery.ts`。
     // 依赖由参数显式传入：这与原来「闭包直接抓 effect 局部量」等价，但把
     // 「漏抓一个就静默失效」变成 tsc 编译错误。
     const wireClient = createNotificationRouter({

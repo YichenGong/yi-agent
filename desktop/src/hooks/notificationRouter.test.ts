@@ -7,7 +7,7 @@ import {
   createNotificationRouter,
   defaultFlushScheduler,
   type FlushScheduler,
-} from "./useNotificationRouter";
+} from "./notificationRouter";
 import { createSubagentTraceController } from "./useSubagentTrace";
 import { InferenceTelemetryStore } from "../lib/inferenceTelemetry";
 import { SubagentRailStore } from "../lib/subagents";

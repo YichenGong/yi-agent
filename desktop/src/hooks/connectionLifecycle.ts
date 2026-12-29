@@ -9,7 +9,7 @@ import type { TraceConnection } from "../lib/subagentTraceSubscription";
 /**
  * 连接生命周期（原 `App.tsx` 巨型 effect 内的建连/重连/前台唤醒，约 250 行）。
  *
- * 这里叫「工厂」而不是 hook，理由与 `useNotificationRouter` 完全相同：这些闭包
+ * 这里叫「工厂」而不是 hook，理由与 `notificationRouter` 完全相同：这些闭包
  * 必须看到**本次 effect 运行那一帧**的 `prefs` / `board` / `sess`。写成
  * `useCallback` 形状的 hook，依赖要么写不全（抓到旧值，静默错误），要么写全
  * （每次渲染换新身份，把下游 effect 拖进重跑）。故保留「调用方在 effect 里

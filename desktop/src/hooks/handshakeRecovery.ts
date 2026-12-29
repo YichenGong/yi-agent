@@ -107,7 +107,7 @@ const timeNow = (): number =>
  * 一次完整握手的**全部**逻辑（原 `App.tsx` 巨型 effect 内 `handshake`，
  * 221 行，L1948–L2170）。每次重连都要重放它，因为新进程的记忆是空的。
  *
- * 与 `useNotificationRouter` 同样做成「工厂」而非 hook，理由见那里的说明：
+ * 与 `notificationRouter` 同样做成「工厂」而非 hook，理由见那里的说明：
  * 原闭包捕获的是 effect 运行那一帧的 `sess`/`prefs`，改成 hook 会
  * 改变取值时机；做成工厂则由调用方在 effect 里现建，依赖由参数显式传入。
  *

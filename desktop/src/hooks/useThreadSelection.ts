@@ -56,7 +56,7 @@ import type { ThreadStore, ThreadView as ThreadView_ } from "../lib/threadStore"
 import type { TranscriptResidencyTracker } from "../lib/transcriptEviction";
 import type { PersistOptions, PersistOutcome } from "../lib/contentStore";
 import { DEFAULT_LIMITS } from "../lib/transcriptWindow";
-import type { PrefetchedTail } from "./useHandshakeRecovery";
+import type { PrefetchedTail } from "./handshakeRecovery";
 
 /** 进程详情的当前快照（`useProcessState` 内部 state 的同形状）。 */
 export interface ThreadSelectionProcessOutput {
