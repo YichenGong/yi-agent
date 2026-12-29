@@ -1278,3 +1278,152 @@ async fn boot_auto_resume_recovers_session_started_before_flag_was_enabled() {
 
     h2.shutdown().await;
 }
+
+/// 持锁子进程的守门人：无论测试正常结束还是断言 panic，都 kill + reap，避免
+/// 留下一个睡 30s 的子进程。
+#[cfg(unix)]
+struct ChildGuard(std::process::Child);
+
+#[cfg(unix)]
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// 起既有的 `child_holds_thread_lock` libtest 子进程（它用 `LOCK_EX|LOCK_NB`
+/// flock 住 `YI_LOCK_PATH`、打印 `LOCK_HELD` 后沉睡），并等到它报告已持锁。
+#[cfg(unix)]
+fn spawn_thread_lock_holder(lock_path: &Path) -> ChildGuard {
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let mut child = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "server::tests::child_holds_thread_lock",
+            "--nocapture",
+            "--ignored",
+        ])
+        .env("YI_LOCK_PATH", lock_path)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // libtest prints its banner first, so read line-by-line until LOCK_HELD.
+    {
+        use std::io::{BufRead, BufReader};
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut seen = String::new();
+        let mut got = false;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+            seen.push_str(&line);
+            if line.contains("LOCK_HELD") {
+                got = true;
+                break;
+            }
+        }
+        assert!(got, "lock-holder child must report LOCK_HELD, got: {seen}");
+    }
+    ChildGuard(child)
+}
+
+/// 启动续跑遇到跨进程 `thread.lock` 瞬时竞争（旧 sidecar 尚未完全退出）时，
+/// `run_boot_auto_resume` 必须有界退避重试，而不是立刻把条目当作失败丢弃。
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(unix)]
+async fn boot_auto_resume_retries_transient_busy_thread_lock() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let workdir = dir.path().to_path_buf();
+    let tid = "thread-boot-busy-lock";
+    let provider = Arc::new(AutoResumeProvider::new());
+
+    // Hold a REAL cross-process lock on the thread before the server boots:
+    // in-process `acquire_thread_lock` is process-idempotent (same Arc), so the
+    // flock only manifests from a separate process.
+    let lock_path = crate::thread_store::thread_lock_path(&workdir.join(".yi-agent/threads"), tid);
+    let mut holder = spawn_thread_lock_holder(&lock_path);
+
+    // 持锁到「首次 restore 一定已撞上 Busy」之后，再在重试预算（100+200+400+800
+    // = 1500ms）之内释放：600ms 既覆盖 harness 构造 + serve 启动这段前置耗时，
+    // 又落在第 4 次尝试（700ms）之前。
+    let release_after = Duration::from_millis(600);
+    let holder_pid = holder.0.id();
+    let killer = tokio::spawn(async move {
+        tokio::time::sleep(release_after).await;
+        // SAFETY: 对已知子进程 pid 调 kill(2)；ESRCH（已退出）忽略。
+        unsafe {
+            libc::kill(holder_pid as libc::pid_t, libc::SIGKILL);
+        }
+    });
+
+    let mut h = Harness::with_boot_auto_resume(
+        auto_resume_cfg(&workdir),
+        provider_factory(Arc::clone(&provider)),
+        crate::auto_resume_gate::constant(true),
+        false,
+        move |resident_dir, workdir| {
+            seed_thread_meta(workdir, tid, None, None);
+            seed_interrupted_partial(workdir, tid);
+            let ledger = ActiveSessionLedger::new(resident_dir);
+            seed_ledger_entry(
+                &ledger,
+                tid,
+                workdir,
+                0,
+                LedgerSessionStatus::Running,
+                now_secs(),
+                None,
+                None,
+                false,
+            );
+        },
+    )
+    .await;
+
+    let _ = killer.await;
+    let _ = holder.0.try_wait();
+
+    let init = initialize_response(&mut h).await;
+    assert!(
+        init.get("result").is_some(),
+        "initialize must succeed: {init}"
+    );
+
+    let workspace = h.workdir.clone();
+    let resident = h.resident_dir.path().to_path_buf();
+    wait_until(
+        || {
+            provider.saw_exact_user_text(NORMAL_RECOVERY_PROMPT)
+                && ledger_entries(&resident).is_empty()
+                && transcript_has(&workspace, tid, "ok")
+        },
+        "transient busy lock to be retried and the recovery turn to complete",
+    )
+    .await;
+
+    assert!(
+        provider.saw_exact_user_text(NORMAL_RECOVERY_PROMPT),
+        "the recovered turn must receive the exact normal recovery prompt; calls={:?}",
+        provider.calls()
+    );
+    assert!(
+        provider.saw_user_text("interrupted task"),
+        "the original interrupted user message must be preserved; calls={:?}",
+        provider.calls()
+    );
+    assert!(
+        ledger_entries(&resident).is_empty(),
+        "the ledger entry must be cleared after the recovered turn completes"
+    );
+    assert!(
+        transcript_has(&workspace, tid, "ok"),
+        "the recovered turn's assistant output must be persisted"
+    );
+
+    h.shutdown().await;
+}
