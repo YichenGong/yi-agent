@@ -2735,6 +2735,10 @@ fn run_headless(
         }
         None => build_headless_setup(&config, naked)?,
     };
+    // Keep a handle for teardown: `std::process::exit` below skips destructors,
+    // so the last owner of the process manager can never rely on `Drop`. Taken
+    // before the setup fields are moved out.
+    let process_manager_for_teardown = Arc::clone(&setup.process_manager);
     let tools = setup.tools;
 
     let agent_config =
@@ -2844,6 +2848,13 @@ fn run_headless(
     // `block_on` so it also covers the early-error exit path.
     if let Some(manager) = &mcp {
         rt.block_on(manager.shutdown());
+    }
+    // Reap managed `OnExitPolicy::Kill` process groups/jobs while the reactor
+    // is still running; `std::process::exit` below would skip `Drop`. Done
+    // after `block_on` so it also covers the early-error exit path, and it
+    // never touches `OnExitPolicy::Keep` processes.
+    if let Err(err) = rt.block_on(process_manager_for_teardown.shutdown()) {
+        eprintln!("[yi-agent] process manager shutdown failed: {err}");
     }
 
     if let Some(runtime) = headless_runtime {
@@ -3383,6 +3394,10 @@ fn run_tui_agent(
         let runtime_detach_for_driver = Arc::clone(&runtime_detach);
         let mcp_for_driver = Arc::clone(&mcp);
         let mcp_for_teardown = Arc::clone(&mcp);
+        // Teardown handle: `process_manager` is moved into the TUI launch
+        // params below, and the last owner must still be able to reap
+        // `OnExitPolicy::Kill` processes after the TUI exits.
+        let process_manager_for_teardown = Arc::clone(&process_manager);
         // 驱动侧持有同一控制器的克隆：插话被接受后立即唤醒 `sleep`。
         let persistent_for_driver = persistent_controller.clone();
 
@@ -4434,6 +4449,12 @@ fn run_tui_agent(
         // Close MCP server connections while the reactor is still running so the
         // child processes are reaped before the runtime is dropped.
         mcp_for_teardown.shutdown().await;
+        // Reap managed `OnExitPolicy::Kill` process groups/jobs now that the
+        // driver and the TUI are gone. `OnExitPolicy::Keep` processes are left
+        // untouched by `shutdown()`.
+        if let Err(err) = process_manager_for_teardown.shutdown().await {
+            eprintln!("[yi-agent] process manager shutdown failed: {err}");
+        }
 
         result
     });
