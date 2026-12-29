@@ -1,9 +1,12 @@
 //! `thread` 域的 fs 组：`thread/fs/{list,readText,writeText,readBinary,move,importExternal}`。
 //!
-//! 五条方法都是**以 thread 的 cwd 为根的沙箱文件操作**：根只从 `threadId` 经
-//! [`thread_cwd`] 解析，绝不信任客户端传入的根路径。所有相对路径先过
-//! [`resolve_confined_path`]（拒绝 NUL、绝对路径、Windows 前缀、`..`，再
-//! canonicalize 并要求落在 canonical 根内），因此符号链接逃逸同样现形。
+//! 除 `thread/fs/importExternal` 外，各方法都是**以 thread 的 cwd 为根的沙箱文件
+//! 操作**：根只从 `threadId` 经 [`thread_cwd`] 解析，绝不信任客户端传入的根路径。
+//! 所有相对路径先过 [`resolve_confined_path`]（拒绝 NUL、绝对路径、Windows 前缀、
+//! `..`，再 canonicalize 并要求落在 canonical 根内），因此符号链接逃逸同样现形。
+//! `thread/fs/importExternal`（要求 `Scope::Admin`）例外：它把**外部绝对路径**的
+//! 文件/目录只读复制进根内，目标目录仍受 [`resolve_confined_path`] 约束，源符号
+//! 链接解引用到真实目标，目录内的嵌套符号链接一律跳过。
 //!
 //! 错误走结构化 `error.data`（`file_too_large` / `binary_file` / `conflict` /
 //! `unsupported_binary` / `already_exists`），桌面端据此渲染降级卡片与冲突提示。
@@ -928,6 +931,58 @@ fn count_import_tree(path: &Path, entries: &mut usize, bytes: &mut u64) -> Resul
     Ok(())
 }
 
+/// 阶段二：在写入 `dest_abs` 之前处理「预检之后才出现的旧目标」。
+///
+/// 两阶段之间存在 TOCTOU 窗口：预检时目标可能还不存在（或不存在冲突），到
+/// 写入时却已出现。这里重新检查并遵守调用方的 `overwrite` 意图：
+/// - 目标不存在：无操作；
+/// - 目标存在且 `overwrite == false`：返回 `already_exists`（`conflicts`），
+///   **绝不删除**——否则会在调用方明确要求不覆盖时静默删掉别人的文件；
+/// - 目标存在且 `overwrite == true`：先校验目标严格位于 `root` 内、且不是源的
+///   祖先目录（否则会连源一起删掉），再移除旧目标（符号链接只删链接本身）。
+///
+/// `canonical_root` 是已 canonicalize 的工作区根；`canonical_src` 是已
+/// canonicalize 的源路径。
+fn prepare_overwrite_dest(
+    dest_abs: &Path,
+    canonical_root: &Path,
+    canonical_src: &Path,
+    to_path: &str,
+    overwrite: bool,
+) -> Result<(), FsRpcError> {
+    let old_meta = match std::fs::symlink_metadata(dest_abs) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(FsRpcError::invalid(format!("cannot stat `{to_path}`: {e}")));
+        }
+    };
+    if !overwrite {
+        return Err(FsRpcError::already_exists_batch(vec![to_path.to_string()]));
+    }
+    // 严格位于根内才允许移除旧目标（顶层目标不可能是根本身）。
+    if !dest_abs.starts_with(canonical_root) || dest_abs == canonical_root {
+        return Err(FsRpcError::invalid("path escapes the workspace"));
+    }
+    // 绝不删除源的祖先目录（Symbolic link 只删链接本身，不算祖先）。
+    let is_symlink = old_meta.file_type().is_symlink();
+    let canonical_is_ancestor = !is_symlink
+        && std::fs::canonicalize(dest_abs)
+            .is_ok_and(|dest_canon| canonical_src.starts_with(&dest_canon));
+    if canonical_src.starts_with(dest_abs) || canonical_is_ancestor {
+        return Err(FsRpcError::invalid(
+            "cannot replace an ancestor of the source",
+        ));
+    }
+    if !is_symlink && old_meta.is_dir() {
+        std::fs::remove_dir_all(dest_abs)
+    } else {
+        std::fs::remove_file(dest_abs)
+    }
+    .map_err(|e| FsRpcError::invalid(format!("cannot replace `{to_path}`: {e}")))?;
+    Ok(())
+}
+
 /// 递归复制一个源项到 `dest`（文件 `fs::copy`，目录 `create_dir_all` + 递归）。
 ///
 /// 目录内的嵌套符号链接一律跳过（与 [`count_import_tree`] 同口径）。
@@ -974,8 +1029,10 @@ fn copy_import_tree(source: &Path, dest: &Path) -> Result<(), FsRpcError> {
 ///    `skip`，否则记 `conflicts`；统计条目数与字节数上限。`!conflicts.is_empty()
 ///    && !overwrite` 时返回 `already_exists`（`data: { code, conflicts }`），
 ///    **不写任何磁盘**。
-/// 2. **执行复制**：`overwrite` 时先删掉（严格位于根内的）旧目标，再递归复制
-///    （目录内符号链接跳过），收集 `importedPaths` 与 `skippedPaths`。
+/// 2. **执行复制**：`overwrite` 为真时先删掉（严格位于根内、且不是源祖先的）
+///    旧目标（预检后才出现的旧目标同样遵守 `overwrite`：为假时报
+///    `already_exists` 而不是删），再递归复制（目录内符号链接跳过），收集
+///    `importedPaths` 与 `skippedPaths`。
 pub(crate) fn import_external_inner(
     root: &Path,
     source_paths: &[String],
@@ -1048,10 +1105,11 @@ pub(crate) fn import_external_inner(
         }
 
         // 同一文件被拖回目标目录：记 skip，避免先删后拷自毁。
-        let skip = std::fs::canonicalize(&dest_abs)
-            .map(|dest_canon| dest_canon == canonical_src)
-            .unwrap_or(false);
-        if skip {
+        // `dest_canon` 也用于下面的「源的祖先」判定：大小写不敏感文件系统
+        // （macOS 默认 APFS）上 `dst/inner` 可能实际就是 `dst/Inner`，只比字面
+        // 路径会漏判。
+        let dest_canon = std::fs::canonicalize(&dest_abs).ok();
+        if dest_canon.as_deref() == Some(canonical_src.as_path()) {
             planned.push(Planned {
                 canonical_src,
                 dest_abs,
@@ -1060,14 +1118,22 @@ pub(crate) fn import_external_inner(
             });
             continue;
         }
+        let dest_meta = std::fs::symlink_metadata(&dest_abs);
         // 目标已存在且是源的祖先目录：overwrite 会先删掉它，连源一起删。
-        // 与 `move_inner` 的「绝不删除源的祖先」同一道防线。
-        if canonical_src.starts_with(&dest_abs) {
+        // 与 `move_inner` 的「绝不删除源的祖先」同一道防线。符号链接目标只删
+        // 链接本身，因此只对非符号链接目标做 canonical 比较。
+        let canonical_is_ancestor = match &dest_meta {
+            Ok(meta) if !meta.file_type().is_symlink() => dest_canon
+                .as_deref()
+                .is_some_and(|dest| canonical_src.starts_with(dest)),
+            _ => false,
+        };
+        if canonical_src.starts_with(&dest_abs) || canonical_is_ancestor {
             return Err(FsRpcError::invalid(
                 "cannot replace an ancestor of the source",
             ));
         }
-        if std::fs::symlink_metadata(&dest_abs).is_ok() {
+        if dest_meta.is_ok() {
             conflicts.push(to_path.clone());
         }
 
@@ -1092,20 +1158,13 @@ pub(crate) fn import_external_inner(
             skipped_paths.push(item.to_path.clone());
             continue;
         }
-        if std::fs::symlink_metadata(&item.dest_abs).is_ok() {
-            // 严格位于根内才允许移除旧目标（顶层目标不可能是根本身）。
-            if !item.dest_abs.starts_with(&canonical_root) || item.dest_abs == canonical_root {
-                return Err(FsRpcError::invalid("path escapes the workspace"));
-            }
-            let old_meta = std::fs::symlink_metadata(&item.dest_abs)
-                .map_err(|e| FsRpcError::invalid(format!("cannot stat `{}`: {e}", item.to_path)))?;
-            if !old_meta.file_type().is_symlink() && old_meta.is_dir() {
-                std::fs::remove_dir_all(&item.dest_abs)
-            } else {
-                std::fs::remove_file(&item.dest_abs)
-            }
-            .map_err(|e| FsRpcError::invalid(format!("cannot replace `{}`: {e}", item.to_path)))?;
-        }
+        prepare_overwrite_dest(
+            &item.dest_abs,
+            &canonical_root,
+            &item.canonical_src,
+            &item.to_path,
+            overwrite,
+        )?;
         copy_import_tree(&item.canonical_src, &item.dest_abs)?;
         imported_paths.push(item.to_path.clone());
     }
@@ -2387,5 +2446,159 @@ mod tests {
             fs::read_to_string(ws.path().join("dst/inner/inner/f.txt")).unwrap(),
             "keep"
         );
+    }
+
+    /// 大小写不敏感文件系统（macOS 默认 APFS）上的祖先替换防护：
+    /// 目标目录里的 `dst/Inner/inner` 拖回 `dst` 时 `dest_abs = dst/inner` 与真实
+    /// 路径大小写不同，必须经 `canonicalize(dest_abs)` 识别出它是源的祖先目录，
+    /// 否则 `remove_dir_all` 会连 `dst/Inner`（含源）一起删掉。
+    #[test]
+    fn import_external_ancestor_guard_handles_case_insensitive_dest() {
+        let ws = TempDir::new().unwrap();
+        fs::create_dir_all(ws.path().join("dst/Inner/inner")).unwrap();
+        fs::write(ws.path().join("dst/Inner/inner/f.txt"), "keep").unwrap();
+        if std::fs::symlink_metadata(ws.path().join("dst/inner")).is_err() {
+            // 大小写敏感文件系统：`dst/inner` 并不存在，本场景不成立。
+            return;
+        }
+
+        let src = ws
+            .path()
+            .join("dst/Inner/inner")
+            .to_string_lossy()
+            .into_owned();
+        let err = import_external_inner(ws.path(), &[src], "dst", true).unwrap_err();
+        assert!(err.code_str().is_none());
+        assert!(
+            err.message.contains("ancestor"),
+            "unexpected message: {}",
+            err.message
+        );
+        // 源（以及它所在的大写目录）必须仍在。
+        assert_eq!(
+            fs::read_to_string(ws.path().join("dst/Inner/inner/f.txt")).unwrap(),
+            "keep"
+        );
+    }
+
+    /// `targetDir` 为空字符串（工作区根）时 `to_path` 用裸文件名，且同文件回拖记 skip。
+    #[test]
+    fn import_external_into_workspace_root_uses_bare_names() {
+        let ws = TempDir::new().unwrap();
+        let ext = TempDir::new().unwrap();
+        fs::write(ext.path().join("note.txt"), "root").unwrap();
+        fs::create_dir_all(ext.path().join("bundle")).unwrap();
+        fs::write(ext.path().join("bundle/a.md"), "# a").unwrap();
+
+        let res = import_external_inner(
+            ws.path(),
+            &[
+                ext.path().join("note.txt").to_string_lossy().into_owned(),
+                ext.path().join("bundle").to_string_lossy().into_owned(),
+            ],
+            "",
+            false,
+        )
+        .unwrap();
+        assert_eq!(res.imported_paths, vec!["note.txt", "bundle"]);
+        assert!(res.skipped_paths.is_empty());
+        assert_eq!(
+            fs::read_to_string(ws.path().join("note.txt")).unwrap(),
+            "root"
+        );
+        assert_eq!(
+            fs::read_to_string(ws.path().join("bundle/a.md")).unwrap(),
+            "# a"
+        );
+
+        // 工作区根上的同一文件再拖回根：skip，不先删后拷自毁。
+        let skipped = import_external_inner(
+            ws.path(),
+            &[ws.path().join("note.txt").to_string_lossy().into_owned()],
+            "",
+            true,
+        )
+        .unwrap();
+        assert!(skipped.imported_paths.is_empty());
+        assert_eq!(skipped.skipped_paths, vec!["note.txt"]);
+        assert_eq!(
+            fs::read_to_string(ws.path().join("note.txt")).unwrap(),
+            "root"
+        );
+    }
+
+    /// 阶段二（TOCTOU）分支：预检之后目标才出现时，`overwrite == false` 必须报
+    /// `already_exists` 而不是静默删除；`overwrite == true` 才移除，且移除前
+    /// 复查根内约束与「绝不删除源的祖先」。
+    #[test]
+    fn prepare_overwrite_dest_honors_overwrite_and_ancestor_guard() {
+        let ws = TempDir::new().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let src = TempDir::new().unwrap();
+        fs::write(src.path().join("late.txt"), "new").unwrap();
+        let src_path = src.path().canonicalize().unwrap();
+
+        // overwrite == false 且目标已存在：拒绝并保留原内容。
+        let dst = root.join("late");
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(dst.join("keep.txt"), "keep").unwrap();
+        let err = prepare_overwrite_dest(&dst, &root, &src_path, "late", false).unwrap_err();
+        assert_eq!(err.code_str(), Some("already_exists"));
+        assert_eq!(
+            err.to_rpc_error().data.as_ref().unwrap()["conflicts"],
+            json!(["late"])
+        );
+        assert_eq!(fs::read_to_string(dst.join("keep.txt")).unwrap(), "keep");
+
+        // overwrite == true：移除旧目录。
+        prepare_overwrite_dest(&dst, &root, &src_path, "late", true).unwrap();
+        assert!(!dst.exists());
+
+        // 目标不存在：无论 overwrite 与否都是无操作。
+        prepare_overwrite_dest(&dst, &root, &src_path, "late", false).unwrap();
+
+        // 目标（非符号链接）是源的祖先目录：拒绝删除，源保留。
+        fs::create_dir_all(root.join("dst/inner/inner")).unwrap();
+        fs::write(root.join("dst/inner/inner/f.txt"), "keep").unwrap();
+        let inner_src = root.join("dst/inner/inner");
+        let err = prepare_overwrite_dest(
+            &root.join("dst/inner"),
+            &root,
+            &inner_src,
+            "dst/inner",
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("ancestor"),
+            "unexpected message: {}",
+            err.message
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("dst/inner/inner/f.txt")).unwrap(),
+            "keep"
+        );
+
+        // 符号链接目标只删链接本身（不跟进真实目录），不算「源的祖先」。
+        #[cfg(unix)]
+        {
+            let link = root.join("link-to-src");
+            std::os::unix::fs::symlink(root.join("dst/inner"), &link).unwrap();
+            prepare_overwrite_dest(&link, &root, &inner_src, "link-to-src", true).unwrap();
+            assert!(std::fs::symlink_metadata(&link).is_err());
+            assert!(root.join("dst/inner/inner/f.txt").exists());
+        }
+
+        // 根外目标：拒绝。
+        let outside = TempDir::new().unwrap();
+        fs::write(outside.path().join("x"), "x").unwrap();
+        let err = prepare_overwrite_dest(outside.path(), &root, &src_path, "../outside", true)
+            .unwrap_err();
+        assert!(
+            err.message.contains("escapes"),
+            "unexpected message: {}",
+            err.message
+        );
+        assert!(outside.path().join("x").exists());
     }
 }
