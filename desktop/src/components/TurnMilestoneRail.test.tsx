@@ -167,6 +167,13 @@ function buildScrollerDom(rows: number): HTMLDivElement {
   return scroller;
 }
 
+/** 为 `[data-turn-milestone-ticks]` 挂载固定步长几何，方便测指针 Y 坐标就近吸附。 */
+function stubTicksRect(container: HTMLElement, top = 100, tickCount = 5): HTMLElement {
+  const ticks = container.querySelector<HTMLElement>("[data-turn-milestone-ticks]")!;
+  ticks.getBoundingClientRect = () => domRect(top, 20, tickCount * 16, 24);
+  return ticks;
+}
+
 describe("TurnMilestoneRail", () => {
   it("renders nothing when mobile, empty milestones, or left slack is below threshold", () => {
     const scrollerRef = { current: null };
@@ -733,5 +740,78 @@ describe("TurnMilestoneRail", () => {
     expect(container.querySelector('[data-turn-milestone-item="user-t2"]')!.textContent).toContain(
       "Latest",
     );
+  });
+
+  it("selects the nearest tick by pointer distance and creates a smooth wave across neighbors", () => {
+    const { container } = render(
+      <RailHarness milestones={makeMilestones(5)} leftSlackOverride={100} />,
+    );
+    stubTicksRect(container, 100, 5);
+    const track = container.querySelector<HTMLElement>("[data-turn-milestone-track]")!;
+
+    // 步长 16px：第 2 根中心在 100 + 2.5*16 = 140；放在 134（偏向第 2 根，但仍位于第 1 与第 2 根之间）
+    fireEvent.mouseMove(track, { clientY: 134 });
+
+    const ticks = Array.from(container.querySelectorAll<HTMLElement>("[data-turn-milestone-tick]"));
+    expect(ticks[2].getAttribute("data-turn-milestone-nearest")).toBe("true");
+    expect(ticks[1].getAttribute("data-turn-milestone-nearest")).toBeNull();
+
+    const widths = ticks.map((btn) => Number.parseFloat(btn.querySelector("span")!.style.width));
+    // 第 2 根最长，紧邻的第 1 根大于远端的第 4 根
+    expect(widths[2]).toBe(22);
+    expect(widths[1]).toBeGreaterThan(widths[4]);
+
+    // 鼠标移到 128（精确中点 100 + 2*16 = 132 偏上 → 128 离第 1 根中心 124 更近）
+    fireEvent.mouseMove(track, { clientY: 128 });
+    expect(ticks[1].getAttribute("data-turn-milestone-nearest")).toBe("true");
+    expect(ticks[2].getAttribute("data-turn-milestone-nearest")).toBeNull();
+
+    // 离开轨道后清除就近选中态并恢复默认宽度
+    fireEvent.mouseLeave(track);
+    expect(container.querySelector("[data-turn-milestone-nearest]")).toBeNull();
+  });
+
+  it("jumps to the nearest milestone when clicking between ticks or on the track vertical padding", () => {
+    const milestones = makeMilestones(4);
+    const onJump = vi.fn();
+    const { container } = render(
+      <RailHarness milestones={milestones} onJump={onJump} leftSlackOverride={100} />,
+    );
+    stubTicksRect(container, 100, 4);
+    const track = container.querySelector<HTMLElement>("[data-turn-milestone-track]")!;
+
+    // 点击轨道上边距（top 之上 4px）→ 归属第 1 轮
+    fireEvent.click(track, { clientY: 96 });
+    expect(onJump).toHaveBeenLastCalledWith(milestones[0]);
+
+    // 点击第 2 根与第 3 根之间偏下（中心 124 与 140，中点 132，取 135 → 第 3 轮 index=2）
+    fireEvent.click(track, { clientY: 135 });
+    expect(onJump).toHaveBeenLastCalledWith(milestones[2]);
+
+    // 点击轨道下边距（bottom 之下 6px）→ 归属最后一轮
+    fireEvent.click(track, { clientY: 170 });
+    expect(onJump).toHaveBeenLastCalledWith(milestones[3]);
+  });
+
+  it("disables neighbor wave amplification when prefers-reduced-motion is active", () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(prefers-reduced-motion: reduce)",
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+
+    const { container } = render(
+      <RailHarness milestones={makeMilestones(5)} leftSlackOverride={100} />,
+    );
+    stubTicksRect(container, 100, 5);
+    const track = container.querySelector<HTMLElement>("[data-turn-milestone-track]")!;
+
+    fireEvent.mouseMove(track, { clientY: 140 }); // 第 2 根中心
+    const ticks = Array.from(container.querySelectorAll<HTMLElement>("[data-turn-milestone-tick]"));
+    const widths = ticks.map((btn) => Number.parseFloat(btn.querySelector("span")!.style.width));
+    expect(widths[2]).toBe(22);
+    // 邻居第 1 根不放大，保持基础宽度 10px
+    expect(widths[1]).toBe(10);
   });
 });
