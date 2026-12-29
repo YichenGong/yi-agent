@@ -1101,6 +1101,7 @@ export function ChatView({
     holdAnchor,
     planLayout,
     hasPendingRestore,
+    isSmoothScrolling,
   } = scrollApi;
   followingIntentRef.current = isFollowing;
   // 滚动驱动窗口翻页：只接 `useTranscriptScroll` 过滤程序化回声后的 `onUserScroll`，
@@ -1660,6 +1661,15 @@ export function ChatView({
       setShowScrollToBottom(false);
       return;
     }
+    // 平滑回到底部动画进行中：中间那些向下的 `scroll` 事件只是动画推进，
+    // 此刻视口仍可能离底 >= 1 屏，但用户刚点了按钮——必须保持隐藏，否则
+    // 按钮在动画途中重新弹出（可见闪烁）。等动画收尾（`smoothTargetRef`
+    // 清空、落回底部）后的下一次同步再按真实几何求值（结果仍是 false）。
+    // 用户中途上滑/滚轮打断会立刻清掉平滑目标，后续同步恢复正常判定。
+    if (isSmoothScrolling()) {
+      setShowScrollToBottom(false);
+      return;
+    }
     const next = shouldShowScrollToBottom({
       scrollHeight: el.scrollHeight,
       clientHeight: el.clientHeight,
@@ -1667,7 +1677,7 @@ export function ChatView({
       itemCount: itemsRef.current.length,
     });
     setShowScrollToBottom(next);
-  }, []);
+  }, [isSmoothScrolling]);
 
   // 尺寸变化的唯一落点：仍由协调器决定写不写、写哪里。
   layoutTickRef.current = () => {
@@ -1687,6 +1697,11 @@ export function ChatView({
     };
   }, [threadId, items.length, syncScrollToBottomButton]);
 
+  // 回调每次渲染都可能换身份（宿主内联箭头），用 ref 读最新的，避免把采集
+  // effect（以及按钮回调）绑在它的身份上。
+  const rememberRef = useRef(onRememberView);
+  rememberRef.current = onRememberView;
+
   const handleScrollToBottom = useCallback(() => {
     setShowScrollToBottom(false);
     if (bottomSpacerCount > 0 && windowItemCount > 0) {
@@ -1701,13 +1716,9 @@ export function ChatView({
       scrollToBottom({ smooth: true });
     }
     if (threadId) {
-      onRememberView?.(threadId, null);
+      rememberRef.current?.(threadId, null);
     }
-  }, [bottomSpacerCount, windowItemCount, requestFocus, scrollToBottom, threadId, onRememberView]);
-  // 回调每次渲染都可能换身份（宿主内联箭头），用 ref 读最新的，避免把采集
-  // effect 绑在它的身份上。
-  const rememberRef = useRef(onRememberView);
-  rememberRef.current = onRememberView;
+  }, [bottomSpacerCount, windowItemCount, requestFocus, scrollToBottom, threadId]);
   // 采集 effect 只依赖 threadId（见下文），holdAnchor 的引用要经 ref 转达，
   // 免得把它塞进依赖后每次渲染都重建监听。
   const holdAnchorRef = useRef(holdAnchor);

@@ -615,6 +615,46 @@ describe("useTranscriptScroll: 平滑回到底部", () => {
     }
   });
 
+  it("isSmoothScrolling 反映平滑动画的生命周期：开始为真，到底收尾或用户打断后为假", () => {
+    const { result } = renderHook(() => useTranscriptScroll({ ownerKey: "smooth-flag" }));
+    const { el, state } = mount(result.current, {
+      scrollHeight: 2000,
+      clientHeight: 500,
+      scrollTop: 200,
+    });
+    scroll(el);
+    expect(result.current.isSmoothScrolling()).toBe(false);
+
+    const scrollToSpy = vi.fn();
+    el.scrollTo = scrollToSpy as unknown as typeof el.scrollTo;
+    act(() => {
+      result.current.scrollToBottom({ smooth: true });
+    });
+    expect(scrollToSpy).toHaveBeenCalledWith({ top: 2000, behavior: "smooth" });
+    expect(result.current.isSmoothScrolling()).toBe(true);
+
+    // 动画中途向下的 scroll 事件只是推进，动画仍在进行。
+    state.scrollTop = 900;
+    scroll(el);
+    expect(result.current.isSmoothScrolling()).toBe(true);
+
+    // 到底收尾 -> 恢复为 false。
+    state.scrollTop = 1500;
+    scroll(el);
+    expect(result.current.isSmoothScrolling()).toBe(false);
+
+    // 再次启动，用户滚轮向上打断 -> 立刻恢复为 false。
+    state.scrollTop = 800;
+    act(() => {
+      result.current.scrollToBottom({ smooth: true });
+    });
+    expect(result.current.isSmoothScrolling()).toBe(true);
+    act(() => {
+      el.dispatchEvent(new WheelEvent("wheel", { deltaY: -40 }));
+    });
+    expect(result.current.isSmoothScrolling()).toBe(false);
+  });
+
   it("prefers-reduced-motion 开启时回退到瞬时贴底写入", () => {
     const origMatchMedia = window.matchMedia;
     window.matchMedia = vi

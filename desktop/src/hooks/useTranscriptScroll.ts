@@ -65,6 +65,14 @@ export interface TranscriptScrollApi {
   currentTop: () => number;
   /** 是否还有未完成的锚点恢复（`false` = 最近一次 `requestRestore` 已落地）。 */
   hasPendingRestore: () => boolean;
+  /**
+   * 是否正在执行原生平滑回到底部动画。
+   *
+   * 平滑期间 `scroll` 事件由动画接管（只向下推进），调用方不应把中途事件
+   * 误判成「用户离开了底部」——例如 `ChatView` 的「回到底部」悬浮按钮在此
+   * 期间必须保持隐藏，等动画收尾（落底）后再按真实几何重新求值。
+   */
+  isSmoothScrolling: () => boolean;
 }
 
 /**
@@ -336,6 +344,7 @@ export function useTranscriptScroll({
   const observedHeightsRef = useRef<WeakMap<Element, number>>(new WeakMap());
   const currentTop = useCallback(() => elRef.current?.scrollTop ?? 0, []);
   const hasPendingRestore = useCallback(() => coordRef.current?.hasPendingRestore() ?? false, []);
+  const isSmoothScrolling = useCallback(() => smoothTargetRef.current !== null, []);
 
   const ref = useCallback((el: HTMLDivElement | null) => {
     elRef.current = el;
@@ -524,5 +533,6 @@ export function useTranscriptScroll({
     planLayout,
     currentTop,
     hasPendingRestore,
+    isSmoothScrolling,
   };
 }
