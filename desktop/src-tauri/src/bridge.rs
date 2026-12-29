@@ -1044,8 +1044,25 @@ fn shutdown_sidecar_children(mut children: Vec<SidecarChild>, grace: Duration) {
         }
         std::thread::sleep(SIDECAR_SHUTDOWN_POLL_INTERVAL.min(deadline - now));
     }
+    // 先把强杀信号全部发出，再用一个共享的 reap 截止时间等全部退出：
+    // 多槽位顽固进程不会各自消耗一轮 2 秒上限。
     for child in &mut children {
-        child.force_kill_tree();
+        child.signal_force_kill();
+    }
+    let reap_deadline = Instant::now() + SIDECAR_FORCE_REAP_TIMEOUT;
+    loop {
+        children.retain_mut(|child| match child.try_wait() {
+            Ok(Some(_)) => false,
+            Ok(None) | Err(_) => true,
+        });
+        if children.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        if now >= reap_deadline {
+            break;
+        }
+        std::thread::sleep(SIDECAR_SHUTDOWN_POLL_INTERVAL.min(reap_deadline - now));
     }
 }
 
@@ -1971,7 +1988,8 @@ impl SidecarChild {
                     }
                     #[cfg(target_os = "linux")]
                     {
-                        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) == -1 {
+                        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) == -1
+                        {
                             return Err(std::io::Error::last_os_error());
                         }
                         // fork 与 prctl 之间父进程若已消失，PDEATHSIG 不会补发；自查一次。
@@ -2032,12 +2050,17 @@ impl SidecarChild {
         let waiter_status = Arc::clone(&status);
         thread::spawn(move || {
             let outcome = child.wait();
+            // 子进程已被 reap 就立刻发布退出状态（在等 pipe reader 之前）：
+            // 若某个后代继承了 stdout/stderr 把读线程拖住，`try_wait()` 仍须
+            // 能看见真实退出，否则关停路径会误判它还在跑、白烧宽限期。
+            if let Ok(exit_status) = &outcome {
+                *waiter_status.lock().unwrap_or_else(|e| e.into_inner()) = Some(*exit_status);
+            }
             // 取写锁 = 等两个读取线程都退出后再发 Terminated，保证尾帧在
             // Terminated 之前送达（与插件的 RwLock 守卫同一手法）。
             let _lock = guard.write().unwrap_or_else(|e| e.into_inner());
             let (payload, error) = match outcome {
                 Ok(exit_status) => {
-                    *waiter_status.lock().unwrap_or_else(|e| e.into_inner()) = Some(exit_status);
                     #[cfg(unix)]
                     let signal = {
                         use std::os::unix::process::ExitStatusExt;
@@ -2090,11 +2113,17 @@ impl SidecarChild {
     /// 阶段一（优雅）：关 stdin 触发 `app-server` 的 EOF 收尾，Unix 再给直接
     /// 子进程发 `SIGTERM`，让它能跑自己的优雅收尾（排空 turn / MCP 等）。
     /// Windows 没有 SIGTERM，靠 stdin EOF 走到正常退出。
+    ///
+    /// 已经被 waiter reap 的子进程直接跳过：历史 pid 可能已被系统回收，
+    /// 不能再向它发信号。
     fn begin_graceful_shutdown(&mut self) {
         self.stdin.take();
+        if self.try_wait().ok().flatten().is_some() {
+            return;
+        }
         #[cfg(unix)]
         {
-            if let Ok(pid) = i32::try_from(self.pid) {
+            if let Some(pid) = signalable_pid(self.pid) {
                 // SAFETY: 只向本句柄自己创建的进程发信号；已退出时返回 ESRCH，忽略。
                 unsafe {
                     libc::kill(pid, libc::SIGTERM);
@@ -2109,11 +2138,14 @@ impl SidecarChild {
         Ok(status)
     }
 
-    /// 阶段二（兜底）：整棵进程树强杀并等它被 reap。
-    fn force_kill_tree(&mut self) {
+    /// 阶段二（兜底）：把整棵进程树强杀信号发出去（不等待 reap）。
+    fn signal_force_kill(&mut self) {
+        if self.try_wait().ok().flatten().is_some() {
+            return;
+        }
         #[cfg(unix)]
         {
-            if let Ok(pid) = i32::try_from(self.pid) {
+            if let Some(pid) = signalable_pid(self.pid) {
                 // SAFETY: 负 pid = 以 pid 为组长的整个进程组（setpgid(0, 0) 保证
                 // pgid == pid）。组长已死时返回 ESRCH，忽略。
                 unsafe {
@@ -2126,11 +2158,17 @@ impl SidecarChild {
             Some(job) => job.terminate(),
             None => terminate_pid(self.pid),
         }
-        let deadline = Instant::now() + SIDECAR_FORCE_REAP_TIMEOUT;
-        while self.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
-            thread::sleep(SIDECAR_SHUTDOWN_POLL_INTERVAL);
-        }
     }
+}
+
+/// 把 `pid: u32` 转成可安全传给 `libc::kill` 的正数：0 或溢出都返回 `None`
+/// （`kill(0, …)` 会打到调用方自己的进程组）。
+#[cfg(unix)]
+fn signalable_pid(pid: u32) -> Option<libc::pid_t> {
+    if pid == 0 {
+        return None;
+    }
+    i32::try_from(pid).ok().filter(|&pid| pid > 0)
 }
 
 /// 单个 stdio 管道的逐行读取线程：把每行包装成 `CommandEvent` 送进事件流。
@@ -3036,6 +3074,38 @@ mod tests {
         assert!(
             wait_until_pid_dead(pid, Duration::from_secs(2)),
             "direct child {pid} must be gone after shutdown"
+        );
+    }
+
+    /// 组长已退出但后代仍持有 stdout/stderr 时，waiter 必须立刻发布退出状态：
+    /// 否则关停会误判组长还在跑，白等满整个宽限期。
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_publishes_exit_before_pipe_readers_finish() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pidfile = dir.path().join("holder.pid");
+        // 组长退出但派生一个继承 stdout/stderr 的 Sleep 30 宿住管道。
+        let script = format!("sleep 30 & echo $! > \"{}\"; exit 0", pidfile.display());
+        let child = spawn_shell_sidecar(&script);
+        let direct = child.pid();
+        let recorded = wait_for_nonempty_file(&pidfile, Duration::from_secs(5))
+            .expect("the shell must publish its pipe-holding descendant pid");
+        let holder: u32 = recorded.trim().parse().expect("numeric holder pid");
+
+        // 宽限期故意设得很大：只有 waiter 及时发布状态，关停才不会被拖满。
+        let started = Instant::now();
+        shutdown_sidecar_children(vec![child], Duration::from_secs(30));
+        let elapsed = started.elapsed();
+
+        // 收尾强杀进程组，别把 holder 留成孤儿。
+        unsafe { libc::kill(-(direct as i32), libc::SIGKILL) };
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "graceful phase must not wait the full grace when the leader already exited (took {elapsed:?})"
+        );
+        assert!(
+            wait_until_pid_dead(holder, Duration::from_secs(2)),
+            "the process group must be force-killed once the leader is gone"
         );
     }
 

@@ -172,3 +172,9 @@ non_git_read_only_child` / `non_git_coding_child_is_refused_without_a_queued_row
 ## subagent stall 根因修复（2026-12-13）
 
 - [x] 长工具调用期间保持 worker 存活（看门狗误判 stall） — `DaemonAgentWorkerFactory` 新增每实例 `tool_heartbeat_interval`（默认 `DEFAULT_IN_FLIGHT_TOOL_HEARTBEAT_INTERVAL = 60s`，`src/lib.rs:55`），每个 stream pass 建一个 `tokio::time::interval`（`MissedTickBehavior::Delay`，首拍立即消费），`select!` 里仅在 `!trace_tool_results.is_empty()` 时放行心跳并 `reporter.report_meaningful_progress()`；首次从空变为非空时 `reset()`，避免重叠工具调用饿死计时器。反自旋不变：`AssistantText` 与 `ToolResult { is_error: true }` 都不发 `MeaningfulProgress`。判据：`cargo nextest run --all-features -p yi-agent-subagent -E 'test(tool_call_reports_meaningful_progress_and_failed_tool_result_does_not) | test(in_flight_long_tool_emits_periodic_meaningful_progress_heartbeat) | test(assistant_text_without_in_flight_tool_emits_no_heartbeat)'`（3 passed；去掉心跳分支即超时红）。
+
+## 子进程生命周期与进程组回收：Supervisor 插件子进程隔离（spec 2026-12-29-subprocess-lifecycle-reaping-design）
+
+设计见 [子进程生命周期与孤儿回收设计](../superpowers/specs/2026-12-29-subprocess-lifecycle-reaping-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-29-subprocess-lifecycle-reaping.md) Task 4。
+
+- [x] **Supervisor 插件子进程进程组隔离与整树回收（Task 4）** — `crates/yi-agent-supervisors/src/supervisor.rs` 在 spawn 时 Unix `setpgid(0, 0)`（Linux 加 `PR_SET_PDEATHSIG(SIGKILL)`），`stop()` 与 `Drop` 对 `-pgid` 发 `SIGKILL` 并 `wait()`，插件派生的孙进程一并回收（`daemon.rs` 的 detached daemon 不受影响）。判据：`cargo nextest run --all-features -p yi-agent-supervisors -E 'test(stop_reaps_plugin_grandchildren)'`

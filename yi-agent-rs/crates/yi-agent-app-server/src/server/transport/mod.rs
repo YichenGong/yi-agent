@@ -1514,20 +1514,47 @@ where
     outcome
 }
 
+/// 退出收尾里等待在途 turn 发出 `TurnEvent::Finished` 的独立上限。
+///
+/// 整个收尾（等 active turn + 关闭 manager）共用 [`crate::session::TEARDOWN_TIMEOUT`]；
+/// 这里给等待 turn 阶段单独设上限，保证即使某个 turn 卡死不收尾，manager
+/// 关闭仍至少保有 3 秒预算，不会被饿死成 `Duration::ZERO`。
+const ACTIVE_TURN_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// app-server 退出时拆除活会话表。
 ///
 /// drain `threads`,请求每个会话的 driver 取消在途 turn（使在途 `bash` future
-/// 被 drop、其进程组随 `ProcessGroupGuard::drop` 收掉），并在共享的
-/// [`crate::session::TEARDOWN_TIMEOUT`] 预算内等待这些 turn 的
-/// `TurnEvent::Finished`（driver 观测到取消、unwind 并 drop 工具 future 后才会
-/// 发出——只发中断而不等，driver 可能还没被 poll 到，`serve()` 就已返回），
-/// 随后关闭会话去重后的 `ProcessManager` / `McpManager`。
+/// 被 drop、其进程组随 `ProcessGroupGuard::drop` 收掉），并在
+/// [`ACTIVE_TURN_WAIT_TIMEOUT`] 内等待这些 turn 的 `TurnEvent::Finished`
+/// （driver 观测到取消、unwind 并 drop 工具 future 后才会发出——只发中断而不等，
+/// driver 可能还没被 poll 到，`serve()` 就已返回），随后在
+/// [`crate::session::TEARDOWN_TIMEOUT`] 的剩余预算内关闭会话去重后的
+/// `ProcessManager` / `McpManager`。
 /// `OnExitPolicy::Keep` 进程与 detached daemon 按设计保留。
 pub(crate) async fn teardown_threads(
     threads: &mut HashMap<String, ThreadSession>,
     turn_rx: &mut mpsc::Receiver<TurnEvent>,
 ) {
-    let deadline = Instant::now() + crate::session::TEARDOWN_TIMEOUT;
+    teardown_threads_within(
+        threads,
+        turn_rx,
+        crate::session::TEARDOWN_TIMEOUT,
+        ACTIVE_TURN_WAIT_TIMEOUT,
+    )
+    .await;
+}
+
+/// [`teardown_threads`] 的可调预算版本：`total` 是整段收尾上限，`turn_wait`
+/// 是等待 active turn 收尾的子预算（调用方保证 `turn_wait <= total`）。
+async fn teardown_threads_within(
+    threads: &mut HashMap<String, ThreadSession>,
+    turn_rx: &mut mpsc::Receiver<TurnEvent>,
+    total: Duration,
+    turn_wait: Duration,
+) {
+    let started = Instant::now();
+    let deadline = started + total;
+    let turn_deadline = started + turn_wait.min(total);
     let drained: Vec<(String, ThreadSession)> = threads.drain().collect();
 
     struct PendingTurn {
@@ -1576,7 +1603,7 @@ pub(crate) async fn teardown_threads(
         if pending.is_empty() {
             break;
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = turn_deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             tracing::warn!(
                 pending_turns = pending.len(),
@@ -1729,6 +1756,88 @@ mod tests {
         }
         let _ = held.shutdown().await;
         assert!(!alive, "manager must be closed after teardown completes");
+    }
+
+    /// 等待 active turn 的预算必须是独立的：某个 turn 卡死不收尾时，也不能
+    /// 吃光整段收尾预算，导致 manager 拿不到关闭时间而留下 `Kill` 进程。
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn teardown_threads_keeps_manager_budget_when_a_turn_never_finishes() {
+        let project = tempfile::tempdir().unwrap();
+        let held: Arc<yi_agent_tools::ProcessManager> =
+            yi_agent_tools::ProcessManager::new(std::env::temp_dir());
+        let mut session = crate::server::tests::tick_test_session(
+            project.path(),
+            "thread-a",
+            crate::protocol::ThreadStatus::Running,
+        );
+        session.process_manager = Arc::clone(&held);
+        session.active_turn_id = Some("turn-a".into());
+        let (interrupt_tx, mut interrupt_rx) = mpsc::channel::<String>(8);
+        session.interrupt_tx = interrupt_tx;
+        let mut threads: HashMap<String, ThreadSession> = HashMap::new();
+        threads.insert("thread-a".into(), session);
+
+        let started = held
+            .start(yi_agent_tools::ProcessStartOptions {
+                command: "sleep 30".into(),
+                name: None,
+                cwd: None,
+                env: Default::default(),
+                on_exit: yi_agent_tools::OnExitPolicy::Kill,
+                ready_pattern: None,
+                ready_timeout_sec: None,
+                prevent_idle_sleep: false,
+            })
+            .await
+            .expect("start probe");
+        let pid = started.pid.expect("probe pid");
+
+        let (turn_tx, mut turn_rx) = mpsc::channel::<TurnEvent>(8);
+        // A driver that observes the interrupt but never reports `Finished`.
+        let (seen_tx, seen_rx) = oneshot::channel::<String>();
+        let driver = tokio::spawn(async move {
+            let target = interrupt_rx.recv().await.expect("interrupt must arrive");
+            let _ = seen_tx.send(target);
+            let _hold = turn_tx;
+            std::future::pending::<()>().await;
+        });
+
+        let teardown = tokio::spawn(async move {
+            teardown_threads_within(
+                &mut threads,
+                &mut turn_rx,
+                Duration::from_millis(800),
+                Duration::from_millis(150),
+            )
+            .await;
+        });
+        tokio::time::timeout(crate::test_support::EVENT_WAIT, seen_rx)
+            .await
+            .expect("teardown must interrupt the active turn")
+            .unwrap();
+
+        // The turn waits only its own sub-budget, so the manager still gets
+        // closed inside the total budget.
+        tokio::time::timeout(Duration::from_secs(3), teardown)
+            .await
+            .expect("teardown must return within its total budget")
+            .expect("teardown must not panic");
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline && unix_pid_alive(pid) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let alive = unix_pid_alive(pid);
+        if alive {
+            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        }
+        let _ = held.shutdown().await;
+        driver.abort();
+        assert!(
+            !alive,
+            "manager must still be closed even when an active turn never finishes"
+        );
     }
 
     /// 阻塞的 driver 探测（这里的假插件收到 `driver/next` 后故意不立刻应答）
