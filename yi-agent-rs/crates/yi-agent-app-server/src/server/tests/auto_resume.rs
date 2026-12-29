@@ -202,7 +202,7 @@ fn now_secs() -> i64 {
 }
 
 fn ledger_entries(resident_dir: &Path) -> Vec<ActiveSessionEntry> {
-    ActiveSessionLedger::new(resident_dir, crate::auto_resume_gate::constant(true)).load_from_disk()
+    ActiveSessionLedger::new(resident_dir).load_from_disk()
 }
 
 fn seed_thread_meta(
@@ -374,8 +374,7 @@ async fn boot_auto_resume_resumes_interrupted_normal_session_and_clears_ledger()
         move |resident_dir, workdir| {
             seed_thread_meta(workdir, tid, None, None);
             seed_interrupted_partial(workdir, tid);
-            let ledger =
-                ActiveSessionLedger::new(resident_dir, crate::auto_resume_gate::constant(true));
+            let ledger = ActiveSessionLedger::new(resident_dir);
             seed_ledger_entry(
                 &ledger,
                 tid,
@@ -444,8 +443,7 @@ async fn boot_auto_resume_resumes_kanban_card_with_driver_prompt() {
         move |resident_dir, workdir| {
             seed_thread_meta(workdir, tid, Some("demo-project"), Some("kanban/card-1"));
             seed_interrupted_partial(workdir, tid);
-            let ledger =
-                ActiveSessionLedger::new(resident_dir, crate::auto_resume_gate::constant(true));
+            let ledger = ActiveSessionLedger::new(resident_dir);
             seed_ledger_entry(
                 &ledger,
                 tid,
@@ -512,8 +510,7 @@ async fn boot_auto_resume_skips_awaiting_approval_and_clears_entry() {
         move |resident_dir, workdir| {
             seed_thread_meta(workdir, tid, None, None);
             seed_interrupted_partial(workdir, tid);
-            let ledger =
-                ActiveSessionLedger::new(resident_dir, crate::auto_resume_gate::constant(true));
+            let ledger = ActiveSessionLedger::new(resident_dir);
             seed_ledger_entry(
                 &ledger,
                 tid,
@@ -581,8 +578,7 @@ async fn boot_auto_resume_enforces_crash_loop_limit_and_stale_ttl() {
             seed_thread_meta(workdir, tid_stale, None, None);
             seed_interrupted_partial(workdir, tid_stale);
 
-            let ledger =
-                ActiveSessionLedger::new(resident_dir, crate::auto_resume_gate::constant(true));
+            let ledger = ActiveSessionLedger::new(resident_dir);
             let now = now_secs();
             seed_ledger_entry(
                 &ledger,
@@ -653,8 +649,7 @@ async fn boot_auto_resume_is_noop_when_flag_disabled() {
         move |resident_dir, workdir| {
             seed_thread_meta(workdir, tid, None, None);
             seed_interrupted_partial(workdir, tid);
-            let ledger =
-                ActiveSessionLedger::new(resident_dir, crate::auto_resume_gate::constant(true));
+            let ledger = ActiveSessionLedger::new(resident_dir);
             seed_ledger_entry(
                 &ledger,
                 tid,
@@ -730,14 +725,13 @@ async fn boot_auto_resume_is_noop_when_flag_disabled() {
         "gate off must never send a recovery prompt: calls={:?}",
         provider.calls()
     );
-    // 普通 turn 的收尾不得凭空删掉那条预置账本（它不是本轮会话）。
+    // 普通 turn 的收尾不得凭空删掉那条预置账本（它不是本轮会话）。账本写入
+    // 不再受 auto_resume 开关门控，因此这里只断言预置条目仍在。
     let entries = ledger_entries(h.resident_dir.path());
-    assert_eq!(
-        entries.len(),
-        1,
+    assert!(
+        entries.iter().any(|e| e.thread_id == tid),
         "the seeded ledger entry must still be there after a normal turn: {entries:?}"
     );
-    assert_eq!(entries[0].thread_id, tid);
 
     h.shutdown().await;
 }
@@ -755,8 +749,7 @@ async fn boot_auto_resume_restores_persistent_mode_when_both_flags_enabled() {
         move |resident_dir, workdir| {
             seed_thread_meta(workdir, tid, None, None);
             seed_interrupted_partial(workdir, tid);
-            let ledger =
-                ActiveSessionLedger::new(resident_dir, crate::auto_resume_gate::constant(true));
+            let ledger = ActiveSessionLedger::new(resident_dir);
             seed_ledger_entry(
                 &ledger,
                 tid,
@@ -835,8 +828,7 @@ async fn boot_auto_resume_resumes_at_attempt_two_and_advances_to_three() {
         move |resident_dir, workdir| {
             seed_thread_meta(workdir, tid, None, None);
             seed_interrupted_partial(workdir, tid);
-            let ledger =
-                ActiveSessionLedger::new(resident_dir, crate::auto_resume_gate::constant(true));
+            let ledger = ActiveSessionLedger::new(resident_dir);
             seed_ledger_entry_with(
                 &ledger,
                 tid,
@@ -922,8 +914,7 @@ async fn boot_auto_resume_propagates_extra_session_env_to_restored_shell() {
         move |resident_dir, workdir| {
             seed_thread_meta(workdir, tid, Some("demo-project"), Some("kanban/card-env"));
             seed_interrupted_partial(workdir, tid);
-            let ledger =
-                ActiveSessionLedger::new(resident_dir, crate::auto_resume_gate::constant(true));
+            let ledger = ActiveSessionLedger::new(resident_dir);
             seed_ledger_entry_with(
                 &ledger,
                 tid,
@@ -1144,6 +1135,145 @@ async fn boot_auto_resume_recovers_first_turn_before_first_item_completes() {
             })
         }),
         "strict restore must surface the original user message in history"
+    );
+
+    h2.shutdown().await;
+}
+
+/// Task 3: `active-sessions.json` is an always-on runtime index. A turn that was
+/// already running while `auto_resume_on_restart` was still off must leave a
+/// ledger entry behind, so that booting the next server with the flag enabled
+/// still recovers it.
+#[tokio::test(flavor = "multi_thread")]
+async fn boot_auto_resume_recovers_session_started_before_flag_was_enabled() {
+    const USER_TEXT: &str = "turn started while auto-resume flag was off";
+    let dir = tempfile::TempDir::new().unwrap();
+    let workdir = dir.path().to_path_buf();
+
+    // Server 1: flag OFF, turn parks inside the provider so no ItemCompleted is
+    // produced and the ledger entry is never removed by a turn completion.
+    let blocked_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let provider1 = Arc::new(AutoResumeProvider {
+        hold_first_call: Some(Arc::clone(&blocked_gate)),
+        ..Default::default()
+    });
+    let mut h1 = Harness::with_boot_auto_resume(
+        auto_resume_cfg(&workdir),
+        provider_factory(Arc::clone(&provider1)),
+        crate::auto_resume_gate::constant(false),
+        false,
+        |_resident_dir, _workdir| {},
+    )
+    .await;
+    let init = initialize_response(&mut h1).await;
+    assert!(
+        init.get("result").is_some(),
+        "initialize must succeed: {init}"
+    );
+    assert_eq!(
+        init["result"]["capabilities"]["auto_resume_on_restart"],
+        json!(false),
+        "server 1 must report the flag off: {init}"
+    );
+
+    let start = rpc(&mut h1, 2, "thread/start", json!({})).await;
+    let tid = start["result"]["thread_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("thread/start must return a thread_id: {start}"))
+        .to_string();
+    let turn = rpc(
+        &mut h1,
+        3,
+        "turn/start",
+        json!({
+            "threadId": tid,
+            "input": [{ "type": "text", "text": USER_TEXT }]
+        }),
+    )
+    .await;
+    assert!(
+        turn.get("error").is_none(),
+        "turn/start must succeed: {turn}"
+    );
+
+    let partial_path = workdir
+        .join(".yi-agent/threads")
+        .join(format!("{tid}.partial.json"));
+    let resident1 = h1.resident_dir.path().to_path_buf();
+    wait_until(
+        || {
+            partial_path.exists()
+                && provider1.call_count() >= 1
+                && ledger_entries(&resident1)
+                    .iter()
+                    .any(|e| e.thread_id == tid)
+        },
+        "the turn's checkpoint, provider arrival and ledger entry written while the flag was off",
+    )
+    .await;
+
+    // Snapshot the ledger before h1 and its resident_dir are torn down, then
+    // simulate a crash: shut down server 1 with the provider still parked.
+    let ledger_bytes =
+        std::fs::read(resident1.join(crate::active_session_ledger::LEDGER_FILE_NAME))
+            .expect("server 1 must persist an active-session ledger entry even with the flag off");
+    h1.shutdown().await;
+
+    // Server 2: same workdir + the ledger snapshot, now with the flag ON.
+    let provider2 = Arc::new(AutoResumeProvider::new());
+    let mut h2 = Harness::with_boot_auto_resume(
+        auto_resume_cfg(&workdir),
+        provider_factory(Arc::clone(&provider2)),
+        crate::auto_resume_gate::constant(true),
+        false,
+        move |resident_dir, _workdir| {
+            std::fs::write(
+                resident_dir.join(crate::active_session_ledger::LEDGER_FILE_NAME),
+                &ledger_bytes,
+            )
+            .unwrap();
+        },
+    )
+    .await;
+    let init = initialize_response(&mut h2).await;
+    assert!(
+        init.get("result").is_some(),
+        "initialize must succeed: {init}"
+    );
+
+    let resident2 = h2.resident_dir.path().to_path_buf();
+    let recovery_workdir = h2.workdir.clone();
+    wait_until(
+        || {
+            provider2.saw_exact_user_text(NORMAL_RECOVERY_PROMPT)
+                && ledger_entries(&resident2).is_empty()
+                && transcript_has(&recovery_workdir, &tid, "ok")
+        },
+        "boot auto-resume to recover the session that started while the flag was off",
+    )
+    .await;
+
+    assert!(
+        provider2.saw_exact_user_text(NORMAL_RECOVERY_PROMPT),
+        "the recovered turn must receive the exact normal recovery prompt; calls={:?}",
+        provider2.calls()
+    );
+    assert!(
+        provider2.saw_user_text(USER_TEXT),
+        "the recovered history must preserve the original user message; calls={:?}",
+        provider2.calls()
+    );
+    assert!(
+        !provider2.saw_user_text(KANBAN_RECOVERY_PROMPT),
+        "a plain session must not receive the kanban recovery prompt"
+    );
+    assert!(
+        transcript_has(&recovery_workdir, &tid, USER_TEXT),
+        "the persisted recovered transcript must contain the original user message"
+    );
+    assert!(
+        ledger_entries(&resident2).is_empty(),
+        "the ledger entry must be cleared after the recovered turn completes"
     );
 
     h2.shutdown().await;

@@ -205,11 +205,9 @@ where
     };
     // 实时运行态账本：一个进程一份。运行期 turn 状态变化同步落盘，重启后由下方
     // 的 `run_boot_auto_resume` 读取并投递续跑。
-    let active_ledger =
-        std::sync::Arc::new(crate::active_session_ledger::ActiveSessionLedger::new(
-            &resident_dir,
-            std::sync::Arc::clone(&auto_resume_gate),
-        ));
+    let active_ledger = std::sync::Arc::new(
+        crate::active_session_ledger::ActiveSessionLedger::new(&resident_dir),
+    );
     // 每个项目一把 `session-driver.lock`，跨拍缓存：同一项目同一时刻至多一个宿主
     // 问 `driver/next`。与 `drivers` 一样只被主循环的 tick 分支读写。
     let mut driver_locks: HashMap<PathBuf, yi_agent_store::flock::FileLock> = HashMap::new();

@@ -1330,11 +1330,9 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
         let peer_gate: crate::feature_gates::FeatureGate = crate::feature_gates::constant(false);
         let persistent_gate: crate::feature_gates::FeatureGate =
             crate::feature_gates::constant(false);
-        let active_ledger =
-            std::sync::Arc::new(crate::active_session_ledger::ActiveSessionLedger::new(
-                std::path::Path::new(""),
-                crate::auto_resume_gate::constant(false),
-            ));
+        let active_ledger = std::sync::Arc::new(
+            crate::active_session_ledger::ActiveSessionLedger::new(std::path::Path::new("")),
+        );
         let flow = {
             let mut state = crate::rpc::AppState {
                 hub: &hub,
