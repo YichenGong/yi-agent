@@ -96,6 +96,32 @@ impl MergeJournal {
         &self.state_dir
     }
 
+    /// 断言 `tx` 见证确实来自**这个**状态机（同一个 `state_dir`）。
+    ///
+    /// [`BoardTx`] 的私有字段已经保证它只能由 `with_board` 构造；这里再比一次
+    /// 路径，防止把另一个项目（另一份 `MergeJournal`）的见证错传进来，把阶段
+    /// 迁移写到错误的项目目录。
+    fn require_tx(&self, tx: &BoardTx<'_>) -> Result<(), String> {
+        if tx.state_dir != self.state_dir.as_path() {
+            return Err(format!(
+                "board witness belongs to {}, not {}",
+                tx.state_dir.display(),
+                self.state_dir.display()
+            ));
+        }
+        Ok(())
+    }
+
+    /// 短暂持有 `board.lock`：只用于 attempt 的「读-比-删」临界区。
+    ///
+    /// 锁顺序契约是 `merge.lock -> board.lock`。这里的 guard 只覆盖一次 attempt
+    /// 读/删，**必须在**取 `Inner`（`take()`）与 drop `MergeLock`/`Lease` 之前
+    /// 释放：`board.lock` 绝不跨 `Inner`，也不跨 OS 锁释放。
+    fn lock_board(&self) -> Result<yi_agent_paths::flock::FileLock, String> {
+        yi_agent_paths::flock::lock_blocking(&self.state_dir.join("board.lock"))
+            .map_err(|error| format!("could not lock the board: {error}"))
+    }
+
     // ------------------------------------------------------------------
     // 看板锁内的 attempt 阶段迁移（唯一合法写入口）
     // ------------------------------------------------------------------
@@ -123,9 +149,10 @@ impl MergeJournal {
     /// 提交；中途崩溃留下的是「有记录 + 看板未变」，重启会保守阻塞而不是重派。
     pub fn record_pending_in_board(
         &self,
-        _tx: &BoardTx<'_>,
+        tx: &BoardTx<'_>,
         record: &MergeAttemptRecord,
     ) -> Result<(), String> {
+        self.require_tx(tx)?;
         if record.phase != MergePhase::Pending {
             return Err(format!(
                 "record_pending_in_board only records a pending attempt, got {:?}",
@@ -135,29 +162,36 @@ impl MergeJournal {
         crate::merge_attempt::save(&self.state_dir, record)
     }
 
-    /// 把盘上属于 `(card_id, action_id)` 的记录升为 `Accepted`。
+    /// 把盘上属于 `(card_id, action_id)` 的 `Pending` 记录升为 `Accepted`。
     ///
-    /// 返回 `Ok(false)` 表示盘上没有或不属于这次动作的记录（迟到的旧回报或已被
-    /// 替换）：此时**不写盘**，也不得把别人的记录改成自己的。返回 `Ok(true)`
-    /// 表示已升档。`thread_id` 为 `Some` 时覆盖记录里的绑定；为 `None` 保留原
-    /// 绑定（`Accepted` 仍必须带非空 thread id，否则校验报错）。
+    /// 返回 `Ok(false)` 表示盘上没有、不属于这次动作、或阶段不是 `Pending`
+    /// （迟到的旧回报、已经被替换、或已经降级为 `Uncertain`）：此时**不写盘**，
+    /// 也不得把别人的记录改成自己的。`Uncertain` 只能显式恢复，绝不能被一次
+    /// 迟到的成功回报悄悄升回 `Accepted`。返回 `Ok(true)` 表示已升档。`thread_id`
+    /// 为 `Some` 时覆盖记录里的绑定；为 `None` 保留原绑定（`Accepted` 仍必须带非空
+    /// thread id，否则校验报错）。升档时清空 `reason`，不把旧判词带进已受理记录。
     pub fn promote_to_accepted_in_board(
         &self,
-        _tx: &BoardTx<'_>,
+        tx: &BoardTx<'_>,
         card_id: &str,
         action_id: &str,
         thread_id: Option<String>,
     ) -> Result<bool, String> {
+        self.require_tx(tx)?;
         let Some(current) = crate::merge_attempt::read(&self.state_dir)? else {
             return Ok(false);
         };
         if current.card_id != card_id || current.action_id != action_id {
             return Ok(false);
         }
+        if current.phase != MergePhase::Pending {
+            return Ok(false);
+        }
         let next_thread_id = thread_id.or_else(|| current.thread_id.clone());
         let accepted = MergeAttemptRecord {
             phase: MergePhase::Accepted,
             thread_id: next_thread_id,
+            reason: None,
             ..current
         };
         crate::merge_attempt::save(&self.state_dir, &accepted)?;
@@ -170,11 +204,12 @@ impl MergeJournal {
     /// 别人的安全门）。返回 `Ok(true)` 表示已转档。
     pub fn mark_uncertain_in_board(
         &self,
-        _tx: &BoardTx<'_>,
+        tx: &BoardTx<'_>,
         card_id: &str,
         action_id: &str,
         reason: &str,
     ) -> Result<bool, String> {
+        self.require_tx(tx)?;
         let Some(current) = crate::merge_attempt::read(&self.state_dir)? else {
             return Ok(false);
         };
@@ -196,10 +231,11 @@ impl MergeJournal {
     /// 内完成的操作。返回 `Ok(false)` 表示记录已经换了归属，什么都没删。
     pub fn clear_if_matches_in_board(
         &self,
-        _tx: &BoardTx<'_>,
+        tx: &BoardTx<'_>,
         card_id: &str,
         action_id: &str,
     ) -> Result<bool, String> {
+        self.require_tx(tx)?;
         crate::merge_attempt::clear_if_matches(&self.state_dir, card_id, action_id)
     }
 
@@ -297,11 +333,12 @@ impl MergeJournal {
 
     /// 放门：记录仍在盘上且属于本次动作时，CAS 删除 attempt 并释放 gate/lease。
     ///
-    /// 顺序：`CAS 删除 attempt` → 仅当确实删掉了自己的记录，才通过 `take` 在短
-    /// `Inner` 锁内取出本进程的 `merge_gate` / `lease` → 仍持 gate 时按
-    /// `holder_match` 清 holder → 锁外 drop gate / lease。CAS 未命中时**什么都
-    /// 不碰**并返回 `Ok(false)`：记录与 holder 都已归别人，绝不能把别人的安全门
-    /// 拆了。
+    /// 顺序：在 `board.lock` 内做 attempt 的 CAS 删除（与 `merge_recover` /
+    /// 阶段迁移串行化，guard 在取 `Inner` 之前释放）→ 仅当确实删掉了自己的记录，
+    /// 才通过 `take` 在短 `Inner` 锁内取出本进程的 `merge_gate` / `lease` → 仍
+    /// 持 gate 时按 `holder_match` 清 holder → 锁外 drop gate / lease。CAS 未
+    /// 命中时**什么都不碰**并返回 `Ok(false)`：记录与 holder 都已归别人，绝不能
+    /// 把别人的安全门拆了。
     pub fn release_if_matches(
         &self,
         card_id: &str,
@@ -309,7 +346,10 @@ impl MergeJournal {
         holder_match: HolderMatch,
         take: impl FnOnce() -> (Option<MergeLock>, Option<Lease>),
     ) -> Result<bool, String> {
-        let cleared = crate::merge_attempt::clear_if_matches(&self.state_dir, card_id, action_id)?;
+        let cleared = {
+            let _board_lock = self.lock_board()?;
+            crate::merge_attempt::clear_if_matches(&self.state_dir, card_id, action_id)?
+        };
         if !cleared {
             return Ok(false);
         }
@@ -323,26 +363,50 @@ impl MergeJournal {
     /// 放弃一次本进程发起的派发：释放进程内资源，并按 CAS 清理属于本次的
     /// attempt 与 holder。
     ///
-    /// 与 [`Self::release_if_matches`] 的区别是这里**总是**取出并释放本进程的
-    /// gate/lease——即使盘上还没有（或已不是）我们的 attempt：派发在写记录之前
-    /// 失败时进程内句柄已经拿到，不还回去就会把项目永久卡在合并门上。holder
-    /// 只按 `(card_id, 本进程 pid)` CAS 清除：那是本进程自己写下的记录，没有
-    /// attempt 时也是安全的；别人的记录与 holder 一概不碰。
+    /// 语义（保留两种既有行为，同时拒绝拆别人的门）：
+    /// - 自己的记录（card + action 都对上）→ 删掉它，取出并释放本进程的 gate/lease，
+    ///   按 `(card_id, 本进程 pid)` CAS 清 holder，返回 `Ok(true)`。
+    /// - 盘上**没有**记录（派发在写记录之前失败）→ 仍取出并释放本进程的 gate/lease
+    ///   并清自己的 holder（否则进程内句柄永远留在 `Inner` 里，项目卡死在合并门上），
+    ///   返回 `Ok(false)`。
+    /// - 记录存在但属于别的 card/action（或同一张卡的**另一次** action）→ 什么都
+    ///   不碰：不 `take`、不清 holder，返回 `Ok(false)`。一次迟到的旧清理绝不能
+    ///   把同进程为更新动作拿到的 gate/lease 或 holder 拆掉。
+    /// - 记录损坏（读不出来）→ 什么都不碰，传播 `Err`（保守结局：安全门仍在，
+    ///   但调用方必须让人看见）。
     ///
-    /// 返回是否真的删掉了自己的 attempt；attempt CAS 的错误在进程内资源释放完
-    /// 之后原样返回（保守结局：记录仍在，调用方负责让人看见）。
+    /// attempt 的「读-比-删」在同一把 `board.lock` 内完成，guard 在 `take()` 与
+    /// drop OS 锁**之前**释放（满足 `merge.lock -> board.lock`，不跨 `Inner`）。
+    /// 返回是否真的删掉了自己的 attempt。
     pub fn release_dispatch_resources(
         &self,
         card_id: &str,
         action_id: &str,
         take: impl FnOnce() -> (Option<MergeLock>, Option<Lease>),
     ) -> Result<bool, String> {
-        let cleared = crate::merge_attempt::clear_if_matches(&self.state_dir, card_id, action_id);
+        let (release_own_resources, cleared) = {
+            let _board_lock = self.lock_board()?;
+            match crate::merge_attempt::read(&self.state_dir)? {
+                None => (true, false),
+                Some(current) if current.card_id == card_id && current.action_id == action_id => {
+                    let cleared = crate::merge_attempt::clear_if_matches(
+                        &self.state_dir,
+                        card_id,
+                        action_id,
+                    )?;
+                    (true, cleared)
+                }
+                Some(_) => (false, false),
+            }
+        };
+        if !release_own_resources {
+            return Ok(false);
+        }
         let (gate, lease) = take();
         crate::merge_lock::clear_holder_if_matches(&self.state_dir, card_id, std::process::id());
         drop(gate);
         drop(lease);
-        cleared
+        Ok(cleared)
     }
 
     /// 若 holder 仍写着 `card_id`，清掉它（容忍读坏：读不到就不碰）。
@@ -550,6 +614,127 @@ mod tests {
             Some("card-2".to_string()),
             "a foreign card's holder must survive release_dispatch_resources"
         );
+    }
+
+    #[test]
+    fn promote_to_accepted_refuses_uncertain_and_accepted_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = MergeJournal::new(dir.path());
+
+        // `Uncertain` 只能显式恢复：一次迟到的成功回报绝不能把它悄悄升回
+        // `Accepted`，更不能把旧判词带进「已受理」记录。
+        let mut uncertain = record("card-1", "act-1", MergePhase::Uncertain);
+        uncertain.reason = Some("lost reply".to_string());
+        crate::merge_attempt::save(dir.path(), &uncertain).unwrap();
+        let promoted = journal
+            .with_board(|_board, tx| {
+                journal.promote_to_accepted_in_board(tx, "card-1", "act-1", Some("thread-9".into()))
+            })
+            .unwrap();
+        assert!(!promoted, "Uncertain must not be promoted by a late reply");
+        let after = journal.read_attempt().unwrap().unwrap();
+        assert_eq!(after.phase, MergePhase::Uncertain);
+        assert_eq!(after.reason.as_deref(), Some("lost reply"));
+        assert_eq!(after.thread_id.as_deref(), Some("thread-1"));
+
+        // 已经是 `Accepted` 的记录不再升档（幂等的迟到回报返回 false，不重写盘）。
+        let accepted = record("card-1", "act-1", MergePhase::Accepted);
+        crate::merge_attempt::save(dir.path(), &accepted).unwrap();
+        let promoted = journal
+            .with_board(|_board, tx| {
+                journal.promote_to_accepted_in_board(tx, "card-1", "act-1", Some("thread-9".into()))
+            })
+            .unwrap();
+        assert!(!promoted, "Accepted must not be promoted again");
+        let after = journal.read_attempt().unwrap().unwrap();
+        assert_eq!(after.phase, MergePhase::Accepted);
+        assert_eq!(
+            after.thread_id.as_deref(),
+            Some("thread-1"),
+            "a refused promotion must not rewrite the record"
+        );
+    }
+
+    #[test]
+    fn dispatch_release_of_a_same_card_stale_action_never_takes_own_resources() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = MergeJournal::new(dir.path());
+
+        // 同一张卡已经派发了新的 action：迟到的 `act-old` 清理必须什么都不碰，
+        // 否则会把本进程为 `act-new` 拿到的 gate/lease/holder 全拆掉。
+        crate::merge_attempt::save(
+            dir.path(),
+            &record("card-1", "act-new", MergePhase::Pending),
+        )
+        .unwrap();
+        write_holder(dir.path(), "card-1", std::process::id());
+
+        let took = std::cell::Cell::new(false);
+        let cleared = journal
+            .release_dispatch_resources("card-1", "act-old", || {
+                took.set(true);
+                (None, None)
+            })
+            .unwrap();
+        assert!(!cleared, "a stale action must not report as cleared");
+        assert!(
+            !took.get(),
+            "a stale action must not take the newer attempt's gate/lease"
+        );
+        let after = journal.read_attempt().unwrap().unwrap();
+        assert_eq!(after.card_id, "card-1");
+        assert_eq!(after.action_id, "act-new");
+        assert_eq!(
+            journal
+                .read_holder_strict()
+                .unwrap()
+                .map(|holder| holder.card_id),
+            Some("card-1".to_string()),
+            "the newer attempt's holder must be left intact"
+        );
+    }
+
+    #[test]
+    fn dispatch_release_on_a_corrupt_record_neither_takes_nor_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = MergeJournal::new(dir.path());
+        write_holder(dir.path(), "card-1", std::process::id());
+        std::fs::write(dir.path().join(ATTEMPT_FILE), b"{").unwrap();
+
+        let took = std::cell::Cell::new(false);
+        let outcome = journal.release_dispatch_resources("card-1", "act-1", || {
+            took.set(true);
+            (None, None)
+        });
+        assert!(
+            outcome.is_err(),
+            "a corrupt attempt must be reported, not treated as absent"
+        );
+        assert!(!took.get(), "nothing may be taken on a corrupt record");
+        assert!(
+            journal.read_holder_strict().unwrap().is_some(),
+            "a corrupt record must not clear the holder"
+        );
+        assert!(
+            journal.read_attempt().is_err(),
+            "the corrupt record must be left in place"
+        );
+    }
+
+    #[test]
+    fn board_witness_from_another_journal_is_rejected() {
+        let ours = tempfile::tempdir().unwrap();
+        let theirs = tempfile::tempdir().unwrap();
+        let journal = MergeJournal::new(ours.path());
+        let other = MergeJournal::new(theirs.path());
+        let foreign_tx = other
+            .with_board(|_board, tx| {
+                // 拿着别人的见证来动我们的记录必须报错，且不写盘。
+                journal.record_pending_in_board(tx, &record("card-1", "act-1", MergePhase::Pending))
+            })
+            .expect_err("a witness from another journal must be rejected");
+        assert!(foreign_tx.contains("belongs to"), "{foreign_tx}");
+        assert_eq!(journal.read_attempt().unwrap(), None);
     }
 
     #[test]
