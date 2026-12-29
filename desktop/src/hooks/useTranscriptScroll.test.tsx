@@ -506,3 +506,106 @@ describe("useTranscriptScroll: 上滑防颤抖与 ResizeObserver 增量观察", 
     expect(state.scrollTop).toBe(5110);
   });
 });
+
+describe("useTranscriptScroll: 平滑回到底部", () => {
+  it("走原生 smooth scrollTo，动画中途向下的 scroll 事件不打断，到底后恢复跟随", () => {
+    const { result } = renderHook(() => useTranscriptScroll({ ownerKey: "smooth-1" }));
+    const { el, state } = mount(result.current, {
+      scrollHeight: 2000,
+      clientHeight: 500,
+      scrollTop: 200,
+    });
+    scroll(el);
+    expect(result.current.isFollowing()).toBe(false);
+
+    const scrollToSpy = vi.fn();
+    el.scrollTo = scrollToSpy as unknown as typeof el.scrollTo;
+
+    act(() => {
+      result.current.scrollToBottom({ smooth: true });
+    });
+
+    expect(scrollToSpy).toHaveBeenCalledWith({ top: 2000, behavior: "smooth" });
+
+    // 动画推进中的向下 scroll 事件不该被读成用户接管。
+    state.scrollTop = 900;
+    scroll(el);
+    // 平滑动画未结束前，planLayout 不得覆写 scrollTop。
+    let written: number | null = 0;
+    act(() => {
+      written = result.current.planLayout();
+    });
+    expect(written).toBeNull();
+    expect(state.scrollTop).toBe(900);
+
+    // 到达底部 -> 恢复跟随。
+    state.scrollTop = 1500;
+    scroll(el);
+    expect(result.current.isFollowing()).toBe(true);
+  });
+
+  it("动画中途用户用滚轮向上滚动时立即取消平滑滚动，控制权交还用户", () => {
+    const { result } = renderHook(() => useTranscriptScroll({ ownerKey: "smooth-interrupt" }));
+    const { el, state } = mount(result.current, {
+      scrollHeight: 2000,
+      clientHeight: 500,
+      scrollTop: 200,
+    });
+    scroll(el);
+    expect(result.current.isFollowing()).toBe(false);
+
+    const scrollToSpy = vi.fn();
+    el.scrollTo = scrollToSpy as unknown as typeof el.scrollTo;
+    act(() => {
+      result.current.scrollToBottom({ smooth: true });
+    });
+    expect(scrollToSpy).toHaveBeenCalledWith({ top: 2000, behavior: "smooth" });
+
+    // 动画向下推进到 800。
+    state.scrollTop = 800;
+    scroll(el);
+
+    // 用户向上滚轮。
+    act(() => {
+      el.dispatchEvent(new WheelEvent("wheel", { deltaY: -40 }));
+    });
+    state.scrollTop = 720;
+    scroll(el);
+    expect(result.current.isFollowing()).toBe(false);
+    // 取消后用户位置不被任何后续布局计划拽回底部。
+    let written: number | null = 0;
+    act(() => {
+      written = result.current.planLayout();
+    });
+    expect(written).toBeNull();
+    expect(state.scrollTop).toBe(720);
+  });
+
+  it("prefers-reduced-motion 开启时回退到瞬时贴底写入", () => {
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = vi
+      .fn()
+      .mockReturnValue({ matches: true }) as unknown as typeof window.matchMedia;
+    try {
+      const { result } = renderHook(() => useTranscriptScroll({ ownerKey: "smooth-reduced" }));
+      const { el, state } = mount(result.current, {
+        scrollHeight: 2000,
+        clientHeight: 500,
+        scrollTop: 200,
+      });
+      scroll(el);
+      const scrollToSpy = vi.fn();
+      el.scrollTo = scrollToSpy as unknown as typeof el.scrollTo;
+
+      act(() => {
+        result.current.scrollToBottom({ smooth: true });
+      });
+
+      expect(scrollToSpy).not.toHaveBeenCalled();
+      expect(state.scrollTop).toBe(1500);
+      expect(result.current.isFollowing()).toBe(true);
+    } finally {
+      window.matchMedia = origMatchMedia;
+    }
+  });
+});
