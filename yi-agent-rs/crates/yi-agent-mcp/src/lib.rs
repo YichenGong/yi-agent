@@ -10,6 +10,7 @@ mod naming;
 pub mod reload;
 mod reload_tool;
 mod tool;
+mod win_job;
 
 use std::future::Future;
 use std::path::Path;

@@ -456,6 +456,11 @@ impl Supervisor {
         crate::win_job::configure_suspended_no_window(&mut command);
         #[cfg(not(windows))]
         yi_agent_paths::process_util::configure_no_window(&mut command);
+        // Unix: the plugin leads its own process group so `stop()` / `Drop`
+        // can kill the whole tree (`kill(-pgid)`), including grandchildren; on
+        // Linux also arm PR_SET_PDEATHSIG so it dies with the supervisor.
+        #[cfg(unix)]
+        configure_process_group(&mut command);
 
         #[cfg_attr(not(windows), allow(unused_mut))]
         let mut child = command.spawn()?;
@@ -506,6 +511,10 @@ impl Supervisor {
                     tracing::warn!(plugin = %name, %error, "could not terminate plugin job object");
                 }
             }
+            // On Unix the plugin leads its own process group: kill the whole
+            // group so grandchildren do not outlive it.
+            #[cfg(unix)]
+            kill_process_group(running.child.id());
             let _ = running.child.kill();
             let _ = running.child.wait();
             if let Some(socket) = running.query_socket.as_deref() {
@@ -531,6 +540,8 @@ impl Drop for Supervisor {
             if let Some(job) = self.spawned_job.take() {
                 let _ = job.terminate(1);
             }
+            #[cfg(unix)]
+            kill_process_group(child.id());
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -538,6 +549,50 @@ impl Drop for Supervisor {
         {
             self.spawned_job = None;
         }
+    }
+}
+
+/// Put a plugin child in its own process group (`setpgid(0, 0)`) and, on
+/// Linux, arm `PR_SET_PDEATHSIG(SIGKILL)` so it dies with the supervisor even
+/// if the supervisor crashes. The `getppid` check closes the fork→prctl race.
+#[cfg(unix)]
+fn configure_process_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    #[cfg(target_os = "linux")]
+    let parent_pid = unsafe { libc::getpid() };
+    // SAFETY: `pre_exec` only calls async-signal-safe syscalls.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setpgid(0, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    // The parent died between fork and prctl: do not linger.
+                    libc::_exit(128 + libc::SIGKILL);
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Force-kills the child's whole process group (the child leads it via
+/// [`configure_process_group`]).
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    // SAFETY: `-pid` names the process group led by this supervisor's own
+    // child; kill only sends a signal.
+    unsafe {
+        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
     }
 }
 
@@ -812,6 +867,82 @@ mod tests {
             "退避必须落在 [restart_backoff_ms, restart_backoff_max_ms] 内，实际 {observed:?}"
         );
         let _ = manifest;
+    }
+
+    #[cfg(unix)]
+    fn wait_for_pid_file(path: &Path, timeout: Duration) -> Option<u32> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                return Some(pid);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_dead(pid: u32, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+            if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// 停掉插件子进程时，必须连带回收它在同一进程组里留下的孙进程。
+    #[cfg(unix)]
+    #[test]
+    fn stop_reaps_plugin_grandchildren() {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path();
+        let pidfile = workdir.join("grandchild.pid");
+        let script = format!(
+            "sleep 30 >/dev/null 2>&1 & echo $! > '{}'; exec sleep 30",
+            pidfile.display()
+        );
+        let manifests = workdir.join(".yi-agent/supervisors");
+        std::fs::create_dir_all(&manifests).unwrap();
+        let json = serde_json::json!({
+            "name": "demo",
+            "command": "/bin/sh",
+            "args": ["-c", script],
+            "switch_key": "demo_on",
+            "restart_backoff_ms": 40,
+            "restart_backoff_max_ms": 160,
+            "stop_when_disabled": true,
+            "always_on": true,
+        })
+        .to_string();
+        std::fs::write(manifests.join("demo.json"), &json).unwrap();
+
+        let mut supervisor = supervisor_for(workdir);
+        supervisor.reconcile();
+        assert_eq!(supervisor.running_count(), 1, "manifest must be spawned");
+        let grandchild = wait_for_pid_file(&pidfile, Duration::from_secs(5))
+            .expect("the plugin must write its grandchild pid");
+
+        supervisor.stop_all();
+        assert_eq!(supervisor.running_count(), 0, "child must be stopped");
+
+        let dead = wait_dead(grandchild, Duration::from_millis(500));
+        if !dead {
+            let _ = unsafe { libc::kill(grandchild as libc::pid_t, libc::SIGKILL) };
+        }
+        assert!(
+            dead,
+            "stop_all() must reap the plugin's grandchild {grandchild}"
+        );
     }
 }
 
