@@ -25,8 +25,8 @@ use crate::inbox::{self, InboxOutcome};
 use crate::lease::{self, Lease};
 use crate::merge;
 use crate::persist;
-use crate::resident;
 use crate::worktree::{ensure_worktree, slugify};
+use yi_agent_store::resident;
 
 #[cfg(test)]
 use merge_queue::can_release_merge;

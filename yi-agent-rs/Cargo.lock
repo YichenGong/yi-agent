@@ -5064,11 +5064,9 @@ name = "yi-agent-kanban-ipc"
 version = "0.1.28"
 dependencies = [
  "libc",
- "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
- "yi-agent-paths",
  "yi-agent-plugin-wire",
  "yi-agent-store",
 ]
@@ -5088,7 +5086,6 @@ dependencies = [
  "yi-agent-kanban-core",
  "yi-agent-kanban-ipc",
  "yi-agent-paths",
- "yi-agent-plugin-wire",
  "yi-agent-store",
 ]
 
@@ -5269,8 +5266,8 @@ dependencies = [
  "tracing",
  "windows-sys 0.59.0",
  "yi-agent-flags",
+ "yi-agent-kanban-ipc",
  "yi-agent-paths",
- "yi-agent-plugin-wire",
  "yi-agent-store",
 ]
 

@@ -12,8 +12,8 @@
 //! left by a dead plugin would look owned by an unrelated process and the quota
 //! would be permanently short by one.
 //!
-//! All locking goes through [`crate::file_lock`], the crate's single `flock`
-//! site. That module also owns the "never unlink the lock file" rule: deleting a
+//! All locking goes through [`yi_agent_paths::flock`], the workspace's single
+//! `flock` site. That module also owns the "never unlink the lock file" rule: deleting a
 //! lock file lets one process keep the old inode locked while another locks a
 //! fresh inode at the same path, which is no lock at all.
 
@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 pub struct Lease {
     /// Closing this descriptor is the entire release protocol, so it is never
     /// read — only kept alive for as long as the lease is held.
-    _lock: crate::file_lock::FileLock,
+    _lock: yi_agent_paths::flock::FileLock,
     path: PathBuf,
 }
 
@@ -73,11 +73,11 @@ pub fn acquire_in(dir: &Path, limit: usize) -> Option<Lease> {
         // be taken for a real reason". Only the former should move us on to the
         // next slot; the latter stops the scan so the failure is visible instead
         // of being reported as a full pool.
-        match crate::file_lock::FileLock::try_lock(&path) {
-            Ok(crate::file_lock::TryLockOutcome::Acquired(lock)) => {
+        match yi_agent_paths::flock::try_lock(&path) {
+            Ok(yi_agent_paths::flock::TryLockOutcome::Acquired(lock)) => {
                 return Some(Lease { _lock: lock, path });
             }
-            Ok(crate::file_lock::TryLockOutcome::Contended) => continue,
+            Ok(yi_agent_paths::flock::TryLockOutcome::Contended) => continue,
             Err(_) => return None,
         }
     }

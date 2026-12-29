@@ -567,29 +567,16 @@ fn read_write_key(
 /// `preferences.json` 同时被桌面侧车、kanban 插件与其它实例读写，只靠进程内
 /// 串行化会互相覆盖掉顶层键；`pairing.json` / `local-device.json` 同理。
 /// 锁文件永不 unlink（删文件会让旧 inode 与新 inode 同时被两个进程持有）。
-/// 返回的 `File` 只用于保活，drop 关闭描述符即释放锁。
-pub(crate) fn acquire_cross_process_lock(path: &Path) -> std::io::Result<std::fs::File> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+/// 返回的 guard 只用于保活，drop 关闭描述符即释放锁。
+pub(crate) fn acquire_cross_process_lock(
+    path: &Path,
+) -> std::io::Result<yi_agent_paths::flock::FileLock> {
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("preferences.json");
     let lock_path = path.with_file_name(format!(".{file_name}.lock"));
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)?;
-    loop {
-        match file.lock() {
-            Ok(()) => return Ok(file),
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
-    }
+    yi_agent_paths::flock::lock_blocking(&lock_path)
 }
 
 /// 写入一个顶层键（保留其余键），[`read_write_key`] 的薄封装。

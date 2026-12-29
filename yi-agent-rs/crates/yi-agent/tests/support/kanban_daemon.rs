@@ -290,12 +290,11 @@ fn serve_one(mut stream: UnixStream, reply: StubReply, count: &AtomicUsize, stop
         return;
     }
     // 只有解码出完整 Status 请求才算一次探测；否则半截连接会虚增计数。
-    let Ok(envelope) =
-        serde_json::from_str::<yi_agent_kanban_ipc::wire::RequestEnvelope>(line.trim())
+    let Ok(envelope) = serde_json::from_str::<yi_agent_store::ipc::RequestEnvelope>(line.trim())
     else {
         return;
     };
-    if !matches!(envelope.command, yi_agent_kanban_ipc::wire::Command::Status) {
+    if !matches!(envelope.command, yi_agent_store::ipc::IpcRequest::Status) {
         return;
     }
     count.fetch_add(1, Ordering::SeqCst);
@@ -311,16 +310,17 @@ fn serve_one(mut stream: UnixStream, reply: StubReply, count: &AtomicUsize, stop
         }
         StubReply::Status | StubReply::BusinessError => {
             let result = match reply {
-                StubReply::Status => yi_agent_kanban_ipc::wire::Reply::Status {
+                StubReply::Status => yi_agent_store::ipc::IpcResponse::Status {
                     high_water_event_id: 0,
+                    live_apply_version: None,
                 },
-                _ => yi_agent_kanban_ipc::wire::Reply::Error {
-                    code: "TestOnly".into(),
+                _ => yi_agent_store::ipc::IpcResponse::Error {
+                    code: yi_agent_store::ipc::IpcErrorCode::Internal,
                     message: None,
                 },
             };
-            let response = yi_agent_kanban_ipc::wire::ResponseEnvelope {
-                protocol_version: yi_agent_kanban_ipc::wire::PROTOCOL_VERSION,
+            let response = yi_agent_store::ipc::ResponseEnvelope {
+                protocol_version: yi_agent_store::ipc::PROTOCOL_VERSION,
                 request_id: envelope.request_id,
                 event_id: None,
                 event: None,

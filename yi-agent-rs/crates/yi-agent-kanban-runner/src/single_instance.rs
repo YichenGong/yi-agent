@@ -15,7 +15,7 @@ const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200)
 #[derive(Debug)]
 pub struct InstanceLock {
     /// 持有 `plugin.lock` 的排他锁；drop 关闭描述符即释放。
-    _lock: crate::file_lock::FileLock,
+    _lock: yi_agent_paths::flock::FileLock,
     path: PathBuf,
 }
 
@@ -34,11 +34,11 @@ impl InstanceLock {
 /// 文件会让另一个进程在旧 inode 上持锁、在新 inode 上再取到锁，等于没锁。
 pub fn acquire(state_dir: &Path) -> Option<InstanceLock> {
     let path = state_dir.join("plugin.lock");
-    match crate::file_lock::FileLock::try_lock(&path) {
-        Ok(crate::file_lock::TryLockOutcome::Acquired(lock)) => {
+    match yi_agent_paths::flock::try_lock(&path) {
+        Ok(yi_agent_paths::flock::TryLockOutcome::Acquired(lock)) => {
             Some(InstanceLock { _lock: lock, path })
         }
-        Ok(crate::file_lock::TryLockOutcome::Contended) | Err(_) => None,
+        Ok(yi_agent_paths::flock::TryLockOutcome::Contended) | Err(_) => None,
     }
 }
 
@@ -48,11 +48,11 @@ pub fn acquire(state_dir: &Path) -> Option<InstanceLock> {
 /// 在超时后打印一行原因并退出，阻塞式 `flock` 拿不到这个「放弃」的时机。
 pub fn acquire_within(state_dir: &Path, budget: std::time::Duration) -> Option<InstanceLock> {
     let path = state_dir.join("plugin.lock");
-    match crate::file_lock::FileLock::try_lock_within(&path, budget, POLL_INTERVAL) {
-        Ok(crate::file_lock::TryLockOutcome::Acquired(lock)) => {
+    match yi_agent_paths::flock::try_lock_within(&path, budget, POLL_INTERVAL) {
+        Ok(yi_agent_paths::flock::TryLockOutcome::Acquired(lock)) => {
             Some(InstanceLock { _lock: lock, path })
         }
-        Ok(crate::file_lock::TryLockOutcome::Contended) | Err(_) => None,
+        Ok(yi_agent_paths::flock::TryLockOutcome::Contended) | Err(_) => None,
     }
 }
 

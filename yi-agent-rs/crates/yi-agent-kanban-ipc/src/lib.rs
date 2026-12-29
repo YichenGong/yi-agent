@@ -1,20 +1,16 @@
-//! Superpowers 看板的 IPC 线格式客户端。
+//! Superpowers 看板的插件查询服务端与插件 socket 路径解析。
 //!
-//! 协议结构手写，传输层复用 `yi-agent-store` 的 [`LocalListener`] /
-//! [`LocalStream`]：Unix 上是 Unix domain socket，Windows 上是 Named Pipe。
-//! 协议版本在信封里校验，不匹配即报错，不做兼容猜测。
+//! 这里不再承载任何业务线格式：宿主 daemon 的探活与业务调用统一走
+//! `yi-agent-store::ipc`（[`send_status_until`] 等）。本 crate 拥有
+//! `plugin.query` 的插件查询服务端（[`server`]）、客户端（[`query_client`]）
+//! 与插件通道的 socket 落点规则（[`socket`]），传输层复用 `yi-agent-store`
+//! 的 [`LocalListener`] / [`LocalStream`]（Unix 上是 Unix domain socket，
+//! Windows 上是 Named Pipe）。
+//!
+//! [`send_status_until`]: yi_agent_store::ipc::send_status_until
 
-pub mod client;
-/// 宿主业务 daemon 的 socket 地址解析（与本 crate 的查询通道规则分开）。
-pub mod daemon_socket;
+pub mod query_client;
 pub mod server;
 pub mod socket;
-/// Status 探活的有界 IO（crate 私有）。
-#[cfg(unix)]
-mod status_io;
-#[cfg(windows)]
-#[path = "status_io_windows.rs"]
-mod status_io;
 
 pub use yi_agent_store::ipc::transport::{LocalListener, LocalStream};
-pub mod wire;

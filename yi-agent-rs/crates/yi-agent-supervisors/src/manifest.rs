@@ -1,7 +1,5 @@
 use std::path::{Path, PathBuf};
 
-use sha2::{Digest, Sha256};
-
 use serde::Deserialize;
 
 /// 清单解析失败的原因。
@@ -130,9 +128,9 @@ impl SupervisorManifest {
     /// 展开查询 socket 的占位符，并按**socket 通道**的规则做长度回退。未声明 → `None`。
     ///
     /// 深路径下直接拼接会超过 `sun_path` 上限，进程根本 bind 不上，调用方就会一直
-    /// 答「服务不可用」。规则是哈希**展开后的直接路径**（不是目录），前缀
-    /// `plugin-`：插件侧的 `yi-agent-kanban-ipc::socket::plugin_socket_for` 用
-    /// 同一套规则，两边拿到同一个字符串才谈得上互通。
+    /// 答「服务不可用」。规则由 [`yi_agent_kanban_ipc::socket::plugin_socket_for`]
+    /// 单一定义（哈希**展开后的直接路径**，前缀 `plugin-`），宿主与插件共用同一份
+    /// 实现，因此不会再漂移。
     ///
     /// `sun_path` 是 Unix 的地址长度上限；Windows 上路径会被映射到 Named Pipe，
     /// 长度不构成约束，因此限额只在 Unix 上施加（与插件侧 `cfg!(unix)` 一致）。
@@ -148,7 +146,14 @@ impl SupervisorManifest {
                 .replace("{state_dir}", &state_dir.to_string_lossy())
                 .replace("{runtime_dir}", &runtime_dir.to_string_lossy()),
         );
-        Some(resolve_plugin_socket(&expanded))
+        Some(
+            yi_agent_kanban_ipc::socket::plugin_socket_for(&expanded).map_err(|error| {
+                SocketPathTooLong {
+                    path: error.path,
+                    limit: error.limit,
+                }
+            }),
+        )
     }
 
     /// 展开 `{workdir}` / `{state_dir}` / `{runtime_dir}` 占位。
@@ -164,8 +169,8 @@ impl SupervisorManifest {
 
 /// 查询 socket 回退后仍超长。
 ///
-/// 与插件侧 `yi-agent-kanban-ipc::socket::SocketPathError` 是同一件事的两份
-/// 实现——插件零 `yi-agent-*` 依赖，规则只能各自手写，靠跨端一致性测试锁住。
+/// 由 [`yi_agent_kanban_ipc::socket::SocketPathError`] 转换而来，保留本 crate
+/// 既有的公开类型与 Display 文案（调用方按 `Some(Err(error))` 匹配并打印它）。
 #[derive(Debug)]
 pub struct SocketPathTooLong {
     pub path: String,
@@ -186,44 +191,8 @@ impl std::fmt::Display for SocketPathTooLong {
 
 impl std::error::Error for SocketPathTooLong {}
 
-/// `sun_path` 上限（不含结尾 NUL）。与插件侧同值。
-pub const MAX_SOCKET_PATH_BYTES: usize = 103;
-
-/// 插件通道的 socket 规则：直通 → `$TMPDIR/plugin-<sha256(直接路径)[..16]>.sock` → 报错。
-///
-/// **不要**把它和 `yi-agent-store::ipc::socket_path_for` 合并：后者是 daemon 自己的
-/// socket，前缀 `yi-agent-`、哈希 `runtime_dir`，用途不同。
-fn resolve_plugin_socket(direct: &Path) -> Result<PathBuf, SocketPathTooLong> {
-    // `sun_path` is a Unix address limit. On Windows the path is mapped onto
-    // a Named Pipe by hashing, so its length is not a binding constraint.
-    resolve_plugin_socket_for_platform(cfg!(unix), direct, &std::env::temp_dir())
-}
-
-/// 共用内核：`enforce_unix_limit` 为假时不施加任何长度约束，直接路径原样返回。
-///
-/// 与插件侧 `yi-agent-kanban-ipc::socket::plugin_socket_for` 的 `cfg!(unix)`
-/// 判据一致；做成参数就能在任意平台上测到两条分支。
-fn resolve_plugin_socket_for_platform(
-    enforce_unix_limit: bool,
-    direct: &Path,
-    temp_dir: &Path,
-) -> Result<PathBuf, SocketPathTooLong> {
-    if !enforce_unix_limit || direct.as_os_str().len() <= MAX_SOCKET_PATH_BYTES {
-        return Ok(direct.to_path_buf());
-    }
-
-    let digest = Sha256::digest(direct.as_os_str().as_encoded_bytes());
-    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    let fallback = temp_dir.join(format!("plugin-{}.sock", &hex[..16]));
-
-    if fallback.as_os_str().len() > MAX_SOCKET_PATH_BYTES {
-        return Err(SocketPathTooLong {
-            path: fallback.display().to_string(),
-            limit: MAX_SOCKET_PATH_BYTES,
-        });
-    }
-    Ok(fallback)
-}
+/// `sun_path` 上限（不含结尾 NUL）。与插件侧同值；直接引用 kanban-ipc 的单一定义。
+pub const MAX_SOCKET_PATH_BYTES: usize = yi_agent_kanban_ipc::socket::MAX_SOCKET_PATH_BYTES;
 
 /// 读清单目录：目录缺失→空；单个文件坏→跳过并记 warning（绝不 panic）。
 /// 结果按 `name` 排序，保证调用方看到稳定的顺序。
@@ -458,47 +427,6 @@ mod tests {
                 "非 Unix 上宿主与插件都必须原样使用直接路径"
             );
         }
-    }
-
-    /// 两条分支都能在任意平台上测到：限额开 → 回退到 `$TMPDIR/plugin-<hash>.sock`；
-    /// 限额关（Windows）→ 直接路径原样返回。与插件侧 `resolve_for_platform` 同构。
-    #[test]
-    fn the_platform_limit_controls_whether_a_long_path_falls_back() {
-        let direct = PathBuf::from(contract_str(
-            &contract().expect("contract file is present"),
-            "expected_direct_path",
-        ));
-        assert!(
-            direct.as_os_str().len() > MAX_SOCKET_PATH_BYTES,
-            "precondition: 直接路径必须越界"
-        );
-
-        // 短 temp dir 才能让回退结果落在 103 字节内（macOS 的 `$TMPDIR` 很长）。
-        #[cfg(unix)]
-        let temp = tempfile::Builder::new()
-            .prefix("ms")
-            .tempdir_in("/tmp")
-            .unwrap();
-        #[cfg(not(unix))]
-        let temp = tempfile::tempdir().unwrap();
-        let short_temp = temp.path();
-
-        let with_limit = resolve_plugin_socket_for_platform(true, &direct, short_temp)
-            .expect("fallback fits under short temp");
-        assert_ne!(with_limit, direct);
-        assert_eq!(with_limit.parent().unwrap(), short_temp);
-        assert!(with_limit.as_os_str().len() <= MAX_SOCKET_PATH_BYTES);
-        assert!(
-            with_limit
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("plugin-")
-        );
-
-        let without_limit = resolve_plugin_socket_for_platform(false, &direct, short_temp)
-            .expect("no limit applies off Unix");
-        assert_eq!(without_limit, direct, "限额关闭时长路径必须原样保留");
     }
 
     #[test]

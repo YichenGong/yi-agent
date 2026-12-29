@@ -2,8 +2,8 @@
 //!
 //! 与 `plugin.lock` 同理由：flock 由内核在持有进程退出（含 SIGKILL）时释放，
 //! PID 文件做不到。锁文件在释放时**不 unlink**，否则会出现两个 inode 各持锁。
-//! 锁本身统一走 [`crate::file_lock`]——crate 内唯一调用 `flock` 的地方，它负责
-//! 打开方式与「永不 unlink」这两条硬不变量。
+//! 锁本身统一走 [`yi_agent_paths::flock`]——全工作区唯一调用文件锁原语的地方，
+//! 它负责打开方式与「永不 unlink」这两条硬不变量。
 
 use std::fs::File;
 use std::io::Write;
@@ -14,7 +14,7 @@ use yi_agent_paths::fs_atomic::replace_file_atomic;
 
 pub struct MergeLock {
     /// 关闭这个描述符就是全部释放协议，所以它从不被读——只为把锁按住而保活。
-    _lock: crate::file_lock::FileLock,
+    _lock: yi_agent_paths::flock::FileLock,
     path: PathBuf,
 }
 
@@ -237,14 +237,14 @@ pub fn acquire_with_holder(state_dir: &Path, card_id: &str) -> Result<MergeAttem
 ///
 /// 锁随 fd 关闭由内核释放（含 `SIGKILL`），所以**不在 drop 时 unlink**：删除
 /// 文件会让另一个进程在旧 inode 上持锁、在新 inode 上再取到锁，等于没锁。
-/// 父目录由 [`crate::file_lock::FileLock::try_lock`] 负责创建。
+/// 父目录由 [`yi_agent_paths::flock::try_lock`] 负责创建。
 pub fn acquire(state_dir: &Path) -> Option<MergeLock> {
     let path = state_dir.join("merge.lock");
-    match crate::file_lock::FileLock::try_lock(&path) {
-        Ok(crate::file_lock::TryLockOutcome::Acquired(lock)) => {
+    match yi_agent_paths::flock::try_lock(&path) {
+        Ok(yi_agent_paths::flock::TryLockOutcome::Acquired(lock)) => {
             Some(MergeLock { _lock: lock, path })
         }
-        Ok(crate::file_lock::TryLockOutcome::Contended) | Err(_) => None,
+        Ok(yi_agent_paths::flock::TryLockOutcome::Contended) | Err(_) => None,
     }
 }
 

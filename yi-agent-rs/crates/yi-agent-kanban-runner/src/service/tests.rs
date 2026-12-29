@@ -5444,8 +5444,7 @@ fn next_launch_waiting_on_board_lock_does_not_block_inner() {
     let state_dir = service.state_dir.clone();
 
     // 预先占住 board.lock，迫使 next_launch 阻塞在阶段 1 的 with_board 上。
-    let board_lock =
-        crate::file_lock::FileLock::lock_blocking(&state_dir.join("board.lock")).unwrap();
+    let board_lock = yi_agent_paths::flock::lock_blocking(&state_dir.join("board.lock")).unwrap();
 
     let service_bg = std::sync::Arc::clone(&service);
     let launch_thread = std::thread::spawn(move || service_bg.next_launch(1, chrono::Local::now()));

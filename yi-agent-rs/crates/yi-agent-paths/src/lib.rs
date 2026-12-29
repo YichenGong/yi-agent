@@ -163,6 +163,7 @@ pub fn canonicalize_clean(path: &Path) -> std::io::Result<PathBuf> {
     Ok(strip_verbatim_prefix(&canonical))
 }
 
+pub mod flock;
 pub mod fs_atomic;
 pub mod process_util;
 

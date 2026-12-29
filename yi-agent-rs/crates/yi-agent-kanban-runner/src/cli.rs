@@ -1365,66 +1365,20 @@ fn query_live_daemon(
     method: &str,
     params: &serde_json::Value,
 ) -> Option<Result<serde_json::Value, String>> {
-    use std::io::{BufRead, BufReader, Write};
-
     let socket = match yi_agent_kanban_ipc::server::socket_path(state_dir) {
         Ok(socket) => socket,
         // 解析不出地址只可能是配置错误，不是「daemon 恰好不在」。
         Err(error) => return Some(Err(format!("could not resolve the query socket: {error}"))),
     };
-    let mut stream = match yi_agent_kanban_ipc::LocalStream::connect(&socket) {
-        Ok(stream) => stream,
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            return None;
-        }
-        Err(error) => {
-            return Some(Err(format!(
-                "could not connect to the plugin at {}: {error}",
-                socket.display()
-            )));
-        }
-    };
-    // 有界应答：daemon 卡住时不该让 CLI 永远挂着。
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
-    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
-    let request = match yi_agent_plugin_wire::encode_request(method, params.clone()) {
-        Ok(bytes) => bytes,
-        // 帧本身编不出来（例如参数深到序列化失败）：此时「有没有发出去」是确定的
-        // ——没发——但这是配置/参数问题，不是「daemon 恰好不在」，所以照旧报错。
-        Err(error) => return Some(Err(format!("could not encode the query: {error}"))),
-    };
-    if let Err(error) = stream.write_all(&request) {
-        return Some(Err(format!("could not send the query: {error}")));
-    }
-    if let Err(error) = stream.flush() {
-        return Some(Err(format!("could not flush the query: {error}")));
-    }
-    let mut line = String::new();
-    match BufReader::new(stream).read_line(&mut line) {
-        Ok(0) => Some(Err(
-            "the plugin closed the connection without answering".to_string()
-        )),
-        Ok(_) => Some(decode_query_reply(&line)),
-        Err(error) => Some(Err(format!("could not read the plugin's reply: {error}"))),
-    }
-}
-
-/// 把一行 `plugin.result` / `plugin.error` 解成 `Result<Value, String>`。
-///
-/// 信封形状由 `yi_agent_plugin_wire` 统一判定：`plugin.result` 取 `value`，
-/// `plugin.error` 取 `error`（原样回传，不再包装），其余一律报错。
-fn decode_query_reply(line: &str) -> Result<serde_json::Value, String> {
-    match yi_agent_plugin_wire::decode_reply(line.as_bytes()) {
-        Ok(yi_agent_plugin_wire::PluginQueryReply::Result { value }) => Ok(value),
-        Ok(yi_agent_plugin_wire::PluginQueryReply::Error { error }) => Err(error),
-        Err(error) => Err(format!(
-            "unexpected or malformed reply from the plugin: {error}"
-        )),
+    match yi_agent_kanban_ipc::query_client::query(
+        &socket,
+        method,
+        params,
+        std::time::Duration::from_secs(10),
+    ) {
+        Ok(value) => Some(Ok(value)),
+        Err(error) if error.is_not_listening() => None,
+        Err(error) => Some(Err(error.to_string())),
     }
 }
 
@@ -1867,7 +1821,7 @@ fn run_daemon(args: Args) -> i32 {
     //
     // 这一步同时是探测循环的前提：有了确定的地址，后面的失败诊断才能打印
     // "到底探的是哪条路径"，而不是把不可达、超时、协议不符压成一句 daemon is gone。
-    let daemon = match yi_agent_kanban_ipc::client::socket_path(&args.runtime_dir) {
+    let daemon = match yi_agent_store::ipc::socket_path_for(&args.runtime_dir) {
         Ok(socket) => {
             eprintln!("yi-agent kanban: daemon socket at {}", socket.display());
             Arc::new(BoardDaemon::new(socket))
@@ -2005,8 +1959,8 @@ mod tests {
         DepsOp, Duration, KanbanCli, RecoverArgs, STATE_DIR_ENV, Subcommand, card_state_label,
         command_add, command_add_merge, command_archive, command_deps, command_done, command_list,
         command_manifest, command_merge_request, command_prequeued, command_promote, command_purge,
-        command_set_switch, command_state, decode_query_reply, default_state_dir,
-        effective_interval, parse_subcommand, resolve_default_state_dir,
+        command_set_switch, command_state, default_state_dir, effective_interval, parse_subcommand,
+        resolve_default_state_dir,
     };
     #[cfg(unix)]
     use super::{command_merge_recover, sweep_one_socket, sweep_stale_sockets};
@@ -2798,21 +2752,6 @@ mod tests {
         .expect_err("offline recovery must not silently change the card state");
         assert!(error.contains("online"), "{error}");
         assert!(error.contains("state"), "{error}");
-    }
-
-    /// 应答帧的解码：`plugin.result` 取 `value`，`plugin.error` 取 `error`，
-    /// 其余一律报错。这是在线路径唯一读错就会「把失败当成功」的地方。
-    #[test]
-    fn decode_query_reply_reads_results_errors_and_rejects_unknown_frames() {
-        let ok = decode_query_reply(r#"{"type":"plugin.result","value":{"status":"recovered"}}"#)
-            .unwrap();
-        assert_eq!(ok["status"], "recovered");
-
-        let error = decode_query_reply(r#"{"type":"plugin.error","error":"boom"}"#).unwrap_err();
-        assert_eq!(error, "boom");
-
-        assert!(decode_query_reply(r#"{"type":"plugin.other"}"#).is_err());
-        assert!(decode_query_reply("not json").is_err());
     }
 
     #[test]

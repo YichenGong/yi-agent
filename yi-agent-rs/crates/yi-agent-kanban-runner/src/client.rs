@@ -1,13 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use yi_agent_kanban_ipc::client::{self, ClientError};
-use yi_agent_kanban_ipc::wire::{Command, Reply};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CreatedSession {
-    pub session_id: String,
-    pub root_task_id: String,
-}
+use yi_agent_store::deadline::Deadline;
+use yi_agent_store::ipc::{self, IpcError};
 
 #[derive(Debug, Clone)]
 pub struct BoardDaemon {
@@ -25,68 +19,23 @@ impl BoardDaemon {
     /// 之前的 `bool` 把不可达、协议不符、超时压成同一句「daemon is gone」，
     /// 现场无法区分是 daemon 真没了还是插件探错了地址。
     ///
+    /// 走宿主业务协议的唯一探活入口 [`yi_agent_store::ipc::send_status_until`]：
+    /// 它返回原始 `IpcResponse`，业务 `IpcResponse::Error` 也仍是 `Ok(..)`——
+    /// daemon 答了话就说明它还活着；只有传输错误、超时、坏帧或信封身份不匹配
+    /// 才返回 `Err`。
+    ///
     /// 预算 2 秒：连接、写、读共享这一个截止时间（spec §7 A11）。
-    pub fn probe(&self) -> Result<(), ClientError> {
-        client::send_status_with_budget(&self.socket, std::time::Duration::from_secs(2))
-            .map(|_reply| ())
+    pub fn probe(&self) -> Result<(), IpcError> {
+        ipc::send_status_until(
+            &self.socket,
+            &Deadline::after(std::time::Duration::from_secs(2)),
+        )
+        .map(|_response| ())
     }
 
     /// 探测用的实际地址，供诊断行原样打印。
     pub fn socket(&self) -> &Path {
         &self.socket
-    }
-
-    /// Asks the daemon for a new autonomous session in `workdir`.
-    pub fn create_session(
-        &self,
-        objective: &str,
-        workdir: &Path,
-    ) -> Result<CreatedSession, ClientError> {
-        match client::send(
-            &self.socket,
-            Command::CreateAutonomousSession {
-                objective: objective.to_owned(),
-                workdir: workdir.to_string_lossy().to_string(),
-            },
-        )? {
-            Reply::AutonomousSessionCreated {
-                session_id,
-                root_task_id,
-            } => Ok(CreatedSession {
-                session_id,
-                root_task_id,
-            }),
-            Reply::Error { code, message } => Err(ClientError::Malformed(format!(
-                "daemon refused the session: {code}: {}",
-                message.unwrap_or_default()
-            ))),
-            other => Err(ClientError::Malformed(format!(
-                "unexpected reply to CreateAutonomousSession: {other:?}"
-            ))),
-        }
-    }
-
-    /// The daemon's state string for `task_id`, or `None` when it is not listed.
-    pub fn task_state(&self, task_id: &str) -> Result<Option<String>, ClientError> {
-        match client::send(
-            &self.socket,
-            Command::ListTaskSummaries {
-                session_id: None,
-                active_only: false,
-            },
-        )? {
-            Reply::TaskSummaries { tasks } => Ok(tasks
-                .into_iter()
-                .find(|task| task.task_id == task_id)
-                .map(|task| task.state)),
-            Reply::Error { code, message } => Err(ClientError::Malformed(format!(
-                "daemon refused the task listing: {code}: {}",
-                message.unwrap_or_default()
-            ))),
-            other => Err(ClientError::Malformed(format!(
-                "unexpected reply to ListTaskSummaries: {other:?}"
-            ))),
-        }
     }
 }
 
@@ -96,7 +45,9 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
     use std::time::{Duration, Instant};
-    use yi_agent_kanban_ipc::wire::{PROTOCOL_VERSION, RequestEnvelope, ResponseEnvelope};
+    use yi_agent_store::ipc::{
+        IpcErrorCode, IpcRequest, IpcResponse, PROTOCOL_VERSION, RequestEnvelope, ResponseEnvelope,
+    };
 
     fn short_root(prefix: &str) -> tempfile::TempDir {
         tempfile::Builder::new()
@@ -131,13 +82,17 @@ mod tests {
                             .unwrap();
                         let request: RequestEnvelope =
                             serde_json::from_str(line.trim()).expect("request is JSON");
+                        assert!(
+                            matches!(request.command, IpcRequest::Status),
+                            "the probe must send Status"
+                        );
                         let reply = ResponseEnvelope {
                             protocol_version: PROTOCOL_VERSION,
                             request_id: request.request_id,
                             event_id: None,
                             event: None,
-                            result: yi_agent_kanban_ipc::wire::Reply::Error {
-                                code: "TestOnly".into(),
+                            result: IpcResponse::Error {
+                                code: IpcErrorCode::Internal,
                                 message: None,
                             },
                         };
@@ -176,7 +131,7 @@ mod tests {
         let daemon = BoardDaemon::new(root.path().join("absent.sock"));
         let error = daemon.probe().expect_err("no listener must fail");
         match error {
-            ClientError::Io(error) => assert!(
+            IpcError::Io(error) => assert!(
                 matches!(
                     error.kind(),
                     std::io::ErrorKind::NotFound
