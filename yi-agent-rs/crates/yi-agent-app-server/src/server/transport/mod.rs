@@ -160,6 +160,9 @@ where
         peer_inbox,
         peer_gate,
         persistent_gate,
+        // 重启自动续跑实验开关。每请求现读的闭包；运行期账本写盘与
+        // `initialize` 能力位都经它。
+        auto_resume_gate,
     } = attachments;
     // 活跃父来源表:一个进程一份。driver 在会话 attach / 每轮刷新后把发布器放进
     // 这里,resolver 优先读它;只有父不在本进程驱动时才冷读磁盘。
@@ -202,6 +205,13 @@ where
             }
         }
     };
+    // 实时运行态账本：一个进程一份。运行期 turn 状态变化同步落盘，重启后由下方
+    // 的 `run_boot_auto_resume` 读取并投递续跑。
+    let active_ledger =
+        std::sync::Arc::new(crate::active_session_ledger::ActiveSessionLedger::new(
+            &resident_dir,
+            std::sync::Arc::clone(&auto_resume_gate),
+        ));
     // 每个项目一把 `session-driver.lock`，跨拍缓存：同一项目同一时刻至多一个宿主
     // 问 `driver/next`。与 `drivers` 一样只被主循环的 tick 分支读写。
     let mut driver_locks: HashMap<PathBuf, yi_agent_store::flock::FileLock> = HashMap::new();
@@ -500,6 +510,50 @@ where
         }
     }
 
+    // 启动自动续跑（Spec §3.3.1）：在所有共享状态就绪后、进入 `select!` 主循环与
+    // 首次 `driver_tick` 之前执行。看板实现卡在 `driver_tick` 观测前就已进入
+    // `threads` 并处于 `Running`，不会被误判为 stale；手工会话也立刻可被
+    // `thread/listAll` 看到 `status: "running"`。开关关闭时该调用零副作用。
+    let boot_report = crate::server::auto_resume::run_boot_auto_resume(
+        crate::server::auto_resume::BootAutoResumeCtx {
+            threads: &mut threads,
+            pending_activation: &mut pending_activation,
+            process_watches: &mut process_watches,
+            children_watches: &mut children_watches,
+            uploads: &mut uploads,
+            runtimes: &runtimes,
+            thread_roots: &thread_roots,
+            models_path: &models_path,
+            live_settings: live_settings.as_ref(),
+            cfg: &cfg,
+            hub: &hub,
+            turn_tx: &turn_tx,
+            pending: &pending,
+            permission_timeout,
+            perm_seq: &perm_seq,
+            theme: &theme_handle,
+            workspaces: &workspaces,
+            live_side_parents: Some(&live_parents),
+            live_sessions: Some(&live_sessions),
+            build_agent: &build_agent,
+            lead_inbox: &lead_inbox,
+            lead_action_inbox: &lead_action_inbox,
+            lead_gate: &lead_gate,
+            peer_inbox: &peer_inbox,
+            peer_gate: &peer_gate,
+            persistent_gate: &persistent_gate,
+            active_ledger: &active_ledger,
+            auto_resume_gate: &auto_resume_gate,
+        },
+    )
+    .await;
+    if boot_report.resumed > 0 || boot_report.failed > 0 {
+        eprintln!(
+            "[app-server] auto-resume on restart: resumed={}, skipped={}, failed={}",
+            boot_report.resumed, boot_report.skipped, boot_report.failed
+        );
+    }
+
     let local_required = hub.is_connected(&crate::broadcast::ClientId::local());
     let mut local_health = tokio::time::interval(Duration::from_millis(200));
     loop {
@@ -730,6 +784,7 @@ where
                             peer_inbox: &peer_inbox,
                             peer_gate: &peer_gate,
                             persistent_gate: &persistent_gate,
+                            active_ledger: &active_ledger,
                             side_gate: &side_gate,
                             kanban_gate: &kanban_gate,
                             live_side_parents: Some(&live_parents),
@@ -908,6 +963,7 @@ where
                                 // 前端只认这一个位。
                                 "side_conversation_v2": (side_gate)(),
                                 "persistent_mode": (persistent_gate)(),
+                                "auto_resume_on_restart": (auto_resume_gate)(),
                             },
                             "syncPlan": sync_plan,
                         });
@@ -1021,6 +1077,7 @@ where
                             peer_inbox: &peer_inbox,
                             peer_gate: &peer_gate,
                             persistent_gate: &persistent_gate,
+                            active_ledger: Some(&active_ledger),
                             // 本动作是「把已投递的消息补开一轮」而非组长唤醒：
                             // 目标由事件给定，不需要解析，也不需要落盘组长 meta。
                             lead_target: None,
@@ -1153,6 +1210,7 @@ where
                     &peer_inbox,
                     &peer_gate,
                     &persistent_gate,
+                    Some(&active_ledger),
                 )
                 .await;
                 finish_driver_tick(&driver_tick_in_flight);
@@ -1194,6 +1252,7 @@ where
                     lead_gate: &lead_gate,
                     peer_gate: &peer_gate,
                     persistent_gate: &persistent_gate,
+                    active_ledger: Some(&active_ledger),
                     peer_exchange_guard: &mut peer_exchange_guard,
                     peer_inbox: &peer_inbox,
                 };
@@ -1253,6 +1312,7 @@ where
                     peer_inbox: &peer_inbox,
                     peer_gate: &peer_gate,
                     persistent_gate: &persistent_gate,
+                    active_ledger: Some(&active_ledger),
                     peer_exchange_guard: &mut peer_exchange_guard,
                     live_settings: live_settings.as_ref(),
                     build_agent: &build_agent_fn,
@@ -1341,6 +1401,7 @@ where
                     peer_inbox: &peer_inbox,
                     peer_gate: &peer_gate,
                     persistent_gate: &persistent_gate,
+                    active_ledger: Some(&active_ledger),
                     lead_target: Some(target),
                     // 组长路径：不绑插件、不落绑定。
                     #[cfg(test)]

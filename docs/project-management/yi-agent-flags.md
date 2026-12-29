@@ -70,3 +70,8 @@
 ## 冗余测试精简（spec 2026-12-28-prune-redundant-tests-kanban-misc-design）
 
 - [x] **注册表用例表驱动化** — 6 个 `*_is_not_a_flag` 合并为 `graduated_flags_are_not_re_registered`（6 行表），5 个 `*_is_registered` 合并为 `registered_flags_carry_complete_metadata`（5 行表），日期格式合并为 `dates_are_formatted_as_iso_yyyy_mm_dd`，删除常量默认值自证 `an_uninjected_build_kind_is_fail_closed`（原测试名，已删）；四条全局不变量与 `store.rs` build-kind 门控原样保留。判据：`cargo nextest run --all-features -p yi-agent-flags`（20 passed）
+## 重启自动续跑实验开关（spec 2026-12-28-auto-resume-on-restart-design）
+
+设计见 [重启自动续跑运行中会话设计](../superpowers/specs/2026-12-28-auto-resume-on-restart-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-28-auto-resume-on-restart.md)。dev-only 实验开关：`auto_resume_on_restart` 控制 app-server 意外重启后是否自动恢复并续跑关闭前仍在运行的会话；默认关、release 硬闸下恒关。
+
+- [x] `auto_resume_on_restart` 进注册表 — `crates/yi-agent-flags/src/registry.rs:33` 新增 `pub const AUTO_RESUME_ON_RESTART_FLAG: &str = "auto_resume_on_restart"`，`REGISTRY` 条目（`:71-77`）：`summary` 说明 app-server 意外关闭重启时自动恢复并续跑普通、组长与看板会话（不含等待审批中的会话），`owner: "yichen"`，`expires_on: "2027-06-30"`，`default: false`；dev-only（`store.rs` 的 `status_at` 对 `build_kind != "dev"` 返回 `(false, Source::BuildKind)` 强制 fail-closed）。判据：`cd yi-agent-rs && cargo test -p yi-agent-flags --lib auto_resume_on_restart_flag_is_registered_and_default_off`、`cargo test -p yi-agent-flags --lib`（含 `every_flag_defaults_to_off`、`no_flag_is_past_its_expiry_date`）

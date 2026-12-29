@@ -112,6 +112,9 @@ pub(crate) async fn persist_and_finish_turn(
     turn_tx: &mpsc::Sender<TurnEvent>,
     status: &Arc<std::sync::Mutex<ThreadStatus>>,
     pending: &mut PendingPersistence,
+    // 实时运行态账本：本轮收尾（`turn_id.is_some()`）时把该会话条目移除。
+    // `None` = 该调用点不接账本（命令回退 / 裸测试）。
+    active_ledger: Option<&crate::active_session_ledger::ActiveSessionLedger>,
 ) -> Result<(), String> {
     let mut items = Vec::with_capacity(completed_items.len() + 1);
     if let Some(prompt) = user_prompt {
@@ -245,6 +248,12 @@ pub(crate) async fn persist_and_finish_turn(
     let _ = update_status(hub, status, thread_id, ThreadStatus::Idle).await;
     if let Some(turn_id) = turn_id {
         let _ = turn_tx.send(finished_event(thread_id, turn_id)).await;
+        // 正常 / 中断 / 错误的回合收尾：账本条目移除（`clear`/`compact` 等无
+        // `turn_id` 的收尾不动账本）。放在 `update_status(Idle)` 之后，与「回合
+        // 已结束」对外可见的那一步同源。
+        if let Some(ledger) = active_ledger {
+            ledger.remove(thread_id);
+        }
     }
     persisted
 }

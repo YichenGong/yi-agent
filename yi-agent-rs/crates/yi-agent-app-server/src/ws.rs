@@ -386,6 +386,7 @@ where
                 peer_inbox: crate::peer_messaging::PeerInbox::new(),
                 peer_gate: crate::peer_gate::from_process_environment(),
                 persistent_gate: crate::persistent_gate::from_process_environment(),
+                auto_resume_gate: crate::auto_resume_gate::from_process_environment(),
                 side_gate: Arc::new(crate::side_gate::from_process_environment),
                 kanban_gate: Arc::new(crate::kanban_gate::from_process_environment),
                 onboarding_preferences_path: crate::server::instance_home_dir()

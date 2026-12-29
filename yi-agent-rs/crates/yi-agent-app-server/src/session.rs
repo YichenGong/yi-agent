@@ -38,6 +38,15 @@ pub(crate) fn release_in_flight(counter: &AtomicUsize) {
     });
 }
 
+/// 启动自动续跑投递 turn 时携带的恢复链路上下文。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryContext {
+    /// 本次恢复链路的根 turn_id（首次中断前的原始 turn_id）。
+    pub root_turn_id: String,
+    /// 本次自动续跑是该链路的**第几次**尝试（从 1 开始）。
+    pub attempt: u32,
+}
+
 /// 一次 turn 的输入(由 driver task 消费)。
 ///
 /// 不用 `Debug`:字段含 `RuntimeBinding`,其内部持有 daemon 句柄与 std `Mutex`,
@@ -85,6 +94,8 @@ pub struct TurnPrompt {
     pub started_at: Option<i64>,
     /// 本轮开始的单调时钟，用于防墙钟回拨的耗时计算（spec §3.2.3）。
     pub started_instant: Option<std::time::Instant>,
+    /// 启动自动续跑投递本轮时携带的恢复上下文；普通 turn 为 `None`。
+    pub recovery: Option<RecoveryContext>,
 }
 
 /// 一条中途追加的用户消息,投递给该 thread 的 driver。

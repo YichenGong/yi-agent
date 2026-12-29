@@ -434,6 +434,10 @@ pub(crate) struct AppState<'a> {
     /// 主会话持久模式总开关（每请求现读）。`thread/setPersistentMode` 门控用它。
     /// 与 `peer_gate` 同形：宿主按 `&` 借用，测试可传 `constant(false)` 走关闭分支。
     pub(crate) persistent_gate: &'a crate::persistent_gate::PersistentGate,
+    /// 实时运行态账本（重启自动续跑）。`thread/start` / `thread/resume` 把它交给
+    /// `start_thread_core` / driver；`thread/setPersistentMode` 用它同步
+    /// `persistent_mode` 字段。
+    pub(crate) active_ledger: &'a Arc<crate::active_session_ledger::ActiveSessionLedger>,
     /// 旁问开关的判定函数。每请求调一次，见 `RuntimeAttachments::side_gate`。
     pub(crate) side_gate: &'a crate::side_gate::SideGate,
     /// 看板开关的判定函数。`kanban/board` 的读板臂、`kanban/add`、

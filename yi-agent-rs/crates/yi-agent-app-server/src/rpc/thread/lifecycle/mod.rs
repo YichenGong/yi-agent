@@ -10,6 +10,7 @@ use crate::server::{
     start_thread_core, write_notification,
 };
 use std::path::Path;
+use std::sync::Arc;
 
 pub(crate) mod delete;
 pub(crate) mod resume;
@@ -243,6 +244,7 @@ pub(crate) async fn handle(
                 state.peer_inbox,
                 state.peer_gate,
                 state.persistent_gate,
+                Some(Arc::clone(state.active_ledger)),
             )
             .await
             {

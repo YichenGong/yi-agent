@@ -1,6 +1,10 @@
 //! yi-agent GUI app-server:JSON-RPC 2.0 over stdio。
 
+/// App-Server 重启自动续跑的实时运行态账本（`active-sessions.json`）。
+pub mod active_session_ledger;
 pub mod attachments;
+/// 重启自动续跑运行中会话（`auto_resume_on_restart`）的实时开关判定。
+pub mod auto_resume_gate;
 pub mod broadcast;
 pub mod ces_demo_gate;
 pub mod device_store;

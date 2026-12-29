@@ -591,6 +591,8 @@ async fn start_turn_core_inner(
             links: prepared.links,
             started_at: Some(prepared.started_at),
             started_instant: Some(prepared.started_instant),
+
+            recovery: None,
         })
         .await
         .is_err()

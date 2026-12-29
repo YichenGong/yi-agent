@@ -138,6 +138,9 @@ pub(crate) struct ServeLauncher<'a, F: ?Sized> {
     pub(crate) peer_gate: &'a crate::peer_gate::PeerMessagingGate,
     /// 主会话持久模式总开关：交给 `start_thread_core`，每请求现读。
     pub(crate) persistent_gate: &'a crate::persistent_gate::PersistentGate,
+    /// 实时运行态账本：交给 `start_thread_core` → driver 生命周期钩子。
+    /// `None` = 该 launcher 不接账本（裸测试）。生产路径传 `Some`。
+    pub(crate) active_ledger: Option<&'a Arc<crate::active_session_ledger::ActiveSessionLedger>>,
     /// 该 launcher 对应项目的组长 thread id 与 cwd,由消费方在调用前解析。
     /// 用 owned 值而非从 `threads` 反查:组长可能尚未被打开,不在 `threads` 里。
     /// `None` = 该 launcher 不承载组长投递(目前只有 `driver_tick` 构造的
@@ -340,6 +343,7 @@ where
             self.peer_inbox,
             self.peer_gate,
             self.persistent_gate,
+            self.active_ledger.cloned(),
         )
         .await?;
 
@@ -374,6 +378,19 @@ where
         &mut self,
         thread_id: &str,
         objective: &str,
+    ) -> anyhow::Result<String> {
+        self.prepare_and_deliver_with_recovery(thread_id, objective, None)
+            .await
+    }
+
+    /// 与 [`Self::prepare_and_deliver`] 同一条投递路径，但允许携带恢复上下文
+    /// （启动自动续跑用）。`recovery` 会原样进入 `TurnPrompt.recovery`，让 driver
+    /// 在 record_running 时延续 `root_turn_id` / `recovery_attempts`。
+    pub(crate) async fn prepare_and_deliver_with_recovery(
+        &mut self,
+        thread_id: &str,
+        objective: &str,
+        recovery: Option<crate::session::RecoveryContext>,
     ) -> anyhow::Result<String> {
         let hub = Arc::clone(self.hub);
         let params = json!({
@@ -501,6 +518,8 @@ where
                 links: prepared.links,
                 started_at: Some(prepared.started_at),
                 started_instant: Some(prepared.started_instant),
+
+                recovery,
             })
             .await
         {
@@ -706,6 +725,7 @@ where
             self.peer_inbox,
             self.peer_gate,
             self.persistent_gate,
+            self.active_ledger.cloned(),
         )
         .await?;
 
@@ -757,6 +777,8 @@ where
             links: Vec::new(),
             started_at: Some(started_at),
             started_instant: Some(started_instant),
+
+            recovery: None,
         }) {
             Ok(()) => {
                 // 热路径绕过 `prepare_turn_core`；按方案 B 补记排序键。
@@ -956,6 +978,8 @@ where
             links: prepared.links,
             started_at: Some(prepared.started_at),
             started_instant: Some(prepared.started_instant),
+
+            recovery: None,
         };
         let send_result: Result<(), String> =
             prepared

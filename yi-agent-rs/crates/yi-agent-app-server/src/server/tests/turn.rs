@@ -612,6 +612,9 @@ async fn driver_ignores_interrupt_tagged_with_other_turn() {
             side_source: None,
             reattacher: None,
             context_inspector: crate::session::empty_context_inspector(),
+            active_ledger: None,
+            extra_session_env: Vec::new(),
+            persistent_mode: crate::session::empty_persistent_mode_controller(),
         },
         runtime: DriverRuntime {
             agent: built.agent,
@@ -634,6 +637,8 @@ async fn driver_ignores_interrupt_tagged_with_other_turn() {
             links: Vec::new(),
             started_at: None,
             started_instant: None,
+
+            recovery: None,
         })
         .await
         .unwrap();
@@ -1130,6 +1135,7 @@ async fn a_turn_while_off_persists_without_credentials() {
         &turn_tx,
         &ThreadSession::new_status(),
         &mut Default::default(),
+        None,
     )
     .await
     .unwrap();
@@ -1239,6 +1245,7 @@ async fn a_turn_with_default_retention_persists_the_session_verbatim() {
         &turn_tx,
         &ThreadSession::new_status(),
         &mut Default::default(),
+        None,
     )
     .await
     .unwrap();
@@ -1339,6 +1346,7 @@ async fn persist_and_finish_turn_repairs_unpaired_tool_use_before_writing_store(
         &turn_tx,
         &ThreadSession::new_status(),
         &mut Default::default(),
+        None,
     )
     .await
     .unwrap();
@@ -1474,6 +1482,9 @@ async fn turn_driver_emits_failed_completion_when_event_stream_drops_without_ter
             side_source: None,
             reattacher: None,
             context_inspector: crate::session::empty_context_inspector(),
+            active_ledger: None,
+            extra_session_env: Vec::new(),
+            persistent_mode: crate::session::empty_persistent_mode_controller(),
         },
         runtime: DriverRuntime {
             agent,
@@ -1494,6 +1505,8 @@ async fn turn_driver_emits_failed_completion_when_event_stream_drops_without_ter
             links: Vec::new(),
             started_at: None,
             started_instant: None,
+
+            recovery: None,
         })
         .await
         .unwrap();
@@ -1617,6 +1630,9 @@ async fn driver_uses_unique_item_ids_across_turns() {
             side_source: None,
             reattacher: None,
             context_inspector: crate::session::empty_context_inspector(),
+            active_ledger: None,
+            extra_session_env: Vec::new(),
+            persistent_mode: crate::session::empty_persistent_mode_controller(),
         },
         runtime: DriverRuntime {
             agent: built.agent,
@@ -1641,6 +1657,8 @@ async fn driver_uses_unique_item_ids_across_turns() {
                 links: Vec::new(),
                 started_at: None,
                 started_instant: None,
+
+                recovery: None,
             })
             .await
             .unwrap();
@@ -1929,6 +1947,9 @@ async fn approval_request_survives_a_full_outbound_queue() {
             side_source: None,
             reattacher: None,
             context_inspector: crate::session::empty_context_inspector(),
+            active_ledger: None,
+            extra_session_env: Vec::new(),
+            persistent_mode: crate::session::empty_persistent_mode_controller(),
         },
         runtime: DriverRuntime {
             agent: built.agent,
@@ -1954,6 +1975,8 @@ async fn approval_request_survives_a_full_outbound_queue() {
             links: Vec::new(),
             started_at: None,
             started_instant: None,
+
+            recovery: None,
         })
         .await
         .unwrap();
@@ -2047,6 +2070,9 @@ async fn stale_interrupt_does_not_cancel_turn_during_approval() {
             side_source: None,
             reattacher: None,
             context_inspector: crate::session::empty_context_inspector(),
+            active_ledger: None,
+            extra_session_env: Vec::new(),
+            persistent_mode: crate::session::empty_persistent_mode_controller(),
         },
         runtime: DriverRuntime {
             agent: built.agent,
@@ -2067,6 +2093,8 @@ async fn stale_interrupt_does_not_cancel_turn_during_approval() {
             links: Vec::new(),
             started_at: None,
             started_instant: None,
+
+            recovery: None,
         })
         .await
         .unwrap();
@@ -2852,6 +2880,9 @@ async fn spawn_approval_disconnect_driver(thread_id: &str) -> ApprovalDisconnect
             side_source: None,
             reattacher: None,
             context_inspector: crate::session::empty_context_inspector(),
+            active_ledger: None,
+            extra_session_env: Vec::new(),
+            persistent_mode: crate::session::empty_persistent_mode_controller(),
         },
         runtime: DriverRuntime {
             agent: built.agent,
@@ -2872,6 +2903,8 @@ async fn spawn_approval_disconnect_driver(thread_id: &str) -> ApprovalDisconnect
             links: Vec::new(),
             started_at: None,
             started_instant: None,
+
+            recovery: None,
         })
         .await
         .unwrap();
@@ -5159,6 +5192,9 @@ async fn a_server_reloaded_during_a_turn_reaches_the_registry_on_the_next_turn()
             side_source: None,
             reattacher: None,
             context_inspector: crate::session::empty_context_inspector(),
+            active_ledger: None,
+            extra_session_env: Vec::new(),
+            persistent_mode: crate::session::empty_persistent_mode_controller(),
         },
         runtime: DriverRuntime {
             agent,
@@ -5215,6 +5251,8 @@ async fn a_server_reloaded_during_a_turn_reaches_the_registry_on_the_next_turn()
                     links: Vec::new(),
                     started_at: None,
                     started_instant: None,
+
+                    recovery: None,
                 })
                 .await
                 .unwrap();
@@ -5746,6 +5784,9 @@ async fn driver_preserves_tool_events_and_records_preview_when_live_preview_enab
             side_source: None,
             reattacher: None,
             context_inspector: crate::session::empty_context_inspector(),
+            active_ledger: None,
+            extra_session_env: Vec::new(),
+            persistent_mode: crate::session::empty_persistent_mode_controller(),
         },
         runtime: DriverRuntime {
             agent,
@@ -5766,6 +5807,8 @@ async fn driver_preserves_tool_events_and_records_preview_when_live_preview_enab
             links: Vec::new(),
             started_at: None,
             started_instant: None,
+
+            recovery: None,
         })
         .await
         .unwrap();
@@ -6182,6 +6225,9 @@ async fn driver_records_preview_snapshot_for_bash_file_changes() {
             side_source: None,
             reattacher: None,
             context_inspector: crate::session::empty_context_inspector(),
+            active_ledger: None,
+            extra_session_env: Vec::new(),
+            persistent_mode: crate::session::empty_persistent_mode_controller(),
         },
         runtime: DriverRuntime {
             agent,
@@ -6202,6 +6248,8 @@ async fn driver_records_preview_snapshot_for_bash_file_changes() {
             links: Vec::new(),
             started_at: None,
             started_instant: None,
+
+            recovery: None,
         })
         .await
         .unwrap();
@@ -6528,6 +6576,9 @@ async fn preview_write_summary_uses_the_workspace_relative_path() {
             side_source: None,
             reattacher: None,
             context_inspector: crate::session::empty_context_inspector(),
+            active_ledger: None,
+            extra_session_env: Vec::new(),
+            persistent_mode: crate::session::empty_persistent_mode_controller(),
         },
         runtime: DriverRuntime {
             agent,
@@ -6548,6 +6599,8 @@ async fn preview_write_summary_uses_the_workspace_relative_path() {
             links: Vec::new(),
             started_at: None,
             started_instant: None,
+
+            recovery: None,
         })
         .await
         .unwrap();
@@ -7094,6 +7147,11 @@ async fn turn_interrupt_rpc_result(
     let peer_gate: crate::peer_gate::PeerMessagingGate = crate::peer_gate::constant(false);
     let persistent_gate: crate::persistent_gate::PersistentGate =
         crate::persistent_gate::constant(false);
+    let active_ledger =
+        std::sync::Arc::new(crate::active_session_ledger::ActiveSessionLedger::new(
+            std::path::Path::new(""),
+            crate::auto_resume_gate::constant(false),
+        ));
     let onboarding_preferences_path = dir.join("preferences.json");
     let req = RequestEnvelope {
         jsonrpc: Some("2.0".to_string()),
@@ -7144,6 +7202,7 @@ async fn turn_interrupt_rpc_result(
             peer_inbox: &peer_inbox,
             peer_gate: &peer_gate,
             persistent_gate: &persistent_gate,
+            active_ledger: &active_ledger,
             side_gate: &side_gate,
             kanban_gate: &kanban_gate,
             side_bridge: &side_bridge,
@@ -7289,6 +7348,9 @@ async fn turn_interrupt_cancels_during_slow_mcp_reload_before_stream_starts() {
             side_source: None,
             reattacher: None,
             context_inspector: crate::session::empty_context_inspector(),
+            active_ledger: None,
+            extra_session_env: Vec::new(),
+            persistent_mode: crate::session::empty_persistent_mode_controller(),
         },
         runtime: DriverRuntime {
             agent,
@@ -7309,6 +7371,8 @@ async fn turn_interrupt_cancels_during_slow_mcp_reload_before_stream_starts() {
             links: Vec::new(),
             started_at: None,
             started_instant: None,
+
+            recovery: None,
         })
         .await
         .unwrap();

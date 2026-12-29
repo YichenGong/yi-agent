@@ -99,6 +99,15 @@ pub(crate) struct DriverServices {
     /// 本会话的 `/context` 共享快照句柄。与 `ThreadSession` 上那份是同一个 `Arc`：
     /// driver 在切模型 / 重载 MCP / 改策略后同步元数据，RPC 读它出快照。
     pub(crate) context_inspector: Arc<yi_agent_core::ContextInspector>,
+    /// 实时运行态账本；`None` = 不接账本（裸测试 driver）。写盘受
+    /// [`crate::auto_resume_gate::AutoResumeGate`] 门控，开关关闭时全部 no-op。
+    pub(crate) active_ledger: Option<Arc<crate::active_session_ledger::ActiveSessionLedger>>,
+    /// 装配本会话时额外注入的环境变量（看板实现卡为其看板句柄）；
+    /// 落进账本条目，重启恢复时原样带回。普通会话为空集。
+    pub(crate) extra_session_env: Vec<(String, String)>,
+    /// 本会话的持久模式控制器（与 `ThreadSession` 上那份是同一个 `Arc`），
+    /// 账本条目据此记录 `persistent_mode`。
+    pub(crate) persistent_mode: yi_agent_core::PersistentModeController,
 }
 
 /// driver 随运行演进的 agent 运行态。
@@ -431,6 +440,9 @@ impl ThreadDriver {
             mcp_workdir,
             side_source,
             reattacher,
+            active_ledger,
+            extra_session_env,
+            persistent_mode,
             ..
         } = services;
         let DriverRuntime {
@@ -449,6 +461,7 @@ impl ThreadDriver {
             links: turn_links,
             started_at: turn_started_at,
             started_instant: turn_started_instant,
+            recovery,
         } = prompt;
         if pending_persistence.has_work() {
             *last_persist = pending_persistence.retry(store, thread_id);
@@ -478,6 +491,11 @@ impl ThreadDriver {
                 .await;
                 let _ = update_status(hub, status, thread_id, ThreadStatus::Idle).await;
                 let _ = turn_tx.send(finished_event(thread_id, &turn_id)).await;
+                // 本轮没能开跑就被拒：账本里若还残留此会话的条目（例如上一轮
+                // 崩溃留下的），一并清掉，避免下次启动被误判为可续跑。
+                if let Some(ledger) = active_ledger.as_ref() {
+                    ledger.remove(thread_id);
+                }
                 return None;
             }
         }
@@ -697,6 +715,31 @@ impl ThreadDriver {
             ),
         );
 
+        // 实时运行态账本：本轮已落盘 `.partial.json`，把会话记为 Running，供
+        // 进程意外重启后自动续跑。写盘受 `auto_resume_gate` 门控（关闭时 no-op）。
+        if let Some(ledger) = active_ledger.as_ref() {
+            let now_secs = crate::thread_store::now_millis() / 1000;
+            let meta = store.read_meta(thread_id).ok().flatten();
+            let (root_turn_id, recovery_attempts) = match recovery.as_ref() {
+                Some(r) => (r.root_turn_id.clone(), r.attempt),
+                None => (turn_id.clone(), 0),
+            };
+            ledger.record_running(crate::active_session_ledger::ActiveSessionEntry {
+                thread_id: thread_id.clone(),
+                cwd: mcp_workdir.to_string_lossy().into_owned(),
+                turn_id: turn_id.clone(),
+                root_turn_id,
+                recovery_attempts,
+                status: crate::active_session_ledger::LedgerSessionStatus::Running,
+                started_at: now_secs,
+                updated_at: now_secs,
+                driver_project: meta.as_ref().and_then(|m| m.driver_project.clone()),
+                driver_ref: meta.as_ref().and_then(|m| m.driver_ref.clone()),
+                extra_session_env: extra_session_env.clone(),
+                persistent_mode: persistent_mode.is_enabled(),
+            });
+        }
+
         // 用户输入一到就命名会话:不再等本轮跑完。`touch` 仍兼任「是否首次」的
         // 判据——它返回 `true` 只可能是 meta 的 title 刚由 `None` 变成兜底截断值。
         // 生成放到独立 task:driver 是本 thread 唯一的串行执行者,若在这里 await,
@@ -787,6 +830,7 @@ impl ThreadDriver {
                             turn_tx,
                             status,
                             pending_persistence,
+                            active_ledger.as_deref(),
                         )
                         .await;
                         if let Some(source) = side_source.as_ref() {
@@ -887,6 +931,7 @@ impl ThreadDriver {
             perm_seq,
             store,
             status,
+            active_ledger,
             ..
         } = services;
         let DriverRuntime { agent, .. } = runtime;
@@ -947,6 +992,7 @@ impl ThreadDriver {
                     turn_tx,
                     status,
                     pending_persistence,
+                    active_ledger.as_deref(),
                 )
                 .await;
                 // Same for delegation. `run_tracked_blocks` failed, so there is no
@@ -1045,6 +1091,10 @@ impl ThreadDriver {
                                     if let Err(e) = store.clear_partial(thread_id) {
                                         eprintln!("[app-server] failed to clear turn checkpoint ({thread_id}): {e}");
                                     }
+                                    // 本轮已被放弃：账本条目一并移除，避免重启后被误续跑。
+                                    if let Some(ledger) = active_ledger.as_ref() {
+                                        ledger.remove(thread_id);
+                                    }
                                     return DriveFlow::Exit;
                                 }
                             };
@@ -1124,6 +1174,10 @@ impl ThreadDriver {
                                 if let Err(e) = store.clear_partial(thread_id) {
                                     eprintln!("[app-server] failed to clear turn checkpoint ({thread_id}): {e}");
                                 }
+                                // 客户端断连即放弃本轮：账本条目一并移除，重启后不续跑。
+                                if let Some(ledger) = active_ledger.as_ref() {
+                                    ledger.remove(thread_id);
+                                }
                                 return DriveFlow::Exit;
                             }
                             // 反向请求已写出:进入等待审批状态。
@@ -1134,6 +1188,13 @@ impl ThreadDriver {
                                 ThreadStatus::AwaitingApproval,
                             )
                             .await;
+                            if let Some(ledger) = active_ledger.as_ref() {
+                                ledger.update_status(
+                                    thread_id,
+                                    crate::active_session_ledger::LedgerSessionStatus::AwaitingApproval,
+                                    crate::thread_store::now_millis() / 1000,
+                                );
+                            }
 
                             // 等客户端决定;超时或中断按 Deny 处理。只接受针对当前 turn 的中断,
                             // 其它 turn 的残留信号忽略后继续等待(deadline 不重置)。
@@ -1163,6 +1224,13 @@ impl ThreadDriver {
                             // 继续消费本轮 stream。
                             let _ = update_status(hub, status, thread_id, ThreadStatus::Running)
                                 .await;
+                            if let Some(ledger) = active_ledger.as_ref() {
+                                ledger.update_status(
+                                    thread_id,
+                                    crate::active_session_ledger::LedgerSessionStatus::Running,
+                                    crate::thread_store::now_millis() / 1000,
+                                );
+                            }
 
                             if let Some(tx) = decision_tx.as_ref() {
                                 let _ = tx.send((request_id, decision)).await;
@@ -1345,6 +1413,10 @@ impl ThreadDriver {
                                         if let Err(e) = store.clear_partial(thread_id) {
                                             eprintln!("[app-server] failed to clear turn checkpoint ({thread_id}): {e}");
                                         }
+                                        // 本轮已被放弃：账本条目一并移除，避免重启后被误续跑。
+                                        if let Some(ledger) = active_ledger.as_ref() {
+                                            ledger.remove(thread_id);
+                                        }
                                         return DriveFlow::Exit;
                                     }
                                 }
@@ -1419,6 +1491,10 @@ impl ThreadDriver {
                             eprintln!(
                                 "[app-server] failed to clear turn checkpoint ({thread_id}): {e}"
                             );
+                        }
+                        // 本轮已被放弃：账本条目一并移除，避免重启后被误续跑。
+                        if let Some(ledger) = active_ledger.as_ref() {
+                            ledger.remove(thread_id);
                         }
                         return DriveFlow::Exit;
                     }
@@ -1578,6 +1654,7 @@ impl ThreadDriver {
             mcp_workdir,
             side_source,
             context_inspector,
+            active_ledger,
             ..
         } = services;
         let DriverRuntime {
@@ -1650,6 +1727,7 @@ impl ThreadDriver {
             turn_tx,
             status,
             pending_persistence,
+            active_ledger.as_deref(),
         )
         .await;
 

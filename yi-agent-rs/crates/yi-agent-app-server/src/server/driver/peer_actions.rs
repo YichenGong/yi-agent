@@ -67,6 +67,8 @@ pub(crate) struct PeerActionCtx<'a> {
     pub(crate) peer_gate: &'a PeerMessagingGate,
     /// 主会话持久模式总开关：每请求现读（与其余实验功能开关同形）。
     pub(crate) persistent_gate: &'a crate::persistent_gate::PersistentGate,
+    /// 实时运行态账本：转交 `ServeLauncher` → `start_thread_core`。
+    pub(crate) active_ledger: Option<&'a Arc<crate::active_session_ledger::ActiveSessionLedger>>,
     /// 双向防循环熔断计数表（主循环独占）。
     pub(crate) peer_exchange_guard: &'a mut PeerExchangeGuard,
     /// 主循环共享的互聊信箱。冷启动目标会话时要把它交给 `start_thread_core`，
@@ -159,6 +161,7 @@ impl PeerActionCtx<'_> {
             peer_inbox: self.peer_inbox,
             peer_gate: self.peer_gate,
             persistent_gate: self.persistent_gate,
+            active_ledger: self.active_ledger,
             #[cfg(test)]
             before_prompt_send: None,
         };

@@ -100,6 +100,7 @@ async fn agent_factory_failure_returns_internal_error() {
             peer_inbox: crate::peer_messaging::PeerInbox::new(),
             peer_gate: crate::peer_gate::constant(false),
             persistent_gate: crate::persistent_gate::constant(false),
+            auto_resume_gate: crate::auto_resume_gate::constant(false),
             onboarding_preferences_path: PathBuf::new(),
             resident_dir: PathBuf::new(),
             // 空路径 = 不读真实 home；这些用例不查 skill。
@@ -241,6 +242,9 @@ async fn driver_reports_finished_when_writer_fails() {
             side_source: None,
             reattacher: None,
             context_inspector: crate::session::empty_context_inspector(),
+            active_ledger: None,
+            extra_session_env: Vec::new(),
+            persistent_mode: crate::session::empty_persistent_mode_controller(),
         },
         runtime: DriverRuntime {
             agent: built.agent,
@@ -261,6 +265,8 @@ async fn driver_reports_finished_when_writer_fails() {
             links: Vec::new(),
             started_at: None,
             started_instant: None,
+
+            recovery: None,
         })
         .await
         .unwrap();
@@ -332,6 +338,9 @@ async fn idle_driver_serves_a_session_command_without_a_new_turn() {
             side_source: None,
             reattacher: None,
             context_inspector: crate::session::empty_context_inspector(),
+            active_ledger: None,
+            extra_session_env: Vec::new(),
+            persistent_mode: crate::session::empty_persistent_mode_controller(),
         },
         runtime: DriverRuntime {
             agent: built.agent,
