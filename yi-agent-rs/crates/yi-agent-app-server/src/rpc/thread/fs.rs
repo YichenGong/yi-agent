@@ -1,4 +1,4 @@
-//! `thread` 域的 fs 组：`thread/fs/{list,readText,writeText,readBinary,move}`。
+//! `thread` 域的 fs 组：`thread/fs/{list,readText,writeText,readBinary,move,importExternal}`。
 //!
 //! 五条方法都是**以 thread 的 cwd 为根的沙箱文件操作**：根只从 `threadId` 经
 //! [`thread_cwd`] 解析，绝不信任客户端传入的根路径。所有相对路径先过
@@ -15,8 +15,8 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use crate::protocol::{
-    RequestEnvelope, RequestId, RpcError, ThreadFsEntry, ThreadFsListResult, ThreadFsMoveResult,
-    ThreadFsReadBinaryResult, ThreadFsReadTextResult, ThreadFsWriteTextResult,
+    RequestEnvelope, RequestId, RpcError, ThreadFsEntry, ThreadFsImportResult, ThreadFsListResult,
+    ThreadFsMoveResult, ThreadFsReadBinaryResult, ThreadFsReadTextResult, ThreadFsWriteTextResult,
 };
 use crate::rpc::{AppState, Flow};
 use crate::server::thread_cwd;
@@ -27,6 +27,10 @@ pub(crate) const MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
 pub(crate) const MAX_BINARY_BYTES: u64 = 32 * 1024 * 1024;
 /// `thread/fs/readBinary` 单次回传的原始字节上限（256 KiB，base64 后约 342 KiB）。
 pub(crate) const MAX_BINARY_CHUNK_BYTES: u64 = 256 * 1024;
+/// `thread/fs/importExternal` 单批次可导入的条目数上限。
+pub(crate) const MAX_IMPORT_ENTRIES: usize = 10_000;
+/// `thread/fs/importExternal` 单批次可导入的总字节上限（512 MiB）。
+pub(crate) const MAX_IMPORT_BYTES: u64 = 512 * 1024 * 1024;
 
 /// 判定二进制类型所需的头部字节数。
 ///
@@ -143,8 +147,6 @@ impl FsRpcError {
 
     /// 多条目标已存在且 `overwrite: false`
     /// （`data: { code, conflicts }`，批量操作）。
-    // 由 `thread/fs/importExternal`（后续任务）使用；本任务只带构造器与形状单测。
-    #[allow(dead_code)]
     pub(crate) fn already_exists_batch(conflicts: Vec<String>) -> Self {
         Self {
             message: format!("target already exists: {}", conflicts.join(", ")),
@@ -223,6 +225,7 @@ pub(crate) fn owns(method: &str) -> bool {
             | "thread/fs/writeText"
             | "thread/fs/readBinary"
             | "thread/fs/move"
+            | "thread/fs/importExternal"
     )
 }
 
@@ -248,6 +251,11 @@ pub(crate) enum FsOp {
     },
     Move {
         source_path: String,
+        target_dir: String,
+        overwrite: bool,
+    },
+    ImportExternal {
+        source_paths: Vec<String>,
         target_dir: String,
         overwrite: bool,
     },
@@ -357,6 +365,42 @@ pub(crate) fn parse_op(method: &str, params: &Value) -> Result<FsOp, RpcError> {
             };
             Ok(FsOp::Move {
                 source_path,
+                target_dir,
+                overwrite,
+            })
+        }
+        "thread/fs/importExternal" => {
+            let raw_paths = obj
+                .get("sourcePaths")
+                .and_then(Value::as_array)
+                .ok_or_else(|| RpcError::invalid_params("sourcePaths required"))?;
+            let mut source_paths = Vec::with_capacity(raw_paths.len());
+            for v in raw_paths {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| RpcError::invalid_params("sourcePaths must be strings"))?;
+                if s.is_empty() {
+                    return Err(RpcError::invalid_params("sourcePaths must not be empty"));
+                }
+                source_paths.push(s.to_string());
+            }
+            if source_paths.is_empty() {
+                return Err(RpcError::invalid_params(
+                    "sourcePaths must be a non-empty array",
+                ));
+            }
+            let target_dir = match obj.get("targetDir") {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(s)) => s.clone(),
+                Some(_) => return Err(RpcError::invalid_params("targetDir must be a string")),
+            };
+            let overwrite = match obj.get("overwrite") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(RpcError::invalid_params("overwrite must be a boolean")),
+            };
+            Ok(FsOp::ImportExternal {
+                source_paths,
                 target_dir,
                 overwrite,
             })
@@ -825,6 +869,253 @@ pub(crate) fn move_inner(
     })
 }
 
+/// 校验并提取源路径的文件名。
+///
+/// 用调用方给的路径本身（而不是 canonicalize 之后的目标）：符号链接保留拖入
+/// 时的名字，`/a/b/..` 这类末尾为 `..` 的路径也会被拒（`Path::file_name` 返回
+/// `None`），与 spec「拒绝 `/`、`\`、`..`、空名」一致。
+fn import_file_name(source: &Path) -> Result<String, FsRpcError> {
+    let name = source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| FsRpcError::invalid("source has no valid file name"))?;
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
+        return Err(FsRpcError::invalid("source has an invalid file name"));
+    }
+    Ok(name.to_string())
+}
+
+/// 只读统计一个待导入项（自身 + 目录下的常规文件）的条目数与字节数。
+///
+/// 目录递归时**跳过嵌套符号链接**：既防环路，也防拖进一棵指向任意位置的树。
+/// 非普通文件（socket/FIFO/设备）直接拒绝。超过上限立即失败。
+fn count_import_tree(path: &Path, entries: &mut usize, bytes: &mut u64) -> Result<(), FsRpcError> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| FsRpcError::invalid(format!("cannot access source: {e}")))?;
+    let file_type = meta.file_type();
+    if file_type.is_symlink() {
+        // 只在顶层解引用符号链接；目录内遇到的一律跳过（与 copy 阶段同口径，
+        // 也不计入待复制条目）。
+        return Ok(());
+    }
+    *entries += 1;
+    if *entries > MAX_IMPORT_ENTRIES {
+        return Err(FsRpcError::invalid(format!(
+            "too many entries to import (limit {MAX_IMPORT_ENTRIES})"
+        )));
+    }
+    if meta.is_dir() {
+        let rd = std::fs::read_dir(path)
+            .map_err(|e| FsRpcError::invalid(format!("cannot read source directory: {e}")))?;
+        for entry in rd {
+            let entry = entry
+                .map_err(|e| FsRpcError::invalid(format!("cannot read source directory: {e}")))?;
+            count_import_tree(&entry.path(), entries, bytes)?;
+        }
+        return Ok(());
+    }
+    if !meta.is_file() {
+        return Err(FsRpcError::invalid(
+            "source is not a regular file or directory",
+        ));
+    }
+    *bytes = bytes.saturating_add(meta.len());
+    if *bytes > MAX_IMPORT_BYTES {
+        return Err(FsRpcError::invalid(format!(
+            "import exceeds size limit of {MAX_IMPORT_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// 递归复制一个源项到 `dest`（文件 `fs::copy`，目录 `create_dir_all` + 递归）。
+///
+/// 目录内的嵌套符号链接一律跳过（与 [`count_import_tree`] 同口径）。
+fn copy_import_tree(source: &Path, dest: &Path) -> Result<(), FsRpcError> {
+    let meta = std::fs::symlink_metadata(source)
+        .map_err(|e| FsRpcError::invalid(format!("cannot access source: {e}")))?;
+    if meta.is_dir() {
+        std::fs::create_dir_all(dest)
+            .map_err(|e| FsRpcError::invalid(format!("cannot create directory: {e}")))?;
+        let rd = std::fs::read_dir(source)
+            .map_err(|e| FsRpcError::invalid(format!("cannot read source directory: {e}")))?;
+        for entry in rd {
+            let entry = entry
+                .map_err(|e| FsRpcError::invalid(format!("cannot read source directory: {e}")))?;
+            let entry_meta = std::fs::symlink_metadata(entry.path())
+                .map_err(|e| FsRpcError::invalid(format!("cannot access source entry: {e}")))?;
+            if entry_meta.file_type().is_symlink() {
+                continue;
+            }
+            copy_import_tree(&entry.path(), &dest.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    if !meta.is_file() {
+        return Err(FsRpcError::invalid(
+            "source is not a regular file or directory",
+        ));
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| FsRpcError::invalid(format!("cannot create directory: {e}")))?;
+    }
+    std::fs::copy(source, dest)
+        .map_err(|e| FsRpcError::invalid(format!("cannot copy file: {e}")))?;
+    Ok(())
+}
+
+/// 把一批**外部绝对路径**复制进 `root` 内的 `target_dir_rel`。
+///
+/// 两阶段（spec §3.2）：
+/// 1. **只读预检**：解析 `targetDir`（须为目录）；逐条校验 `sourcePaths` 为绝对
+///    路径且存在（符号链接解到真实目标），仅允许常规文件/目录；拒绝目录的自身/
+///    祖先；检测同批次重名；对已存在的目标：同一文件（`canonicalize` 相等）记
+///    `skip`，否则记 `conflicts`；统计条目数与字节数上限。`!conflicts.is_empty()
+///    && !overwrite` 时返回 `already_exists`（`data: { code, conflicts }`），
+///    **不写任何磁盘**。
+/// 2. **执行复制**：`overwrite` 时先删掉（严格位于根内的）旧目标，再递归复制
+///    （目录内符号链接跳过），收集 `importedPaths` 与 `skippedPaths`。
+pub(crate) fn import_external_inner(
+    root: &Path,
+    source_paths: &[String],
+    target_dir_rel: &str,
+    overwrite: bool,
+) -> Result<ThreadFsImportResult, FsRpcError> {
+    let (canonical_root, canonical_target_dir, norm_target_dir) =
+        resolve_confined_path(root, target_dir_rel, true)?;
+    if !canonical_target_dir.is_dir() {
+        return Err(FsRpcError::invalid("target is not a directory"));
+    }
+
+    // 阶段一：只读预检与冲突扫描。
+    struct Planned {
+        canonical_src: PathBuf,
+        dest_abs: PathBuf,
+        to_path: String,
+        skip: bool,
+    }
+    let mut planned: Vec<Planned> = Vec::with_capacity(source_paths.len());
+    let mut conflicts: Vec<String> = Vec::new();
+    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut entries: usize = 0;
+    let mut bytes: u64 = 0;
+
+    for raw in source_paths {
+        let src_path = Path::new(raw);
+        if !src_path.is_absolute() {
+            return Err(FsRpcError::invalid(format!(
+                "sourcePaths must be absolute: {raw}"
+            )));
+        }
+        let link_meta = std::fs::symlink_metadata(src_path)
+            .map_err(|e| FsRpcError::invalid(format!("cannot access source `{raw}`: {e}")))?;
+        // 符号链接解到真实目标；非符号链接也 canonicalize 以便与 dest 比较。
+        let canonical_src = src_path
+            .canonicalize()
+            .map_err(|e| FsRpcError::invalid(format!("cannot resolve source `{raw}`: {e}")))?;
+        let meta = if link_meta.file_type().is_symlink() {
+            std::fs::metadata(&canonical_src)
+                .map_err(|e| FsRpcError::invalid(format!("cannot stat source `{raw}`: {e}")))?
+        } else {
+            link_meta
+        };
+        if !meta.is_file() && !meta.is_dir() {
+            return Err(FsRpcError::invalid(
+                "source is not a regular file or directory",
+            ));
+        }
+
+        let file_name = import_file_name(src_path)?;
+        if !seen_names.insert(file_name.clone()) {
+            return Err(FsRpcError::invalid(format!(
+                "duplicate file name in import batch: {file_name}"
+            )));
+        }
+        let to_path = if norm_target_dir.is_empty() {
+            file_name.clone()
+        } else {
+            format!("{norm_target_dir}/{file_name}")
+        };
+        let dest_abs = canonical_target_dir.join(&file_name);
+
+        // 目录的自身/祖先不能被导入进目标目录（会自复制成环）。
+        if canonical_target_dir == canonical_src || canonical_target_dir.starts_with(&canonical_src)
+        {
+            return Err(FsRpcError::invalid(
+                "cannot import a folder into itself or a subfolder",
+            ));
+        }
+
+        // 同一文件被拖回目标目录：记 skip，避免先删后拷自毁。
+        let skip = std::fs::canonicalize(&dest_abs)
+            .map(|dest_canon| dest_canon == canonical_src)
+            .unwrap_or(false);
+        if skip {
+            planned.push(Planned {
+                canonical_src,
+                dest_abs,
+                to_path,
+                skip: true,
+            });
+            continue;
+        }
+        // 目标已存在且是源的祖先目录：overwrite 会先删掉它，连源一起删。
+        // 与 `move_inner` 的「绝不删除源的祖先」同一道防线。
+        if canonical_src.starts_with(&dest_abs) {
+            return Err(FsRpcError::invalid(
+                "cannot replace an ancestor of the source",
+            ));
+        }
+        if std::fs::symlink_metadata(&dest_abs).is_ok() {
+            conflicts.push(to_path.clone());
+        }
+
+        count_import_tree(&canonical_src, &mut entries, &mut bytes)?;
+        planned.push(Planned {
+            canonical_src,
+            dest_abs,
+            to_path,
+            skip: false,
+        });
+    }
+
+    if !conflicts.is_empty() && !overwrite {
+        return Err(FsRpcError::already_exists_batch(conflicts));
+    }
+
+    // 阶段二：执行复制。
+    let mut imported_paths: Vec<String> = Vec::new();
+    let mut skipped_paths: Vec<String> = Vec::new();
+    for item in &planned {
+        if item.skip {
+            skipped_paths.push(item.to_path.clone());
+            continue;
+        }
+        if std::fs::symlink_metadata(&item.dest_abs).is_ok() {
+            // 严格位于根内才允许移除旧目标（顶层目标不可能是根本身）。
+            if !item.dest_abs.starts_with(&canonical_root) || item.dest_abs == canonical_root {
+                return Err(FsRpcError::invalid("path escapes the workspace"));
+            }
+            let old_meta = std::fs::symlink_metadata(&item.dest_abs)
+                .map_err(|e| FsRpcError::invalid(format!("cannot stat `{}`: {e}", item.to_path)))?;
+            if !old_meta.file_type().is_symlink() && old_meta.is_dir() {
+                std::fs::remove_dir_all(&item.dest_abs)
+            } else {
+                std::fs::remove_file(&item.dest_abs)
+            }
+            .map_err(|e| FsRpcError::invalid(format!("cannot replace `{}`: {e}", item.to_path)))?;
+        }
+        copy_import_tree(&item.canonical_src, &item.dest_abs)?;
+        imported_paths.push(item.to_path.clone());
+    }
+
+    Ok(ThreadFsImportResult {
+        imported_paths,
+        skipped_paths,
+    })
+}
+
 /// 在阻塞线程里执行一个已解析的操作，产出 JSON 响应体。
 fn run_op(root: &Path, op: &FsOp) -> Result<Value, FsRpcError> {
     let value = match op {
@@ -848,6 +1139,16 @@ fn run_op(root: &Path, op: &FsOp) -> Result<Value, FsRpcError> {
             target_dir,
             overwrite,
         } => serde_json::to_value(move_inner(root, source_path, target_dir, *overwrite)?),
+        FsOp::ImportExternal {
+            source_paths,
+            target_dir,
+            overwrite,
+        } => serde_json::to_value(import_external_inner(
+            root,
+            source_paths,
+            target_dir,
+            *overwrite,
+        )?),
     }
     .map_err(|e| FsRpcError::invalid(format!("cannot encode response: {e}")))?;
     Ok(value)
@@ -862,6 +1163,17 @@ pub(crate) async fn handle(
     req: &RequestEnvelope,
     id: RequestId,
 ) -> anyhow::Result<Flow> {
+    // `thread/fs/importExternal` 把任意外部路径复制进工作区，暴露面与 `fs/listDir`
+    // 同类：只有 `Admin`（stdio 桌面）可以调用；配对设备（默认 `Control`）被挡。
+    // 门禁放在参数解析之前（与 `fs/listDir` 同口径）：被拒的调用连 `threadId`
+    // 是否存在都不该问出来。
+    if req.method == "thread/fs/importExternal"
+        && !state
+            .require_scope(&id, crate::protocol::Scope::Admin)
+            .await?
+    {
+        return Ok(Flow::Continue);
+    }
     let Some(thread_id) = req.params.get("threadId").and_then(Value::as_str) else {
         state
             .err(id, RpcError::invalid_params("threadId required"))
@@ -1532,6 +1844,49 @@ mod tests {
             )
             .is_err()
         );
+
+        assert_eq!(
+            parse_op(
+                "thread/fs/importExternal",
+                &json!({"sourcePaths": ["/ext/a.txt"], "targetDir": "dst"})
+            )
+            .unwrap(),
+            FsOp::ImportExternal {
+                source_paths: vec!["/ext/a.txt".into()],
+                target_dir: "dst".into(),
+                overwrite: false,
+            }
+        );
+        assert_eq!(
+            parse_op(
+                "thread/fs/importExternal",
+                &json!({"sourcePaths": ["/ext/a.txt"], "overwrite": true}),
+            )
+            .unwrap(),
+            FsOp::ImportExternal {
+                source_paths: vec!["/ext/a.txt".into()],
+                target_dir: String::new(),
+                overwrite: true,
+            }
+        );
+        assert!(parse_op("thread/fs/importExternal", &json!({})).is_err());
+        assert!(parse_op("thread/fs/importExternal", &json!({"sourcePaths": []}),).is_err());
+        assert!(parse_op("thread/fs/importExternal", &json!({"sourcePaths": [1]}),).is_err());
+        assert!(parse_op("thread/fs/importExternal", &json!({"sourcePaths": [""]}),).is_err());
+        assert!(
+            parse_op(
+                "thread/fs/importExternal",
+                &json!({"sourcePaths": ["/x"], "targetDir": 1}),
+            )
+            .is_err()
+        );
+        assert!(
+            parse_op(
+                "thread/fs/importExternal",
+                &json!({"sourcePaths": ["/x"], "overwrite": "yes"}),
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1595,6 +1950,30 @@ mod tests {
         );
         for key in ["from_path", "to_path"] {
             assert!(moved.get(key).is_none(), "unexpected snake_case key {key}");
+        }
+
+        // `thread/fs/importExternal` 响应：camelCase `importedPaths` / `skippedPaths`。
+        let ext = TempDir::new().unwrap();
+        fs::write(ext.path().join("e.txt"), "e").unwrap();
+        let imported = serde_json::to_value(
+            import_external_inner(
+                dir.path(),
+                &[ext.path().join("e.txt").to_string_lossy().into_owned()],
+                "dst",
+                false,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            imported,
+            json!({"importedPaths": ["dst/e.txt"], "skippedPaths": []})
+        );
+        for key in ["imported_paths", "skipped_paths"] {
+            assert!(
+                imported.get(key).is_none(),
+                "unexpected snake_case key {key}"
+            );
         }
     }
 
@@ -1720,6 +2099,7 @@ mod tests {
     #[test]
     fn owns_matches_only_thread_fs_methods() {
         for m in [
+            "thread/fs/importExternal",
             "thread/fs/list",
             "thread/fs/readText",
             "thread/fs/writeText",
@@ -1731,5 +2111,281 @@ mod tests {
         for m in ["thread/fs/unknown", "thread/list", "fs/listDir", ""] {
             assert!(!owns(m), "{m} must not be owned");
         }
+    }
+
+    #[test]
+    fn import_external_copies_files_and_dirs_preserving_source() {
+        let ws = TempDir::new().unwrap();
+        let ext = TempDir::new().unwrap();
+        fs::create_dir_all(ws.path().join("inbox")).unwrap();
+        fs::write(ext.path().join("note.txt"), "external").unwrap();
+        fs::create_dir_all(ext.path().join("bundle/nested")).unwrap();
+        fs::write(ext.path().join("bundle/nested/a.md"), "# hi").unwrap();
+
+        let res = import_external_inner(
+            ws.path(),
+            &[
+                ext.path().join("note.txt").to_string_lossy().into_owned(),
+                ext.path().join("bundle").to_string_lossy().into_owned(),
+            ],
+            "inbox",
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(res.imported_paths, vec!["inbox/note.txt", "inbox/bundle"]);
+        assert!(res.skipped_paths.is_empty());
+        // Originals still exist (copy semantics)
+        assert!(ext.path().join("note.txt").exists());
+        assert!(ext.path().join("bundle/nested/a.md").exists());
+        // Copies exist inside workspace
+        assert_eq!(
+            fs::read_to_string(ws.path().join("inbox/note.txt")).unwrap(),
+            "external"
+        );
+        assert_eq!(
+            fs::read_to_string(ws.path().join("inbox/bundle/nested/a.md")).unwrap(),
+            "# hi"
+        );
+    }
+
+    #[test]
+    fn import_external_conflict_prescan_is_atomic_and_overwrite_replaces() {
+        let ws = TempDir::new().unwrap();
+        let ext = TempDir::new().unwrap();
+        fs::create_dir_all(ws.path().join("dst")).unwrap();
+        fs::write(ws.path().join("dst/b.txt"), "old-b").unwrap();
+        fs::write(ext.path().join("a.txt"), "new-a").unwrap();
+        fs::write(ext.path().join("b.txt"), "new-b").unwrap();
+
+        let sources = vec![
+            ext.path().join("a.txt").to_string_lossy().into_owned(),
+            ext.path().join("b.txt").to_string_lossy().into_owned(),
+        ];
+
+        let err = import_external_inner(ws.path(), &sources, "dst", false).unwrap_err();
+        assert_eq!(err.code_str(), Some("already_exists"));
+        assert_eq!(
+            err.to_rpc_error().data.as_ref().unwrap()["conflicts"],
+            json!(["dst/b.txt"])
+        );
+        // Atomic pre-scan: a.txt was NOT copied before conflict was reported
+        assert!(!ws.path().join("dst/a.txt").exists());
+        assert_eq!(
+            fs::read_to_string(ws.path().join("dst/b.txt")).unwrap(),
+            "old-b"
+        );
+
+        let ok = import_external_inner(ws.path(), &sources, "dst", true).unwrap();
+        assert_eq!(ok.imported_paths, vec!["dst/a.txt", "dst/b.txt"]);
+        assert_eq!(
+            fs::read_to_string(ws.path().join("dst/b.txt")).unwrap(),
+            "new-b"
+        );
+    }
+
+    #[test]
+    fn import_external_skips_same_file_and_rejects_ancestor_dir() {
+        let ws = TempDir::new().unwrap();
+        fs::create_dir_all(ws.path().join("sub")).unwrap();
+        let existing = ws.path().join("sub/same.txt");
+        fs::write(&existing, "keep").unwrap();
+
+        let skipped = import_external_inner(
+            ws.path(),
+            &[existing.to_string_lossy().into_owned()],
+            "sub",
+            true,
+        )
+        .unwrap();
+        assert!(skipped.imported_paths.is_empty());
+        assert_eq!(skipped.skipped_paths, vec!["sub/same.txt"]);
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "keep");
+
+        // Copying workspace root into its own subfolder must fail
+        let err = import_external_inner(
+            ws.path(),
+            &[ws.path().to_string_lossy().into_owned()],
+            "sub",
+            false,
+        );
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn import_external_rejects_bad_sources_duplicates_and_non_dir_target() {
+        let ws = TempDir::new().unwrap();
+        fs::create_dir_all(ws.path().join("dst")).unwrap();
+        fs::write(ws.path().join("not_a_dir.txt"), "x").unwrap();
+        let ext_a = TempDir::new().unwrap();
+        let ext_b = TempDir::new().unwrap();
+        fs::create_dir_all(ext_a.path().join("foo")).unwrap();
+        fs::create_dir_all(ext_b.path().join("foo")).unwrap();
+        fs::write(ext_a.path().join("foo/a.txt"), "a").unwrap();
+        fs::write(ext_b.path().join("foo/b.txt"), "b").unwrap();
+
+        // Non-absolute source.
+        assert!(import_external_inner(ws.path(), &["relative.txt".into()], "dst", false).is_err());
+        // Missing source.
+        let missing = ws.path().join("missing.txt").to_string_lossy().into_owned();
+        assert!(import_external_inner(ws.path(), &[missing], "dst", false).is_err());
+        // Duplicate basenames in one batch are rejected outright.
+        let sources = vec![
+            ext_a.path().join("foo").to_string_lossy().into_owned(),
+            ext_b.path().join("foo").to_string_lossy().into_owned(),
+        ];
+        let dup_err = import_external_inner(ws.path(), &sources, "dst", true).unwrap_err();
+        assert!(dup_err.code_str().is_none());
+        assert!(dup_err.message.contains("duplicate"), "{}", dup_err.message);
+        assert!(!ws.path().join("dst/foo").exists());
+        // targetDir must be a directory.
+        assert!(import_external_inner(ws.path(), &sources[..1], "not_a_dir.txt", false).is_err());
+        // Escaping targetDir rejected by resolve_confined_path.
+        assert!(import_external_inner(ws.path(), &sources[..1], "../x", false).is_err());
+    }
+
+    #[test]
+    fn import_external_overwrite_replaces_existing_dir_and_enforces_limits() {
+        let ws = TempDir::new().unwrap();
+        let ext = TempDir::new().unwrap();
+        fs::create_dir_all(ws.path().join("dst/bundle/old")).unwrap();
+        fs::write(ws.path().join("dst/bundle/old/stale.txt"), "stale").unwrap();
+        fs::create_dir_all(ext.path().join("bundle/fresh")).unwrap();
+        fs::write(ext.path().join("bundle/fresh/new.txt"), "new").unwrap();
+
+        let src = ext.path().join("bundle").to_string_lossy().into_owned();
+        let ok = import_external_inner(ws.path(), std::slice::from_ref(&src), "dst", true).unwrap();
+        assert_eq!(ok.imported_paths, vec!["dst/bundle"]);
+        assert!(!ws.path().join("dst/bundle/old").exists());
+        assert_eq!(
+            fs::read_to_string(ws.path().join("dst/bundle/fresh/new.txt")).unwrap(),
+            "new"
+        );
+
+        // Byte limit: a sparse file larger than MAX_IMPORT_BYTES is rejected.
+        let huge = fs::File::create(ext.path().join("huge.bin")).unwrap();
+        huge.set_len(MAX_IMPORT_BYTES + 1).unwrap();
+        let huge_err = import_external_inner(
+            ws.path(),
+            &[ext.path().join("huge.bin").to_string_lossy().into_owned()],
+            "dst",
+            false,
+        )
+        .unwrap_err();
+        assert!(huge_err.code_str().is_none());
+        assert!(huge_err.message.contains("limit"), "{}", huge_err.message);
+        assert!(!ws.path().join("dst/huge.bin").exists());
+
+        // Entry limit: 101 dirs × 100 files + 101 dirs + root = 10202 > MAX_IMPORT_ENTRIES.
+        let many = ext.path().join("many");
+        for d in 0..101 {
+            let dir = many.join(format!("d{d}"));
+            fs::create_dir_all(&dir).unwrap();
+            for f in 0..100 {
+                fs::write(dir.join(format!("f{f}")), "x").unwrap();
+            }
+        }
+        let many_err = import_external_inner(
+            ws.path(),
+            &[many.to_string_lossy().into_owned()],
+            "dst",
+            false,
+        )
+        .unwrap_err();
+        assert!(many_err.code_str().is_none());
+        assert!(many_err.message.contains("entries"), "{}", many_err.message);
+        assert!(!ws.path().join("dst/many").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_external_skips_nested_symlinks_and_rejects_sockets() {
+        let ws = TempDir::new().unwrap();
+        let ext = TempDir::new().unwrap();
+        fs::create_dir_all(ws.path().join("dst")).unwrap();
+        fs::create_dir_all(ext.path().join("tree")).unwrap();
+        fs::write(ext.path().join("tree/real.txt"), "real").unwrap();
+        let outside = TempDir::new().unwrap();
+        fs::write(outside.path().join("secret.txt"), "secret").unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.txt"),
+            ext.path().join("tree/escape.txt"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.path(), ext.path().join("tree/escape_dir")).unwrap();
+
+        let res = import_external_inner(
+            ws.path(),
+            &[ext.path().join("tree").to_string_lossy().into_owned()],
+            "dst",
+            false,
+        )
+        .unwrap();
+        assert_eq!(res.imported_paths, vec!["dst/tree"]);
+        assert_eq!(
+            fs::read_to_string(ws.path().join("dst/tree/real.txt")).unwrap(),
+            "real"
+        );
+        assert!(!ws.path().join("dst/tree/escape.txt").exists());
+        assert!(!ws.path().join("dst/tree/escape_dir").exists());
+
+        // A socket as a top-level source is rejected (not a regular file/dir).
+        let sock = ext.path().join("sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        assert!(
+            import_external_inner(
+                ws.path(),
+                &[sock.to_string_lossy().into_owned()],
+                "dst",
+                false,
+            )
+            .is_err()
+        );
+
+        // A top-level symlink is resolved to its real target but keeps the dragged name.
+        let alias = ext.path().join("alias.txt");
+        std::os::unix::fs::symlink(outside.path().join("secret.txt"), &alias).unwrap();
+        let res = import_external_inner(
+            ws.path(),
+            &[alias.to_string_lossy().into_owned()],
+            "dst",
+            false,
+        )
+        .unwrap();
+        assert_eq!(res.imported_paths, vec!["dst/alias.txt"]);
+        assert_eq!(
+            fs::read_to_string(ws.path().join("dst/alias.txt")).unwrap(),
+            "secret"
+        );
+
+        // A trailing `..` is rejected as an invalid file name.
+        let dotdot = format!("{}/..", ext.path().display());
+        assert!(import_external_inner(ws.path(), &[dotdot], "dst", false).is_err());
+    }
+
+    #[test]
+    fn import_external_never_replaces_an_ancestor_of_the_source() {
+        let ws = TempDir::new().unwrap();
+        // 目标目录里已有 `inner/`，而源是 `inner/inner`：`overwrite` 若先删
+        // `dst/inner` 就会连源一起删掉，必须先拒绝。
+        fs::create_dir_all(ws.path().join("dst/inner/inner")).unwrap();
+        fs::write(ws.path().join("dst/inner/inner/f.txt"), "keep").unwrap();
+
+        let src = ws
+            .path()
+            .join("dst/inner/inner")
+            .to_string_lossy()
+            .into_owned();
+        let err = import_external_inner(ws.path(), &[src], "dst", true).unwrap_err();
+        assert!(err.code_str().is_none());
+        assert!(
+            err.message.contains("ancestor"),
+            "unexpected message: {}",
+            err.message
+        );
+        assert_eq!(
+            fs::read_to_string(ws.path().join("dst/inner/inner/f.txt")).unwrap(),
+            "keep"
+        );
     }
 }

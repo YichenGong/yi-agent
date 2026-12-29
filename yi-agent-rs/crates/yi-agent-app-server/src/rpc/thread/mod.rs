@@ -87,7 +87,7 @@ mod owns_coverage {
             .lines()
             .filter(|l| !l.trim().is_empty())
             .collect();
-        assert_eq!(all.len(), 32, "基线文件必须恰好 32 行");
+        assert_eq!(all.len(), 33, "基线文件必须恰好 33 行");
         let mut bad = vec![];
         for m in &all {
             let n = [

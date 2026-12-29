@@ -44,3 +44,69 @@ async fn an_admin_client_gets_a_directory_listing() {
     );
     h.shutdown().await;
 }
+
+/// `thread/fs/importExternal` 能把任意外部路径复制进工作区，暴露面与 `fs/listDir`
+/// 同类：只对 `Admin`（stdio 桌面）开放，挡住配对设备（默认 `Control`）与只读
+/// `Observe`。
+///
+/// 门禁在参数解析之前：这条用例连 `threadId` 都不传，拒绝理由必须是权限
+/// （-32014）而不是「参数不对」（-32602）。
+#[tokio::test(flavor = "multi_thread")]
+async fn observe_and_control_clients_may_not_import_external_paths() {
+    for scope in [Scope::Observe, Scope::Control] {
+        let mut h = Harness::with_scope(scope).await;
+        initialize(&mut h).await;
+        h.send(r#"{"jsonrpc":"2.0","id":9,"method":"thread/fs/importExternal","params":{}}"#)
+            .await;
+        let v = read_response(&mut h, 9).await;
+        assert_eq!(
+            v["error"]["code"], -32014,
+            "{scope:?} 客户端不得调用 thread/fs/importExternal: {v}"
+        );
+        assert!(v.get("result").is_none(), "被拒的调用不能带回导入结果: {v}");
+        h.shutdown().await;
+    }
+}
+
+/// 反例：`Admin`（stdio 桌面）必须能把外部文件真的复制进线程 cwd。
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admin_client_can_import_external_files() {
+    let ws = tempfile::TempDir::new().unwrap();
+    let ext = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(ws.path().join("inbox")).unwrap();
+    std::fs::write(ext.path().join("note.txt"), "external").unwrap();
+
+    let mut cfg = test_config();
+    cfg.workdir = ws.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    let tid = start_thread(&mut h).await;
+    let src = ext.path().join("note.txt").to_string_lossy().into_owned();
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "thread/fs/importExternal",
+            "params": {
+                "threadId": tid,
+                "sourcePaths": [src],
+                "targetDir": "inbox",
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    let v = read_response(&mut h, 10).await;
+    assert!(v.get("error").is_none(), "Admin 必须能导入外部文件: {v}");
+    assert_eq!(
+        v["result"],
+        serde_json::json!({
+            "importedPaths": ["inbox/note.txt"],
+            "skippedPaths": [],
+        })
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("inbox/note.txt")).unwrap(),
+        "external"
+    );
+    h.shutdown().await;
+}
