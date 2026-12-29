@@ -15,7 +15,9 @@
 //   3. settled + collapsed: preview kept, spinner/cursor gone, still masked, card
 //      height unchanged from (2) — the zero-layout-shift requirement;
 //   4. expanded: preview gone and the full CoT text is rendered;
-//   5. re-collapsed: back to the exact settled height.
+//   5. re-collapsed: back to the exact settled height;
+//   6. collapsed and expanded cards share the same width: min(100%, 38rem) = 608px
+//      in the 760px fixture, and the preview spans the card content box.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -50,6 +52,11 @@ function start(command, args) {
 
 /** Sub-pixel slack for the box measurements: fractional layout, not a real gap. */
 const TOLERANCE = 0.5;
+// The fixture column is 760px wide and the card cap is 38rem (608px at the
+// standard 16px root font). A collapsed preview card must hit this same cap.
+const EXPECTED_CARD_WIDTH = 38 * 16;
+// Horizontal border (1px × 2) + px-2.5 padding (10px × 2) of the card.
+const CARD_CHROME_X = 22;
 
 try {
   // `--strictPort`: if something already holds the port, fail loudly instead of
@@ -157,6 +164,14 @@ try {
     );
     assert.equal(streaming.overflowsX, false, "the card must not overflow horizontally");
     assert.ok(
+      Math.abs(streaming.cardWidth - EXPECTED_CARD_WIDTH) <= TOLERANCE,
+      `a collapsed CoT card must span the 38rem width cap (got ${streaming.cardWidth}px, expected ${EXPECTED_CARD_WIDTH}px)`,
+    );
+    assert.ok(
+      Math.abs(streaming.previewWidth - (streaming.cardWidth - CARD_CHROME_X)) <= TOLERANCE,
+      `the collapsed preview must span the full card content box (preview ${streaming.previewWidth}px, card ${streaming.cardWidth}px)`,
+    );
+    assert.ok(
       streaming.previewText && streaming.previewText.length > 0,
       "the preview must actually contain text",
     );
@@ -176,6 +191,14 @@ try {
       `settling must not shift the layout (streaming ${streaming.cardHeight}px, settled ${settled.cardHeight}px)`,
     );
     assert.equal(settled.overflowsX, false, "the settled card must not overflow horizontally");
+    assert.ok(
+      Math.abs(settled.cardWidth - EXPECTED_CARD_WIDTH) <= TOLERANCE,
+      `a settled CoT card must keep the 38rem width cap (got ${settled.cardWidth}px, expected ${EXPECTED_CARD_WIDTH}px)`,
+    );
+    assert.ok(
+      Math.abs(settled.previewWidth - (settled.cardWidth - CARD_CHROME_X)) <= TOLERANCE,
+      `the settled preview must span the full card content box (preview ${settled.previewWidth}px, card ${settled.cardWidth}px)`,
+    );
     assert.ok(settled.bodyText.includes("思考"), "the settled pill must keep the 思考 label");
 
     // --- 3. expanded: full text, no duplicate preview window ---------------
@@ -194,6 +217,14 @@ try {
       expanded.bodyText.includes("turn/completed"),
       "the expanded body must render the tail of the CoT text",
     );
+    assert.ok(
+      Math.abs(expanded.cardWidth - EXPECTED_CARD_WIDTH) <= TOLERANCE,
+      `an expanded CoT card must keep the 38rem width cap (got ${expanded.cardWidth}px, expected ${EXPECTED_CARD_WIDTH}px)`,
+    );
+    assert.ok(
+      Math.abs(expanded.cardWidth - settled.cardWidth) <= TOLERANCE,
+      `expanding must not change the card width (collapsed ${settled.cardWidth}px, expanded ${expanded.cardWidth}px)`,
+    );
 
     // Restore the collapsed state for the next theme, so each pass starts clean.
     await evaluate("probe.collapse()");
@@ -204,10 +235,14 @@ try {
       Math.abs(recollapsed.cardHeight - settled.cardHeight) <= TOLERANCE,
       "collapsing an expanded block must return to the same preview height",
     );
+    assert.ok(
+      Math.abs(recollapsed.cardWidth - settled.cardWidth) <= TOLERANCE,
+      `collapsing must return to the settled card width (settled ${settled.cardWidth}px, recollapsed ${recollapsed.cardWidth}px)`,
+    );
   }
 
   console.log("\nPASS collapsed CoT card shows a 3lh preview, keeps its height when the turn settles," +
-    " and expands without a duplicate preview (dark + light)");
+    " aligns its width with the expanded 38rem card, and expands without a duplicate preview (dark + light)");
 } finally {
   ws?.close();
   for (const child of children) child.kill("SIGTERM");
