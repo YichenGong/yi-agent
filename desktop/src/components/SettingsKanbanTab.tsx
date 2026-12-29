@@ -26,8 +26,8 @@ interface EditableWindow {
 /** 整个表单的可编辑形态。 */
 interface EditableSettings {
   default_max_tasks: string;
-  windows: EditableWindow[];
   auto_merge: boolean;
+  windows: EditableWindow[];
 }
 
 /** 后端算出的只读观测值，刷新只影响这一块，不动正在编辑的表单。 */
@@ -38,8 +38,8 @@ interface LiveLoad {
 
 const EMPTY_DRAFT: EditableSettings = {
   default_max_tasks: "3",
-  windows: [],
   auto_merge: false,
+  windows: [],
 };
 
 /** 新增时段的默认值，与短任务说明保持一致。 */

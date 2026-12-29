@@ -224,6 +224,7 @@ describe("SettingsKanbanTab", () => {
     expect(screen.queryByRole("alert")).toBeNull();
     expect(call).toHaveBeenCalledTimes(2);
   });
+
   it("toggles auto_merge and saves it via kanban/settingsWrite", async () => {
     const call = vi
       .fn()

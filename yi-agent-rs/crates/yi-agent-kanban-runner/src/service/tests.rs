@@ -7511,6 +7511,95 @@ fn auto_merge_enabled_enqueues_existing_awaiting_merge_cards() {
 }
 
 #[test]
+fn auto_merge_enqueue_orders_cards_by_order_then_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = project_with_worktree(dir.path());
+    let service = service_with_card(&root);
+    service.enqueue_card_for_test("card-2");
+    yi_agent_kanban_core::calendar::ConcurrencyCalendar {
+        default_max_tasks: 0,
+        auto_merge: true,
+        ..Default::default()
+    }
+    .save_global_in(&root.join("home"))
+    .unwrap();
+
+    // `order` deliberately opposite to id order: only `order` can decide the
+    // tie-break because both cards share the single `now` used on enqueue.
+    persist::with_board(&service.state_dir, |board| {
+        board
+            .get_mut(&CardId::new("card-2"))
+            .expect("card-2 enqueued")
+            .order = 1;
+        board
+            .get_mut(&CardId::new("card-1"))
+            .expect("card-1 enqueued")
+            .order = 2;
+        Ok(())
+    })
+    .unwrap();
+    for id in ["card-1", "card-2"] {
+        service
+            .set_state(id, CardState::AwaitingMerge, None)
+            .unwrap();
+    }
+
+    let action = service
+        .driver_step(&[], &[], Some(0), &DriverCapabilities::default())
+        .unwrap();
+    assert!(action.is_none());
+
+    let board = persist::read_board(&service.state_dir);
+    let first = board.get(&CardId::new("card-2")).unwrap();
+    let second = board.get(&CardId::new("card-1")).unwrap();
+    assert_eq!(first.state, CardState::MergeQueued);
+    assert_eq!(second.state, CardState::MergeQueued);
+    assert!(first.merge_queued_at.is_some());
+    assert_eq!(
+        first.merge_queued_at, second.merge_queued_at,
+        "one shared `now` stamps every card queued in the same tick"
+    );
+    assert_eq!(merge_position_of(&service, "card-2"), json!(1));
+    assert_eq!(merge_position_of(&service, "card-1"), json!(2));
+}
+
+#[test]
+fn auto_merge_enqueue_promotes_the_head_on_the_same_tick_when_budget_is_free() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_with_worktree(dir.path());
+    let (service, _source) = service_with_merge_bound_card(&project);
+    yi_agent_kanban_core::calendar::ConcurrencyCalendar {
+        default_max_tasks: 1,
+        auto_merge: true,
+        ..Default::default()
+    }
+    .save_global_in(&project.join("home"))
+    .unwrap();
+
+    let action = service
+        .driver_step(
+            &[facts("thread-1", true, true)],
+            &[],
+            None,
+            &caps(&["resume_append"]),
+        )
+        .unwrap()
+        .expect("a merge turn");
+    let DriverAction::ResumeAppend { card_id, .. } = action else {
+        panic!("expected a merge resume, got {action:?}");
+    };
+    assert_eq!(card_id, "card-1");
+    assert_eq!(state_of(&service, "card-1"), "running");
+    assert_ne!(
+        persist::read_board(&service.state_dir)
+            .get(&CardId::new("card-1"))
+            .unwrap()
+            .state,
+        CardState::MergeQueued
+    );
+}
+
+#[test]
 fn merge_cancel_opts_card_out_of_auto_merge_until_running_or_manual_request() {
     let dir = tempfile::tempdir().unwrap();
     let root = project_with_worktree(dir.path());

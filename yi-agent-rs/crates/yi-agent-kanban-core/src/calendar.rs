@@ -344,8 +344,9 @@ impl ConcurrencyCalendar {
         })
     }
 
-    /// 仅更新全局并发字段（`default_max_tasks` 与 `windows`），保留既有节拍与
-    /// 归档/抢锁参数。任何非法字段都在此拒绝，保证调用方零落盘。
+    /// 仅更新设置在界面可见的全局字段（`default_max_tasks`、`windows` 与可选的
+    /// 布尔补丁字段 `auto_merge`），保留既有节拍与归档/抢锁参数。任何非法字段
+    /// 都在此拒绝，保证调用方零落盘。
     pub fn from_global_patch_json(&self, value: &serde_json::Value) -> Result<Self, SettingsError> {
         let default_max_tasks = value
             .get("default_max_tasks")
@@ -1364,6 +1365,16 @@ max_tasks = 3
             .unwrap();
         assert!(preserved.auto_merge);
 
+        // Explicit `auto_merge: null` also preserves existing value
+        let null_preserved = base
+            .from_global_patch_json(&serde_json::json!({
+                "default_max_tasks": 2,
+                "windows": [],
+                "auto_merge": null
+            }))
+            .unwrap();
+        assert!(null_preserved.auto_merge);
+
         // Explicit boolean updates value
         let disabled = base
             .from_global_patch_json(&serde_json::json!({
@@ -1383,5 +1394,35 @@ max_tasks = 3
             }))
             .unwrap_err();
         assert!(err.to_string().contains("auto_merge must be a boolean"));
+
+        // `from_settings_json` shares the same parser: non-boolean rejected, missing/null -> false
+        let settings_err = ConcurrencyCalendar::from_settings_json(&serde_json::json!({
+            "default_max_tasks": 2,
+            "interval_secs": 10,
+            "windows": [],
+            "auto_merge": "yes"
+        }))
+        .unwrap_err();
+        assert!(
+            settings_err
+                .to_string()
+                .contains("auto_merge must be a boolean"),
+            "{settings_err}"
+        );
+        let settings_missing = ConcurrencyCalendar::from_settings_json(&serde_json::json!({
+            "default_max_tasks": 2,
+            "interval_secs": 10,
+            "windows": []
+        }))
+        .unwrap();
+        assert!(!settings_missing.auto_merge);
+        let settings_null = ConcurrencyCalendar::from_settings_json(&serde_json::json!({
+            "default_max_tasks": 2,
+            "interval_secs": 10,
+            "windows": [],
+            "auto_merge": null
+        }))
+        .unwrap();
+        assert!(!settings_null.auto_merge);
     }
 }

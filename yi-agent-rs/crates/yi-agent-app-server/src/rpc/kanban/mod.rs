@@ -1548,7 +1548,7 @@ mod tests {
         let err = write_global_settings_in(
             Some(dir.path()),
             &serde_json::json!({
-                "default_max_tasks": 4,
+                "default_max_tasks": 9,
                 "windows": [],
                 "auto_merge": "true"
             }),
@@ -1557,9 +1557,26 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, -32602);
+        let after_invalid = read_global_settings_in(Some(dir.path()), now, 0);
+        assert_eq!(after_invalid["default_max_tasks"], 4);
+        assert_eq!(after_invalid["auto_merge"], true);
+
+        // Valid write can toggle auto_merge back off
+        let disabled = write_global_settings_in(
+            Some(dir.path()),
+            &serde_json::json!({
+                "default_max_tasks": 4,
+                "windows": [],
+                "auto_merge": false
+            }),
+            now,
+            0,
+        )
+        .unwrap();
+        assert_eq!(disabled["auto_merge"], false);
         assert_eq!(
             read_global_settings_in(Some(dir.path()), now, 0)["auto_merge"],
-            true
+            false
         );
     }
 
