@@ -33,17 +33,17 @@
 - Modify: `yi-agent-rs/crates/yi-agent-app-server/src/lib.rs`
 - Modify: `yi-agent-rs/crates/yi-agent-app-server/src/thread_store/{mod,turns,fork,test_support}.rs`
 
-- [ ] **Step 1: 全仓排查 `crate::thread_db` 的所有引用**
+- [x] **Step 1: 全仓排查 `crate::thread_db` 的所有引用**
   ```bash
   rg 'thread_db' yi-agent-rs/crates/yi-agent-app-server/
   ```
-- [ ] **Step 2: 移动文件并收紧模块可见性**
+- [x] **Step 2: 移动文件并收紧模块可见性**
   - 使用 `git mv yi-agent-rs/crates/yi-agent-app-server/src/thread_db.rs yi-agent-rs/crates/yi-agent-app-server/src/thread_store/db.rs`。
   - 从 `yi-agent-rs/crates/yi-agent-app-server/src/lib.rs` 删除 `pub(crate) mod thread_db;`。
   - 在 `thread_store/mod.rs` 声明 `mod db;`（仅模块内部可见）并重导出 `pub(crate) use db::TranscriptScan;`（及必要的只读结果类型）。
   - 将 `thread_store/{mod,turns,fork,test_support}.rs` 中的 `crate::thread_db` 引用改为 `self::db` / `super::db`。
   - 将 `db.rs` 中原本因顶层暴露而设为 `pub(crate)` 的内部函数收紧为 `pub(super)`（仅保留需穿透给 `thread_store` 外使用的 `TranscriptScan` 为 `pub(crate)`）。
-- [ ] **Step 3: 在 `ThreadStore` 上新增零副作用只读扫描入口（TDD）**
+- [x] **Step 3: 在 `ThreadStore` 上新增零副作用只读扫描入口（TDD）**
   - 先在 `thread_store/mod.rs` 测试模块补充断言：
     1. 对不存在 `threads.db` 的空目录调用 `ThreadStore::scan_transcript_readonly` 后，`threads.db` / `-wal` / `-shm` 均不存在；
     2. 对仅存在未迁移 legacy `.jsonl` 的目录调用 `scan_transcript_readonly` 能正确返回 `TranscriptScan`，且绝不触发 `.jsonl -> SQLite` 懒迁移或创建 `threads.db`；
@@ -57,16 +57,16 @@
 **Files:**
 - Modify: `yi-agent-rs/crates/yi-agent-app-server/src/lead_index.rs`
 
-- [ ] **Step 1: 替换 `lead_index.rs` 对 `thread_db` 的直接调用**
+- [x] **Step 1: 替换 `lead_index.rs` 对 `thread_db` 的直接调用**
   - 删除 `lead_index.rs` 中本地重复定义的 `TranscriptScan` 结构体与 `scan_legacy_log` 函数。
   - 改为使用 `crate::thread_store::TranscriptScan` 与 `ThreadStore::scan_transcript_readonly`（保持纯 stat 判定与无盘副作用语义不变）。
   - 检查 `lead_index.rs` 测试中若存在直接构造 `thread_db` 的夹具，改为通过 `ThreadStore` 公开/包内测试入口构造。
-- [ ] **Step 2: 确认无残留顶层 `thread_db` 引用并运行定向测试**
+- [x] **Step 2: 确认无残留顶层 `thread_db` 引用并运行定向测试**
   ```bash
   rg 'crate::thread_db' yi-agent-rs/
   cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-app-server -E 'test(thread_db) | test(thread_store) | test(lead_index)'
   ```
-- [ ] **Step 3: 提交阶段 A**
+- [x] **Step 3: 提交阶段 A**
   ```bash
   git add yi-agent-rs/crates/yi-agent-app-server/
   git commit -m "refactor(app-server): encapsulate thread_db inside thread_store and unify readonly scan"
@@ -82,10 +82,10 @@
 - Modify: `yi-agent-rs/crates/yi-agent-store/src/ipc/daemon.rs`
 - Modify: `yi-agent-rs/crates/yi-agent-store/src/ipc/subscription.rs`
 
-- [ ] **Step 1: 统一 `RuntimeEvent::name`**
+- [x] **Step 1: 统一 `RuntimeEvent::name`**
   - 在 `yi-agent-store/src/repository/mod.rs` 中将 `RuntimeEvent::name(&self) -> &'static str` 提升为 `pub(crate)`。
   - 在 `yi-agent-store/src/ipc/protocol.rs` 的 `ipc_event` 中直接调用 `event.event.name()`，删除重复的 `runtime_event_name` 函数。
-- [ ] **Step 2: 在 `ipc/protocol.rs` 集中实现 `From` 与具名投影 helper**
+- [x] **Step 2: 在 `ipc/protocol.rs` 集中实现 `From` 与具名投影 helper**
   - 先补充针对下列转换的字段级单元测试（校验字段保真、可选字段、`serde` 序列化线格式不变）：
     - `impl From<PersistedTask> for IpcTask`
     - `impl From<PersistedTaskDetail> for IpcTaskDetail`
@@ -96,14 +96,14 @@
     - `pub(crate) fn ipc_schedule(schedule: PersistedSchedule) -> IpcSchedule`（保留 RFC3339 格式化与丢弃 `state`）
     - `pub(crate) fn ipc_completed_child_report(...) -> IpcCompletedChildReport`（覆盖 `daemon.rs` 3 处重复手工构造）
   - 严禁修改任何 `Ipc*` 结构体的字段名、类型或 `serde(default / skip_serializing_if)` 属性。
-- [ ] **Step 3: 替换 `daemon.rs` 与 `subscription.rs` 中的散落手工构造**
+- [x] **Step 3: 替换 `daemon.rs` 与 `subscription.rs` 中的散落手工构造**
   - 将约 18 处手工构造替换为 `Ipc*::from(...)` / `.into()` / `ipc_schedule` / `ipc_completed_child_report`。
-- [ ] **Step 4: 运行 `yi-agent-store` 定向与全 crate 测试**
+- [x] **Step 4: 运行 `yi-agent-store` 定向与全 crate 测试**
   ```bash
   cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-store -E 'test(ipc) | test(daemon) | test(protocol)'
   cd yi-agent-rs && just test-crate yi-agent-store
   ```
-- [ ] **Step 5: 提交阶段 B**
+- [x] **Step 5: 提交阶段 B**
   ```bash
   git add yi-agent-rs/crates/yi-agent-store/
   git commit -m "refactor(store): deduplicate RuntimeEvent::name and centralize Persisted-to-Ipc conversions"
@@ -113,12 +113,12 @@
 
 ### Task 4: 绑定零变更核验与完整 CI 门禁
 
-- [ ] **Step 1: 验证 `*Wire` 与前端生成绑定零变更**
+- [x] **Step 1: 验证 `*Wire` 与前端生成绑定零变更**
   ```bash
   git status --short desktop/src/lib/generated/
   cd yi-agent-rs && just bindings-diff-check
   ```
-- [ ] **Step 2: 格式化并运行分支快速门禁与完整 CI**
+- [x] **Step 2: 格式化并运行分支快速门禁与完整 CI**
   ```bash
   cd yi-agent-rs && cargo fmt --all && just ci-fast
   cd yi-agent-rs && just ci
