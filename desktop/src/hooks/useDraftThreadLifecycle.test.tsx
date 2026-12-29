@@ -201,6 +201,7 @@ describe("useDraftThreadLifecycle", () => {
         reasoningEffort: "high",
         text: "",
         links: [],
+        persistentMode: false,
       });
       expect(h.setDraftThread).toHaveBeenCalledWith(h.draftThreadRef.current);
       expect(h.setDraftError).toHaveBeenCalledWith(null);

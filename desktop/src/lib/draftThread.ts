@@ -31,6 +31,11 @@ export interface DraftThread {
   text: string;
   /** 行内链接状态。 */
   links: DraftInlineLink[];
+  /**
+   * 草稿态下通过 `/persistent` 预开的会话级持久模式（仅对本次新建会话生效，
+   * 不写入新会话全局默认；首条消息建线成功后下发 `thread/setPersistentMode`）。
+   */
+  persistentMode?: boolean;
 }
 
 /**

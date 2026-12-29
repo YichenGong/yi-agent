@@ -441,7 +441,33 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
   const onSlashCommand = async (name: string, args: string | null): Promise<boolean> => {
     const id = store.currentId;
     const c = clientRef.current;
-    if (!id || !c) return false;
+    if (!id) {
+      if (!draftThread) return false;
+      if (name === "persistent") {
+        if (persistentModeFlagEnabled !== true) {
+          setDraftError(tr("app.persistentFlagOff"));
+          return false;
+        }
+        const rawArg = (args ?? "").trim().toLowerCase();
+        let want: boolean;
+        if (rawArg === "") {
+          want = !(draftThread.persistentMode === true);
+        } else if (rawArg === "on") {
+          want = true;
+        } else if (rawArg === "off") {
+          want = false;
+        } else {
+          setDraftError(tr("app.persistentInvalidArg"));
+          return false;
+        }
+        setDraftError(null);
+        updateDraft?.((d) => ({ ...d, persistentMode: want }));
+        return true;
+      }
+      setDraftError(tr("app.draftSlashNeedsMessage", { name }));
+      return false;
+    }
+    if (!c) return false;
     const view = store.view(id);
     const session = view.session;
     const submittedDraft = view.draft;
@@ -591,7 +617,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
         // 长跑持久模式：只对当前（主）会话生效，不写全局默认、不跨会话继承。
         // 旁支里不可用（旁支只读、没有自己的权限/模式状态）；实验开关关着时给出
         // 明确提示，而不是当作未知命令或静默失败。
-        if (sideSessionRef.current.active !== null) {
+        if (isMobile && sideSessionRef.current.active !== null) {
           accepted = false;
           session.notice(tr("app.persistentInSide"));
           break;
@@ -613,6 +639,11 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
         } else {
           accepted = false;
           session.notice(tr("app.persistentInvalidArg"));
+          break;
+        }
+        if (isRemoteClient() && !(await ensureRuntimeActiveRef.current(id))) {
+          accepted = false;
+          session.notice(tr("app.persistentNotReady"));
           break;
         }
         try {
@@ -698,6 +729,8 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     const draftQuotes = pendingQuotes[DRAFT_ATTACHMENT_KEY] ?? [];
     if (!text.trim() && files.length === 0 && draftQuotes.length === 0) return false;
     setDraftError(null);
+    const wantPersistent =
+      draftThread.persistentMode === true && persistentModeFlagEnabled === true;
     let cwd = draftThread.cwd;
     if (cwd === null) {
       const picked = ensureDraftCwd ? await ensureDraftCwd() : null;
@@ -777,6 +810,23 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
       return false;
     }
     clearDraft?.();
+    if (wantPersistent) {
+      try {
+        const r = await c.request<{ enabled?: boolean }>("thread/setPersistentMode", {
+          threadId: newId,
+          enabled: true,
+        });
+        const enabled = typeof r?.enabled === "boolean" ? r.enabled : true;
+        store.mutateThread(newId, (v) => {
+          v.persistentMode = enabled;
+          if (!enabled) v.sleeping = null;
+        });
+      } catch (e) {
+        store.mutateSession(newId, (s) => {
+          s.notice(tr("app.persistentFailed", { error: formatError(e) }));
+        });
+      }
+    }
     // 不预写新会话的 pending/草稿：新会话输入框不该闪回已提交的文本与附件；
     // 若 turn/start 失败，由 sendInner 的 restoreDraftOnFailure 负责恢复。
     return sendInner(text, newId, submittedLinks, files, {

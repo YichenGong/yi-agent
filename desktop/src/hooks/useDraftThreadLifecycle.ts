@@ -223,6 +223,7 @@ export function useDraftThreadLifecycle({
       reasoningEffort: defaults.reasoningEffort ?? null,
       text: "",
       links: [],
+      persistentMode: false,
     };
     draftThreadRef.current = draft;
     setDraftThread(draft);
