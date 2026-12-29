@@ -6,7 +6,9 @@
  *
  * 标签状态由 `useWorkspaceTabs` 持有（按会话隔离），本组件只负责渲染与交互：
  * - `new_tab` → `WorkspaceNewTab` 启动器；
- * - `files` → `FileExplorerPane`；
+ * - `files` → `FileExplorerPane`，只要「文件」标签存在就保持挂载（非当前标签 `hidden`），
+ *   展开目录、过滤词、隐藏开关、目录缓存与滚动位置在切换标签时不丢；关掉标签才卸载，
+ *   换会话由 `files-${threadId}` key 重建；
  * - `file` → `FileTabView`，**所有已打开的文件标签保持挂载**（非当前标签 `hidden`），
  *   草稿、冲突状态与命令式保存回调在切换标签时都不丢；
  * - `subagents` / `processes` / `inference` → 既有对应视图；
@@ -396,6 +398,7 @@ export function ThreadDetailPanel({
   };
 
   const fileTabs = tabs.filter((tab): tab is FileWorkspaceTab => tab.kind === "file");
+  const filesTabOpen = tabs.some((tab) => tab.kind === "files");
   const previewTabOpen = tabs.some((tab) => tab.kind === "preview");
   const showPreviewHost = livePreviewEnabled && previewProps !== undefined && previewTabOpen;
   const activeKind = activeTab.kind;
@@ -590,6 +593,30 @@ export function ThreadDetailPanel({
           />
         ))}
 
+        {/*
+          文件树保活宿主：只要「文件」标签还开着就保持挂载，切走只加 `hidden`，
+          保留展开目录、过滤词、隐藏开关、目录缓存与滚动位置；关闭标签时卸载，
+          换会话由 `files-${threadId}` 前缀的 key 重建（加 `files-` 前缀是因为相邻的
+          实时预览宿主已经用 `key={previewProps.threadId}`，同值会撞 key）。
+        */}
+        {filesTabOpen ? (
+          <div
+            key={`files-${threadId}`}
+            data-files-pane-host
+            className={activeKind === "files" ? "flex min-h-0 flex-1 flex-col" : "hidden"}
+          >
+            <FileExplorerPane
+              threadId={threadId}
+              call={call}
+              active={activeKind === "files"}
+              onOpenFile={openFileTab}
+              onEntryMoved={(fromPath, toPath) =>
+                workspaceTabs.remapFileTabPaths(threadId, fromPath, toPath)
+              }
+            />
+          </div>
+        ) : null}
+
         {activeKind === "new_tab" ? (
           <WorkspaceNewTab
             onSelect={(kind) => openSingletonTab(kind)}
@@ -597,15 +624,6 @@ export function ThreadDetailPanel({
             showPreview={livePreviewEnabled}
             activeSubagentCount={activeCount}
             activeProcessCount={activeProcesses}
-          />
-        ) : activeKind === "files" ? (
-          <FileExplorerPane
-            threadId={threadId}
-            call={call}
-            onOpenFile={openFileTab}
-            onEntryMoved={(fromPath, toPath) =>
-              workspaceTabs.remapFileTabPaths(threadId, fromPath, toPath)
-            }
           />
         ) : activeKind === "subagents" ? (
           selectedTaskId && traceProps ? (

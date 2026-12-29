@@ -762,6 +762,35 @@ describe("FileExplorerPane", () => {
     );
   });
 
+  it("active 为 false 时禁用窗口级外部拖放目标，不触发导入", async () => {
+    const backend = makeDndBackend({ "": [entry("docs", true)], docs: [] });
+    const { container, fireDrop } = renderWithDragDrop(backend.call, { active: false });
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(1));
+    const layout = layoutTree(container);
+
+    act(() => {
+      fireDrop({
+        type: "drop",
+        paths: ["/tmp/external.txt"],
+        position: layout.pointOn("docs"),
+      });
+    });
+    // 落点落在树表面（根目录）也不应触发导入。
+    act(() => {
+      fireDrop({
+        type: "drop",
+        paths: ["/tmp/external.txt"],
+        position: layout.emptyPoint,
+      });
+    });
+
+    // 给潜在的异步导入调用一点时间，确认没有发出 importExternal。
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(backend.callsOf("thread/fs/importExternal")).toHaveLength(0);
+  });
+
   it("scopes an external drop to a file row's parent folder in the elementsFromPoint path", async () => {
     const backend = makeDndBackend({
       "": [entry("docs", true), entry("README.md", false)],
@@ -1325,7 +1354,7 @@ function dragTo(
 /** 把面板包进 `DragDropProvider`，返回一个可直接派发窗口拖放事件的口子。 */
 function renderWithDragDrop(
   call: RpcCall,
-  overrides: { onEntryMoved?: (fromPath: string, toPath: string) => void } = {},
+  overrides: { onEntryMoved?: (fromPath: string, toPath: string) => void; active?: boolean } = {},
 ) {
   const handlers: Array<(event: DragDropPayload) => void> = [];
   const subscribe: DragDropSubscribe = async (handler) => {
@@ -1340,6 +1369,7 @@ function renderWithDragDrop(
           call={call}
           onOpenFile={vi.fn()}
           onEntryMoved={overrides.onEntryMoved}
+          active={overrides.active}
         />
       </DragDropProvider>
     </I18nProvider>,

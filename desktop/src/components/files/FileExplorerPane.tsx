@@ -55,6 +55,11 @@ export interface FileExplorerPaneProps {
   threadId: string;
   /** 与 App 其余部分共用的 RPC 调用签名。 */
   call: RpcCall;
+  /**
+   * 面板当前是否可见（保活宿主在切到其他标签时传 `false`）。
+   * 不可见时禁用窗口级外部拖放路由，避免隐藏的树截获拖入事件。
+   */
+  active?: boolean;
   /** 点文件行时触发；参数是相对线程 cwd、以 `/` 分隔的路径。 */
   onOpenFile: (path: string) => void;
   /**
@@ -192,6 +197,7 @@ function hitTestTreeAt(container: HTMLElement | null, x: number, y: number): Tre
 export function FileExplorerPane({
   threadId,
   call,
+  active = true,
   onOpenFile,
   onEntryMoved,
 }: FileExplorerPaneProps) {
@@ -621,7 +627,7 @@ export function FileExplorerPane({
 
   // ---- 外部拖入（窗口级路由） -----------------------------------------------
 
-  const dragDropEnabled = !noWorkspace && error === null && threadId !== "";
+  const dragDropEnabled = active && !noWorkspace && error === null && threadId !== "";
 
   /** 由 CSS 坐标解出落点目录与「悬停中的折叠目录」。 */
   const resolveExternalHit = useCallback(

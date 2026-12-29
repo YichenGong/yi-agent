@@ -547,6 +547,96 @@ describe("ThreadDetailPanel workspace", () => {
     expect(screen.getByRole("heading", { name: "工作区" })).toBeTruthy();
   });
 
+  // ---- 3b. Files 标签保活 ---------------------------------------------------
+
+  describe("Files tab keep-alive", () => {
+    it("切到文件标签再切回「文件」标签时保留展开目录与过滤词，且不重复列举", async () => {
+      const backend = makeBackend({
+        dirs: {
+          "": [
+            { name: "docs", path: "docs", isDir: true, size: 0, modifiedMs: 1 },
+            readmeEntry(),
+          ],
+          docs: [
+            { name: "guide.md", path: "docs/guide.md", isDir: false, size: 10, modifiedMs: 1 },
+          ],
+        },
+        readText: (params) => ({
+          path: String(params.path),
+          content: "# Guide\n",
+          size: 8,
+          modifiedMs: 1,
+        }),
+      });
+      renderPanel({ call: backend.call });
+
+      fireEvent.click(card("files"));
+      const docsRow = await waitFor(() => {
+        const node = document.querySelector<HTMLElement>('[data-fs-path="docs"]');
+        if (!node) throw new Error("docs row not rendered");
+        return node;
+      });
+      fireEvent.click(docsRow);
+
+      const guideRow = await waitFor(() => {
+        const node = document.querySelector<HTMLElement>('[data-fs-path="docs/guide.md"]');
+        if (!node) throw new Error("docs/guide.md row not rendered");
+        return node;
+      });
+
+      const filterInput = screen.getByRole("searchbox") as HTMLInputElement;
+      fireEvent.change(filterInput, { target: { value: "guide" } });
+      expect(filterInput.value).toBe("guide");
+
+      const listCountBeforeSwitch = callsOf(backend.calls, "thread/fs/list").length;
+
+      fireEvent.click(guideRow);
+      await waitFor(() =>
+        expect(
+          screen.getByRole("tab", { name: "guide.md" }).getAttribute("aria-selected"),
+        ).toBe("true"),
+      );
+
+      const hostWhileHidden = document.querySelector<HTMLElement>("[data-files-pane-host]");
+      expect(hostWhileHidden).not.toBeNull();
+      expect(hostWhileHidden!.className).toContain("hidden");
+
+      fireEvent.click(screen.getByRole("tab", { name: "文件" }));
+      await waitFor(() =>
+        expect(
+          screen.getByRole("tab", { name: "文件" }).getAttribute("aria-selected"),
+        ).toBe("true"),
+      );
+
+      const hostAfterReturn = document.querySelector<HTMLElement>("[data-files-pane-host]");
+      expect(hostAfterReturn).not.toBeNull();
+      expect(hostAfterReturn!.className).not.toContain("hidden");
+      expect(document.querySelector('[data-fs-path="docs/guide.md"]')).not.toBeNull();
+      expect((screen.getByRole("searchbox") as HTMLInputElement).value).toBe("guide");
+      expect(callsOf(backend.calls, "thread/fs/list")).toHaveLength(listCountBeforeSwitch);
+    });
+
+    it("关闭「文件」标签时卸载文件树，再次打开时重新挂载并列举根目录", async () => {
+      const backend = makeBackend({ dirs: { "": [readmeEntry()] } });
+      renderPanel({ call: backend.call });
+
+      fireEvent.click(card("files"));
+      await waitFor(() =>
+        expect(document.querySelector('[data-fs-path="README.md"]')).not.toBeNull(),
+      );
+      expect(document.querySelector("[data-files-pane-host]")).not.toBeNull();
+      expect(callsOf(backend.calls, "thread/fs/list")).toHaveLength(1);
+
+      fireEvent.click(closeButton(screen.getByRole("tab", { name: "文件" })));
+
+      await waitFor(() => expect(document.querySelector("[data-files-pane-host]")).toBeNull());
+
+      fireEvent.click(card("files"));
+      await waitFor(() => expect(callsOf(backend.calls, "thread/fs/list")).toHaveLength(2));
+      expect(callsOf(backend.calls, "thread/fs/list")[1].params).toMatchObject({ path: "" });
+    });
+  });
+
   // ---- 4. dirty 关闭确认 ---------------------------------------------------
 
   it("guards closing a dirty file tab with Cancel / Discard / Save & close", async () => {
@@ -1195,7 +1285,7 @@ describe("ThreadDetailPanel workspace", () => {
     );
 
     // 铺合成矩形后把 README.md 拖到 docs 行上。
-    // 打开文件后活动标签变成文件标签、文件树被换下（切回来是新挂载的树，需重新列举）。
+    // 打开文件后活动标签变成文件标签、文件树隐藏保活；切回「文件」标签后继续拖拽。
     fireEvent.click(screen.getByRole("tab", { name: "文件" }));
     const readmeRowAgain = await waitFor(() => {
       const node = document.querySelector<HTMLElement>('[data-fs-path="README.md"]');
