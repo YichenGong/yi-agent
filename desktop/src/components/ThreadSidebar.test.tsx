@@ -2019,8 +2019,7 @@ describe("会话分组框", () => {
     await waitFor(() => expect(onDeleteGroup).toHaveBeenCalledWith("/work/projA", "grp-1"));
   });
 
-  it("会话菜单能在组件之间加组，也能移出当前组", async () => {
-    const onSetGroupMembers = vi.fn().mockResolvedValue(true);
+  it("会话右键菜单不再显示加入分组或移出分组入口", () => {
     const withTwo: WorkspaceGroup[] = [
       {
         workspace: "/work/projA",
@@ -2032,23 +2031,24 @@ describe("会话分组框", () => {
         ],
       },
     ];
-    renderSidebar({ groups: withTwo, onSetGroupMembers });
+    const { container } = renderSidebar({ groups: withTwo });
 
-    // 把未归组的 a 加进「本周重点」。
+    // 未归组会话 a 的右键菜单不包含任何加入分组项。
     fireEvent.contextMenu(screen.getByText("A"));
-    fireEvent.click(screen.getByText("加入 本周重点"));
-    await waitFor(() =>
-      expect(onSetGroupMembers).toHaveBeenCalledWith("/work/projA", "grp-2", ["a"]),
-    );
+    expect(container.querySelector("[data-thread-menu]")).not.toBeNull();
+    expect(container.querySelector("[data-join-group]")).toBeNull();
+    expect(container.querySelector("[data-leave-group]")).toBeNull();
+    expect(screen.queryByText("加入 本周重点")).toBeNull();
+    expect(screen.queryByText("加入 登录模块")).toBeNull();
 
-    // b 已在「登录模块」，菜单给出的是"移出"，且移出后成员里不再有它。
-    // 组成员在框折叠时不渲染，先展开。
+    // 已归组会话 b 的右键菜单同样不包含移出分组或加入其它分组项。
     fireEvent.click(screen.getByLabelText("展开分组 登录模块"));
     fireEvent.contextMenu(screen.getByText("B"));
-    fireEvent.click(screen.getByText("移出分组（登录模块）"));
-    await waitFor(() =>
-      expect(onSetGroupMembers).toHaveBeenLastCalledWith("/work/projA", "grp-1", []),
-    );
+    expect(container.querySelector("[data-thread-menu]")).not.toBeNull();
+    expect(container.querySelector("[data-join-group]")).toBeNull();
+    expect(container.querySelector("[data-leave-group]")).toBeNull();
+    expect(screen.queryByText("移出分组（登录模块）")).toBeNull();
+    expect(screen.queryByText("加入 本周重点")).toBeNull();
   });
 
   it("搜索时组框自动展开并只留命中成员", () => {
@@ -2919,18 +2919,16 @@ describe("多选右键菜单", () => {
     expect(screen.getByRole("menuitem", { name: "删除" })).toBeTruthy();
   });
 
-  it("多选右键支持批量打标签、置顶、创建副本、加入/移出分组，并在完成后清空多选", async () => {
+  it("多选右键支持批量打标签、置顶、创建副本，并在完成后清空多选", () => {
     const onBatchSetTag = vi.fn();
     const onBatchTogglePin = vi.fn();
     const onBatchFork = vi.fn();
-    const onSetGroupMembers = vi.fn().mockResolvedValue(true);
 
     const { container } = renderSidebar({
       groups: mkGroups(),
       onBatchSetTag,
       onBatchTogglePin,
       onBatchFork,
-      onSetGroupMembers,
     });
     fireEvent.click(screen.getByLabelText("展开分组 登录模块"));
     fireEvent.click(screen.getByLabelText("展开分组 本周重点"));
@@ -2941,8 +2939,10 @@ describe("多选右键菜单", () => {
       fireEvent.contextMenu(container.querySelector<HTMLElement>('[data-thread-row="a"]')!);
     };
 
-    // 1) 批量打标签
+    // 1) 批量打标签；多选菜单不再提供加入/移出分组入口
     selectAB();
+    expect(container.querySelector("[data-join-group]")).toBeNull();
+    expect(container.querySelector("[data-leave-group]")).toBeNull();
     fireEvent.click(screen.getByRole("menuitemradio", { name: "绿" }));
     expect(onBatchSetTag).toHaveBeenCalledWith(["a", "b"], "green");
     expect(container.querySelector("[data-selection-bar]")).toBeNull();
@@ -2957,24 +2957,6 @@ describe("多选右键菜单", () => {
     selectAB();
     fireEvent.click(screen.getByRole("menuitem", { name: "创建副本（2）" }));
     expect(onBatchFork).toHaveBeenCalledWith(["a", "b"]);
-    expect(container.querySelector("[data-selection-bar]")).toBeNull();
-
-    // 4) 批量加入分组（b 尚未在 登录模块 中）
-    selectAB();
-    fireEvent.click(screen.getByRole("menuitem", { name: "加入 登录模块" }));
-    await waitFor(() =>
-      expect(onSetGroupMembers).toHaveBeenCalledWith("/work/projA", "grp-1", ["a", "b"]),
-    );
-    expect(container.querySelector("[data-selection-bar]")).toBeNull();
-
-    // 5) 涉及多个组时显示「移出所在分组」并分别从各组摘除
-    onSetGroupMembers.mockClear();
-    selectAB();
-    fireEvent.click(screen.getByRole("menuitem", { name: "移出所在分组" }));
-    await waitFor(() => {
-      expect(onSetGroupMembers).toHaveBeenCalledWith("/work/projA", "grp-1", []);
-      expect(onSetGroupMembers).toHaveBeenCalledWith("/work/projA", "grp-2", []);
-    });
     expect(container.querySelector("[data-selection-bar]")).toBeNull();
   });
 

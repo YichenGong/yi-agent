@@ -1246,9 +1246,6 @@ export const ThreadSidebar = memo(function ThreadSidebar({
       ? buildThreadMenuState({
           targetIds: menu.targetIds,
           threadsById,
-          workspaceOf: workspaceOfThread,
-          groupsFor: groupsForThread,
-          workspaceGroups: groups,
           leadIds,
         })
       : null;
@@ -1863,56 +1860,6 @@ export const ThreadSidebar = memo(function ThreadSidebar({
                   {t("sidebar.menu.noTags")}
                 </button>
               </div>
-              {threadMenuState.leaveGroups.length > 0 && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  data-leave-group=""
-                  onClick={() => {
-                    closeMenus();
-                    for (const { workspace, group, removeIds } of threadMenuState.leaveGroups) {
-                      const removeSet = new Set(removeIds);
-                      void onSetGroupMembers(
-                        workspace,
-                        group.id,
-                        group.threadIds.filter((id) => !removeSet.has(id)),
-                      );
-                    }
-                    if (threadMenuState.isMulti) clearSelection();
-                  }}
-                  className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
-                >
-                  {threadMenuState.leaveGroups.length === 1
-                    ? t("sidebar.menu.leaveGroupNamed", {
-                        name: threadMenuState.leaveGroups[0].group.name,
-                      })
-                    : t("sidebar.menu.leaveGroup")}
-                </button>
-              )}
-              {threadMenuState.joinableGroups.length > 0 && (
-                <div
-                  role="group"
-                  aria-label={t("sidebar.menu.joinGroupAria")}
-                  className="border-b border-line pb-1"
-                >
-                  {threadMenuState.joinableGroups.map(({ workspace, group, addIds }) => (
-                    <button
-                      key={group.id}
-                      type="button"
-                      role="menuitem"
-                      data-join-group={group.id}
-                      onClick={() => {
-                        closeMenus();
-                        void onSetGroupMembers(workspace, group.id, [...group.threadIds, ...addIds]);
-                        if (threadMenuState.isMulti) clearSelection();
-                      }}
-                      className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
-                    >
-                      {t("sidebar.menu.joinGroup", { name: group.name })}
-                    </button>
-                  ))}
-                </div>
-              )}
               <button
                 type="button"
                 role="menuitem"
