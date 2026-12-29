@@ -168,7 +168,7 @@ fn is_no_such_table(err: &rusqlite::Error) -> bool {
 /// something sniffed back out of an [`io::Error`]'s kind or message, so
 /// `with_read_conn` can degrade it to `Ok(None)` without any string matching.
 #[derive(Debug)]
-pub(super) enum ReadError {
+enum ReadError {
     /// SQLite reported `no such table`: the database has no schema yet.
     NoSchema(io::Error),
     /// Any other failure.
@@ -317,6 +317,21 @@ fn decode_desc_page(
     raw_desc.reverse();
     let items = decode_items(raw_desc.into_iter().map(Ok), thread_id, false)?;
     Ok((items, has_older))
+}
+
+/// Whether `thread_id` has any row in either table, over an already-open
+/// read-only connection.
+///
+/// A database that exists but has no schema yet reads as "no rows" (same
+/// degradation [`ThreadDb::with_read_conn`] gives every other read path), so the
+/// caller can keep zero-side-effect "is this thread known" probing on the
+/// read-only connection instead of falling back to the live-open `exists`.
+pub(super) fn has_thread_data_on_readonly(conn: &Connection, thread_id: &str) -> io::Result<bool> {
+    match has_thread_data_on(conn, thread_id) {
+        Ok(found) => Ok(found),
+        Err(ReadError::NoSchema(_)) => Ok(false),
+        Err(ReadError::Db(e)) => Err(e),
+    }
 }
 
 /// Whether this thread has any row in either table, over an open connection.
@@ -1062,7 +1077,7 @@ impl ThreadDb {
     /// Split out so callers that already hold a connection (the `observe_*`
     /// read-only helpers and `with_read_conn`) can reuse the decode half without
     /// reopening the database.
-    pub(super) fn load_full_from(
+    fn load_full_from(
         conn: &Connection,
         thread_id: &str,
         strict: bool,

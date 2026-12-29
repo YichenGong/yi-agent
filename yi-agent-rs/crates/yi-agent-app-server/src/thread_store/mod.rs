@@ -226,20 +226,26 @@ impl ThreadStore {
 
     /// 组长只读视野的统一入口：一次有界扫描，**零磁盘副作用**。
     ///
-    /// 判定顺序（与旧 `lead_index::scan_transcript` 完全一致）：
-    /// 1. `exists`（纯 stat，绝不碰 SQLite）不成立 ⇒ `Ok(None)`；
+    /// 判定顺序（与旧 `lead_index::scan_transcript` 一致，但存在性判定不经过
+    /// [`ThreadStore::exists`]——那会落到 `log_exists` 的 live 只读打开并留下
+    /// `-shm`/`-wal`）：
+    /// 1. id 非法 ⇒ `Ok(None)`（与 [`ThreadStore::exists`] 同口径）；
     /// 2. `<id>.jsonl` 还在 ⇒ [`db::scan_legacy_log`] 流式读，**不迁移**；
-    /// 3. 已迁移 ⇒ [`db::open_read_only`] + [`db::scan`]；DB 不存在但 thread 存在
-    ///    （只剩 meta 的极老空会话）⇒ 空 `TranscriptScan`。
+    /// 3. 否则只读打开 `threads.db`（[`db::open_read_only`]）：
+    ///    - 库不存在 ⇒ 有 `.meta.json`（只剩 meta 的极老空会话）给空
+    ///      `TranscriptScan`，否则 `Ok(None)`；
+    ///    - 库存在且无 `.meta.json` ⇒ 先确认库里确有该 thread 的行
+    ///      （[`db::has_thread_data_on_readonly`]），没有 ⇒ `Ok(None)`；
+    /// 4. 确认存在 ⇒ [`db::scan`]。
     ///
-    /// 这条路径**绝不**调用 `ensure_migrated` 或 `self.db()`：不创建 `threads.db` /
-    /// `-wal` / `-shm`，不把 legacy `.jsonl` 搬进 SQLite。
+    /// 这条路径**绝不**调用 `ensure_migrated` 或 `self.db()`：不创建
+    /// `threads.db` / `-wal` / `-shm`，不把 legacy `.jsonl` 搬进 SQLite。
     pub(crate) fn scan_transcript_readonly(
         &self,
         thread_id: &str,
         keep_tail: usize,
-    ) -> io::Result<Option<db::TranscriptScan>> {
-        if !self.exists(thread_id) {
+    ) -> io::Result<Option<TranscriptScan>> {
+        if !valid_id(thread_id) {
             return Ok(None);
         }
 
@@ -248,9 +254,13 @@ impl ThreadStore {
             return db::scan_legacy_log(&legacy, keep_tail).map(Some);
         }
 
+        let has_meta = self.meta_path(thread_id).exists();
         let Some(conn) = db::open_read_only(&self.root.join("threads.db"))? else {
-            return Ok(Some(db::TranscriptScan::default()));
+            return Ok(has_meta.then(TranscriptScan::default));
         };
+        if !has_meta && !db::has_thread_data_on_readonly(&conn, thread_id)? {
+            return Ok(None);
+        }
         db::scan(&conn, thread_id, keep_tail).map(Some)
     }
 

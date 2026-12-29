@@ -5169,3 +5169,86 @@ fn scan_transcript_readonly_matches_the_raw_db_scan_on_a_migrated_store() {
     assert_eq!(via_store.tail_items, raw.tail_items);
     assert_eq!(via_store.tail_items.len(), 3);
 }
+
+/// 断言 `threads.db` 已存在但没有任何 WAL/SHM 伴随文件（干净关闭的库）。
+fn assert_no_wal_sidecars(root: &Path, context: &str) {
+    for name in ["threads.db-wal", "threads.db-shm"] {
+        let path = root.join(name);
+        assert!(
+            !path.exists(),
+            "{context}: read-only scan must not create {}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn scan_transcript_readonly_of_an_unknown_thread_on_a_closed_db_creates_no_sidecars() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = ThreadStore::new(dir.path());
+    s.create(&meta("thread-1")).unwrap();
+    s.append_turn(
+        "thread-1",
+        &turn(
+            vec![
+                restore_user_item("u-1", "hello"),
+                agent_item("a-1", "first reply"),
+            ],
+            vec![],
+        ),
+    )
+    .unwrap();
+
+    // `append_turn` 的写连接已关闭：`threads.db` 存在且 WAL 已 checkpoint 掉。
+    assert!(s.root().join("threads.db").exists());
+    assert_no_wal_sidecars(s.root(), "cleanly closed db before scan");
+
+    // 不存在的 thread id 对着一个真实干净的 `threads.db` 扫描：必须 `Ok(None)`，
+    // 且不得以 live 模式打开库而重新造出 `-wal`/`-shm`。
+    assert!(
+        s.scan_transcript_readonly("no-such-thread", 5)
+            .unwrap()
+            .is_none()
+    );
+    assert_no_wal_sidecars(s.root(), "unknown thread id");
+
+    // 已存在的 thread 仍然正常可读（只读路径未被破坏）。
+    let scan = s
+        .scan_transcript_readonly("thread-1", 2)
+        .unwrap()
+        .expect("existing thread must be known");
+    assert_eq!(scan.total_items, 2);
+    assert_eq!(scan.last_agent_text.as_deref(), Some("first reply"));
+    assert_no_wal_sidecars(s.root(), "known thread id");
+}
+
+#[test]
+fn scan_transcript_readonly_finds_a_db_only_thread_without_meta() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = ThreadStore::new(dir.path());
+    s.create(&meta("thread-1")).unwrap();
+    s.append_turn(
+        "thread-1",
+        &turn(
+            vec![
+                restore_user_item("u-1", "hello"),
+                agent_item("a-1", "first reply"),
+            ],
+            vec![],
+        ),
+    )
+    .unwrap();
+    // 极老会话的形态：SQLite 里有行，但 `.meta.json` 已不在。
+    std::fs::remove_file(s.meta_path("thread-1")).unwrap();
+    assert!(!s.meta_exists("thread-1"));
+    assert_no_wal_sidecars(s.root(), "cleanly closed db before scan");
+
+    let scan = s
+        .scan_transcript_readonly("thread-1", 2)
+        .unwrap()
+        .expect("a thread with rows in the db must be known");
+    assert_eq!(scan.total_items, 2);
+    assert_eq!(scan.last_agent_text.as_deref(), Some("first reply"));
+    assert_eq!(scan.tail_items.len(), 2);
+    assert_no_wal_sidecars(s.root(), "db-only thread");
+}
