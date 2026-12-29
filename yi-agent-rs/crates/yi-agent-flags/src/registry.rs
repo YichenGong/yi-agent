@@ -20,9 +20,6 @@ pub const LEAD_AGENT_FLAG: &str = "lead_agent";
 /// 远程 SSH 执行的总开关。dev-only：stable 构建下恒关（spec §5.3.1）。
 pub const REMOTE_SSH_FLAG: &str = "remote_ssh";
 
-/// 普通会话跨项目异步互聊的总开关。dev-only，默认关闭。
-pub const SESSION_MESSAGING_FLAG: &str = "session_messaging";
-
 /// 长跑持久模式（`/persistent`）的总开关。dev-only，默认关闭。
 pub const PERSISTENT_MODE_FLAG: &str = "persistent_mode";
 
@@ -43,13 +40,6 @@ pub const REGISTRY: &[FlagDef] = &[
     FlagDef {
         name: REMOTE_SSH_FLAG,
         summary: "远程执行：经 ssh 在远端项目里跑常驻 app-server，手机可见",
-        owner: "yichen",
-        expires_on: "2027-06-30",
-        default: false,
-    },
-    FlagDef {
-        name: SESSION_MESSAGING_FLAG,
-        summary: "会话互聊：允许不同项目的普通会话互相发现并异步发送消息",
         owner: "yichen",
         expires_on: "2027-06-30",
         default: false,
@@ -108,7 +98,11 @@ mod tests {
     #[test]
     fn graduated_flags_are_not_re_registered() {
         // (毕业的 flag 名, 为什么不能再登记)
-        let graduated: [(&str, &str); 6] = [
+        let graduated: [(&str, &str); 7] = [
+            (
+                "session_messaging",
+                "graduated on 2026-12-29 to a default feature (always on in release and dev)",
+            ),
             (
                 "live_preview",
                 "graduated to preferences.json as live_stage_enabled (settings -> 特色功能)",
@@ -150,7 +144,6 @@ mod tests {
         let expected = [
             ("lead_agent", LEAD_AGENT_FLAG),
             ("remote_ssh", REMOTE_SSH_FLAG),
-            ("session_messaging", SESSION_MESSAGING_FLAG),
             ("persistent_mode", PERSISTENT_MODE_FLAG),
             ("collapsible_turn_process", COLLAPSIBLE_TURN_PROCESS_FLAG),
             ("auto_resume_on_restart", AUTO_RESUME_ON_RESTART_FLAG),

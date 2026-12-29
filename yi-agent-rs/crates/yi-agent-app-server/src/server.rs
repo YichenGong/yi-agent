@@ -328,8 +328,10 @@ pub(crate) struct RuntimeAttachments {
     /// 互聊开关。**判定函数**而不是 `bool`，理由与 `side_gate` 相同：每请求现读，
     /// 装配时的快照会让「关掉」在已运行的宿主上失效。
     ///
-    /// 生产构造点统一调 `crate::feature_gates::flag_gate(SESSION_MESSAGING_FLAG)`；测试直接给
-    /// [`crate::feature_gates::constant`] 或自己的闭包。
+    /// 会话互聊已是正式默认常开功能：生产构造点统一调
+    /// [`crate::feature_gates::always_on`]；测试直接给
+    /// [`crate::feature_gates::constant`] 或自己的闭包（无头单项目驱动固定注入
+    /// `constant(false)`）。
     pub(crate) peer_gate: crate::feature_gates::FeatureGate,
     /// 主会话持久模式总开关。**判定函数**而不是 `bool`，理由同 `peer_gate`：
     /// `initialize` 能力位与 `thread/setPersistentMode` 门控、以及每次 `sleep`

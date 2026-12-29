@@ -199,7 +199,9 @@ pub(crate) fn build_runtime_tooling(
     extra_session_env: Vec<(String, String)>,
     // 普通会话跨项目互聊的信箱与开关。与 `lead_inbox`/`lead_gate` 同一注入理由：
     // 共享主循环那一份实例，开关在装配这一刻现调一次（新会话与 resume 立即按
-    // 当前值生效）；`None` = 装配方漏传，按关处理（fail closed）。
+    // 当前值生效）；`None` = 装配方漏传，按关处理（fail closed）。会话互聊已是
+    // 正式默认常开功能：生产注入 `feature_gates::always_on()`，无头单项目驱动与
+    // 防御性测试注入 `constant(false)`。
     peer_inbox: crate::peer_messaging::PeerInbox,
     peer_gate: Option<&crate::feature_gates::FeatureGate>,
     // 宿主级活会话表（只读视图），给 `list_sessions` 报实时状态用。
@@ -296,9 +298,11 @@ pub(crate) fn build_runtime_tooling(
             thread_id.to_string(),
         )));
     }
-    // 普通会话跨项目互聊（spec `session_messaging` §3）：仅当实时开关为 `true`，且
-    // 本会话是普通会话（不是组长、不在看板卡片 worktree 里）时注册。与 `ask_lead`
-    // 同一组排除条件——组长与卡片会话都不在互聊范围内。
+    // 普通会话跨项目互聊（spec `session_messaging` §3）：正式默认常开功能（生产
+    // 注入 `feature_gates::always_on()`，仅无头单项目驱动与防御性测试注入
+    // `constant(false)`）。仅当实时开关为 `true`，且本会话是普通会话（不是组长、
+    // 不在看板卡片 worktree 里）时注册。与 `ask_lead` 同一组排除条件——组长与
+    // 卡片会话都不在互聊范围内。
     let peer_enabled = crate::feature_gates::is_enabled(peer_gate);
     if peer_enabled && !is_lead && !crate::driver_worktree::is_driver_worktree(session_cwd) {
         let live_gate = peer_gate

@@ -62,8 +62,9 @@ pub(crate) struct PeerActionCtx<'a> {
     pub(crate) lead_inbox: &'a crate::lead::LeadInbox,
     pub(crate) lead_action_inbox: &'a crate::lead::LeadActionInbox,
     pub(crate) lead_gate: &'a crate::feature_gates::FeatureGate,
-    /// 互聊开关。每请求现读（与其余实验功能开关同形），运行期关掉后旧会话也
-    /// 不能再经主循环投递——工具侧的门控只是第一道。
+    /// 互聊开关。每请求现读：生产默认常开（`feature_gates::always_on()`），
+    /// 运行期关掉后旧会话也不能再经主循环投递——工具侧的门控只是第一道；保留闭包
+    /// 判定以便无头单项目宿主与防御性测试显式关闭。
     pub(crate) peer_gate: &'a FeatureGate,
     /// 主会话持久模式总开关：每请求现读（与其余实验功能开关同形）。
     pub(crate) persistent_gate: &'a crate::feature_gates::FeatureGate,
@@ -89,7 +90,7 @@ impl PeerActionCtx<'_> {
     ) -> Result<String, String> {
         // 1. 实时开关：与 `ask_lead` 同一判定，运行期关掉开关后旧会话也不能再投。
         if !crate::feature_gates::is_enabled(Some(self.peer_gate)) {
-            return Err("会话互聊实验功能未开启。".to_string());
+            return Err("会话互聊功能未开启。".to_string());
         }
         // 2. 参数与自发校验。空白消息与自投在工具侧已挡过一次；主循环再挡一次是
         //    因为工具可以被绕过（例如测试直接投信箱），且错误文案必须一致。
