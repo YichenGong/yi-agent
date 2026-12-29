@@ -515,6 +515,10 @@ export class Session {
       if (this.lastStatus === "interrupted") {
         this.lastStatus = null;
       }
+      // crashed 路径同时写了原始英文 error（`turn/completed` turn_id === "crashed"）。
+      // 只清原因码的话 `MainLayout` 会退回 `lastError` 展示裸串且色调变回 error，
+      // 与 `turn/started` 的处理保持一致，一并清掉。
+      this.lastError = null;
     }
   }
 

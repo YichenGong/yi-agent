@@ -790,12 +790,18 @@ describe("ThreadStore explicit mutation methods", () => {
   it("clears the client-side interrupted mark and stale banner when seed reports an active status", () => {
     const store = new ThreadStore();
     store.markThreadsInterrupted(["t1", "t2", "t3"]);
-    for (const id of ["t1", "t2"]) {
+    for (const id of ["t1", "t2", "t3"]) {
       store.mutateSession(id, (session) => {
         session.lastStatus = "interrupted";
         session.lastInterruptedReason = "sidecar_exited";
       });
     }
+    // t3 走 crashed 分支：crashed 路径还会把原始英文 error 写进 lastError，
+    // 活跃快照必须把它一并清掉，否则横幅会退回红色 error 文案。
+    store.mutateSession("t3", (session) => {
+      session.lastInterruptedReason = "crashed";
+      session.lastError = "Turn interrupted: server restarted before completion";
+    });
 
     // 重连后服务端 auto_resume 成功：t1 跑起来、t3 在等审批，t2 仍是 idle。
     store.seed([
@@ -810,6 +816,10 @@ describe("ThreadStore explicit mutation methods", () => {
     expect(store.view("t1").session.lastStatus).toBeNull();
     expect(store.view("t1").session.turnActive).toBe(true);
     expect(store.isClientInterrupted("t3")).toBe(false);
+    expect(store.view("t3").session.lastInterruptedReason).toBeNull();
+    expect(store.view("t3").session.lastStatus).toBeNull();
+    expect(store.view("t3").session.lastError).toBeNull();
+    expect(store.view("t3").session.turnActive).toBe(true);
 
     // 没续跑（idle）：红点与横幅保持，用户依然明确感知中断。
     expect(store.isClientInterrupted("t2")).toBe(true);

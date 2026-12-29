@@ -242,17 +242,23 @@ describe("Session", () => {
     const s = new Session();
     s.lastStatus = "interrupted";
     s.lastInterruptedReason = "sidecar_exited";
+    s.lastError = "Turn interrupted: client disconnected";
     s.syncTurnActiveFromStatus("running");
     expect(s.turnActive).toBe(true);
     expect(s.lastInterruptedReason).toBeNull();
     expect(s.lastStatus).toBeNull();
+    expect(s.lastError).toBeNull();
 
     // 服务端已确认在等审批 = 这一轮还活着，crashed 横幅同样是过期状态。
+    // crashed 分支还会写入原始英文 error，留在 lastError 会让 MainLayout 退回
+    // 红色 error 横幅（本地化提示没了、裸串复活），必须一并清掉。
     s.lastStatus = "interrupted";
     s.lastInterruptedReason = "crashed";
+    s.lastError = "Turn interrupted: server restarted before completion";
     s.syncTurnActiveFromStatus("awaiting_approval");
     expect(s.lastInterruptedReason).toBeNull();
     expect(s.lastStatus).toBeNull();
+    expect(s.lastError).toBeNull();
   });
 
   it("preserves sidecar_exited interruption state when status stays idle", () => {
