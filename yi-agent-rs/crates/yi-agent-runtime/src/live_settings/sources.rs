@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::config::{self, ConfigOverrides};
-use crate::settings::{FIELDS, FieldType, Settings};
+use crate::settings::{FieldType, Settings};
 
 /// 一个值的固定来源。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
@@ -71,11 +71,176 @@ impl std::fmt::Debug for FrozenRuntimeSources {
     }
 }
 
-/// 一次合并的结果：16 个运行字段的有效值与各自来源。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// 一次合并的结果：19 个运行字段的有效值与各自来源。
+#[derive(Clone, PartialEq, Eq)]
 pub struct EffectiveRuntimeSettings {
-    pub values: BTreeMap<String, Value>,
+    pub max_turns: u32,
+    pub max_direct_children: u16,
+    pub max_resident_subagents: u16,
+    pub system_prompt: Option<String>,
+    pub skills_catalog_budget: usize,
+    pub compact_ratio: u32,
+    pub max_context_length: Option<u32>,
+    pub compact_user_budget_tokens: usize,
+    pub compact_tool_budget_tokens: usize,
+    pub sandbox: yi_agent_tools::SandboxMode,
+    pub notifications: bool,
+    pub terminal_title: bool,
+    pub notification_method: TuiNotificationMethod,
+    pub notification_condition: TuiNotificationCondition,
+    pub prevent_idle_sleep: bool,
+    pub idle_grace_minutes: u64,
+    pub remote_touch_minutes: u64,
+    pub max_history_images: Option<u32>,
+    pub max_image_dimension: u32,
     pub sources: BTreeMap<String, ValueSource>,
+}
+
+/// 终端通知协议（`tui.notification_method`）。
+///
+/// 镜像 `yi-agent/src/tui/notify/mod.rs` 的 `Method`：`yi-agent-runtime` 不能
+/// 反向依赖 `yi-agent`，故在此独立定义，拼写以 `settings::FIELDS` 的选项为准。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TuiNotificationMethod {
+    Auto,
+    Osc9,
+    Bel,
+}
+
+impl TuiNotificationMethod {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Osc9 => "osc9",
+            Self::Bel => "bel",
+        }
+    }
+
+    /// ASCII 大小写不敏感解析；未知值回落到默认 [`Self::Auto`]。
+    pub fn from_str_lossy(value: &str) -> Self {
+        if value.eq_ignore_ascii_case("osc9") {
+            Self::Osc9
+        } else if value.eq_ignore_ascii_case("bel") {
+            Self::Bel
+        } else {
+            Self::Auto
+        }
+    }
+}
+
+/// 通知触发条件（`tui.notification_condition`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TuiNotificationCondition {
+    Unfocused,
+    Always,
+}
+
+impl TuiNotificationCondition {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unfocused => "unfocused",
+            Self::Always => "always",
+        }
+    }
+
+    /// ASCII 大小写不敏感解析；未知值回落到默认 [`Self::Unfocused`]。
+    pub fn from_str_lossy(value: &str) -> Self {
+        if value.eq_ignore_ascii_case("always") {
+            Self::Always
+        } else {
+            Self::Unfocused
+        }
+    }
+}
+
+impl std::fmt::Debug for EffectiveRuntimeSettings {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `system_prompt` 可能含用户内容，只显示是否设置。
+        let system_prompt = self.system_prompt.as_ref().map(|_| "<redacted>");
+        formatter
+            .debug_struct("EffectiveRuntimeSettings")
+            .field("max_turns", &self.max_turns)
+            .field("max_direct_children", &self.max_direct_children)
+            .field("max_resident_subagents", &self.max_resident_subagents)
+            .field("system_prompt", &system_prompt)
+            .field("skills_catalog_budget", &self.skills_catalog_budget)
+            .field("compact_ratio", &self.compact_ratio)
+            .field("max_context_length", &self.max_context_length)
+            .field(
+                "compact_user_budget_tokens",
+                &self.compact_user_budget_tokens,
+            )
+            .field(
+                "compact_tool_budget_tokens",
+                &self.compact_tool_budget_tokens,
+            )
+            .field("sandbox", &self.sandbox)
+            .field("notifications", &self.notifications)
+            .field("terminal_title", &self.terminal_title)
+            .field("notification_method", &self.notification_method)
+            .field("notification_condition", &self.notification_condition)
+            .field("prevent_idle_sleep", &self.prevent_idle_sleep)
+            .field("idle_grace_minutes", &self.idle_grace_minutes)
+            .field("remote_touch_minutes", &self.remote_touch_minutes)
+            .field("max_history_images", &self.max_history_images)
+            .field("max_image_dimension", &self.max_image_dimension)
+            .field("sources", &self.sources)
+            .finish()
+    }
+}
+
+impl EffectiveRuntimeSettings {
+    /// 边界投影：某一字段生效来源；未知键返回 `None`。
+    pub fn source_for(&self, key: &str) -> Option<ValueSource> {
+        self.sources.get(key).copied()
+    }
+
+    /// 边界投影：某一字段的 JSON 形态，与改造前 `values[key]` 逐字节一致。
+    ///
+    /// 只服务于 RPC / UI / TUI `/config` 边界；内部消费者直接读强类型字段。
+    pub fn field_json_value(&self, key: &str) -> Option<Value> {
+        let bool_string =
+            |value: bool| Value::String(if value { "true" } else { "false" }.to_string());
+        match key {
+            "agent.max_turns" => Some(Value::from(self.max_turns)),
+            "agent.max_direct_children" => Some(Value::from(self.max_direct_children)),
+            "agent.max_resident_subagents" => Some(Value::from(self.max_resident_subagents)),
+            "agent.system_prompt" => Some(match &self.system_prompt {
+                Some(prompt) => Value::String(prompt.clone()),
+                None => Value::Null,
+            }),
+            "agent.skills_catalog_budget" => Some(Value::from(self.skills_catalog_budget as u64)),
+            "compact.ratio" => Some(Value::from(self.compact_ratio)),
+            "compact.max_context_length" => Some(match self.max_context_length {
+                Some(value) => Value::from(value),
+                None => Value::Null,
+            }),
+            "compact.user_budget_tokens" => {
+                Some(Value::from(self.compact_user_budget_tokens as u64))
+            }
+            "compact.tool_budget_tokens" => {
+                Some(Value::from(self.compact_tool_budget_tokens as u64))
+            }
+            "startup.sandbox" => Some(Value::String(self.sandbox.as_str().to_string())),
+            "tui.notifications" => Some(bool_string(self.notifications)),
+            "tui.terminal_title" => Some(bool_string(self.terminal_title)),
+            "tui.notification_method" => {
+                Some(Value::String(self.notification_method.as_str().to_string()))
+            }
+            "tui.notification_condition" => Some(Value::String(
+                self.notification_condition.as_str().to_string(),
+            )),
+            crate::settings::PREVENT_IDLE_SLEEP_KEY => Some(bool_string(self.prevent_idle_sleep)),
+            "power.idle_grace_minutes" => Some(Value::from(self.idle_grace_minutes)),
+            "power.remote_touch_minutes" => Some(Value::from(self.remote_touch_minutes)),
+            "vision.max_history_images" => Some(match self.max_history_images {
+                Some(value) => Value::from(value),
+                None => Value::Null,
+            }),
+            "vision.max_image_dimension" => Some(Value::from(self.max_image_dimension)),
+            _ => None,
+        }
+    }
 }
 
 impl FrozenRuntimeSources {
@@ -331,20 +496,246 @@ impl FrozenRuntimeSources {
     /// 只接受经 [`Self::capture`] / [`Self::validate`] 构造的实例；`Default` 是
     /// 空表，等价于「没有固定来源」。
     pub fn resolve(&self, settings: &Settings) -> EffectiveRuntimeSettings {
-        let mut values = BTreeMap::new();
         let mut sources = BTreeMap::new();
-        for field in FIELDS {
-            let (value, source) = match self.values.get(field.key) {
-                Some(frozen) => (frozen.value.clone(), frozen.source),
-                None => match settings_value(settings, field.key) {
-                    Some(value) => (value, ValueSource::Settings),
-                    None => (default_value(field.key), ValueSource::Default),
-                },
-            };
-            values.insert(field.key.to_string(), value);
-            sources.insert(field.key.to_string(), source);
+
+        let (max_turns, source) = resolve_field(
+            self.values.get("agent.max_turns"),
+            || settings.agent.max_turns,
+            |value| value.as_u64().and_then(|value| u32::try_from(value).ok()),
+            0,
+            config::MAX_TURNS_DEFAULT,
+        );
+        sources.insert("agent.max_turns".to_string(), source);
+
+        let (max_direct_children, source) = resolve_field(
+            self.values.get("agent.max_direct_children"),
+            || settings.agent.max_direct_children,
+            |value| value.as_u64().and_then(|value| u16::try_from(value).ok()),
+            0,
+            config::DIRECT_CHILDREN_DEFAULT,
+        );
+        sources.insert("agent.max_direct_children".to_string(), source);
+
+        let (max_resident_subagents, source) = resolve_field(
+            self.values.get("agent.max_resident_subagents"),
+            || settings.agent.max_resident_subagents,
+            |value| value.as_u64().and_then(|value| u16::try_from(value).ok()),
+            0,
+            config::RESIDENT_SUBAGENTS_DEFAULT,
+        );
+        sources.insert("agent.max_resident_subagents".to_string(), source);
+
+        let (system_prompt, source) = resolve_optional_field(
+            self.values.get("agent.system_prompt"),
+            || settings.agent.system_prompt.clone(),
+            |value| value.as_str().map(str::to_string),
+        );
+        sources.insert("agent.system_prompt".to_string(), source);
+
+        let (skills_catalog_budget, source) = resolve_field(
+            self.values.get("agent.skills_catalog_budget"),
+            || settings.agent.skills_catalog_budget,
+            |value| value.as_u64().and_then(|value| usize::try_from(value).ok()),
+            0,
+            config::SKILLS_CATALOG_BUDGET_DEFAULT,
+        );
+        sources.insert("agent.skills_catalog_budget".to_string(), source);
+
+        let (compact_ratio, source) = resolve_field(
+            self.values.get("compact.ratio"),
+            || settings.compact.ratio,
+            |value| value.as_u64().and_then(|value| u32::try_from(value).ok()),
+            config::COMPACT_RATIO_DEFAULT,
+            config::COMPACT_RATIO_DEFAULT,
+        );
+        sources.insert("compact.ratio".to_string(), source);
+
+        let (max_context_length, source) = resolve_optional_field(
+            self.values.get("compact.max_context_length"),
+            || settings.compact.max_context_length,
+            |value| value.as_u64().and_then(|value| u32::try_from(value).ok()),
+        );
+        sources.insert("compact.max_context_length".to_string(), source);
+
+        let (compact_user_budget_tokens, source) = resolve_field(
+            self.values.get("compact.user_budget_tokens"),
+            || settings.compact.user_budget_tokens,
+            |value| value.as_u64().and_then(|value| usize::try_from(value).ok()),
+            0,
+            config::COMPACT_USER_BUDGET_DEFAULT,
+        );
+        sources.insert("compact.user_budget_tokens".to_string(), source);
+
+        let (compact_tool_budget_tokens, source) = resolve_field(
+            self.values.get("compact.tool_budget_tokens"),
+            || settings.compact.tool_budget_tokens,
+            |value| value.as_u64().and_then(|value| usize::try_from(value).ok()),
+            0,
+            config::COMPACT_TOOL_BUDGET_DEFAULT,
+        );
+        sources.insert("compact.tool_budget_tokens".to_string(), source);
+
+        let (sandbox, source) = resolve_field(
+            self.values.get("startup.sandbox"),
+            || {
+                settings
+                    .startup
+                    .sandbox
+                    .as_deref()
+                    .map(|text| config::parse_sandbox_mode(text).unwrap_or_default())
+            },
+            |value| value.as_str().and_then(config::parse_sandbox_mode),
+            yi_agent_tools::SandboxMode::default(),
+            yi_agent_tools::SandboxMode::default(),
+        );
+        sources.insert("startup.sandbox".to_string(), source);
+
+        let (notifications, source) = resolve_field(
+            self.values.get("tui.notifications"),
+            || {
+                settings
+                    .tui
+                    .notifications
+                    .as_deref()
+                    .map(|text| text != "false")
+            },
+            |value| Some(value.as_str() != Some("false")),
+            true,
+            true,
+        );
+        sources.insert("tui.notifications".to_string(), source);
+
+        let (terminal_title, source) = resolve_field(
+            self.values.get("tui.terminal_title"),
+            || {
+                settings
+                    .tui
+                    .terminal_title
+                    .as_deref()
+                    .map(|text| text != "false")
+            },
+            |value| Some(value.as_str() != Some("false")),
+            true,
+            true,
+        );
+        sources.insert("tui.terminal_title".to_string(), source);
+
+        let (notification_method, source) = resolve_field(
+            self.values.get("tui.notification_method"),
+            || {
+                settings
+                    .tui
+                    .notification_method
+                    .as_deref()
+                    .map(TuiNotificationMethod::from_str_lossy)
+            },
+            |value| {
+                Some(TuiNotificationMethod::from_str_lossy(
+                    value.as_str().unwrap_or("auto"),
+                ))
+            },
+            TuiNotificationMethod::Auto,
+            TuiNotificationMethod::Auto,
+        );
+        sources.insert("tui.notification_method".to_string(), source);
+
+        let (notification_condition, source) = resolve_field(
+            self.values.get("tui.notification_condition"),
+            || {
+                settings
+                    .tui
+                    .notification_condition
+                    .as_deref()
+                    .map(TuiNotificationCondition::from_str_lossy)
+            },
+            |value| {
+                Some(TuiNotificationCondition::from_str_lossy(
+                    value.as_str().unwrap_or("unfocused"),
+                ))
+            },
+            TuiNotificationCondition::Unfocused,
+            TuiNotificationCondition::Unfocused,
+        );
+        sources.insert("tui.notification_condition".to_string(), source);
+
+        let (prevent_idle_sleep, source) = resolve_field(
+            self.values.get(crate::settings::PREVENT_IDLE_SLEEP_KEY),
+            || {
+                settings
+                    .power
+                    .prevent_idle_sleep
+                    .as_deref()
+                    .map(|text| !text.eq_ignore_ascii_case("false"))
+            },
+            |value| {
+                Some(
+                    value
+                        .as_str()
+                        .map(|text| !text.eq_ignore_ascii_case("false"))
+                        .unwrap_or(true),
+                )
+            },
+            true,
+            true,
+        );
+        sources.insert(crate::settings::PREVENT_IDLE_SLEEP_KEY.to_string(), source);
+
+        let (idle_grace_minutes, source) = resolve_field(
+            self.values.get("power.idle_grace_minutes"),
+            || settings.power.idle_grace_minutes,
+            |value| value.as_u64(),
+            crate::settings::POWER_IDLE_GRACE_MINUTES_DEFAULT,
+            crate::settings::POWER_IDLE_GRACE_MINUTES_DEFAULT,
+        );
+        sources.insert("power.idle_grace_minutes".to_string(), source);
+
+        let (remote_touch_minutes, source) = resolve_field(
+            self.values.get("power.remote_touch_minutes"),
+            || settings.power.remote_touch_minutes,
+            |value| value.as_u64(),
+            crate::settings::POWER_REMOTE_TOUCH_MINUTES_DEFAULT,
+            crate::settings::POWER_REMOTE_TOUCH_MINUTES_DEFAULT,
+        );
+        sources.insert("power.remote_touch_minutes".to_string(), source);
+
+        let (max_history_images, source) = resolve_optional_field(
+            self.values.get("vision.max_history_images"),
+            || settings.vision.max_history_images,
+            |value| value.as_u64().and_then(|value| u32::try_from(value).ok()),
+        );
+        sources.insert("vision.max_history_images".to_string(), source);
+
+        let (max_image_dimension, source) = resolve_field(
+            self.values.get("vision.max_image_dimension"),
+            || settings.vision.max_image_dimension,
+            |value| value.as_u64().and_then(|value| u32::try_from(value).ok()),
+            config::MAX_IMAGE_DIMENSION_DEFAULT,
+            config::MAX_IMAGE_DIMENSION_DEFAULT,
+        );
+        sources.insert("vision.max_image_dimension".to_string(), source);
+
+        EffectiveRuntimeSettings {
+            max_turns,
+            max_direct_children,
+            max_resident_subagents,
+            system_prompt,
+            skills_catalog_budget,
+            compact_ratio,
+            max_context_length,
+            compact_user_budget_tokens,
+            compact_tool_budget_tokens,
+            sandbox,
+            notifications,
+            terminal_title,
+            notification_method,
+            notification_condition,
+            prevent_idle_sleep,
+            idle_grace_minutes,
+            remote_touch_minutes,
+            max_history_images,
+            max_image_dimension,
+            sources,
         }
-        EffectiveRuntimeSettings { values, sources }
     }
 
     /// 测试专用：查一个冻结项（生产代码只经 `resolve` 使用本表）。
@@ -459,56 +850,52 @@ fn is_model_or_credential_key(key: &str) -> bool {
         || key.ends_with(".model")
 }
 
-/// settings 快照里的规范值；`None` = 该键未设置。
+/// 解析一个运行字段：冻结来源 > 当前 settings > 字段默认值。
 ///
-/// 直接委派 [`Settings::field_value`]：FIELDS 投影只有那里一份，本函数只保留
-/// 「必须区分 `Some`/`None`」这一层语义（`ValueSource::Settings` vs `Default`）。
-fn settings_value(settings: &Settings, key: &str) -> Option<Value> {
-    settings.field_value(key)
+/// `frozen` 命中时按旧口径解析其值，形状不符回落到 `malformed`（历史
+/// `unwrap_or_default` / `None` / 常量兜底），因此 `from_pairs` 构造的
+/// 畸形表也不会 panic；`settings` / `default` 层是强类型值，无需再解析。
+fn resolve_field<T>(
+    frozen: Option<&FrozenRuntimeValue>,
+    settings_value: impl FnOnce() -> Option<T>,
+    parse_frozen: impl FnOnce(&Value) -> Option<T>,
+    malformed: T,
+    default: T,
+) -> (T, ValueSource) {
+    if let Some(frozen) = frozen {
+        return (
+            parse_frozen(&frozen.value).unwrap_or(malformed),
+            frozen.source,
+        );
+    }
+    match settings_value() {
+        Some(value) => (value, ValueSource::Settings),
+        None => (default, ValueSource::Default),
+    }
 }
 
-/// 字段默认值的 JSON 形状：数字是 number，布尔选项仍是字符串，
-/// 未设置的 `system_prompt` 是 null。
-fn default_value(key: &str) -> Value {
-    match key {
-        "agent.max_turns" => Value::from(config::MAX_TURNS_DEFAULT),
-        "agent.max_direct_children" => Value::from(config::DIRECT_CHILDREN_DEFAULT),
-        "agent.max_resident_subagents" => Value::from(config::RESIDENT_SUBAGENTS_DEFAULT),
-        "agent.system_prompt" => Value::Null,
-        "agent.skills_catalog_budget" => Value::from(config::SKILLS_CATALOG_BUDGET_DEFAULT as u64),
-        "compact.ratio" => Value::from(config::COMPACT_RATIO_DEFAULT),
-        // 未设置的软上限在 JSON 里如实表达为 null：跟随模型声明窗口。
-        "compact.max_context_length" => Value::Null,
-        "compact.user_budget_tokens" => Value::from(config::COMPACT_USER_BUDGET_DEFAULT as u64),
-        "compact.tool_budget_tokens" => Value::from(config::COMPACT_TOOL_BUDGET_DEFAULT as u64),
-        "startup.sandbox" => {
-            Value::String(yi_agent_tools::SandboxMode::default().as_str().to_string())
-        }
-        "tui.notifications" => Value::String("true".to_string()),
-        "tui.terminal_title" => Value::String("true".to_string()),
-        "tui.notification_method" => Value::String("auto".to_string()),
-        "tui.notification_condition" => Value::String("unfocused".to_string()),
-        "power.prevent_idle_sleep" => Value::String("true".to_string()),
-        "power.idle_grace_minutes" => {
-            Value::from(crate::settings::POWER_IDLE_GRACE_MINUTES_DEFAULT)
-        }
-        "power.remote_touch_minutes" => {
-            Value::from(crate::settings::POWER_REMOTE_TOUCH_MINUTES_DEFAULT)
-        }
-        // 张数上限缺省是「不额外限制」，在 JSON 里如实表达为 null；长边永远
-        // 具体，缺省取 `config.rs` 的常量（不另写一份 2048）。
-        "vision.max_history_images" => Value::Null,
-        "vision.max_image_dimension" => Value::from(config::MAX_IMAGE_DIMENSION_DEFAULT),
-        _ => Value::Null,
+/// 同 [`resolve_field`]，但字段类型本身是 `Option`：畸形冻结值回落到 `None`
+/// （历史口径），settings / default 层都保持 `Option` 语义。
+fn resolve_optional_field<T>(
+    frozen: Option<&FrozenRuntimeValue>,
+    settings_value: impl FnOnce() -> Option<T>,
+    parse_frozen: impl FnOnce(&Value) -> Option<T>,
+) -> (Option<T>, ValueSource) {
+    if let Some(frozen) = frozen {
+        return (parse_frozen(&frozen.value), frozen.source);
+    }
+    match settings_value() {
+        Some(value) => (Some(value), ValueSource::Settings),
+        None => (None, ValueSource::Default),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::Settings;
+    use crate::settings::{FIELDS, Settings};
 
-    /// 全 16 字段的表驱动覆盖：默认、settings、override/env、逐级撤掉。
+    /// 全 19 字段的表驱动覆盖：默认、settings、override/env、逐级撤掉。
     #[test]
     fn every_runtime_field_resolves_through_all_four_layers() {
         // (键, 默认 JSON, settings 能表达的值)
@@ -620,10 +1007,14 @@ mod tests {
             // 1) 什么都没有 -> default
             let empty = FrozenRuntimeSources::default();
             let resolved = empty.resolve(&Settings::default());
-            assert_eq!(resolved.values[key], default, "default for {key}");
             assert_eq!(
-                resolved.sources[key],
-                ValueSource::Default,
+                resolved.field_json_value(key),
+                Some(default.clone()),
+                "default for {key}"
+            );
+            assert_eq!(
+                resolved.source_for(key),
+                Some(ValueSource::Default),
                 "source for {key}"
             );
 
@@ -631,11 +1022,11 @@ mod tests {
             let settings = settings_with(key, settings_value.clone().unwrap());
             let resolved = empty.resolve(&settings);
             assert_eq!(
-                resolved.values[key],
-                settings_value.clone().unwrap(),
+                resolved.field_json_value(key),
+                Some(settings_value.clone().unwrap()),
                 "settings wins for {key}"
             );
-            assert_eq!(resolved.sources[key], ValueSource::Settings);
+            assert_eq!(resolved.source_for(key), Some(ValueSource::Settings));
 
             // 3) 固定来源压过 settings
             let fixed_value = fixed_probe_value(key);
@@ -645,12 +1036,20 @@ mod tests {
                 ValueSource::Environment,
             )]);
             let resolved = frozen.resolve(&settings);
-            assert_eq!(resolved.values[key], fixed_value, "fixed wins for {key}");
-            assert_eq!(resolved.sources[key], ValueSource::Environment);
+            assert_eq!(
+                resolved.field_json_value(key),
+                Some(fixed_value.clone()),
+                "fixed wins for {key}"
+            );
+            assert_eq!(resolved.source_for(key), Some(ValueSource::Environment));
 
             // 4) 撤掉固定来源 -> 回到 settings，再撤掉 settings -> 默认
             let resolved = FrozenRuntimeSources::default().resolve(&Settings::default());
-            assert_eq!(resolved.values[key], default, "delete falls back for {key}");
+            assert_eq!(
+                resolved.field_json_value(key),
+                Some(default),
+                "delete falls back for {key}"
+            );
         }
     }
 
@@ -671,10 +1070,16 @@ mod tests {
         settings.compact.ratio = Some(45);
 
         let resolved = frozen.resolve(&settings);
-        assert_eq!(resolved.values["agent.max_turns"], Value::from(11u32));
-        assert_eq!(resolved.sources["agent.max_turns"], ValueSource::Override);
-        assert_eq!(resolved.values["compact.ratio"], Value::from(60u32));
-        assert_eq!(resolved.sources["compact.ratio"], ValueSource::Environment);
+        assert_eq!(resolved.max_turns, 11);
+        assert_eq!(
+            resolved.source_for("agent.max_turns"),
+            Some(ValueSource::Override)
+        );
+        assert_eq!(resolved.compact_ratio, 60);
+        assert_eq!(
+            resolved.source_for("compact.ratio"),
+            Some(ValueSource::Environment)
+        );
     }
 
     /// 运行期换一份 settings 快照，固定来源不变、其余字段跟着走。
@@ -692,18 +1097,17 @@ mod tests {
         let mut first = Settings::default();
         first.compact.ratio = Some(50);
         let resolved = frozen.resolve(&first);
-        assert_eq!(resolved.values["compact.ratio"], Value::from(50u32));
-        assert_eq!(resolved.sources["compact.ratio"], ValueSource::Settings);
+        assert_eq!(resolved.compact_ratio, 50);
+        assert_eq!(
+            resolved.source_for("compact.ratio"),
+            Some(ValueSource::Settings)
+        );
 
         let mut second = Settings::default();
         second.compact.ratio = Some(70);
         let resolved = frozen.resolve(&second);
-        assert_eq!(resolved.values["compact.ratio"], Value::from(70u32));
-        assert_eq!(
-            resolved.values["agent.max_turns"],
-            Value::from(11u32),
-            "the explicit override stays fixed"
-        );
+        assert_eq!(resolved.compact_ratio, 70);
+        assert_eq!(resolved.max_turns, 11, "the explicit override stays fixed");
     }
 
     /// 两个 Frozen 类型的手写 Debug 不泄露任何取值。
@@ -790,8 +1194,12 @@ mod tests {
             .expect("zero turns and an explicit blank prompt are legal startup values");
 
         let resolved = frozen.resolve(&Settings::default());
-        assert_eq!(resolved.values["agent.max_turns"], Value::from(0u32));
-        assert_eq!(resolved.values["agent.system_prompt"], Value::Null);
+        assert_eq!(resolved.max_turns, 0);
+        assert_eq!(resolved.system_prompt, None);
+        assert_eq!(
+            resolved.field_json_value("agent.system_prompt"),
+            Some(Value::Null)
+        );
     }
 
     /// 真实环境变量 / 覆盖项的优先级与解析回落，跑在真实进程环境上。
@@ -826,17 +1234,13 @@ mod tests {
         let frozen = FrozenRuntimeSources::capture(&ConfigOverrides::default()).unwrap();
         let resolved = frozen.resolve(&Settings::default());
         assert_eq!(
-            resolved.sources["agent.max_turns"],
-            ValueSource::Default,
+            resolved.source_for("agent.max_turns"),
+            Some(ValueSource::Default),
             "an unparsable env number must fall through"
         );
+        assert_eq!(resolved.max_direct_children, 3);
         assert_eq!(
-            resolved.values["agent.max_direct_children"],
-            Value::from(3u16)
-        );
-        assert_eq!(
-            resolved.values["compact.ratio"],
-            Value::from(0u32),
+            resolved.compact_ratio, 0,
             "zero is kept: only the settings file gets range validation"
         );
 
@@ -846,13 +1250,12 @@ mod tests {
             ..Default::default()
         };
         let frozen = FrozenRuntimeSources::capture(&overrides).unwrap();
+        assert_eq!(frozen.resolve(&Settings::default()).max_turns, 17);
         assert_eq!(
-            frozen.resolve(&Settings::default()).values["agent.max_turns"],
-            Value::from(17u32)
-        );
-        assert_eq!(
-            frozen.resolve(&Settings::default()).sources["agent.max_turns"],
-            ValueSource::Override
+            frozen
+                .resolve(&Settings::default())
+                .source_for("agent.max_turns"),
+            Some(ValueSource::Override)
         );
 
         // 空 system_prompt 是「显式清空」，压过 settings。
@@ -862,10 +1265,10 @@ mod tests {
         let mut settings = Settings::default();
         settings.agent.system_prompt = Some("from settings".into());
         let resolved = frozen.resolve(&settings);
-        assert_eq!(resolved.values["agent.system_prompt"], Value::Null);
+        assert_eq!(resolved.system_prompt, None);
         assert_eq!(
-            resolved.sources["agent.system_prompt"],
-            ValueSource::Environment
+            resolved.source_for("agent.system_prompt"),
+            Some(ValueSource::Environment)
         );
 
         // 非法沙箱仍然是启动错误。
@@ -892,7 +1295,7 @@ mod tests {
         assert!(!rendered.contains("gpt-x"));
         assert!(!rendered.contains("openai"));
         assert_eq!(
-            frozen.resolve(&Settings::default()).values.len(),
+            frozen.resolve(&Settings::default()).sources.len(),
             FIELDS.len(),
             "the effective table only names FIELDS keys"
         );
@@ -1031,6 +1434,349 @@ mod tests {
             frozen.frozen("compact.max_context_length").is_none(),
             "above CONTEXT_LENGTH_MAX must not be frozen"
         );
+
+        // 越界回落：不再只是「没冻结」，解析结果也必须落到 settings / 默认。
+        let resolved = frozen.resolve(&Settings::default());
+        assert_eq!(resolved.max_context_length, None);
+        assert_eq!(
+            resolved.source_for("compact.max_context_length"),
+            Some(ValueSource::Default)
+        );
+
+        let mut settings = Settings::default();
+        settings.compact.max_context_length = Some(100_000);
+        let resolved = frozen.resolve(&settings);
+        assert_eq!(resolved.max_context_length, Some(100_000));
+        assert_eq!(
+            resolved.source_for("compact.max_context_length"),
+            Some(ValueSource::Settings)
+        );
+    }
+
+    /// 强类型基线：`FIELDS` 每个键都必须能从边界投影方法读到，且默认设置
+    /// 解析出文档化的强类型默认值。
+    #[test]
+    fn every_field_is_covered_by_typed_fields_and_boundary_projection() {
+        let resolved = FrozenRuntimeSources::default().resolve(&Settings::default());
+        assert_eq!(resolved.sources.len(), FIELDS.len());
+        for spec in FIELDS {
+            assert!(
+                resolved.field_json_value(spec.key).is_some(),
+                "field_json_value must cover `{}`",
+                spec.key
+            );
+            assert!(
+                resolved.source_for(spec.key).is_some(),
+                "source_for must cover `{}`",
+                spec.key
+            );
+        }
+        assert_eq!(resolved.field_json_value("unknown.key"), None);
+        assert_eq!(resolved.source_for("unknown.key"), None);
+
+        assert_eq!(resolved.max_turns, config::MAX_TURNS_DEFAULT);
+        assert_eq!(
+            resolved.max_direct_children,
+            config::DIRECT_CHILDREN_DEFAULT
+        );
+        assert_eq!(
+            resolved.max_resident_subagents,
+            config::RESIDENT_SUBAGENTS_DEFAULT
+        );
+        assert_eq!(resolved.system_prompt, None);
+        assert_eq!(
+            resolved.skills_catalog_budget,
+            config::SKILLS_CATALOG_BUDGET_DEFAULT
+        );
+        assert_eq!(resolved.compact_ratio, config::COMPACT_RATIO_DEFAULT);
+        assert_eq!(resolved.max_context_length, None);
+        assert_eq!(
+            resolved.compact_user_budget_tokens,
+            config::COMPACT_USER_BUDGET_DEFAULT
+        );
+        assert_eq!(
+            resolved.compact_tool_budget_tokens,
+            config::COMPACT_TOOL_BUDGET_DEFAULT
+        );
+        assert_eq!(resolved.sandbox, yi_agent_tools::SandboxMode::default());
+        assert!(resolved.notifications);
+        assert!(resolved.terminal_title);
+        assert_eq!(resolved.notification_method, TuiNotificationMethod::Auto);
+        assert_eq!(
+            resolved.notification_condition,
+            TuiNotificationCondition::Unfocused
+        );
+        assert!(resolved.prevent_idle_sleep);
+        assert_eq!(
+            resolved.idle_grace_minutes,
+            crate::settings::POWER_IDLE_GRACE_MINUTES_DEFAULT
+        );
+        assert_eq!(
+            resolved.remote_touch_minutes,
+            crate::settings::POWER_REMOTE_TOUCH_MINUTES_DEFAULT
+        );
+        assert_eq!(resolved.max_history_images, None);
+        assert_eq!(
+            resolved.max_image_dimension,
+            config::MAX_IMAGE_DIMENSION_DEFAULT
+        );
+    }
+
+    /// 脱敏 `Debug`：`system_prompt` 原文绝不出现，其余字段照常可读。
+    #[test]
+    fn effective_debug_redacts_the_system_prompt() {
+        let frozen = FrozenRuntimeSources::from_pairs(&[(
+            "agent.system_prompt",
+            Value::String("SECRET-PROMPT-BODY".into()),
+            ValueSource::Override,
+        )]);
+        let effective = frozen.resolve(&Settings::default());
+        assert_eq!(
+            effective.system_prompt.as_deref(),
+            Some("SECRET-PROMPT-BODY")
+        );
+
+        let rendered = format!("{effective:?}");
+        assert!(
+            !rendered.contains("SECRET-PROMPT-BODY"),
+            "Debug must not print the prompt: {rendered}"
+        );
+        assert!(
+            rendered.contains("system_prompt: Some(\"<redacted>\")"),
+            "the prompt must be rendered as redacted: {rendered}"
+        );
+        assert!(rendered.contains("max_turns"));
+        assert!(rendered.contains("sources"));
+
+        let unset = FrozenRuntimeSources::default().resolve(&Settings::default());
+        let rendered = format!("{unset:?}");
+        assert!(
+            rendered.contains("system_prompt: None"),
+            "an absent prompt renders as None: {rendered}"
+        );
+    }
+
+    /// 空环境变量 / 空覆盖串表示「显式清空」，必须压过 settings 并如实记录来源。
+    #[test]
+    fn an_empty_system_prompt_clears_settings_and_keeps_its_source() {
+        let _lock = crate::config::test_support::ENV_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = EnvVarGuard::new(["YI_AGENT_SYSTEM_PROMPT"]);
+        guard.set("YI_AGENT_SYSTEM_PROMPT", "");
+        let mut settings = Settings::default();
+        settings.agent.system_prompt = Some("from settings".into());
+
+        let frozen = FrozenRuntimeSources::capture(&ConfigOverrides::default()).unwrap();
+        let resolved = frozen.resolve(&settings);
+        assert_eq!(resolved.system_prompt, None);
+        assert_eq!(
+            resolved.source_for("agent.system_prompt"),
+            Some(ValueSource::Environment)
+        );
+        assert_eq!(
+            resolved.field_json_value("agent.system_prompt"),
+            Some(Value::Null)
+        );
+
+        // 覆盖项层的空串同样清空，并压过环境变量与 settings。
+        let frozen = FrozenRuntimeSources::capture(&ConfigOverrides {
+            system_prompt: Some(String::new()),
+            ..Default::default()
+        })
+        .unwrap();
+        let resolved = frozen.resolve(&settings);
+        assert_eq!(resolved.system_prompt, None);
+        assert_eq!(
+            resolved.source_for("agent.system_prompt"),
+            Some(ValueSource::Override)
+        );
+    }
+
+    /// 历史零值继续接受：不套 settings 写入侧的下限校验。
+    #[test]
+    fn legacy_zero_values_resolve_to_typed_zero() {
+        let _lock = crate::config::test_support::ENV_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = EnvVarGuard::new(["YI_AGENT_MAX_TURNS"]);
+        guard.set("YI_AGENT_MAX_TURNS", "0");
+        let frozen = FrozenRuntimeSources::capture(&ConfigOverrides::default()).unwrap();
+        let resolved = frozen.resolve(&Settings::default());
+        assert_eq!(resolved.max_turns, 0);
+        assert_eq!(
+            resolved.source_for("agent.max_turns"),
+            Some(ValueSource::Environment)
+        );
+
+        let mut settings = Settings::default();
+        settings.compact.ratio = Some(0);
+        let resolved = FrozenRuntimeSources::default().resolve(&settings);
+        assert_eq!(resolved.compact_ratio, 0);
+        assert_eq!(
+            resolved.source_for("compact.ratio"),
+            Some(ValueSource::Settings)
+        );
+    }
+
+    /// `from_pairs` 接受畸形值但不校验：`validate` 拒绝，`resolve` 不 panic。
+    #[test]
+    fn from_pairs_accepts_malformed_values_and_resolve_does_not_panic() {
+        let frozen = FrozenRuntimeSources::from_pairs(&[
+            (
+                "agent.max_turns",
+                Value::String("not-a-number".into()),
+                ValueSource::Environment,
+            ),
+            ("compact.ratio", Value::Bool(true), ValueSource::Override),
+            (
+                "power.prevent_idle_sleep",
+                Value::Number(7.into()),
+                ValueSource::Override,
+            ),
+            (
+                "tui.notification_method",
+                Value::String("nope".into()),
+                ValueSource::Override,
+            ),
+        ]);
+        assert!(
+            frozen.validate().is_err(),
+            "a malformed frozen table must fail validation"
+        );
+
+        let resolved = frozen.resolve(&Settings::default());
+        assert_eq!(resolved.max_turns, 0);
+        assert_eq!(resolved.compact_ratio, config::COMPACT_RATIO_DEFAULT);
+        assert!(resolved.prevent_idle_sleep, "unknown shape stays enabled");
+        assert_eq!(resolved.notification_method, TuiNotificationMethod::Auto);
+        assert_eq!(
+            resolved.source_for("agent.max_turns"),
+            Some(ValueSource::Environment)
+        );
+        assert_eq!(
+            resolved.source_for("compact.ratio"),
+            Some(ValueSource::Override)
+        );
+    }
+
+    /// 边界投影保留历史 JSON 形状：布尔/选择是字符串，未设置的可选整数是 null。
+    #[test]
+    fn json_projection_preserves_the_historical_shapes() {
+        let resolved = FrozenRuntimeSources::default().resolve(&Settings::default());
+        assert_eq!(
+            resolved.field_json_value("tui.notifications"),
+            Some(Value::String("true".into()))
+        );
+        assert_eq!(
+            resolved.field_json_value("tui.terminal_title"),
+            Some(Value::String("true".into()))
+        );
+        assert_eq!(
+            resolved.field_json_value("power.prevent_idle_sleep"),
+            Some(Value::String("true".into()))
+        );
+        assert_eq!(
+            resolved.field_json_value("startup.sandbox"),
+            Some(Value::String("workspace-write".into()))
+        );
+        assert_eq!(
+            resolved.field_json_value("tui.notification_method"),
+            Some(Value::String("auto".into()))
+        );
+        assert_eq!(
+            resolved.field_json_value("tui.notification_condition"),
+            Some(Value::String("unfocused".into()))
+        );
+        assert_eq!(
+            resolved.field_json_value("compact.max_context_length"),
+            Some(Value::Null)
+        );
+        assert_eq!(
+            resolved.field_json_value("vision.max_history_images"),
+            Some(Value::Null)
+        );
+        assert_eq!(
+            resolved.field_json_value("agent.system_prompt"),
+            Some(Value::Null)
+        );
+
+        let frozen = FrozenRuntimeSources::from_pairs(&[
+            (
+                "tui.notifications",
+                Value::String("false".into()),
+                ValueSource::Override,
+            ),
+            (
+                "tui.terminal_title",
+                Value::String("false".into()),
+                ValueSource::Override,
+            ),
+            (
+                "power.prevent_idle_sleep",
+                Value::String("False".into()),
+                ValueSource::Override,
+            ),
+            (
+                "startup.sandbox",
+                Value::String("read-only".into()),
+                ValueSource::Override,
+            ),
+        ]);
+        let resolved = frozen.resolve(&Settings::default());
+        assert!(!resolved.notifications);
+        assert!(!resolved.terminal_title);
+        assert!(
+            !resolved.prevent_idle_sleep,
+            "prevent_idle_sleep is case-insensitive"
+        );
+        assert_eq!(
+            resolved.field_json_value("tui.notifications"),
+            Some(Value::String("false".into()))
+        );
+        assert_eq!(
+            resolved.field_json_value("tui.terminal_title"),
+            Some(Value::String("false".into()))
+        );
+        assert_eq!(
+            resolved.field_json_value("power.prevent_idle_sleep"),
+            Some(Value::String("false".into()))
+        );
+        assert_eq!(
+            resolved.field_json_value("startup.sandbox"),
+            Some(Value::String("read-only".into()))
+        );
+    }
+
+    /// 两个 TUI 枚举的大小写不敏感解析与字符串拼写。
+    #[test]
+    fn tui_notification_enums_round_trip_lossily() {
+        assert_eq!(TuiNotificationMethod::Auto.as_str(), "auto");
+        assert_eq!(TuiNotificationMethod::Osc9.as_str(), "osc9");
+        assert_eq!(TuiNotificationMethod::Bel.as_str(), "bel");
+        assert_eq!(
+            TuiNotificationMethod::from_str_lossy("OSC9"),
+            TuiNotificationMethod::Osc9
+        );
+        assert_eq!(
+            TuiNotificationMethod::from_str_lossy("Bel"),
+            TuiNotificationMethod::Bel
+        );
+        assert_eq!(
+            TuiNotificationMethod::from_str_lossy("nope"),
+            TuiNotificationMethod::Auto
+        );
+
+        assert_eq!(TuiNotificationCondition::Unfocused.as_str(), "unfocused");
+        assert_eq!(TuiNotificationCondition::Always.as_str(), "always");
+        assert_eq!(
+            TuiNotificationCondition::from_str_lossy("ALWAYS"),
+            TuiNotificationCondition::Always
+        );
+        assert_eq!(
+            TuiNotificationCondition::from_str_lossy("nope"),
+            TuiNotificationCondition::Unfocused
+        );
     }
 }
 
@@ -1044,18 +1790,19 @@ mod vision_source_tests {
     #[test]
     fn vision_keys_resolve_to_null_and_constant_defaults() {
         let resolved = FrozenRuntimeSources::default().resolve(&Settings::default());
-        assert_eq!(resolved.values["vision.max_history_images"], Value::Null);
+        assert_eq!(resolved.max_history_images, None);
         assert_eq!(
-            resolved.values["vision.max_image_dimension"],
-            Value::from(MAX_IMAGE_DIMENSION_DEFAULT)
+            resolved.field_json_value("vision.max_history_images"),
+            Some(Value::Null)
+        );
+        assert_eq!(resolved.max_image_dimension, MAX_IMAGE_DIMENSION_DEFAULT);
+        assert_eq!(
+            resolved.source_for("vision.max_history_images"),
+            Some(ValueSource::Default)
         );
         assert_eq!(
-            resolved.sources["vision.max_history_images"],
-            ValueSource::Default
-        );
-        assert_eq!(
-            resolved.sources["vision.max_image_dimension"],
-            ValueSource::Default
+            resolved.source_for("vision.max_image_dimension"),
+            Some(ValueSource::Default)
         );
     }
 
@@ -1130,6 +1877,29 @@ mod vision_source_tests {
             frozen.frozen("vision.max_image_dimension").is_none(),
             "an unparsable env dimension must not be frozen"
         );
+        // 越界回落后的强类型结果：张数上限 None，长边回常量。
+        let resolved = frozen.resolve(&Settings::default());
+        assert_eq!(resolved.max_history_images, None);
+        assert_eq!(
+            resolved.max_image_dimension,
+            super::config::MAX_IMAGE_DIMENSION_DEFAULT
+        );
+        assert_eq!(
+            resolved.source_for("vision.max_history_images"),
+            Some(ValueSource::Default)
+        );
+        assert_eq!(
+            resolved.source_for("vision.max_image_dimension"),
+            Some(ValueSource::Default)
+        );
+        let mut settings = Settings::default();
+        settings.vision.max_history_images = Some(15);
+        let resolved = frozen.resolve(&settings);
+        assert_eq!(resolved.max_history_images, Some(15));
+        assert_eq!(
+            resolved.source_for("vision.max_history_images"),
+            Some(ValueSource::Settings)
+        );
 
         // 覆盖项压过 env。
         guard.set("YI_AGENT_MAX_HISTORY_IMAGES", "25");
@@ -1155,17 +1925,11 @@ mod vision_source_tests {
         settings.vision.max_history_images = Some(15);
         settings.vision.max_image_dimension = Some(1000);
         let resolved = FrozenRuntimeSources::default().resolve(&settings);
+        assert_eq!(resolved.max_history_images, Some(15));
         assert_eq!(
-            resolved.values["vision.max_history_images"],
-            Value::from(15u32)
+            resolved.source_for("vision.max_history_images"),
+            Some(ValueSource::Settings)
         );
-        assert_eq!(
-            resolved.sources["vision.max_history_images"],
-            ValueSource::Settings
-        );
-        assert_eq!(
-            resolved.values["vision.max_image_dimension"],
-            Value::from(1000u32)
-        );
+        assert_eq!(resolved.max_image_dimension, 1000);
     }
 }

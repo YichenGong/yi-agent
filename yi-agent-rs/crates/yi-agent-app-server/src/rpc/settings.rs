@@ -166,7 +166,7 @@ pub(crate) fn read_live_value(binding: &RuntimeSettingsBinding) -> Value {
     let fields: Vec<Value> = settings::FIELDS
         .iter()
         .map(|spec| {
-            let source = effective.sources.get(spec.key).copied();
+            let source = effective.source_for(spec.key);
             json!({
                 "key": spec.key,
                 "group": spec.group,
@@ -181,7 +181,7 @@ pub(crate) fn read_live_value(binding: &RuntimeSettingsBinding) -> Value {
                 "apply_policy": apply_policy_name(spec.key),
                 // The effective default for this process, which may be a frozen
                 // CLI/env value or a field default rather than the file's value.
-                "host_value": effective.values.get(spec.key).cloned().unwrap_or(Value::Null),
+                "host_value": effective.field_json_value(spec.key).unwrap_or(Value::Null),
                 "host_source": host_source_name(source),
             })
         })
@@ -231,9 +231,7 @@ pub(crate) fn write_live_value(
             binding
                 .sources
                 .resolve(&receipt.settings)
-                .sources
-                .get(key)
-                .copied()
+                .source_for(key)
                 .filter(|source| matches!(source, ValueSource::Override | ValueSource::Environment))
                 .map(|source| {
                     json!({
@@ -307,11 +305,11 @@ pub(crate) fn annotate_live_config_view(view: &mut Value, binding: &RuntimeSetti
             let Some(source_key) = config_view_source_key(key) else {
                 continue;
             };
-            let Some(value) = effective.values.get(source_key) else {
+            let Some(value) = effective.field_json_value(source_key) else {
                 continue;
             };
             if let Some(slot) = object.get_mut(key) {
-                *slot = value.clone();
+                *slot = value;
             }
         }
 
@@ -319,7 +317,7 @@ pub(crate) fn annotate_live_config_view(view: &mut Value, binding: &RuntimeSetti
             .iter()
             .filter_map(|key| {
                 let source_key = config_view_source_key(key)?;
-                let source = effective.sources.get(source_key).copied()?;
+                let source = effective.source_for(source_key)?;
                 Some(((*key).to_string(), json!(host_source_name(Some(source)))))
             })
             .collect();

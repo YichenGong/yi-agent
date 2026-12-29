@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 use yi_agent_core::ApiStyle;
 
-use crate::live_settings::sources::{EffectiveRuntimeSettings, FrozenRuntimeSources, ValueSource};
+use crate::live_settings::sources::{FrozenRuntimeSources, ValueSource};
 
 /// 模型键清单：只认「真实进程环境 + CLI 覆盖」这一条整包注入路径。
 pub const MODEL_ENV_KEYS: &[&str] = &[
@@ -263,16 +263,6 @@ pub struct ConfigOverrides {
     pub skills_catalog_budget: Option<usize>,
 }
 
-/// 从一次 `resolve` 里取一个数字字段。`resolve` 保证每个 FIELDS 键都存在；
-/// 这里返回 0 只是不可能发生的形状错误，不做第二套默认。
-fn resolved_u64(resolved: &EffectiveRuntimeSettings, key: &str) -> u64 {
-    resolved
-        .values
-        .get(key)
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0)
-}
-
 /// 解析 `YI_AGENT_SANDBOX` 的值。
 ///
 /// 语义等价于 clap 的 `ValueEnum::from_str(value, true)`(kebab-case 变体名、
@@ -456,17 +446,13 @@ impl RuntimeConfig {
         // 「模型只在 models.json」的机器在启动路径上直接失败。
         let api_key = injected_key.unwrap_or_default();
 
-        let max_turns = resolved_u64(&resolved, "agent.max_turns") as u32;
-        let max_resident_subagents = resolved_u64(&resolved, "agent.max_resident_subagents") as u16;
-        let max_direct_children = resolved_u64(&resolved, "agent.max_direct_children") as u16;
+        let max_turns = resolved.max_turns;
+        let max_resident_subagents = resolved.max_resident_subagents;
+        let max_direct_children = resolved.max_direct_children;
 
         let workdir = resolve_workdir(overrides)?;
 
-        let system_prompt = resolved
-            .values
-            .get("agent.system_prompt")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
+        let system_prompt = resolved.system_prompt.clone();
 
         let append_system_prompt = overrides
             .append_system_prompt
@@ -481,24 +467,18 @@ impl RuntimeConfig {
                 .and_then(|s| s.parse().ok())
         });
 
-        let compact_ratio = resolved_u64(&resolved, "compact.ratio") as u32;
-        let max_context_length = resolved
-            .values
-            .get("compact.max_context_length")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|value| u32::try_from(value).ok());
+        let compact_ratio = resolved.compact_ratio;
+        let max_context_length = resolved.max_context_length;
         let effective_context_length =
             combine_context_length(max_context_length, model_context_length);
         let compact_threshold = compact_threshold_for(effective_context_length, compact_ratio);
 
-        let compact_user_budget_tokens =
-            resolved_u64(&resolved, "compact.user_budget_tokens") as usize;
+        let compact_user_budget_tokens = resolved.compact_user_budget_tokens;
         // 预算为零的既有报错保留：它与「来源是哪一层」无关。
         if compact_user_budget_tokens == 0 {
             bail!("compact user budget tokens must be greater than zero");
         }
-        let compact_tool_budget_tokens =
-            resolved_u64(&resolved, "compact.tool_budget_tokens") as usize;
+        let compact_tool_budget_tokens = resolved.compact_tool_budget_tokens;
 
         let yolo = overrides.yolo
             || overrides.skip_permissions
@@ -516,20 +496,13 @@ impl RuntimeConfig {
         // 只有 override / 真实 env 算「显式指定启动姿态」，永不被运行期提权。
         // settings.json 的沙箱是长住偏好，仍可提权（`promotable`）。
         let sandbox_source = resolved
-            .sources
-            .get("startup.sandbox")
-            .copied()
+            .source_for("startup.sandbox")
             .unwrap_or(ValueSource::Default);
         let explicit_sandbox = matches!(
             sandbox_source,
             ValueSource::Override | ValueSource::Environment
         );
-        let resolved_sandbox = resolved
-            .values
-            .get("startup.sandbox")
-            .and_then(serde_json::Value::as_str)
-            .and_then(parse_sandbox_mode)
-            .unwrap_or_default();
+        let resolved_sandbox = resolved.sandbox;
         // `promotable` 只在「启动时非 yolo」时才有意义(桌面端运行期切换场景):
         // 若启动时 yolo 已打开(CLI `--yolo`、`--dangerously-skip-permissions` 或
         // `YI_AGENT_YOLO`),`sandbox` 已经反映了今天的行为,运行期不应再提权。
@@ -552,56 +525,21 @@ impl RuntimeConfig {
             || std::env::var("YI_AGENT_SKILLS_CATALOG_BUDGET")
                 .ok()
                 .is_some_and(|value| !value.is_empty());
-        let skills_catalog_budget = resolved_u64(&resolved, "agent.skills_catalog_budget") as usize;
+        let skills_catalog_budget = resolved.skills_catalog_budget;
 
-        // 存储侧是字符串（见 settings.rs 的 TuiSettings 说明），这里解析成
-        // bool；空串与非法值已在归一化里清成 None，故只需处理默认。
-        let notifications = !matches!(
-            resolved
-                .values
-                .get("tui.notifications")
-                .and_then(serde_json::Value::as_str),
-            Some("false")
-        );
-        let notification_method = resolved
-            .values
-            .get("tui.notification_method")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("auto")
-            .to_string();
-        let notification_condition = resolved
-            .values
-            .get("tui.notification_condition")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("unfocused")
-            .to_string();
-        // 与 `notifications` 同理：存储侧是字符串，这里解析成 bool。
-        // 用 `!matches!(.., Some("false"))` 而不是 `== Some("true")`：
-        // 后者会让「键缺失」（最常见情况）得到 false，把默认的 true 变成
-        // false。
-        let terminal_title = !matches!(
-            resolved
-                .values
-                .get("tui.terminal_title")
-                .and_then(serde_json::Value::as_str),
-            Some("false")
-        );
+        // 存储侧是字符串（见 settings.rs 的 TuiSettings 说明），`resolve` 已按
+        // 「缺失或非 `"false"` 为 true」折成布尔值。
+        let notifications = resolved.notifications;
+        let notification_method = resolved.notification_method.as_str().to_string();
+        let notification_condition = resolved.notification_condition.as_str().to_string();
+        let terminal_title = resolved.terminal_title;
 
         // vision 组：从同一份 `resolved` 取，优先级与其它字段完全一致
         // （override > env > settings > default）。`max_history_images` 允许
         // 缺省（None = 不额外限制）；`max_image_dimension` 必须具体，故
         // 缺省回落到常量。
-        let max_history_images = resolved
-            .values
-            .get("vision.max_history_images")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|value| u32::try_from(value).ok());
-        let max_image_dimension = resolved
-            .values
-            .get("vision.max_image_dimension")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|value| u32::try_from(value).ok())
-            .unwrap_or(MAX_IMAGE_DIMENSION_DEFAULT);
+        let max_history_images = resolved.max_history_images;
+        let max_image_dimension = resolved.max_image_dimension;
 
         Ok((
             RuntimeConfig {
@@ -1084,7 +1022,7 @@ mod tests {
         let snapshot = binding.live.refresh();
         assert_eq!(snapshot.settings.compact.ratio, Some(55));
         let effective = binding.sources.resolve(&snapshot.settings);
-        assert_eq!(effective.values["compact.ratio"], serde_json::json!(55));
+        assert_eq!(effective.compact_ratio, 55);
     }
 
     /// 测试用覆盖项:只设置 API key 和 workdir,其余走默认值。

@@ -1,5 +1,7 @@
 use super::*;
 
+use yi_agent_runtime::live_settings::sources::ValueSource;
+
 /// 单轮逻辑是共享的 `watch::once`(Task 3 已在其自身 crate 内测过);这里只
 /// 断言 app-server 用的是同名同款:读登记 → 把登记项目交给 ensurer。
 #[test]
@@ -1259,12 +1261,11 @@ fn rebuilt_agent_keeps_live_settings_binding() {
         Some(11),
         "a save after the rebuild must reach the same agent"
     );
-    assert!(
-        binding
-            .sources
-            .resolve(&binding.live.refresh().settings)
-            .values
-            .contains_key("agent.max_turns"),
+    let effective = binding.sources.resolve(&binding.live.refresh().settings);
+    assert_eq!(effective.max_turns, 11);
+    assert_eq!(
+        effective.source_for("agent.max_turns"),
+        Some(ValueSource::Settings),
         "the frozen table must still resolve runtime keys"
     );
 }

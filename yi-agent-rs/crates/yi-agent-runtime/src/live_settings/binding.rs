@@ -15,10 +15,7 @@ use yi_agent_core::live_settings::{
     LiveCompactSnapshot, LiveSettingsError, SharedSettingsSource,
 };
 
-use crate::config::{
-    COMPACT_RATIO_DEFAULT, MAX_IMAGE_DIMENSION_DEFAULT, MAX_TURNS_DEFAULT, combine_context_length,
-    compact_threshold_for,
-};
+use crate::config::{combine_context_length, compact_threshold_for};
 use crate::live_settings::LiveSettings;
 use crate::live_settings::prompt::LivePromptComposer;
 use crate::live_settings::sources::{FrozenRuntimeSources, ValueSource};
@@ -147,50 +144,24 @@ fn resolve_operation(
     snapshot: &crate::live_settings::SettingsSnapshot,
 ) -> ResolvedOperation {
     let effective = binding.sources.resolve(&snapshot.settings);
-    let value = |key: &str| effective.values.get(key).cloned().unwrap_or_default();
-    let source = |key: &str| {
-        effective
-            .sources
-            .get(key)
-            .copied()
-            .unwrap_or(ValueSource::Default)
-    };
     ResolvedOperation {
-        user_prompt: value("agent.system_prompt").as_str().map(str::to_string),
-        catalog_budget: value("agent.skills_catalog_budget")
-            .as_u64()
-            .unwrap_or_default() as usize,
-        catalog_source: source("agent.skills_catalog_budget"),
-        max_turns: value("agent.max_turns")
-            .as_u64()
-            .map(|value| value as u32)
-            .or(Some(MAX_TURNS_DEFAULT)),
-        // `null`（未设置）与「不是数字」都落到 `None`：张数上限缺省即不限；
-        // CES Demo 模式开启时自动在运行期收窄为 1，不改写 settings.json。
+        user_prompt: effective.system_prompt.clone(),
+        catalog_budget: effective.skills_catalog_budget,
+        catalog_source: effective
+            .source_for("agent.skills_catalog_budget")
+            .unwrap_or(ValueSource::Default),
+        max_turns: Some(effective.max_turns),
+        // `null`（未设置）即不限；CES Demo 模式开启时自动在运行期收窄为 1，
+        // 不改写 settings.json。
         max_history_images: crate::ces_demo_gate::effective_max_history_images(
-            value("vision.max_history_images")
-                .as_u64()
-                .and_then(|value| u32::try_from(value).ok()),
+            effective.max_history_images,
         ),
-        // 长边永远具体：`resolve` 保证该键存在且是数字（缺省为常量），这里
-        // 的 `unwrap_or` 只兜「冻结来源被伪造成非数字」这种构造性错误。
-        max_image_dimension: value("vision.max_image_dimension")
-            .as_u64()
-            .and_then(|value| u32::try_from(value).ok())
-            .unwrap_or(MAX_IMAGE_DIMENSION_DEFAULT),
-        compact_ratio: value("compact.ratio")
-            .as_u64()
-            .unwrap_or(u64::from(COMPACT_RATIO_DEFAULT)) as u32,
-        // `null`（未设置）与「不是数字」都落到 `None`：软上限缺省即跟随模型窗口。
-        max_context_length: value("compact.max_context_length")
-            .as_u64()
-            .and_then(|value| u32::try_from(value).ok()),
-        user_budget_tokens: value("compact.user_budget_tokens")
-            .as_u64()
-            .unwrap_or_default() as usize,
-        tool_budget_tokens: value("compact.tool_budget_tokens")
-            .as_u64()
-            .unwrap_or_default() as usize,
+        // 长边永远具体：`resolve` 保证缺省为常量。
+        max_image_dimension: effective.max_image_dimension,
+        compact_ratio: effective.compact_ratio,
+        max_context_length: effective.max_context_length,
+        user_budget_tokens: effective.compact_user_budget_tokens,
+        tool_budget_tokens: effective.compact_tool_budget_tokens,
     }
 }
 
@@ -297,17 +268,9 @@ impl AdmissionLimitsSource for SessionAdmissionSource {
     fn snapshot(&self) -> Result<AdmissionLimits, LiveSettingsError> {
         let snapshot = self.binding.live.refresh();
         let effective = self.binding.sources.resolve(&snapshot.settings);
-        let value = |key: &str| {
-            effective
-                .values
-                .get(key)
-                .and_then(serde_json::Value::as_u64)
-                .map(|value| value as u16)
-                .unwrap_or_default()
-        };
         Ok(AdmissionLimits {
-            direct_children: value("agent.max_direct_children"),
-            resident_subagents: value("agent.max_resident_subagents"),
+            direct_children: effective.max_direct_children,
+            resident_subagents: effective.max_resident_subagents,
         })
     }
 
@@ -363,15 +326,15 @@ mod tests {
 
         let snapshot = binding.live.refresh();
         let effective = binding.sources.resolve(&snapshot.settings);
-        assert_eq!(effective.values["agent.max_turns"], json!(41));
+        assert_eq!(effective.max_turns, 41);
         assert_eq!(
-            effective.sources["agent.max_turns"],
-            crate::live_settings::sources::ValueSource::Settings
+            effective.source_for("agent.max_turns"),
+            Some(crate::live_settings::sources::ValueSource::Settings)
         );
-        assert_eq!(effective.values["compact.ratio"], json!(60));
+        assert_eq!(effective.compact_ratio, 60);
         assert_eq!(
-            effective.sources["compact.ratio"],
-            crate::live_settings::sources::ValueSource::Override
+            effective.source_for("compact.ratio"),
+            Some(crate::live_settings::sources::ValueSource::Override)
         );
     }
 
