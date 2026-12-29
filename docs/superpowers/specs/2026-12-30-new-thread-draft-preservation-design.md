@@ -1,7 +1,7 @@
 # 新建会话草稿跨会话切换保留设计
 
 **日期：** 2026-12-30
-**状态：** 已确认，待实现
+**状态：** 已实现（单测与集成测试通过：`desktop/src/lib/draftThread.test.ts` 6 项、`desktop/src/hooks/useDraftThreadLifecycle.test.tsx` 30 项、`desktop/src/App.test.tsx` 草稿态 12 项；`npx tsc --noEmit` 0 error；`npx vitest run` 284 文件 / 4672 passed）
 **范围：** `desktop`（`desktop/src/lib/draftThread.ts`、`desktop/src/hooks/useDraftThreadLifecycle.ts`、`desktop/src/hooks/useThreadSelection.ts`、`desktop/src/App.tsx` 及对应单测与集成测试）
 
 ---
