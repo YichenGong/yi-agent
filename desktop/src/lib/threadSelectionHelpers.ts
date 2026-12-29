@@ -268,7 +268,7 @@ export interface SelectionAttemptGuardBindings {
   client?: { ref: { current: unknown }; expected: unknown };
   /** 视图对象：`store.peek(threadId)` 必须仍是同一个 `ThreadView`。 */
   view?: { store: Pick<ThreadStore, "peek">; expected: ThreadView };
-  /** 会话实例：视图存在且 `view.session` 仍是同一实例（`undefined` 永不过期）。 */
+  /** 会话实例：视图存在且 `view.session` 仍是同一实例（`undefined` 恒视为过期）。 */
   session?: { store: Pick<ThreadStore, "peek">; expected: Session | undefined };
   /** 槽位：`activeSlotRef.current` 必须未换。 */
   slot?: { ref: { current: unknown }; expected: unknown };
