@@ -854,6 +854,8 @@ describe("TurnMilestoneRail", () => {
     fireEvent.mouseEnter(popover);
     expect(container.querySelector("[data-turn-milestone-previewed]")).toBeNull();
     expect(container.querySelector("[data-turn-milestone-nearest]")).toBeNull();
+    // 交还控制权时不要把列表拉回 active/latest（否则刚预选的项会被滚出视野）
+    expect(list.scrollTop).toBeGreaterThanOrEqual(104);
   });
 
   it("syncs keyboard-focused tick to nearest state and popover previewed item", () => {

@@ -184,6 +184,8 @@ export function TurnMilestoneRail({
   const listRef = useRef<HTMLDivElement | null>(null);
   const ticksRef = useRef<HTMLDivElement | null>(null);
   const seenIdsRef = useRef<ReadonlySet<string>>(new Set());
+  /** 上一次渲染的预选项 id：用于区分「释放预选」与「重新定位」。 */
+  const lastPreviewedIdRef = useRef<string | null>(null);
   const scrollerEl = useScrollerElement(scrollerRef);
   const [pointerY, setPointerY] = useState<number | null>(null);
   const [focusedTickIndex, setFocusedTickIndex] = useState<number | null>(null);
@@ -307,7 +309,12 @@ export function TurnMilestoneRail({
   // §3.3.1：浮层打开时把内部列表滚到当前预选项（其次活跃项，无则最新项）。
   // 只写浮层列表自身的 scrollTop，绝不触碰 transcript scroller。
   useLayoutEffect(() => {
+    const previousPreviewedId = lastPreviewedIdRef.current;
+    lastPreviewedIdRef.current = previewedMilestoneId;
     if (!open) return;
+    // 交还控制权给浮层（mouseenter 浮层 / 离开轨道）只是释放预选，
+    // 不应把列表重新滚回 active/latest，否则用户刚定位到的项会滚出视野。
+    if (previousPreviewedId !== null && previewedMilestoneId === null) return;
     const list = listRef.current;
     if (list === null) return;
     const latest = milestones.length > 0 ? milestones[milestones.length - 1] : undefined;
