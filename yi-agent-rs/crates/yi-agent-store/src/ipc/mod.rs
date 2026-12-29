@@ -23,9 +23,7 @@ pub(crate) use chrono::{DateTime, Local, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
-pub(crate) use yi_agent_core::subagent::task::{
-    PermissionDecision, PermissionRequestId, RootSessionId, TaskId,
-};
+pub(crate) use yi_agent_core::subagent::task::{RootSessionId, TaskId};
 pub(crate) use yi_agent_core::subagent::worker::{
     AgentWorkerFactory, WorkerError, WorkerHandle, WorkerStart, WorkerWorkspace,
 };
@@ -65,10 +63,9 @@ pub use daemon::Daemon;
 pub use error::IpcError;
 pub use protocol::{
     IpcCancelDelivery, IpcCancelLease, IpcCompletedChildReport, IpcErrorCode, IpcEvent,
-    IpcEventPayload, IpcMailboxMessage, IpcPermissionDecision, IpcRequest, IpcResponse,
-    IpcSchedule, IpcTask, IpcTaskDetail, IpcTaskSummary, IpcTaskUsage, IpcTraceRow,
-    LIVE_APPLY_VERSION, PROTOCOL_VERSION, RequestEnvelope, ResponseEnvelope, SubscriptionFilters,
-    SubscriptionSnapshot, TraceSnapshot,
+    IpcEventPayload, IpcMailboxMessage, IpcRequest, IpcResponse, IpcTask, IpcTaskDetail,
+    IpcTaskSummary, IpcTaskUsage, IpcTraceRow, LIVE_APPLY_VERSION, PROTOCOL_VERSION,
+    RequestEnvelope, ResponseEnvelope, SubscriptionFilters, SubscriptionSnapshot, TraceSnapshot,
 };
 pub use subscription::Subscription;
 pub use trace::{TraceSubscription, read_task_trace, subscribe_trace};

@@ -174,16 +174,6 @@ pub struct ToolSetup {
     pub sandbox: yi_agent_tools::SandboxController,
 }
 
-/// 注册内置工具(含 sandbox 配置)。
-///
-/// 等价于 [`build_tool_setup`] 的非 naked 路径,只取工具集。注意:它同时会加载
-/// `.yi-agent/mcp.json` 并注册 MCP 工具(cold-cache 时触发一次启动期探测),但
-/// **丢弃**返回的 [`yi_agent_mcp::McpManager`]——需要管理 MCP 生命周期的调用方
-/// 应改用 [`build_tool_setup`] 并自行 `shutdown()`。
-pub fn build_tools(cfg: &RuntimeConfig) -> Result<Arc<yi_agent_core::ToolRegistry>> {
-    Ok(build_tool_setup(cfg, false)?.tools)
-}
-
 /// 解析 system prompt(默认 prompt + 当前日期 + skills catalog)。
 ///
 /// 非 naked 路径下 [`build_prompt_setup`] 恒返回 `Some`;若装配意外失败则返回空串。
@@ -237,7 +227,7 @@ pub fn build_tool_setup_in(
 /// ——它建唯一一份 switch,clone 给沙箱与权限,翻转时两层同时生效。
 ///
 /// `naked = true` 时忽略 `switch`(直接返回空工具集)。
-pub fn build_tool_setup_with_switch(
+fn build_tool_setup_with_switch(
     cfg: &RuntimeConfig,
     naked: bool,
     roots: &[PathBuf],
@@ -251,7 +241,7 @@ pub fn build_tool_setup_with_switch(
     build_tool_setup_with_controller(cfg, naked, roots, controller, Vec::new())
 }
 
-/// Same as [`build_tool_setup_with_switch`], but with an externally-owned
+/// Same as `build_tool_setup_with_switch`, but with an externally-owned
 /// controller so the caller can share one controller with other tools (e.g.
 /// the subagent spawn tools); this keeps the root's sandbox and the spawn
 /// tools reading the same live YOLO switch.
@@ -826,7 +816,7 @@ pub fn load_permission_checker(
 ///
 /// 与 [`load_permission_checker`] 的区别仅在于开关由外部传入,便于与沙箱层
 /// (`build_tool_setup_with_switch`)共用同一份 `Arc`。
-pub fn load_permission_checker_with_switch(
+fn load_permission_checker_with_switch(
     workdir: &Path,
     switch: yi_agent_core::autonomy::YoloSwitch,
 ) -> Result<Arc<yi_agent_core::permission::PermissionChecker>> {
@@ -1527,7 +1517,9 @@ mod tests {
     #[test]
     fn build_tools_registers_fs_and_shell() {
         let cfg = sample_config();
-        let registry = build_tools(&cfg).expect("build tools");
+        let registry = build_tool_setup(&cfg, false)
+            .expect("build tool setup")
+            .tools;
         for name in ["bash", "read", "write"] {
             assert!(
                 registry.get(name).is_some(),

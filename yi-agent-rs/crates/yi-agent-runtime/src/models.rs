@@ -760,10 +760,6 @@ fn parse_catalog(text: &str, path: &Path) -> Result<ModelCatalog, serde_json::Er
     Ok(catalog)
 }
 
-pub fn save_catalog(catalog: &ModelCatalog) -> std::io::Result<()> {
-    save_catalog_to(&models_path(), catalog)
-}
-
 /// 在清单文件上做一次「读-改-写」，全程持锁。
 ///
 /// **为什么需要它**：`models.json` 的每次写都是「读全文 → 改 → rename」，
@@ -1153,15 +1149,6 @@ pub fn is_usable(cfg: &RuntimeConfig) -> bool {
     !cfg.api_key.trim().is_empty() && !cfg.model.trim().is_empty()
 }
 
-/// 在**给定清单**下这台机器是否足以发起一次对话。
-///
-/// 这是 CLI 两个入口（TUI 与 `run`）共用的唯一判定点。把它单独拎出来的原因：
-/// 判定必须在 `resolve_effective` **之后**做，否则「模型只存在于 `models.json`」
-/// 的机器（设置页配好、但没设环境变量）会被误判成未配置。
-pub fn is_configured(cfg: &RuntimeConfig, catalog: &ModelCatalog) -> bool {
-    is_usable(&resolve_effective(cfg, catalog, None))
-}
-
 pub fn resolve_effective(
     cfg: &RuntimeConfig,
     catalog: &ModelCatalog,
@@ -1259,32 +1246,6 @@ pub fn effective_entry<'a>(
     session_override: Option<&str>,
 ) -> Option<&'a ModelEntry> {
     effective_entry_with_injection(catalog, session_override, false)
-}
-
-/// 子 agent 条目：`subagent_model` → 全局默认 → None（调用方回退 cfg）。
-///
-/// 无角色的老语义，委托给 [`subagent_entry_for_role`] 保持只有一份解析逻辑。
-pub fn subagent_entry(catalog: &ModelCatalog) -> Option<&ModelEntry> {
-    subagent_entry_for_role(catalog, None)
-}
-
-/// 按角色解析子 agent 条目（纯清单视角，**不**看 `model_injected`）。
-///
-/// 优先级：`subagent_role_models[role]` → `subagent_model` → `default_model`。
-/// 每一层都要求名字能在 `catalog.models` 里找到；悬空的映射视为未配置，
-/// 继续往下回落，不产出「命中一个不存在的条目」。
-///
-/// 需要感知整包注入语义的调用方用 [`resolve_subagent_effective`]。
-pub fn subagent_entry_for_role(
-    catalog: &ModelCatalog,
-    role: Option<SubagentRole>,
-) -> Option<&ModelEntry> {
-    let by_name = |name: &str| catalog.models.iter().find(|m| m.name == name);
-    role.and_then(|r| catalog.subagent_role_models.get(&r))
-        .map(String::as_str)
-        .and_then(by_name)
-        .or_else(|| catalog.subagent_model.as_deref().and_then(by_name))
-        .or_else(|| catalog.default_model.as_deref().and_then(by_name))
 }
 
 /// 解析子代理实际生效的 `RuntimeConfig` 与命中的条目名。
@@ -2192,7 +2153,7 @@ mod tests {
         );
     }
 
-    /// `None` 清空 subagent 覆盖 = 跟随全局默认（`subagent_entry` 的既有语义）。
+    /// `None` 清空 subagent 覆盖 = 跟随全局默认。
     #[test]
     fn set_subagent_model_none_means_follow_global() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -2425,7 +2386,8 @@ mod resolve_tests {
     /// `run_agent`（TUI）一直先 `resolve_effective` 再判定，而 `run_headless`
     /// 曾经直接拿裸配置判定——于是「按设置页配好模型、但没设环境变量」的机器上
     /// `yi-agent run` 误报「尚未配置模型」，TUI 用同一份清单却正常。
-    /// `is_configured` 是两个入口唯一的判定点，这条测试钉住它的语义。
+    /// 两个入口都必须在 `resolve_effective` 之后用 `is_usable` 判定，这条测试
+    /// 钉住这条语义。
     #[test]
     fn a_catalog_only_model_counts_as_configured() {
         let mut base = cfg();
@@ -2433,7 +2395,7 @@ mod resolve_tests {
         let empty = ModelCatalog::default();
 
         assert!(
-            !is_configured(&base, &empty),
+            !is_usable(&resolve_effective(&base, &empty, None)),
             "a bare config with no key and an empty catalog must be unusable"
         );
 
@@ -2455,7 +2417,7 @@ mod resolve_tests {
             ..Default::default()
         };
         assert!(
-            is_configured(&base, &catalog),
+            is_usable(&resolve_effective(&base, &catalog, None)),
             "a model that exists only in models.json must count as configured"
         );
     }
@@ -2721,10 +2683,17 @@ mod resolve_tests {
     #[test]
     fn subagent_falls_back_to_default_then_cfg() {
         let cat = catalog();
-        assert_eq!(subagent_entry(&cat).map(|e| e.name.as_str()), Some("A"));
+        let (eff, hit) = resolve_subagent_effective(&cfg(), &cat, None);
+        assert_eq!(eff.model, "model-a");
+        assert_eq!(hit.as_deref(), Some("A"));
         let mut cat2 = cat.clone();
         cat2.subagent_model = Some("B".into());
-        assert_eq!(subagent_entry(&cat2).map(|e| e.name.as_str()), Some("B"));
+        let (eff, hit) = resolve_subagent_effective(&cfg(), &cat2, None);
+        assert_eq!(eff.model, "model-b");
+        assert_eq!(hit.as_deref(), Some("B"));
+        let (eff, hit) = resolve_subagent_effective(&cfg(), &ModelCatalog::default(), None);
+        assert_eq!(eff.model, "base-model");
+        assert_eq!(hit, None);
     }
 
     #[test]
@@ -2878,10 +2847,6 @@ mod resolve_tests {
             subagent_role_models: BTreeMap::from([(SubagentRole::Explore, "deleted".into())]),
         };
         let cfg = cfg();
-        assert_eq!(
-            subagent_entry_for_role(&catalog, Some(SubagentRole::Explore)).map(|e| e.name.as_str()),
-            Some("sub")
-        );
         let (eff, hit) = resolve_subagent_effective(&cfg, &catalog, Some(SubagentRole::Explore));
         assert_eq!(eff.model, "claude-sonnet");
         assert_eq!(hit.as_deref(), Some("sub"));

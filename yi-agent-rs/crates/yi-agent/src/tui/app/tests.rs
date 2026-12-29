@@ -256,14 +256,6 @@ fn start_daemon_with_delivered_child() -> (TempDir, yi_agent_store::ipc::Daemon,
     else {
         panic!("expected a created session");
     };
-    yi_agent_store::ipc::send_request(
-        daemon.socket_path(),
-        yi_agent_store::ipc::IpcRequest::StartWorker {
-            session_id: session_id.clone(),
-            task_id: root_task_id.clone(),
-        },
-    )
-    .unwrap();
     let spawn_response = yi_agent_store::ipc::send_request(
         daemon.socket_path(),
         yi_agent_store::ipc::IpcRequest::SpawnChild {
@@ -282,8 +274,8 @@ fn start_daemon_with_delivered_child() -> (TempDir, yi_agent_store::ipc::Daemon,
     let yi_agent_store::ipc::IpcResponse::TaskSpawned { task_id } = spawn_response else {
         panic!("expected a spawned child, got {spawn_response:?}");
     };
-    let workspace = factory.workspaces.lock().unwrap()[1].clone();
-    factory.handles.lock().unwrap()[1].report_delivery(
+    let workspace = factory.workspaces.lock().unwrap()[0].clone();
+    factory.handles.lock().unwrap()[0].report_delivery(
         yi_agent_core::subagent::task::DeliveryReport::coding(
             "deadbeef",
             "main",
@@ -868,19 +860,31 @@ fn pause_and_resume_controls_route_to_the_daemon_with_explicit_session_scope() {
     else {
         panic!("expected a created session");
     };
-    yi_agent_store::ipc::send_request(
+    let yi_agent_store::ipc::IpcResponse::TaskSpawned {
+        task_id: child_task_id,
+    } = yi_agent_store::ipc::send_request(
         daemon.socket_path(),
-        yi_agent_store::ipc::IpcRequest::StartWorker {
+        yi_agent_store::ipc::IpcRequest::SpawnChild {
+            workdir: None,
             session_id: session_id.clone(),
-            task_id: root_task_id.clone(),
+            parent_task_id: root_task_id,
+            objective: "Inspect child behavior".into(),
+            mode: None,
+            model: None,
+            sandbox: None,
+            fork_token: None,
+            subagent_role: None,
         },
     )
-    .unwrap();
+    .unwrap()
+    else {
+        panic!("expected a spawned child task");
+    };
 
-    let paused = daemon_pause_at(daemon.socket_path(), &session_id, &root_task_id).unwrap();
+    let paused = daemon_pause_at(daemon.socket_path(), &session_id, &child_task_id).unwrap();
     let paused_detail = (0..20)
         .find_map(|_| {
-            let detail = daemon_agent_detail_at(daemon.socket_path(), &root_task_id).unwrap();
+            let detail = daemon_agent_detail_at(daemon.socket_path(), &child_task_id).unwrap();
             if detail.contains("state: paused") {
                 Some(detail)
             } else {
@@ -889,8 +893,8 @@ fn pause_and_resume_controls_route_to_the_daemon_with_explicit_session_scope() {
             }
         })
         .expect("worker pause acknowledgement should be reconciled");
-    let resumed = daemon_resume_at(daemon.socket_path(), &session_id, &root_task_id).unwrap();
-    let resumed_detail = daemon_agent_detail_at(daemon.socket_path(), &root_task_id).unwrap();
+    let resumed = daemon_resume_at(daemon.socket_path(), &session_id, &child_task_id).unwrap();
+    let resumed_detail = daemon_agent_detail_at(daemon.socket_path(), &child_task_id).unwrap();
 
     assert!(paused.contains("已请求暂停"));
     assert!(paused_detail.contains("state: paused"));

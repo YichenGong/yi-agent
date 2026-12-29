@@ -1328,31 +1328,6 @@ pub(crate) fn respond(
                 schedule_id: schedule.id,
             })
         }
-        IpcRequest::ListSchedules => Ok(IpcResponse::Schedules {
-            schedules: context
-                .with_repository(|repository| repository.schedules().map_err(IpcError::from))?
-                .into_iter()
-                .map(|schedule| IpcSchedule {
-                    schedule_id: schedule.id,
-                    cron: schedule.definition.cron,
-                    objective: schedule.definition.objective,
-                    next_run_at: schedule.next_run_at.to_rfc3339(),
-                })
-                .collect(),
-        }),
-        IpcRequest::DeleteSchedule { schedule_id } => {
-            if !context.with_repository(|repository| {
-                repository
-                    .delete_schedule(&schedule_id)
-                    .map_err(IpcError::from)
-            })? {
-                return Err(IpcError::Io(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "schedule does not exist",
-                )));
-            }
-            Ok(IpcResponse::ScheduleDeleted)
-        }
         IpcRequest::SpawnChild {
             session_id,
             parent_task_id,
@@ -1462,30 +1437,6 @@ pub(crate) fn respond(
             coordinator.abort_fork_upload(&fork_token)?;
             Ok(IpcResponse::ForkUploadAborted)
         }
-        IpcRequest::StartWorker {
-            session_id,
-            task_id,
-        } => {
-            let session_id = parse_id::<RootSessionId>(&session_id)?;
-            let task_id = parse_id::<TaskId>(&task_id)?;
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            runtime.block_on(coordinator.start_worker(&session_id, &task_id))?;
-            Ok(IpcResponse::TaskStarted)
-        }
-        IpcRequest::CreateAutonomousSession { objective, workdir } => {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            let created = runtime.block_on(
-                coordinator.create_autonomous_session(objective, std::path::PathBuf::from(workdir)),
-            )?;
-            Ok(IpcResponse::AutonomousSessionCreated {
-                session_id: created.session_id.to_string(),
-                root_task_id: created.root_task_id.to_string(),
-            })
-        }
         IpcRequest::CancelThreadTasks {
             session_id,
             thread_id,
@@ -1513,10 +1464,6 @@ pub(crate) fn respond(
                 task_ids: cancelled,
             })
         }
-        IpcRequest::CancelTask { .. } => Ok(IpcResponse::Error {
-            code: IpcErrorCode::ConfirmationRequired,
-            message: None,
-        }),
         IpcRequest::PreviewCancel { .. } | IpcRequest::ConfirmCancel { .. } => {
             Err(IpcError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -1558,17 +1505,6 @@ pub(crate) fn respond(
                 .build()?;
             runtime.block_on(coordinator.resume_task(&session_id, &task_id))?;
             Ok(IpcResponse::TaskResumed)
-        }
-        IpcRequest::ResolvePermission {
-            request_id,
-            decision,
-        } => {
-            let request_id = parse_id::<PermissionRequestId>(&request_id)?;
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            runtime.block_on(coordinator.resolve_permission(&request_id, decision.into()))?;
-            Ok(IpcResponse::PermissionResolved)
         }
         IpcRequest::SendMessage {
             session_id,
