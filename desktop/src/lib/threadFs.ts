@@ -6,6 +6,8 @@
  * `ThreadFsError`，并提供不依赖后端的文件类型/语言/体积分类。
  */
 import type { RpcCall } from "./rpcCall";
+import type { ThreadFsImportResult } from "./generated/ThreadFsImportResult";
+import type { ThreadFsMoveResult } from "./generated/ThreadFsMoveResult";
 import type {
   ThreadFsListResult,
   ThreadFsReadBinaryResult,
@@ -23,6 +25,7 @@ export type ThreadFsErrorCode =
   | "binary_file"
   | "conflict"
   | "unsupported_binary"
+  | "already_exists"
   | "unknown";
 
 const KNOWN_ERROR_CODES: ReadonlySet<string> = new Set<ThreadFsErrorCode>([
@@ -30,6 +33,7 @@ const KNOWN_ERROR_CODES: ReadonlySet<string> = new Set<ThreadFsErrorCode>([
   "binary_file",
   "conflict",
   "unsupported_binary",
+  "already_exists",
 ]);
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -42,12 +46,38 @@ function numberField(record: Record<string, unknown> | null, key: string): numbe
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
+function stringField(record: Record<string, unknown> | null, key: string): string | undefined {
+  if (!record) return undefined;
+  const value = record[key];
+  return typeof value === "string" ? value : undefined;
+}
+
+function booleanField(record: Record<string, unknown> | null, key: string): boolean | undefined {
+  if (!record) return undefined;
+  const value = record[key];
+  return typeof value === "boolean" ? value : undefined;
+}
+
+/** 只有整组都是字符串才采纳，避免把半截脏数据当冲突列表展示。 */
+function stringArrayField(
+  record: Record<string, unknown> | null,
+  key: string,
+): string[] | undefined {
+  if (!record) return undefined;
+  const value = record[key];
+  if (!Array.isArray(value)) return undefined;
+  if (!value.every((item): item is string => typeof item === "string")) return undefined;
+  return value;
+}
+
 /**
  * `thread/fs/*` 的可判定错误。
  *
  * 宿主在 JSON-RPC `error.data` 里带结构化字段（camelCase）：
  * `{ code: "file_too_large", size, maxBytes }` / `{ code: "binary_file", size }` /
- * `{ code: "conflict", currentModifiedMs }` / `{ code: "unsupported_binary", size }`。
+ * `{ code: "conflict", currentModifiedMs }` / `{ code: "unsupported_binary", size }` /
+ * `{ code: "already_exists", targetPath, isDir }`（单条）或
+ * `{ code: "already_exists", conflicts }`（批量）。
  * UI 只需读 `code` 和对应字段决定展示与重试动作。
  */
 export class ThreadFsError extends Error {
@@ -55,11 +85,24 @@ export class ThreadFsError extends Error {
   size?: number;
   maxBytes?: number;
   currentModifiedMs?: number;
+  /** 单条 `already_exists` 的冲突目标路径。 */
+  targetPath?: string;
+  /** 单条 `already_exists` 的目标是否为目录。 */
+  isDir?: boolean;
+  /** 批量 `already_exists`（如 `importExternal`）的冲突路径列表。 */
+  conflicts?: string[];
 
   constructor(
     code: ThreadFsErrorCode,
     message: string,
-    fields: { size?: number; maxBytes?: number; currentModifiedMs?: number } = {},
+    fields: {
+      size?: number;
+      maxBytes?: number;
+      currentModifiedMs?: number;
+      targetPath?: string;
+      isDir?: boolean;
+      conflicts?: string[];
+    } = {},
   ) {
     super(message);
     this.name = "ThreadFsError";
@@ -67,6 +110,9 @@ export class ThreadFsError extends Error {
     this.size = fields.size;
     this.maxBytes = fields.maxBytes;
     this.currentModifiedMs = fields.currentModifiedMs;
+    this.targetPath = fields.targetPath;
+    this.isDir = fields.isDir;
+    this.conflicts = fields.conflicts;
   }
 
   /** 把任意 RPC 拒绝形状（宿主 `RpcError` 对象或普通 `Error`）归一成 `ThreadFsError`。 */
@@ -88,6 +134,9 @@ export class ThreadFsError extends Error {
       size: numberField(data, "size"),
       maxBytes: numberField(data, "maxBytes"),
       currentModifiedMs: numberField(data, "currentModifiedMs"),
+      targetPath: code === "already_exists" ? stringField(data, "targetPath") : undefined,
+      isDir: code === "already_exists" ? booleanField(data, "isDir") : undefined,
+      conflicts: code === "already_exists" ? stringArrayField(data, "conflicts") : undefined,
     });
   }
 }
@@ -134,6 +183,38 @@ export async function writeThreadTextFile(
   const params: Record<string, unknown> = { threadId, path, content };
   if (expectedModifiedMs !== undefined) params.expectedModifiedMs = expectedModifiedMs;
   return callThreadFs<ThreadFsWriteTextResult>(call, "thread/fs/writeText", params);
+}
+
+/** 移动/重命名工作区条目；`overwrite` 缺省为 `false`（目标已存在时报 `already_exists`）。 */
+export async function moveThreadFsEntry(
+  call: RpcCall,
+  threadId: string,
+  sourcePath: string,
+  targetDir: string,
+  overwrite = false,
+): Promise<ThreadFsMoveResult> {
+  return callThreadFs<ThreadFsMoveResult>(call, "thread/fs/move", {
+    threadId,
+    sourcePath,
+    targetDir,
+    overwrite,
+  });
+}
+
+/** 把外部绝对路径复制进工作区目录；`overwrite` 缺省为 `false`（批量冲突报 `already_exists.conflicts`）。 */
+export async function importExternalFiles(
+  call: RpcCall,
+  threadId: string,
+  sourcePaths: string[],
+  targetDir: string,
+  overwrite = false,
+): Promise<ThreadFsImportResult> {
+  return callThreadFs<ThreadFsImportResult>(call, "thread/fs/importExternal", {
+    threadId,
+    sourcePaths,
+    targetDir,
+    overwrite,
+  });
 }
 
 function abortError(): Error {

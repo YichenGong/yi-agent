@@ -3,8 +3,10 @@ import {
   classifyFileKind,
   formatFileSize,
   highlightLanguageForPath,
+  importExternalFiles,
   isSvgPath,
   listThreadDir,
+  moveThreadFsEntry,
   readThreadBinaryFile,
   readThreadTextFile,
   ThreadFsError,
@@ -291,6 +293,78 @@ describe("readThreadBinaryFile", () => {
   });
 });
 
+describe("moveThreadFsEntry", () => {
+  it("sends thread/fs/move with explicit default overwrite false", async () => {
+    const payload = { fromPath: "src/a.ts", toPath: "lib/a.ts", moved: true };
+    const call = vi.fn().mockResolvedValue(payload);
+
+    await expect(moveThreadFsEntry(call, "t1", "src/a.ts", "lib")).resolves.toEqual(payload);
+    expect(call).toHaveBeenCalledWith("thread/fs/move", {
+      threadId: "t1",
+      sourcePath: "src/a.ts",
+      targetDir: "lib",
+      overwrite: false,
+    });
+  });
+
+  it("forwards overwrite true", async () => {
+    const payload = { fromPath: "a.md", toPath: "dst/a.md", moved: true };
+    const call = vi.fn().mockResolvedValue(payload);
+
+    await expect(moveThreadFsEntry(call, "t1", "a.md", "dst", true)).resolves.toEqual(payload);
+    expect(call).toHaveBeenCalledWith("thread/fs/move", {
+      threadId: "t1",
+      sourcePath: "a.md",
+      targetDir: "dst",
+      overwrite: true,
+    });
+  });
+
+  it("wraps rejections into ThreadFsError", async () => {
+    const call = vi.fn().mockRejectedValue(new Error("boom"));
+    await expect(moveThreadFsEntry(call, "t1", "a.md", "")).rejects.toBeInstanceOf(ThreadFsError);
+  });
+});
+
+describe("importExternalFiles", () => {
+  it("sends thread/fs/importExternal with explicit default overwrite false", async () => {
+    const payload = { importedPaths: ["dst/a.txt"], skippedPaths: [] };
+    const call = vi.fn().mockResolvedValue(payload);
+
+    await expect(
+      importExternalFiles(call, "t1", ["/tmp/a.txt", "/tmp/b.txt"], "dst"),
+    ).resolves.toEqual(payload);
+    expect(call).toHaveBeenCalledWith("thread/fs/importExternal", {
+      threadId: "t1",
+      sourcePaths: ["/tmp/a.txt", "/tmp/b.txt"],
+      targetDir: "dst",
+      overwrite: false,
+    });
+  });
+
+  it("forwards overwrite true", async () => {
+    const payload = { importedPaths: ["a.txt", "b.txt"], skippedPaths: ["b.txt"] };
+    const call = vi.fn().mockResolvedValue(payload);
+
+    await expect(importExternalFiles(call, "t1", ["/tmp/a.txt"], "", true)).resolves.toEqual(
+      payload,
+    );
+    expect(call).toHaveBeenCalledWith("thread/fs/importExternal", {
+      threadId: "t1",
+      sourcePaths: ["/tmp/a.txt"],
+      targetDir: "",
+      overwrite: true,
+    });
+  });
+
+  it("wraps rejections into ThreadFsError", async () => {
+    const call = vi.fn().mockRejectedValue(new Error("boom"));
+    await expect(importExternalFiles(call, "t1", ["/tmp/a.txt"], "")).rejects.toBeInstanceOf(
+      ThreadFsError,
+    );
+  });
+});
+
 describe("ThreadFsError parsing", () => {
   it("extracts conflict currentModifiedMs from RPC error data", async () => {
     const call = vi.fn().mockRejectedValue({
@@ -381,6 +455,66 @@ describe("ThreadFsError parsing", () => {
     expect((err2 as ThreadFsError).code).toBe("unknown");
     expect(typeof (err2 as ThreadFsError).message).toBe("string");
     expect((err2 as ThreadFsError).message.length).toBeGreaterThan(0);
+  });
+
+  it("parses already_exists single targetPath and isDir", async () => {
+    const call = vi.fn().mockRejectedValue({
+      code: -32602,
+      message: "target already exists: dst/a.txt",
+      data: { code: "already_exists", targetPath: "dst/a.txt", isDir: false },
+    });
+
+    await expect(moveThreadFsEntry(call, "t1", "a.txt", "dst")).rejects.toMatchObject({
+      code: "already_exists",
+      targetPath: "dst/a.txt",
+      isDir: false,
+      message: "target already exists: dst/a.txt",
+    });
+  });
+
+  it("parses already_exists single isDir true", async () => {
+    const call = vi.fn().mockRejectedValue({
+      message: "target already exists: dst/pkg",
+      data: { code: "already_exists", targetPath: "dst/pkg", isDir: true },
+    });
+
+    const err = await moveThreadFsEntry(call, "t1", "pkg", "dst").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ThreadFsError);
+    expect((err as ThreadFsError).code).toBe("already_exists");
+    expect((err as ThreadFsError).targetPath).toBe("dst/pkg");
+    expect((err as ThreadFsError).isDir).toBe(true);
+    expect((err as ThreadFsError).conflicts).toBeUndefined();
+  });
+
+  it("parses already_exists batch conflicts", async () => {
+    const call = vi.fn().mockRejectedValue({
+      code: -32602,
+      message: "target already exists: a.txt, b/c.txt",
+      data: { code: "already_exists", conflicts: ["a.txt", "b/c.txt"] },
+    });
+
+    const err = await importExternalFiles(call, "t1", ["/tmp/a.txt"], "").catch(
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(ThreadFsError);
+    expect((err as ThreadFsError).code).toBe("already_exists");
+    expect((err as ThreadFsError).conflicts).toEqual(["a.txt", "b/c.txt"]);
+    expect((err as ThreadFsError).targetPath).toBeUndefined();
+    expect((err as ThreadFsError).isDir).toBeUndefined();
+  });
+
+  it("ignores malformed already_exists structured fields", async () => {
+    const call = vi.fn().mockRejectedValue({
+      message: "bad data",
+      data: { code: "already_exists", targetPath: 42, isDir: "yes", conflicts: [1, "ok", null] },
+    });
+
+    const err = await moveThreadFsEntry(call, "t1", "a.txt", "").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ThreadFsError);
+    expect((err as ThreadFsError).code).toBe("already_exists");
+    expect((err as ThreadFsError).targetPath).toBeUndefined();
+    expect((err as ThreadFsError).isDir).toBeUndefined();
+    expect((err as ThreadFsError).conflicts).toBeUndefined();
   });
 
   it("ignores non-numeric structured fields", async () => {
