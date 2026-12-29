@@ -1,18 +1,23 @@
 use super::*;
 
+use crate::merge_journal::{
+    ATTEMPT_VERSION, HolderMatch, MergeAttempt, MergeAttemptRecord, MergeJournal, MergePhase,
+    StartupCheck,
+};
+
 /// 一条被受理的合并记录，此刻能不能安全地放掉（spec §8.2）。
 ///
 /// 抽成纯函数是为了让释放与"故障矩阵"用同一个判据：这五条里少任何一条都会
 /// 变成"模型写个 done 就把门放走了"，而那正是旧行为的 bug。
 pub(super) fn can_release_merge(
-    phase: &crate::merge_attempt::MergePhase,
+    phase: &MergePhase,
     pending: bool,
     accepted_on_tick: Option<u64>,
     tick_seq: u64,
     card_matches_and_finished: bool,
     thread: Option<&ThreadFacts>,
 ) -> bool {
-    *phase == crate::merge_attempt::MergePhase::Accepted
+    *phase == MergePhase::Accepted
         // 还有在飞的续跑动作:结果都没回来,谈不上结束。
         && !pending
         // 必须**晚于**受理那一拍。同一个 `driver/next` 请求里带的 idle 快照
@@ -40,6 +45,22 @@ fn merge_source(card: &yi_agent_kanban_core::card::Card) -> String {
 /// 本拍宿主上报的会话事实里有没有这一个。
 fn thread_fact<'a>(threads: &'a [ThreadFacts], thread_id: &str) -> Option<&'a ThreadFacts> {
     threads.iter().find(|fact| fact.thread_id == thread_id)
+}
+
+/// 这条盘上的安全记录是否**属于**本次合并派发。
+///
+/// `Resume` 还要求记录里的 thread 绑定与派发身份逐字一致（派发时原会话被换掉
+/// 的迟到回报必须对不上）；`Standalone` 的记录在成功回报前没有 thread，只看
+/// `(card_id, action_id)`。调用方另需校验 `phase`（通常在同一个 `board.lock` 内）。
+fn merge_attempt_belongs_to(record: &MergeAttemptRecord, merge: &PendingMergeAction) -> bool {
+    record.action_id == merge.action_id
+        && record.card_id == merge.card_id
+        && match &merge.mode {
+            MergeMode::Resume(ledger) => {
+                record.thread_id.as_deref() == Some(ledger.thread_id.as_str())
+            }
+            MergeMode::Standalone => true,
+        }
 }
 
 /// 合并队列的先后判据：FIFO 只看入队时刻；同一时刻（旧数据没有时间戳）按
@@ -82,164 +103,195 @@ enum MergeBinding {
 }
 
 impl BoardService {
-    /// 结算一次独立合并卡（`LaunchForMerge`）的回报。
+    /// 合并状态机（[`MergeJournal`]）绑定本项目的 `state_dir`。
     ///
-    /// 独立合并卡与实现卡的关键差别：`dispatch_standalone` 写安全记录时还**没有**
-    /// `thread_id`（新会话要等宿主回报），所以记录是 `Pending`。这条回报就是那个
-    /// 缺口：
-    ///
-    /// - **成功**：落 `card_id → thread_id` 映射，把记录升到 `Accepted` 并回填
-    ///   `thread_id`，再把 `merge_accepted_on_tick` 记成本拍。少了任何一步，记录都
-    ///   会停在 `Pending`，而 `can_release_merge` 只对 `Accepted` 放门——这个项目的
-    ///   合并门就再也开不了局。
-    /// - **失败**：会话从没起来，记录与名额都不该留着。这里**不能**用
-    ///   `merge_finish`：记录还在时它只回 `Waiting`，名额会永久卡在本进程。
-    ///
-    /// 两条分支都先证明这条回报属于**盘上那一条**记录（`card` + `action` 都对得上），
-    /// 迟到的旧回报对不上时什么都不做。
-    pub(super) fn settle_standalone_merge(
-        &self,
-        pending: &PendingAction,
-        result: &DriverResult,
-        ok: bool,
-    ) -> Result<(), String> {
-        let current = crate::merge_attempt::read(&self.state_dir)?;
-        let matching = current
-            .as_ref()
-            .filter(|rec| rec.action_id == result.action_id && rec.card_id == pending.card_id.0);
-        if ok {
-            let thread_id = result
-                .thread_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|id| !id.is_empty());
-            let Some(thread_id) = thread_id else {
-                // 会话确实起了，但它不在宿主的 `threads` 里，谁也对不上。留一条
-                // `Pending` 会让放门判据永远等不到，只能交人工。
-                eprintln!(
-                    "yi-agent kanban: merge launch of {} reported ok without a thread_id",
-                    pending.card_id
-                );
-                if let Some(current) = matching {
-                    return self.mark_merge_uncertain(
-                        current,
-                        "standalone merge launch reported ok without a thread_id",
-                    );
-                }
-                return Ok(());
-            };
-            // 盘上那条记录对不上（迟到的旧回报、或人工恢复过）：整条忽略。
-            // 卡片映射也不写——写它等于把一张卡的 thread 记到另一次动作上。
-            let Some(current) = matching else {
-                return Ok(());
-            };
-            persist::with_board(&self.state_dir, |board| {
-                board
-                    .set_thread_id(&pending.card_id, thread_id.to_string())
-                    .map_err(|error| error.to_string())
-            })?;
-            let accepted = crate::merge_attempt::MergeAttemptRecord {
-                thread_id: Some(thread_id.to_string()),
-                phase: crate::merge_attempt::MergePhase::Accepted,
-                ..current.clone()
-            };
-            crate::merge_attempt::save(&self.state_dir, &accepted)?;
-            let mut inner = self.lock();
-            let tick = inner.driver_tick_seq;
-            inner.merge_accepted_on_tick = Some(tick);
-            return Ok(());
-        }
-        // 失败：会话没起来。记录还在时按 (card, action) 精确回收本次那条。
-        if let Some(current) = matching {
-            self.release_dispatch_resources(&current.card_id, &current.action_id);
-            return Ok(());
-        }
-        // 记录已经不在了（迟到的旧回报、或人工恢复过）。卡片状态不动——模型什么
-        // 都没做，看板不该替它编一个。但名额可能仍在本进程手里（记录被外部清掉
-        // 的情况），所以这里必须让 `merge_finish` 兜一次底：记录不存在时它会真的
-        // 放门，否则本项目的合并门就永久卡死了。
-        let _ = self.merge_finish(&pending.card_id.0);
-        Ok(())
+    /// 所有对 `merge.lock` / `merge.lock.holder` / `merge.attempt.json` 的读写都
+    /// 经它收口：锁顺序（`plugin.lock -> lease -> merge.lock -> board.lock`）与
+    /// 放门顺序由它内化为 API 契约，`service/` 不再直接调底层原语。
+    pub(super) fn merge_journal(&self) -> MergeJournal {
+        MergeJournal::new(&self.state_dir)
     }
 
-    /// 结算一次 `ResumeAppend` 的回报。
+    /// 结算一次合并派发（[`PendingKind::Merge`]）的回报。
     ///
-    /// 成功**不**写卡片状态:那张卡的状态是模型自己声明的（`state --self`）,
-    /// 插件替它翻成 `done` 就等于篡改事实。成功只意味着"指令进到 prompt 了",
-    /// 于是把安全记录从 `Pending` 升到 `Accepted`,并记下**第几拍**受理——清理
-    /// 还要等一拍之后的 idle 观测（spec §8.2）。
-    pub(super) fn settle_resume_merge(
+    /// 独立合并卡（[`MergeMode::Standalone`]）与实现卡续跑（[`MergeMode::Resume`]）
+    /// 共用同一条骨架：
+    ///
+    /// - 先统一校验 `action_id`/`card_id`（`Resume` 还要求记录里的 thread 绑定与
+    ///   派发身份逐字一致）。迟到的旧回报、串了线的回报一律整条忽略。
+    /// - **成功**：盘上那条 `Pending` 记录经
+    ///   [`MergeJournal::promote_to_accepted_in_board`] 在 `board.lock` 内升为
+    ///   `Accepted`——与并发 `merge_recover` 串行化；`Standalone` 还要求回报带回
+    ///   非空 thread id（并在同一次 `with_board` 里落 `card → thread` 映射），
+    ///   `Resume` 要求回报的 thread id 等于原会话，否则转 `Uncertain`。升档成功后
+    ///   才把 `merge_accepted_on_tick` 记成本拍（`can_release_merge` 靠它放门）。
+    /// - **失败**：按 `MergeMode` 显式分流——`Standalone` 直接释放本次资源（记录
+    ///   已不在时让 `merge_finish` 兜底）；`Resume` 的 `busy` 安全退回
+    ///   `MergeQueued` 并保留原 `merge_queued_at`，绑定/投递错误交 `NeedsYou`，
+    ///   未知错误转 `Uncertain` 保住安全门。
+    pub(super) fn settle_merge_dispatch(
         &self,
-        pending: &PendingAction,
+        merge: &PendingMergeAction,
         result: &DriverResult,
         ok: bool,
     ) -> Result<(), String> {
-        let Some(ledger) = pending.resume.as_ref() else {
-            return Err("a resume result arrived with no dispatch record".to_string());
-        };
-        // 安全记录必须仍是**我这一条**。别人的记录说明世界已经变了,
-        // 这时唯一正确的动作是什么都不做(既不结算也不清门)。
-        let Some(current) = crate::merge_attempt::read(&self.state_dir)? else {
-            return Ok(());
-        };
-        if current.action_id != ledger.action_id
-            || current.card_id != pending.card_id.0
-            || current.thread_id.as_deref() != Some(ledger.thread_id.as_str())
-        {
-            eprintln!(
-                "yi-agent kanban: ignoring a result for {} that does not match the \
-                 merge attempt on record",
-                ledger.action_id
-            );
-            return Ok(());
-        }
+        debug_assert_eq!(merge.action_id, result.action_id);
+        let journal = self.merge_journal();
+        let current = journal.read_attempt()?;
+        // 安全记录必须仍是**我这一条**。别人的记录说明世界已经变了，这时唯一
+        // 正确的动作是什么都不做（既不结算也不清门）。
+        let matching = current
+            .as_ref()
+            .filter(|record| merge_attempt_belongs_to(record, merge));
         if ok {
-            // 成功后必须回**原** thread id。回别的 id 等于把绑定写坏,按不安全处理。
-            if result.thread_id.as_deref() != Some(ledger.thread_id.as_str()) {
-                return self.mark_merge_uncertain(
-                    &current,
-                    "the resume reported a different thread id than the card's own session",
+            let Some(current) = matching else {
+                eprintln!(
+                    "yi-agent kanban: ignoring a result for {} that does not match the \
+                     merge attempt on record",
+                    merge.action_id
                 );
-            }
-            let accepted = crate::merge_attempt::MergeAttemptRecord {
-                phase: crate::merge_attempt::MergePhase::Accepted,
-                ..current
+                return Ok(());
             };
-            crate::merge_attempt::save(&self.state_dir, &accepted)?;
+            // 成功后按模式校验回报带回的 thread id。
+            let thread_id = match &merge.mode {
+                MergeMode::Standalone => {
+                    let thread_id = result
+                        .thread_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty());
+                    match thread_id {
+                        Some(thread_id) => thread_id.to_string(),
+                        None => {
+                            // 会话确实起了，但它不在宿主的 `threads` 里，谁也对不上。
+                            // 留一条 `Pending` 会让放门判据永远等不到，只能交人工。
+                            eprintln!(
+                                "yi-agent kanban: merge launch of {} reported ok without a \
+                                 thread_id",
+                                merge.card_id
+                            );
+                            return self.mark_merge_uncertain(
+                                current,
+                                "standalone merge launch reported ok without a thread_id",
+                            );
+                        }
+                    }
+                }
+                MergeMode::Resume(ledger) => {
+                    // 成功后必须回**原** thread id。回别的 id 等于把绑定写坏，按不安全处理。
+                    if result.thread_id.as_deref() != Some(ledger.thread_id.as_str()) {
+                        return self.mark_merge_uncertain(
+                            current,
+                            "the resume reported a different thread id than the card's own \
+                             session",
+                        );
+                    }
+                    ledger.thread_id.clone()
+                }
+            };
+            let standalone = matches!(merge.mode, MergeMode::Standalone);
+            let card_id = merge.card_id.clone();
+            let action_id = merge.action_id.clone();
+            let thread_id_for_record = thread_id.clone();
+            // 升档必须在 `board.lock` 内完成：并发的 `merge_recover` 整段在
+            // `with_board` 里，只有同一把锁才能保证它读不到一条它无权观察的中途状态。
+            //
+            // `with_board` 在闭包返回 `Ok(false)` 时**仍会落盘看板**，所以闭包内
+            // 必须先取锁复验归属，再改 `board`：读到盘上那条（`~read_attempt()`）
+            // 之后到拿到 `board.lock` 之间，记录可能已被 `merge_recover` 清掉、
+            // 降级成 `Uncertain`，或换成了另一次动作。归属不符时立刻返回
+            // `Ok(false)`，看板一字未改——绝不能在确认之前写 `card.thread_id`。
+            let promoted = journal.with_board(|board, tx| {
+                let owned = journal.read_attempt()?.is_some_and(|record| {
+                    record.phase == MergePhase::Pending && merge_attempt_belongs_to(&record, merge)
+                });
+                if !owned {
+                    return Ok(false);
+                }
+                // 独立合并卡先落 `card → thread` 映射（与旧路径同一顺序：映射在
+                // 记录升档之前），再在同一把 `board.lock` 内升格安全记录。
+                // 归属已在同一把锁内确认，`promote_to_accepted_in_board` 的
+                // 身份/阶段校验不可能再失败（除 I/O 错误 → `?` 让闭包失败、不落盘）。
+                if standalone {
+                    board
+                        .set_thread_id(&CardId::new(&card_id), thread_id)
+                        .map_err(|error| error.to_string())?;
+                }
+                journal.promote_to_accepted_in_board(
+                    tx,
+                    &card_id,
+                    &action_id,
+                    Some(thread_id_for_record),
+                )
+            })?;
+            if !promoted {
+                // 盘上记录在读到之后换了归属（或已降级）：不认领这次成功，也不记受理拍。
+                eprintln!(
+                    "yi-agent kanban: merge attempt {action_id} changed before it could be accepted"
+                );
+                return Ok(());
+            }
             let mut inner = self.lock();
             let tick = inner.driver_tick_seq;
             inner.merge_accepted_on_tick = Some(tick);
             return Ok(());
         }
-        match result.error_code.as_deref() {
-            // busy 证明指令**没进** prompt 通道:可以安全地把卡退回队列,
-            // 保留原入队时刻(与顺位),并清掉本次的门与安全记录。
-            Some("busy") => self.requeue_after_busy_merge(pending, ledger, &current),
-            // 绑定不可用:再试也不会成功,交给人工。
-            Some("thread_not_found") | Some("workdir_missing") | Some("restore_failed") => self
-                .hand_merge_to_human(
-                    pending,
-                    &current,
-                    &format!(
-                        "the card's own session could not be resumed ({})",
-                        result.error_code.as_deref().unwrap_or_default()
+        // 失败：按模式显式分流。
+        match &merge.mode {
+            MergeMode::Standalone => {
+                if let Some(current) = matching {
+                    // 会话没起来。记录还在时按 (card, action) 精确回收本次那条。
+                    self.release_dispatch_resources(&current.card_id, &current.action_id);
+                    return Ok(());
+                }
+                // 记录已经不在了（迟到的旧回报、或人工恢复过）。卡片状态不动——模型
+                // 什么都没做，看板不该替它编一个。但名额可能仍在本进程手里（记录被
+                // 外部清掉的情况），所以这里必须让 `merge_finish` 兜一次底：记录不
+                // 存在时它会真的放门，否则本项目的合并门就永久卡死了。
+                let _ = self.merge_finish(&merge.card_id);
+                Ok(())
+            }
+            MergeMode::Resume(ledger) => {
+                let Some(current) = matching else {
+                    eprintln!(
+                        "yi-agent kanban: ignoring a result for {} that does not match the \
+                         merge attempt on record",
+                        ledger.action_id
+                    );
+                    return Ok(());
+                };
+                match result.error_code.as_deref() {
+                    // busy 证明指令**没进** prompt 通道：可以安全地把卡退回队列，
+                    // 保留原入队时刻（与顺位），并清掉本次的门与安全记录。
+                    Some("busy") => self.requeue_after_busy_merge(merge, ledger, current),
+                    // 绑定不可用：再试也不会成功，交给人工。
+                    Some("thread_not_found") | Some("workdir_missing") | Some("restore_failed") => {
+                        self.hand_merge_to_human(
+                            merge,
+                            current,
+                            &format!(
+                                "the card's own session could not be resumed ({})",
+                                result.error_code.as_deref().unwrap_or_default()
+                            ),
+                        )
+                    }
+                    // 明确没投递，但原因不是绑定：同样确定可以重试，交人工是为了一次
+                    // 只说清一次，而不是让队列反复抖。
+                    Some("delivery_failed") => self.hand_merge_to_human(
+                        merge,
+                        current,
+                        "the merge instruction never reached the card's session",
                     ),
-                ),
-            // 明确没投递,但原因不是绑定:同样确定可以重试,交人工是为了一次
-            // 只说清一次,而不是让队列反复抖。
-            Some("delivery_failed") => self.hand_merge_to_human(
-                pending,
-                &current,
-                "the merge instruction never reached the card's session",
-            ),
-            // 未知码 / 没有码:不知道有没有投递,只能保守阻塞。
-            other => self.mark_merge_uncertain(
-                &current,
-                &format!(
-                    "the resume failed without a recognised error code ({})",
-                    other.unwrap_or("none reported")
-                ),
-            ),
+                    // 未知码 / 没有码：不知道有没有投递，只能保守阻塞。
+                    other => self.mark_merge_uncertain(
+                        current,
+                        &format!(
+                            "the resume failed without a recognised error code ({})",
+                            other.unwrap_or("none reported")
+                        ),
+                    ),
+                }
+            }
         }
     }
 
@@ -304,17 +356,17 @@ impl BoardService {
         })
     }
 
-    /// busy:退回 `MergeQueued`,**保留**原入队时刻与顺位。
+    /// busy:退回 `MergeQueued`，**保留**原入队时刻与顺位。
     ///
     /// 只在卡确实还是本次派发推进去的 `Running` 且绑定没变时退。模型或用户
-    /// 这一拍已经写了别的状态,就不覆盖他们的判断。
+    /// 这一拍已经写了别的状态，就不覆盖他们的判断。
     fn requeue_after_busy_merge(
         &self,
-        pending: &PendingAction,
+        merge: &PendingMergeAction,
         ledger: &ResumeLedger,
-        current: &crate::merge_attempt::MergeAttemptRecord,
+        current: &MergeAttemptRecord,
     ) -> Result<(), String> {
-        let id = pending.card_id.clone();
+        let id = CardId::new(merge.card_id.clone());
         let restored = persist::with_board(&self.state_dir, |board| {
             let Some(live) = board.get(&id).cloned() else {
                 return Ok(false);
@@ -323,14 +375,14 @@ impl BoardService {
                 || live.thread_id.as_deref() != Some(ledger.thread_id.as_str())
                 || live.workdir.as_ref() != Some(&ledger.expected_workdir)
             {
-                // 卡已经不在我留下的那个状态上了:不覆盖。
+                // 卡已经不在我留下的那个状态上了：不覆盖。
                 return Ok(false);
             }
             board
                 .transition(&id, CardState::MergeQueued)
                 .map_err(|error| error.to_string())?;
             if let Some(live) = board.get_mut(&id) {
-                // 原时刻:重排的卡不该因为等过一次就掉到队尾。
+                // 原时刻：重排的卡不该因为等过一次就掉到队尾。
                 match ledger.merge_queued_at {
                     Some(at) => live.mark_merge_queued(at),
                     None => live.clear_merge_queued(),
@@ -338,7 +390,7 @@ impl BoardService {
             }
             Ok(true)
         })?;
-        // 卡已不归本次处置:记录也必须留着,因为它可能已经投递给别的 attempt。
+        // 卡已不归本次处置：记录也必须留着，因为它可能已经投递给别的 attempt。
         if !restored {
             return self.mark_merge_uncertain(
                 current,
@@ -349,73 +401,85 @@ impl BoardService {
         Ok(())
     }
 
-    /// 确定不重试:交给人工，并清掉本次的资源与安全记录。
+    /// 确定不重试：交给人工，并清掉本次的资源与安全记录。
     fn hand_merge_to_human(
         &self,
-        pending: &PendingAction,
-        current: &crate::merge_attempt::MergeAttemptRecord,
+        merge: &PendingMergeAction,
+        current: &MergeAttemptRecord,
         reason: &str,
     ) -> Result<(), String> {
+        let card_id = CardId::new(merge.card_id.clone());
         let _ = persist::with_board(&self.state_dir, |board| {
             if board
-                .get(&pending.card_id)
+                .get(&card_id)
                 .is_some_and(|live| live.state == CardState::Running)
             {
                 board
-                    .transition(&pending.card_id, CardState::NeedsYou)
+                    .transition(&card_id, CardState::NeedsYou)
                     .map_err(|error| error.to_string())?;
             }
             board
-                .set_detail(&pending.card_id, Some(reason.to_string()))
+                .set_detail(&card_id, Some(reason.to_string()))
                 .map_err(|error| error.to_string())
         });
-        let _ = self.mark_terminal(&pending.card_id.0, "needs_you", Some(reason));
+        let _ = self.mark_terminal(&merge.card_id, "needs_you", Some(reason));
         self.release_dispatch_resources(&current.card_id, &current.action_id);
         Ok(())
     }
 
-    /// 标成不确定:**保留**安全门，只把原因说出来。
+    /// 标成不确定：**保留**安全门，只把原因说出来。
+    ///
+    /// 经 [`MergeJournal::mark_uncertain_in_board`] 在 `board.lock` 内做身份校验：
+    /// 盘上那条记录若已换了归属（状态与 `(card, action)` 对不上），绝不覆盖别人的
+    /// 安全门。
     fn mark_merge_uncertain(
         &self,
-        current: &crate::merge_attempt::MergeAttemptRecord,
+        current: &MergeAttemptRecord,
         reason: &str,
     ) -> Result<(), String> {
-        let uncertain = crate::merge_attempt::MergeAttemptRecord {
-            phase: crate::merge_attempt::MergePhase::Uncertain,
-            reason: Some(reason.to_string()),
-            ..current.clone()
-        };
-        crate::merge_attempt::save(&self.state_dir, &uncertain)?;
-        eprintln!(
-            "yi-agent kanban: merge attempt {} is uncertain: {reason}",
-            current.action_id
-        );
+        let journal = self.merge_journal();
+        let marked = journal.with_board(|_, tx| {
+            journal.mark_uncertain_in_board(tx, &current.card_id, &current.action_id, reason)
+        })?;
+        if marked {
+            eprintln!(
+                "yi-agent kanban: merge attempt {} is uncertain: {reason}",
+                current.action_id
+            );
+        } else {
+            eprintln!(
+                "yi-agent kanban: not marking merge attempt {} uncertain: \
+                 the record on disk no longer belongs to this action",
+                current.action_id
+            );
+        }
         Ok(())
     }
 
     /// 收回本次派发占的进程内资源（gate、租约）与磁盘上的安全记录。
     ///
-    /// **只清属于本次的东西**:安全记录走 CAS（card + action 都对上才删）,
-    /// holder 走 CAS（card + 本进程 pid）。别人的记录一概不碰。
+    /// 全部经 [`MergeJournal::release_dispatch_resources`]：attempt 的「读-比-删」
+    /// 在同一把 `board.lock` 内完成，只有确实属于本次的 `(card, action)` 才删；
+    /// 盘上没有记录时仍会取出并释放本进程的 gate/lease（否则句柄永远留在
+    /// `Inner` 里），属于别的 card/action 时什么都不碰。
+    ///
+    /// **绝不能在持有 `board.lock`（`with_board` 闭包内）时调用**——journal 自己会
+    /// 取那把锁。当前所有调用点都在 `with_board` 已经返回之后。
     pub(super) fn release_dispatch_resources(&self, card_id: &str, action_id: &str) {
-        let cleared = crate::merge_attempt::clear_if_matches(&self.state_dir, card_id, action_id);
-        if let Err(error) = cleared {
-            // 清不掉:安全门仍在,这是**正确**的保守结局,但必须让人看见。
-            eprintln!("yi-agent kanban: {error}");
-        }
-        let (gate, lease) = {
+        let journal = self.merge_journal();
+        let released = journal.release_dispatch_resources(card_id, action_id, || {
+            // 短 `Inner` 锁：只摘内存态句柄与受理拍；drop 由 journal 在锁外做。
             let mut inner = self.lock();
             inner.merge_accepted_on_tick = None;
             (
                 inner.merge_gate.take(),
                 inner.leases.remove(&CardId::new(card_id)),
             )
-        };
-        // 锁外清 holder 再放 OS 锁：清 holder 时仍持有 gate（若本进程拥有），
-        // 防止其他进程提前抢锁后再被我们误删。
-        crate::merge_lock::clear_holder_if_matches(&self.state_dir, card_id, std::process::id());
-        drop(gate);
-        drop(lease);
+        });
+        if let Err(error) = released {
+            // 清不掉：安全门仍在，这是**正确**的保守结局，但必须让人看见。
+            eprintln!("yi-agent kanban: {error}");
+        }
     }
 
     /// 看板快照（克隆）：一次决策取一份，避免边决策边读到漂移的状态。
@@ -449,9 +513,10 @@ impl BoardService {
                 return None;
             }
         };
+        let journal = self.merge_journal();
         // 已经有人在合并:holder 指向任何卡,本拍就不动。锁本身是判定依据,
         // 不另设 `Merging` 状态（spec §8）。
-        match crate::merge_lock::read_holder_strict(&self.state_dir) {
+        match journal.read_holder_strict() {
             Ok(Some(_)) => return None,
             Ok(None) => {}
             Err(error) => {
@@ -462,7 +527,7 @@ impl BoardService {
         }
         // 在飞的安全记录(含上一条还没结算的):本拍不派任何合并动作。
         // 它独立于卡片,所以卡被归档/清掉了也照样拦（spec §8.1）。
-        match crate::merge_attempt::read(&self.state_dir) {
+        match journal.read_attempt() {
             Ok(None) => {}
             Ok(Some(_)) => return None,
             Err(error) => {
@@ -525,10 +590,9 @@ impl BoardService {
                 Some(lease::acquire_in(&leases_dir, limit as usize)?)
             };
             // b) 合并锁。拿不到说明别的进程刚抢到:把本次新领的名额放回,换下一张。
-            let gate = match crate::merge_lock::acquire_with_holder(&self.state_dir, &card.id.0) {
-                Ok(crate::merge_lock::MergeAttempt::Granted(lock))
-                | Ok(crate::merge_lock::MergeAttempt::Reclaimed(lock)) => lock,
-                Ok(crate::merge_lock::MergeAttempt::Busy { .. }) => {
+            let gate = match journal.acquire_gate(&card.id.0) {
+                Ok(MergeAttempt::Granted(lock)) | Ok(MergeAttempt::Reclaimed(lock)) => lock,
+                Ok(MergeAttempt::Busy { .. }) => {
                     if let Some(lease) = lease {
                         drop(lease);
                     }
@@ -544,22 +608,16 @@ impl BoardService {
             };
             // c) 目标树与 objective。
             let action_id = self.mint_action_id();
-            match resume {
+            let mode = match resume {
                 Some(mut ledger) => {
                     ledger.action_id = action_id.clone();
-                    if let Some(action) = self.dispatch_resume(&card, &ledger, gate, lease) {
-                        return Some(action);
-                    }
-                    // 落盘失败:安全门与名额都留着,本拍不再派别的。下一拍重来。
-                    return None;
+                    MergeMode::Resume(ledger)
                 }
-                None => {
-                    if let Some(action) = self.dispatch_standalone(&card, &action_id, gate, lease) {
-                        return Some(action);
-                    }
-                    return None;
-                }
-            }
+                None => MergeMode::Standalone,
+            };
+            // 两条合并路径共用同一次提交/回滚骨架；落盘失败时安全门与名额都
+            // 留着，本拍不再派别的，下一拍重来。
+            return self.commit_merge_dispatch(&card, &action_id, mode, gate, lease);
         }
         None
     }
@@ -794,19 +852,36 @@ impl BoardService {
         })
     }
 
-    /// 派发前的最后一次重验与落盘。**全部在 board 锁内**:先写安全记录、
-    /// 再写 `Running`,两步都成功才把动作交出去。
-    fn dispatch_resume(
+    /// 合并派发的最后一次重验与落盘（两条合并路径的公共骨架）。
+    ///
+    /// 模式差异只有两处：
+    ///
+    /// - 目标树：`Standalone` 把目标树写进卡片 `workdir`（新会话在目标树里起），
+    ///   安全记录的 `expected_workdir` 也是目标树；`Resume` 的 `workdir` 是原开发
+    ///   树（回原会话用），目标树只进 objective 与记录里的 `expected_workdir`。
+    /// - 前置校验：`Resume` 保留强 CAS（卡仍是 `MergeQueued`、`thread_id` /
+    ///   `workdir` / `merge_queued_at` 逐字未变）；`Standalone` 只要求卡仍是
+    ///   `MergeQueued`。
+    ///
+    /// **全部在 `board.lock` 内**（[`MergeJournal::with_board`]）：先做前置校验、
+    /// 再经 [`MergeJournal::record_pending_in_board`] 落 `Pending` 安全记录、最后
+    /// 才在内存里把卡迁到 `Running` 并清 `merge_queued_at`。`with_board` 只在闭包
+    /// 返回 `Ok` 后落盘看板，于是「安全记录先落 → 看板 `Running` 后落」是同一次
+    /// 提交：中途崩溃留下「有记录 + 卡未 `Running`」，重启保守阻塞而不是重派。
+    /// 任一失败都按 CAS 清掉可能已写下的记录并放回 gate/lease。
+    fn commit_merge_dispatch(
         &self,
         card: &Card,
-        ledger: &ResumeLedger,
-        gate: crate::merge_lock::MergeLock,
+        action_id: &str,
+        mode: MergeMode,
+        gate: MergeLock,
         lease: Option<Lease>,
     ) -> Option<DriverAction> {
-        // 目标树要在写记录**之前**准备好:准备失败就不该留下任何安全记录。
-        // 合并在这棵树里做,而开发树只用来定位原会话。
+        let journal = self.merge_journal();
+        // 目标树要在写记录**之前**准备好：准备失败就不该留下任何安全记录。
+        // 合并在这棵树里做；`Resume` 的开发树只用来定位原会话。
         //
-        // `base` 只算一次:派发失败时要 CAS 清掉安全记录,而 objective 也要用它。
+        // `base` 只算一次：派发失败时要 CAS 清掉安全记录，而 objective 也要用它。
         let base = card
             .base_ref
             .clone()
@@ -818,90 +893,107 @@ impl BoardService {
                     "yi-agent kanban: cannot prepare a tree for {}: {error}",
                     card.id.0
                 );
-                let _ = crate::merge_lock::clear_holder_if_matches(
-                    &self.state_dir,
-                    &card.id.0,
-                    std::process::id(),
-                );
+                // 门刚拿到、记录还没写；按 CAS 清理并只清本进程自己的 holder
+                // （`release_dispatch_resources` 在无记录时用 `(card, 本进程 pid)`
+                // 判据，与旧路径逐字一致）。
+                self.clear_failed_merge_commit(&journal, &card.id.0, action_id);
                 drop(gate);
                 drop(lease);
                 return None;
             }
         };
-        let record = crate::merge_attempt::MergeAttemptRecord {
-            version: crate::merge_attempt::ATTEMPT_VERSION,
-            action_id: ledger.action_id.clone(),
+        let merge = match &mode {
+            MergeMode::Resume(ledger) => PendingMergeAction {
+                action_id: action_id.to_string(),
+                card_id: card.id.0.clone(),
+                merge_queued_at: ledger.merge_queued_at,
+                // 实现卡安全记录的 workdir 快照是**原开发树**（`ResumeAppend` 的
+                // 定位目录）；目标树只进 objective。放门判据拿它比对卡片绑定。
+                expected_workdir: ledger.expected_workdir.clone(),
+                thread_id: Some(ledger.thread_id.clone()),
+                mode: mode.clone(),
+            },
+            MergeMode::Standalone => PendingMergeAction {
+                action_id: action_id.to_string(),
+                card_id: card.id.0.clone(),
+                merge_queued_at: card.merge_queued_at,
+                expected_workdir: target.clone(),
+                thread_id: card.thread_id.clone(),
+                mode: mode.clone(),
+            },
+        };
+        let record = MergeAttemptRecord {
+            version: ATTEMPT_VERSION,
+            action_id: action_id.to_string(),
             card_id: card.id.0.clone(),
-            thread_id: Some(ledger.thread_id.clone()),
-            expected_workdir: ledger.expected_workdir.clone(),
-            phase: crate::merge_attempt::MergePhase::Pending,
-            merge_queued_at: ledger.merge_queued_at,
+            thread_id: merge.thread_id.clone(),
+            expected_workdir: merge.expected_workdir.clone(),
+            phase: MergePhase::Pending,
+            merge_queued_at: merge.merge_queued_at,
             reason: None,
         };
-        let staged = persist::with_board(&self.state_dir, |board| {
-            // CAS:重验这一张仍是 MergeQueued、绑定与原入队时间都没被换过。
+        let card_id = card.id.clone();
+        let staged = journal.with_board(|board, tx| {
+            // 前置校验（CAS）：卡仍是 MergeQueued；`Resume` 还要求绑定与原入队
+            // 时间都没被换过——迟到的旧派发绝不能把别的动作写进记录。
             let live = board
-                .get(&card.id)
+                .get(&card_id)
                 .cloned()
                 .ok_or_else(|| "the card disappeared while dispatching".to_string())?;
             if live.state != CardState::MergeQueued {
                 return Err(format!("the card is {:?}, not merge_queued", live.state));
             }
-            if live.thread_id.as_deref() != Some(ledger.thread_id.as_str()) {
-                return Err("the card's session binding changed while dispatching".to_string());
+            if let MergeMode::Resume(ledger) = &mode {
+                if live.thread_id.as_deref() != Some(ledger.thread_id.as_str()) {
+                    return Err("the card's session binding changed while dispatching".to_string());
+                }
+                if live.workdir.as_ref() != Some(&ledger.expected_workdir) {
+                    return Err("the card's workdir changed while dispatching".to_string());
+                }
+                if live.merge_queued_at != ledger.merge_queued_at {
+                    return Err("the card's queue position changed while dispatching".to_string());
+                }
             }
-            if live.workdir.as_ref() != Some(&ledger.expected_workdir) {
-                return Err("the card's workdir changed while dispatching".to_string());
-            }
-            if live.merge_queued_at != ledger.merge_queued_at {
-                return Err("the card's queue position changed while dispatching".to_string());
-            }
-            // 先只在内存里迁移;`with_board` 只在闭包返回 `Ok` 时才把看板落盘。
-            // 于是「安全记录落盘 → 看板落盘(Running)」是同一次提交,而**记录在
-            // 前**:中途崩溃留下的是「有记录 + 卡仍 MergeQueued」,重启会阻塞而不是
-            // 重派（spec §8.1）。反过来（先写 Running）会留下一个没有记录、却已
-            // 经在跑的合并。
+            // 安全记录必须**先**写：先只在内存里迁移，`with_board` 只在闭包返回
+            // `Ok` 时才把看板落盘，于是「安全记录先落 → 看板 Running 后落」是同一
+            // 次提交。反过来（先写 Running）会留下一个没有记录、却已经在跑的合并。
+            journal
+                .record_pending_in_board(tx, &record)
+                .map_err(|error| format!("could not record the merge attempt: {error}"))?;
             board
-                .transition(&card.id, CardState::Running)
+                .transition(&card_id, CardState::Running)
                 .map_err(|error| error.to_string())?;
-            // 退队标记与 `Running` 在**同一次提交**里落地:两次 `with_board` 会留下
-            // 一个「已 Running、还带着 merge_queued_at」的中间窗口,那一拍里这张
-            // 卡既不该再排队、又看起来像刚排进来的。
-            if let Some(live) = board.get_mut(&card.id) {
+            // 退队标记与 `Running` 在**同一次提交**里落地：两次 `with_board` 会留下
+            // 一个「已 Running、还带着 merge_queued_at」的中间窗口。
+            if let Some(live) = board.get_mut(&card_id) {
                 live.clear_merge_queued();
             }
-            crate::merge_attempt::save(&self.state_dir, &record)
-                .map_err(|error| format!("could not record the merge attempt: {error}"))
+            // 独立合并卡：新会话在目标树里起，卡片本身也要记住这棵树。
+            if matches!(mode, MergeMode::Standalone) {
+                board
+                    .set_workdir(&card_id, target.clone())
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(())
         });
         if let Err(error) = staged {
-            // 看板没提交 = `Running` 没落盘;动作也没交出去,名额与 holder 都不留。
-            //
-            // 记录可能已经写进去了（失败发生在写记录之后）。这里**能确认**动作没
-            // 交出去,所以按 spec §8.1 的允许做一次 CAS 清理;留一条没人能自动结算的
-            // 记录会把这个项目的合并永久堵死。
-            let _ = crate::merge_attempt::clear_if_matches(
-                &self.state_dir,
-                &card.id.0,
-                &ledger.action_id,
-            );
+            // 看板没提交 = `Running` 没落盘；动作也没交出去，名额与 holder 都不留。
+            // 记录可能已经写进去了（失败发生在写记录之后），这里**能确认**动作没交
+            // 出去，所以按 spec §8.1 的允许做一次 CAS 清理（只删自己那条）。
+            self.clear_failed_merge_commit(&journal, &card.id.0, action_id);
             eprintln!(
                 "yi-agent kanban: could not start the merge for {}: {error}",
                 card.id
-            );
-            let _ = crate::merge_lock::clear_holder_if_matches(
-                &self.state_dir,
-                &card.id.0,
-                std::process::id(),
             );
             drop(gate);
             drop(lease);
             return None;
         }
-        // 记录与 `Running` 都已落盘,现在才把动作交出去。
+        // 记录与 `Running` 都已落盘，现在才把动作交出去。
         //
-        // 防御:提交内存态前重验合并门仍空着。`promote_merge_queue` 全程不持锁,
-        // 同一进程的另一拍理论上可能已经拿到门;此时**不能**覆盖它。按 CAS 清掉
-        // 本次刚写的记录与 holder,把门和名额丢在锁外,返回 `None`。
+        // 防御：提交内存态前重验合并门仍空着。`promote_merge_queue` 全程不持锁，
+        // 同一进程的另一拍理论上可能已经拿到门；此时**不能**覆盖它。按 CAS 清掉
+        // 本次刚写的记录与 holder，把门和名额丢在锁外，返回 `None`。
         let committed = {
             let mut inner = self.lock();
             if inner.merge_gate.is_some() {
@@ -910,148 +1002,14 @@ impl BoardService {
                 inner.merge_gate = Some(gate);
                 // 被替换的旧租约留到锁外 drop：`Lease` 的 drop 会走 `flock`
                 // 释放，持 `Inner` 做这件事正是本分支要消灭的违约。
-                let replaced = lease.and_then(|lease| inner.leases.insert(card.id.clone(), lease));
-                let dispatched_at_tick = inner.driver_tick_seq;
-                inner.pending_actions.insert(
-                    ledger.action_id.clone(),
-                    PendingAction {
-                        card_id: card.id.clone(),
-                        kind: PendingKind::ResumeForMerge,
-                        resume: Some(ledger.clone()),
-                        dispatched_at_tick,
-                        dispatched_at: std::time::Instant::now(),
-                    },
-                );
-                Ok(replaced)
-            }
-        };
-        let replaced = match committed {
-            Ok(replaced) => replaced,
-            Err((gate, lease)) => {
-                eprintln!(
-                    "yi-agent kanban: merge gate already occupied while committing {}",
-                    card.id
-                );
-                let _ = crate::merge_attempt::clear_if_matches(
-                    &self.state_dir,
-                    &card.id.0,
-                    &ledger.action_id,
-                );
-                let _ = crate::merge_lock::clear_holder_if_matches(
-                    &self.state_dir,
-                    &card.id.0,
-                    std::process::id(),
-                );
-                drop(gate);
-                drop(lease);
-                return None;
-            }
-        };
-        drop(replaced);
-        let source = merge_source(card);
-        Some(DriverAction::ResumeAppend {
-            action_id: ledger.action_id.clone(),
-            card_id: card.id.0.clone(),
-            thread_id: ledger.thread_id.clone(),
-            workdir: ledger.expected_workdir.clone(),
-            objective: crate::tick::queued_merge_objective(
-                &card.id.0,
-                &source,
-                &base,
-                &ledger.expected_workdir,
-                &target,
-                &self.state_dir,
-            ),
-            env: self.session_env(&card.id.0),
-        })
-    }
-
-    /// 独立合并卡:沿用既有 `Launch` 路径（spec §6.8）。
-    fn dispatch_standalone(
-        &self,
-        card: &Card,
-        action_id: &str,
-        gate: crate::merge_lock::MergeLock,
-        lease: Option<Lease>,
-    ) -> Option<DriverAction> {
-        let base = card
-            .base_ref
-            .clone()
-            .unwrap_or_else(|| crate::merge::default_branch(&self.project_root));
-        let workdir = match merge::prepare(&self.project_root, &base) {
-            Ok(tree) => tree.path,
-            Err(error) => {
-                eprintln!(
-                    "yi-agent kanban: cannot prepare a tree for {}: {error}",
-                    card.id.0
-                );
-                let _ = crate::merge_lock::clear_holder_if_matches(
-                    &self.state_dir,
-                    &card.id.0,
-                    std::process::id(),
-                );
-                drop(gate);
-                drop(lease);
-                return None;
-            }
-        };
-        let record = crate::merge_attempt::MergeAttemptRecord {
-            version: crate::merge_attempt::ATTEMPT_VERSION,
-            action_id: action_id.to_string(),
-            card_id: card.id.0.clone(),
-            thread_id: card.thread_id.clone(),
-            expected_workdir: workdir.clone(),
-            phase: crate::merge_attempt::MergePhase::Pending,
-            merge_queued_at: card.merge_queued_at,
-            reason: None,
-        };
-        // 与 `dispatch_resume` 同一顺序:先在内存里迁移,再写安全记录,最后才是
-        // 看板提交。记录在前意味着崩溃留下「有记录、卡未 Running」——阻塞而非重派。
-        let staged = persist::with_board(&self.state_dir, |board| {
-            board
-                .transition(&card.id, CardState::Running)
-                .map_err(|error| error.to_string())?;
-            if let Some(live) = board.get_mut(&card.id) {
-                live.clear_merge_queued();
-            }
-            board
-                .set_workdir(&card.id, workdir.clone())
-                .map_err(|error| error.to_string())?;
-            crate::merge_attempt::save(&self.state_dir, &record)
-                .map_err(|error| format!("could not record the merge attempt: {error}"))
-        });
-        if let Err(error) = staged {
-            // 同 `dispatch_resume`:动作没交出去,记录若已写就 CAS 清掉。
-            let _ = crate::merge_attempt::clear_if_matches(&self.state_dir, &card.id.0, action_id);
-            eprintln!(
-                "yi-agent kanban: could not start the merge for {}: {error}",
-                card.id
-            );
-            let _ = crate::merge_lock::clear_holder_if_matches(
-                &self.state_dir,
-                &card.id.0,
-                std::process::id(),
-            );
-            drop(gate);
-            drop(lease);
-            return None;
-        }
-        // 与 `dispatch_resume` 同一防御:提交内存态前重验合并门仍空着。已有门
-        // 说明另一拍抢先,不能覆盖;按 CAS 清掉本次记录与 holder,锁外释放。
-        let committed = {
-            let mut inner = self.lock();
-            if inner.merge_gate.is_some() {
-                Err((gate, lease))
-            } else {
-                inner.merge_gate = Some(gate);
-                // 同 `dispatch_resume`：被替换的旧租约留到锁外 drop。
-                let replaced = lease.and_then(|lease| inner.leases.insert(card.id.clone(), lease));
+                let replaced = lease.and_then(|lease| inner.leases.insert(card_id.clone(), lease));
                 let dispatched_at_tick = inner.driver_tick_seq;
                 inner.pending_actions.insert(
                     action_id.to_string(),
                     PendingAction {
-                        card_id: card.id.clone(),
-                        kind: PendingKind::LaunchForMerge,
+                        card_id: card_id.clone(),
+                        kind: PendingKind::Merge(merge.clone()),
+                        // 合并身份全在 `PendingMergeAction` 里。
                         resume: None,
                         dispatched_at_tick,
                         dispatched_at: std::time::Instant::now(),
@@ -1067,36 +1025,76 @@ impl BoardService {
                     "yi-agent kanban: merge gate already occupied while committing {}",
                     card.id
                 );
-                let _ =
-                    crate::merge_attempt::clear_if_matches(&self.state_dir, &card.id.0, action_id);
-                let _ = crate::merge_lock::clear_holder_if_matches(
-                    &self.state_dir,
-                    &card.id.0,
-                    std::process::id(),
-                );
+                self.clear_failed_merge_commit(&journal, &card.id.0, action_id);
                 drop(gate);
                 drop(lease);
                 return None;
             }
         };
         drop(replaced);
-        Some(DriverAction::Launch {
-            action_id: action_id.to_string(),
-            driver_project: self.project_root.to_string_lossy().into_owned(),
-            driver_ref: card.id.0.clone(),
-            card_id: card.id.0.clone(),
-            objective: crate::tick::queued_merge_objective(
-                &card.id.0,
-                card.source_ref.as_deref().unwrap_or_default(),
-                &base,
-                &card.workdir.clone().unwrap_or_default(),
-                &workdir,
-                &self.state_dir,
-            ),
-            workdir,
-            title: String::new(),
-            env: self.session_env(&card.id.0),
-        })
+        Some(self.merge_dispatch_action(card, &merge, &base, &target, action_id))
+    }
+
+    /// 派发提交失败后的回滚：只 CAS 清掉本次刚写下的安全记录并释放自己的 holder。
+    ///
+    /// 动作**没有**交出去（动作在提交成功后才交），所以按 spec §8.1 的允许做一次
+    /// CAS 清理；`gate` / `lease` 由调用方在锁外 drop。走
+    /// [`MergeJournal::release_dispatch_resources`]：只有记录确实属于本次
+    /// `(card, action)`（或根本没写下去）才动它，绝不拆别人的安全门。
+    fn clear_failed_merge_commit(&self, journal: &MergeJournal, card_id: &str, action_id: &str) {
+        if let Err(error) = journal.release_dispatch_resources(card_id, action_id, || (None, None))
+        {
+            eprintln!("yi-agent kanban: {error}");
+        }
+    }
+
+    /// 把一次已提交的合并派发翻译成宿主动作。
+    ///
+    /// `Resume` → `ResumeAppend`（回原会话，`workdir` 是原开发树）；
+    /// `Standalone` → `Launch`（新会话在目标树里起）。
+    fn merge_dispatch_action(
+        &self,
+        card: &Card,
+        merge: &PendingMergeAction,
+        base: &str,
+        target: &Path,
+        action_id: &str,
+    ) -> DriverAction {
+        let source = merge_source(card);
+        match &merge.mode {
+            MergeMode::Resume(ledger) => DriverAction::ResumeAppend {
+                action_id: ledger.action_id.clone(),
+                card_id: card.id.0.clone(),
+                thread_id: ledger.thread_id.clone(),
+                workdir: ledger.expected_workdir.clone(),
+                objective: crate::tick::queued_merge_objective(
+                    &card.id.0,
+                    &source,
+                    base,
+                    &ledger.expected_workdir,
+                    target,
+                    &self.state_dir,
+                ),
+                env: self.session_env(&card.id.0),
+            },
+            MergeMode::Standalone => DriverAction::Launch {
+                action_id: action_id.to_string(),
+                driver_project: self.project_root.to_string_lossy().into_owned(),
+                driver_ref: card.id.0.clone(),
+                card_id: card.id.0.clone(),
+                objective: crate::tick::queued_merge_objective(
+                    &card.id.0,
+                    card.source_ref.as_deref().unwrap_or_default(),
+                    base,
+                    &card.workdir.clone().unwrap_or_default(),
+                    target,
+                    &self.state_dir,
+                ),
+                workdir: target.to_path_buf(),
+                title: String::new(),
+                env: self.session_env(&card.id.0),
+            },
+        }
     }
 
     /// 记下"这张卡这一拍先不动"的原因,但不反复刷盘/刷日志（spec §5.2）。
@@ -1273,14 +1271,14 @@ impl BoardService {
     /// - 没有安全记录：holder 指向这张卡仍按正在合并算（旧版留下的唯一凭据）。
     /// - 任一记录写坏：返回 `Err`，绝不猜成「没在合并」。
     fn card_is_merging(&self, card_id: &str) -> Result<bool, String> {
-        match crate::merge_attempt::read(&self.state_dir)? {
-            Some(record) => Ok(matches!(
-                record.phase,
-                crate::merge_attempt::MergePhase::Pending
-                    | crate::merge_attempt::MergePhase::Accepted
-            ) && record.card_id == card_id),
+        let journal = self.merge_journal();
+        match journal.read_attempt()? {
+            Some(record) => Ok(
+                matches!(record.phase, MergePhase::Pending | MergePhase::Accepted)
+                    && record.card_id == card_id,
+            ),
             None => {
-                let holder = crate::merge_lock::read_holder_strict(&self.state_dir)?;
+                let holder = journal.read_holder_strict()?;
                 Ok(holder.is_some_and(|holder| holder.card_id == card_id))
             }
         }
@@ -1305,7 +1303,7 @@ impl BoardService {
 
     /// 在线恢复一条 `Uncertain` 的合并记录（spec §3.3 A）。
     ///
-    /// 与离线 [`crate::merge_attempt::recover_offline`] 的区别只在**谁来执行**：
+    /// 与离线 [`MergeJournal::recover_offline`] 的区别只在**谁来执行**：
     /// 这里由运行中的 daemon 在自己的 `plugin.lock` 下完成，因此不必先停进程——
     /// 而桌面端的监督器会在几百毫秒内把停掉的 daemon 拉起来，离线路径在那种
     /// 环境下几乎必然撞上「插件还在运行」。
@@ -1342,30 +1340,12 @@ impl BoardService {
             }
         }
         let id = CardId::new(card_id);
-        let final_state = persist::with_board(&self.state_dir, |board| {
-            let Some(current) = crate::merge_attempt::read(&self.state_dir)? else {
-                return Err("there is no merge attempt record to recover".to_string());
-            };
-            if current.phase != crate::merge_attempt::MergePhase::Uncertain {
-                return Err(format!(
-                    "merge attempt {} is {:?}, not uncertain; refusing to interrupt a merge \
-                     that may still be running",
-                    current.action_id, current.phase
-                ));
-            }
-            if current.card_id != card_id {
-                return Err(format!(
-                    "the merge attempt on record belongs to {}, not {card_id}",
-                    current.card_id
-                ));
-            }
-            if current.action_id != action_id {
-                return Err(format!(
-                    "the merge attempt on record is {}, not {action_id}; pass the exact action \
-                     id (see `yi-agent kanban list`)",
-                    current.action_id
-                ));
-            }
+        let journal = self.merge_journal();
+        // 整段在 `board.lock` 内（`with_board`）：并发的合并结算也必须经同一把锁
+        // 做阶段迁移，二者因此串行化，不会互相读到中途状态。
+        let final_state = journal.with_board(|board, tx| {
+            // 4) 记录必须存在、已是 `Uncertain`、且 `card_id`/`action_id` 双双对上。
+            journal.require_uncertain(card_id, action_id)?;
             let next_state = match board.get(&id).map(|card| card.state) {
                 Some(CardState::Running) => {
                     let target = target_state.ok_or_else(|| {
@@ -1400,7 +1380,7 @@ impl BoardService {
                 // 卡已被归档/清掉：人已经核对过，允许清记录（与离线恢复同一条底线）。
                 None => None,
             };
-            if !crate::merge_attempt::clear_if_matches(&self.state_dir, card_id, action_id)? {
+            if !journal.clear_if_matches_in_board(tx, card_id, action_id)? {
                 return Err(format!(
                     "merge attempt {action_id} for {card_id} changed before it could be cleared"
                 ));
@@ -1414,7 +1394,8 @@ impl BoardService {
             inner.merge_accepted_on_tick = None;
             (inner.merge_gate.take(), inner.leases.remove(&id))
         };
-        crate::merge_lock::clear_holder(&self.state_dir);
+        // 记录已经清了，holder 才能清；只清写着这张卡的那条（别人的门不碰）。
+        journal.clear_holder_if_card_matches(card_id);
         drop(gate);
         drop(lease);
         Ok(MergeRecoverOutcome {
@@ -1434,7 +1415,8 @@ impl BoardService {
         // 「匹配结果之后的一拍、匹配会话明确 idle」时自己放门。
         //
         // 读盘在锁外：安全记录不属于 `Inner`，也不该让整拍陪着等一次文件 I/O。
-        let attempt = crate::merge_attempt::read(&self.state_dir)?;
+        let journal = self.merge_journal();
+        let attempt = journal.read_attempt()?;
         if attempt.is_some() {
             // 在飞（无论是不是这张卡的账）：零副作用，不碰 holder、不碰 gate。
             return Ok(MergeFinish::Waiting);
@@ -1448,19 +1430,11 @@ impl BoardService {
             // 本进程没有名额。但记录的持有者可能已经死了（崩溃、或被换掉了）：
             // 那是条无从释放的残留，留着只会让 `list` 永远显示 `[merging]`、
             // 让用户以为还有人在合。`flock` 本身由内核释放，清记录是安全的。
-            if crate::merge_lock::read_holder(&self.state_dir).is_some_and(|holder| {
-                holder.card_id == card_id && !crate::merge_lock::holder_alive(&holder)
-            }) {
-                crate::merge_lock::clear_holder(&self.state_dir);
-            }
+            journal.clear_stale_holder(card_id);
             return Ok(MergeFinish::Cleared);
         };
         // 只清自己那份记录：holder 若已指向别人，别把别人的账抹了。
-        if crate::merge_lock::read_holder(&self.state_dir)
-            .is_some_and(|holder| holder.card_id == card_id)
-        {
-            crate::merge_lock::clear_holder(&self.state_dir);
-        }
+        journal.clear_holder_if_card_matches(card_id);
         // 锁外放 OS 锁：`drop` 会走 `flock` 释放，不能让 `inner` 等它。
         drop(gate);
         Ok(MergeFinish::Released)
@@ -1483,7 +1457,8 @@ impl BoardService {
         // 先看盘上的安全记录:它才是"这一轮到底结束没有"的真相。旧版只凭
         // "卡不再是 Running"就放门,模型早写一个 `done` 就能把还在写目标树的
         // 合并回合放走（spec §8.2）。
-        let record = match crate::merge_attempt::read(&self.state_dir) {
+        let journal = self.merge_journal();
+        let record = match journal.read_attempt() {
             Ok(Some(record)) => record,
             Ok(None) => {
                 // 没有安全记录:那是旧版抛下的 holder。只做"死了就清"的回收,
@@ -1518,17 +1493,16 @@ impl BoardService {
             .thread_id
             .as_deref()
             .and_then(|thread_id| thread_fact(threads, thread_id));
-        // 本进程还有合并动作在飞（实现卡续跑、或独立合并卡的首次 Launch）:
-        // 结果都没回来,谈不上结束。
+        // 本进程还有合并动作在飞（`PendingKind::Merge`：实现卡续跑，或独立合并
+        // 卡的首次 Launch）: 结果都没回来,谈不上结束。
         //
         // 手动恢复失联卡（`ResumeForStale`）**不是**合并回合:它在合并门之外
         // 走，不该让一个已经跑完的合并门一直等它。
-        let pending = self.lock().pending_actions.values().any(|pending| {
-            matches!(
-                pending.kind,
-                PendingKind::ResumeForMerge | PendingKind::LaunchForMerge
-            )
-        });
+        let pending = self
+            .lock()
+            .pending_actions
+            .values()
+            .any(|pending| matches!(pending.kind, PendingKind::Merge(_)));
         let accepted_on_tick = self.lock().merge_accepted_on_tick;
         if can_release_merge(
             &record.phase,
@@ -1547,7 +1521,7 @@ impl BoardService {
         //
         // 注意这里**不**把 `fact == None`（还没收到该会话的观测）当成卸载：
         // 「没观测到」不等于「确认没了」，那会把一个可能还在写的合并放走。
-        if record.phase == crate::merge_attempt::MergePhase::Accepted
+        if record.phase == MergePhase::Accepted
             && !pending
             && accepted_on_tick.is_some_and(|accepted| tick_seq > accepted)
             && finished
@@ -1587,31 +1561,25 @@ impl BoardService {
     /// 抽出来是因为有两条入口（`alive && idle` 与「会话卸载 + 仓库干净」）必须
     /// **逐字一致**：任何一处少清一样，下一次合并就会带着别人的残留往下走。
     /// 先清记录是关键顺序——清不掉说明记录已经换了归属，绝不能继续清后面的东西。
-    fn release_settled_merge_gate(&self, record: &crate::merge_attempt::MergeAttemptRecord) {
-        match crate::merge_attempt::clear_if_matches(
-            &self.state_dir,
+    fn release_settled_merge_gate(&self, record: &MergeAttemptRecord) {
+        let journal = self.merge_journal();
+        // `release_if_matches` 内化全部放门顺序：`board.lock` 内 CAS 删记录 →
+        // 仅当确实删掉自己的记录才在短 `Inner` 锁里取出 gate/lease → 仍持 gate 时
+        // 按 `(card, 本进程 pid)` CAS 清 holder → 锁外 drop。CAS 未命中时什么都不碰。
+        let released = journal.release_if_matches(
             &record.card_id,
             &record.action_id,
-        ) {
+            HolderMatch::OwnPid,
+            || {
+                let mut inner = self.lock();
+                let gate = inner.merge_gate.take();
+                inner.merge_accepted_on_tick = None;
+                let lease = inner.leases.remove(&CardId::new(record.card_id.clone()));
+                (gate, lease)
+            },
+        );
+        match released {
             Ok(true) => {
-                // 短锁只做内存态摘除：`MergeLock` 与 `Lease` 都是 OS 锁句柄，
-                // drop 即 `flock` 释放，必须在锁外做。
-                let (gate, lease) = {
-                    let mut inner = self.lock();
-                    let gate = inner.merge_gate.take();
-                    inner.merge_accepted_on_tick = None;
-                    let lease = inner.leases.remove(&CardId::new(record.card_id.clone()));
-                    (gate, lease)
-                };
-                // 仍持有 gate 时清 holder：先放 OS 锁再清记录，中间那一瞬别的
-                // 进程可能已经抢到锁，我们就会把它的记录误删。
-                crate::merge_lock::clear_holder_if_matches(
-                    &self.state_dir,
-                    &record.card_id,
-                    std::process::id(),
-                );
-                drop(gate);
-                drop(lease);
                 if let Err(error) = persist::with_board(&self.state_dir, |board| {
                     board
                         .set_detail(&CardId::new(record.card_id.clone()), None)
@@ -1636,7 +1604,7 @@ impl BoardService {
     /// 恢复凭据。记录清不掉（CAS 对不上）说明它已经换了归属，此时更不能动 holder。
     fn settle_pending_attempt_on_startup(
         &self,
-        record: &crate::merge_attempt::MergeAttemptRecord,
+        record: &MergeAttemptRecord,
     ) -> Result<Option<String>, String> {
         let pending_label = format!(
             "a merge attempt for {} was still pending when the plugin restarted \
@@ -1669,12 +1637,25 @@ impl BoardService {
         // 3) 主仓库必须干净。
         match crate::merge::check_target_git_clean(&self.project_root) {
             Ok(crate::merge::TargetGitState::Clean) => {
-                crate::merge_attempt::clear_if_matches(
-                    &self.state_dir,
+                // 启动结算走 `release_if_matches`：只有 CAS **确实删掉了自己那条**
+                // 记录才清 holder。记录已经换了归属时绝不动别人的安全门（spec §1 隐患 #1）。
+                let journal = self.merge_journal();
+                let cleared = journal.release_if_matches(
                     &record.card_id,
                     &record.action_id,
+                    HolderMatch::AnyCardMatch,
+                    || (None, None),
                 )?;
-                crate::merge_lock::clear_holder(&self.state_dir);
+                if !cleared {
+                    let reason = format!(
+                        "a merge attempt for {} was still pending when the plugin restarted \
+                         (action {}), but the record changed before it could be settled; \
+                         merges stay blocked until the new owner settles it",
+                        record.card_id, record.action_id
+                    );
+                    eprintln!("yi-agent kanban: {reason}");
+                    return Ok(Some(reason));
+                }
                 eprintln!(
                     "yi-agent kanban: settled a leftover pending merge attempt for {} \
                      (action {}): the card is {:?} and the main repo is clean",
@@ -1702,7 +1683,7 @@ impl BoardService {
     /// 排障时不必在两个措辞之间对照。
     fn demote_pending_attempt(
         &self,
-        record: &crate::merge_attempt::MergeAttemptRecord,
+        record: &MergeAttemptRecord,
         reason: &str,
     ) -> Result<Option<String>, String> {
         let reason = format!("{reason}; merges are blocked until it is confirmed by hand");
@@ -1733,19 +1714,17 @@ impl BoardService {
     /// 接管失败（锁被别的活进程持有 / 锁 I/O 出错）时降级为 `Uncertain`：不能
     /// 假装拿到了名额，而那条记录的归属又确实不明。
     pub fn recover_merge_attempt_on_startup(&self) -> Result<Option<String>, String> {
-        match crate::merge_attempt::inspect_on_startup(&self.state_dir)? {
-            crate::merge_attempt::StartupCheck::Clear => Ok(None),
-            crate::merge_attempt::StartupCheck::Blocked(reason) => Ok(Some(reason)),
+        let journal = self.merge_journal();
+        match journal.recover_on_startup()? {
+            StartupCheck::Clear => Ok(None),
+            StartupCheck::Blocked(reason) => Ok(Some(reason)),
             // 派发写到一半就重启：动作可能已交出、也可能没有。能不能自动收敛，
             // 取决于「卡片是否已明确收尾」与「主仓库是否干净」——这两份上下文只有
             // 本层有，所以 `inspect_on_startup` 原样把记录交上来（spec §3.2 B）。
-            crate::merge_attempt::StartupCheck::Pending(record) => {
-                self.settle_pending_attempt_on_startup(&record)
-            }
-            crate::merge_attempt::StartupCheck::Adopted(record) => {
-                match crate::merge_lock::acquire_with_holder(&self.state_dir, &record.card_id) {
-                    Ok(crate::merge_lock::MergeAttempt::Granted(lock))
-                    | Ok(crate::merge_lock::MergeAttempt::Reclaimed(lock)) => {
+            StartupCheck::Pending(record) => self.settle_pending_attempt_on_startup(&record),
+            StartupCheck::Adopted(record) => {
+                match journal.acquire_gate(&record.card_id) {
+                    Ok(MergeAttempt::Granted(lock)) | Ok(MergeAttempt::Reclaimed(lock)) => {
                         // 被替换的 gate 留到锁外 drop：它的 drop 会走 `flock`
                         // 释放，持 `Inner` 做这件事是违约。
                         let replaced = {
@@ -1762,7 +1741,7 @@ impl BoardService {
                             record.card_id, record.action_id
                         )))
                     }
-                    Ok(crate::merge_lock::MergeAttempt::Busy { card_id, pid }) => {
+                    Ok(MergeAttempt::Busy { card_id, pid }) => {
                         let reason = format!(
                             "a merge attempt for {} was accepted before restart (action {}), \
                              but the merge gate is held by pid {pid} ({card_id}); marked uncertain",

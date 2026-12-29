@@ -24,6 +24,7 @@ use yi_agent_kanban_core::card::{Card, CardId, CardKind, CardState};
 use crate::inbox::{self, InboxOutcome};
 use crate::lease::{self, Lease};
 use crate::merge;
+use crate::merge_journal::{MergeLock, MergePhase};
 use crate::persist;
 use crate::worktree::{ensure_worktree, slugify};
 use yi_agent_store::resident;
@@ -37,9 +38,6 @@ pub struct LaunchClaim {
     pub card_id: String,
     pub workdir: PathBuf,
     pub title: String,
-    /// 合并卡（`add-merge` 投递的那种）：没有实现计划，会话要做的是把
-    /// `source` 合进 `base`。objective 因此是另一段文案。
-    pub is_merge: bool,
 }
 
 /// 宿主报的一条会话事实。
@@ -241,12 +239,13 @@ pub struct DriverResult {
 /// **持锁期间只许碰内存与本进程的 OS 锁句柄交接。** 具体地说，持有 `self.lock()`
 /// 返回的 guard 时禁止：
 ///
-/// - 任何磁盘 I/O（`persist::with_board`、`merge_attempt::*`、`observation::*`、
+/// - 任何磁盘 I/O（`persist::with_board`、合并安全记录、`observation::*`、
 ///   读租约目录……统统不行）;
-/// - 任何 `FileLock` 获取（`lease::acquire_in`、`merge_lock::acquire_with_holder`、
+/// - 任何 `FileLock` 获取（`lease::acquire_in`、合并门
+///   [`crate::merge_journal::MergeJournal::acquire_gate`]、
 ///   `quota::LocalActivity::publish`……）;
 /// - 任何子进程;
-/// - `kill(pid, 0)` 之类的存活探测（`merge_lock::holder_alive`）。
+/// - `kill(pid, 0)` 之类的存活探测（[`crate::merge_journal::MergeJournal::holder_alive`]）。
 ///
 /// 这些都是慢操作，甚至可能在等锁/等子进程时无限期阻塞；把它们放在 `inner` 里，
 /// 同进程所有拍都会陪着一起卡。需要放掉 OS 锁句柄（`Lease` / `MergeLock`）时，
@@ -272,7 +271,7 @@ struct Inner {
     pending_actions: std::collections::HashMap<String, PendingAction>,
     /// 本进程持有的合并名额。`flock` 的 fd 必须活到 `merge_finish`，所以它
     /// 存进 `Inner` 而不是随函数返回——合并跨会话数分钟，无人持有就等于没锁。
-    merge_gate: Option<crate::merge_lock::MergeLock>,
+    merge_gate: Option<MergeLock>,
     /// 动作 id 序号，配合 `action_nonce` 保证跨进程不撞名：重启后序号从 1 再来，
     /// 若 id 只有序号，上一进程遗留的回报会被误认成本进程的动作。
     next_action_seq: u64,
@@ -329,9 +328,12 @@ const LAUNCH_ACK_MIN_TICKS: u64 = 3;
 struct PendingAction {
     card_id: CardId,
     kind: PendingKind,
-    /// `ResumeForMerge` 的派发身份。结算必须能证明「这条回报属于我刚才发的那一
+    /// `ResumeForStale` 的派发身份。结算必须能证明「这条回报属于我刚才发的那一
     /// 次」：动作 id 由本进程的 nonce 保证不撞，加上 action id 与派发时绑定的
     /// `(thread, workdir)`，迟到的旧回报、串了线的回报都对不上。
+    ///
+    /// 合并动作（`PendingKind::Merge`）的身份在 [`PendingMergeAction`] 里
+    /// （`mode` / `thread_id` / `expected_workdir`），这里恒为 `None`。
     resume: Option<ResumeLedger>,
     dispatched_at_tick: u64,
     dispatched_at: std::time::Instant,
@@ -339,31 +341,58 @@ struct PendingAction {
 
 /// 一次续跑派发的账：动作 id、期望绑定的 thread/workdir、原入队时刻。
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ResumeLedger {
+pub(crate) struct ResumeLedger {
     action_id: String,
     thread_id: String,
     expected_workdir: PathBuf,
     merge_queued_at: Option<DateTime<Local>>,
 }
 
+/// 一次合并派发的**模式**：两条合并路径真正的差异只有这一处。
+///
+/// - [`MergeMode::Standalone`]：独立合并卡（`CardKind::Merge`，没有实现计划）
+///   沿用 `Launch` 新开一个只做合并的会话；安全记录写盘时还没有 `thread_id`。
+/// - [`MergeMode::Resume`]：实现卡回到**原开发会话**追加一轮（`ResumeAppend`）；
+///   派发身份（thread / workdir / 原入队时刻）在派发前就已定死。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MergeMode {
+    Standalone,
+    Resume(ResumeLedger),
+}
+
+/// 一次合并派发（`PendingKind::Merge`）的完整身份。
+///
+/// 取代旧的双变体 `LaunchForMerge` / `ResumeForMerge`：提交、结算、放门共用
+/// 同一套骨架，只有 `mode` 与下面这些字段决定各自的行为差异。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingMergeAction {
+    /// 本次派发的动作 id（与 `pending_actions` 的键一致）。
+    pub action_id: String,
+    /// 卡片 id（安全记录的归属键）。
+    pub card_id: String,
+    /// 派发前卡片的入队时刻（写进安全记录；`busy` 退队时用它保留顺位）。
+    pub merge_queued_at: Option<DateTime<Local>>,
+    /// 派发时写进安全记录的 workdir 快照（`Resume` 是原开发树，
+    /// `Standalone` 是目标树）。
+    pub expected_workdir: PathBuf,
+    /// 派发时绑定的会话 id：`Resume` 必有；`Standalone` 是卡片出队时的原绑定
+    /// （通常为 `None`，新会话的 id 要等成功回报带回）。
+    pub thread_id: Option<String>,
+    pub mode: MergeMode,
+}
+
 /// 动作种类。回报的处置因种类而异：`launch` 靠 `thread_id` 让卡进入 `running`；
-/// `launch-for-merge` 是「为一张**没有会话的独立合并卡**开合并会话」，回报只落
-/// `card_id → thread_id` 映射——那张卡的状态由模型自己维护，插件不替它翻。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `merge` 是两种合并派发（独立合并卡开新会话 / 实现卡回到原会话续跑），
+/// 统一由 [`BoardService::settle_merge_dispatch`] 按 [`MergeMode`] 结算。
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PendingKind {
     Launch,
-    LaunchForMerge,
-    /// 给**实现卡的原会话**追加一轮合并指令（本需求的核心动作）。
-    ///
-    /// 与 `LaunchForMerge` 的两点不同必须记住：① 它不占新会话，成功回报只落到
-    /// 已有的 `card_id → thread_id` 上，而那张卡的绑定在派发时就已经定死；② 它的
-    /// 失败分两类——busy 证明**没投递**（可以安全退队重排），其余会把这张卡交给
-    /// 人工，但无论哪类都不能留下一个假的安全门。
-    ResumeForMerge,
+    /// 一次合并派发，身份见 [`PendingMergeAction`]。
+    Merge(PendingMergeAction),
     /// 用户手动请求「恢复并继续」一张失联的实现卡。
     ///
-    /// 与 `ResumeForMerge` 共用 `ResumeAppend` 形状，但**不是**一次合并：它
-    /// 不改 `merge.attempt.json`、不占合并门、也没有「结算一次合并」的含义。
+    /// 与 `Merge` 的 `Resume` 模式共用 `ResumeAppend` 形状，但**不是**一次合并：
+    /// 它不改 `merge.attempt.json`、不占合并门、也没有「结算一次合并」的含义。
     /// 成功只证明指令进了原会话，卡片状态仍归模型；失败按错误码分流（`busy`
     /// 不改状态，其余交人工）。
     ResumeForStale,
@@ -780,14 +809,15 @@ impl BoardService {
     pub fn list(&self) -> Value {
         let board = persist::read_board(&self.state_dir);
         let observations = crate::observation::load(&self.state_dir);
-        // 一次读出，别在逐卡闭包里反复开文件。
-        let holder = crate::merge_lock::read_holder(&self.state_dir);
+        // 一次读出，别在逐卡闭包里反复开文件。只读展示都经 `MergeJournal`。
+        let journal = self.merge_journal();
+        let holder = journal.read_holder();
         // 安全记录是**顶层**字段:它必须看得见,哪怕卡已经被归档/清掉。
         // 卡片的 detail 承载不了这件事,因为那时已经没有那张卡了。
         // 解析出的记录要留一份用于逐卡判定 `merging`：`Uncertain` 那条记录虽然
         // 还占着安全门，却**不是**一轮正在跑的合并，界面上不该挂「合并中」。
         // 坏读保留错误文本：它是「记录损坏，请人工检查」的唯一来源。
-        let read_attempt = crate::merge_attempt::read(&self.state_dir);
+        let read_attempt = journal.read_attempt();
         let attempt_record = read_attempt.as_ref().ok().cloned().flatten();
         let (merge_attempt, merge_blocked_reason) = match &attempt_record {
             Some(record) => (
@@ -903,8 +933,7 @@ impl BoardService {
                     Some(record) => {
                         matches!(
                             record.phase,
-                            crate::merge_attempt::MergePhase::Pending
-                                | crate::merge_attempt::MergePhase::Accepted
+                            MergePhase::Pending | MergePhase::Accepted
                         ) && record.card_id == card.id.0
                     }
                     None => holder

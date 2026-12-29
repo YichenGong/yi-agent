@@ -20,10 +20,10 @@ use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 
 /// 记录的版本。只有 1 是已知格式；别的版本必须阻塞而不是猜。
-pub const ATTEMPT_VERSION: u32 = 1;
+pub(crate) const ATTEMPT_VERSION: u32 = 1;
 
 /// 记录文件的固定名字（项目 state-dir 下）。
-pub const ATTEMPT_FILE: &str = "merge.attempt.json";
+pub(crate) const ATTEMPT_FILE: &str = "merge.attempt.json";
 
 /// 这条记录处在什么阶段。它描述的是**我们对投递结果的把握**，不是卡片状态。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,7 +66,7 @@ fn attempt_path(state_dir: &Path) -> PathBuf {
 }
 
 /// 严格读一次。`NotFound` 才是 `None`；其余一切错误都向上报。
-pub fn read(state_dir: &Path) -> Result<Option<MergeAttemptRecord>, String> {
+pub(crate) fn read(state_dir: &Path) -> Result<Option<MergeAttemptRecord>, String> {
     let path = attempt_path(state_dir);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -90,7 +90,7 @@ pub fn read(state_dir: &Path) -> Result<Option<MergeAttemptRecord>, String> {
 }
 
 /// 语义校验。**不只是**「JSON 能解析」：一份语法正确但语义荒谬的记录同样危险。
-pub fn validate(record: &MergeAttemptRecord) -> Result<(), String> {
+pub(crate) fn validate(record: &MergeAttemptRecord) -> Result<(), String> {
     if record.version != ATTEMPT_VERSION {
         return Err(format!(
             "merge attempt record has unknown version {} (only {ATTEMPT_VERSION} is understood)",
@@ -136,13 +136,13 @@ pub fn validate(record: &MergeAttemptRecord) -> Result<(), String> {
 }
 
 /// 旧版（覆写 thread_id 的那一代）留下的保留 action id。
-pub const LEGACY_ACTION_ID: &str = "legacy";
+pub(crate) const LEGACY_ACTION_ID: &str = "legacy";
 
 /// 原子写。调用者必须已在 `board.lock` 内**先读过**并确认可以覆盖。
 ///
 /// 不做「静默覆盖另一条 action」的兜底：那是调度竞态，该由持锁的调用者排掉，
 /// 而不是让写入口猜。
-pub fn save(state_dir: &Path, record: &MergeAttemptRecord) -> Result<(), String> {
+pub(crate) fn save(state_dir: &Path, record: &MergeAttemptRecord) -> Result<(), String> {
     validate(record)?;
     let json = serde_json::to_vec_pretty(record)
         .map_err(|error| format!("could not encode the merge attempt record: {error}"))?;
@@ -180,7 +180,11 @@ pub fn save(state_dir: &Path, record: &MergeAttemptRecord) -> Result<(), String>
 ///
 /// 为什么必须 CAS：迟到的旧结果、另一个插件的动作、用户手工恢复，都会带着
 /// 已经过期的 action id 回来。无条件清门会让一个可能仍在飞的合并失去保护。
-pub fn clear_if_matches(state_dir: &Path, card_id: &str, action_id: &str) -> Result<bool, String> {
+pub(crate) fn clear_if_matches(
+    state_dir: &Path,
+    card_id: &str,
+    action_id: &str,
+) -> Result<bool, String> {
     let Some(current) = read(state_dir)? else {
         return Ok(false);
     };
@@ -211,7 +215,7 @@ pub fn clear_if_matches(state_dir: &Path, card_id: &str, action_id: &str) -> Res
 /// 4. 卡不存在时允许清理（人已经核对过），但 attempt 必须仍然匹配。
 ///
 /// 不提供"忽略坏 journal"的开关：坏读只能从备份恢复，不能当成"没有记录"。
-pub fn recover_offline(
+pub(crate) fn recover_offline(
     state_dir: &Path,
     card_id: &str,
     action_id: &str,
@@ -321,7 +325,7 @@ pub enum StartupCheck {
 /// 5. 只有在**完全没有记录**时才看 holder：旧版留下的孤儿 holder 同样阻塞。
 ///
 /// 绝不因为"旧 pid 已经死了"就清掉它：pid 死亡 ≠ 那次合并没在写目标树。
-pub fn inspect_on_startup(state_dir: &Path) -> Result<StartupCheck, String> {
+pub(crate) fn inspect_on_startup(state_dir: &Path) -> Result<StartupCheck, String> {
     match read(state_dir)? {
         Some(record) if record.phase == MergePhase::Pending => {
             return Ok(StartupCheck::Pending(record));

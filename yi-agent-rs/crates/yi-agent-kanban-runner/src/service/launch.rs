@@ -94,7 +94,7 @@ impl BoardService {
 
     /// 检查队首实现卡的 worktree 是否已就绪；若未就绪则触发单通道后台预建并返回 `Ok(false)`。
     ///
-    /// 返回 `Ok(true)` 表示可以进入同步认领（队空、独立合并卡或目标 worktree 已存在）。
+    /// 返回 `Ok(true)` 表示可以进入同步认领（队空或目标 worktree 已存在）。
     /// 整个过程**不修改卡片状态、不占租约**，避免把耗时的 `git worktree add` 放在
     /// `driver/next` 的 3 秒超时路径里。
     fn ensure_head_worktree_ready_async(&self) -> Result<bool, String> {
@@ -107,18 +107,8 @@ impl BoardService {
             return Ok(false);
         }
 
-        let candidate: Option<CardId> = persist::with_board(&self.state_dir, |board| {
-            let Some(card_id) = board.next_startable() else {
-                return Ok(None);
-            };
-            let is_merge = board
-                .get(&card_id)
-                .is_some_and(|card| card.kind == CardKind::Merge);
-            if is_merge {
-                return Ok(None);
-            }
-            Ok(Some(card_id))
-        })?;
+        let candidate: Option<CardId> =
+            persist::with_board(&self.state_dir, |board| Ok(board.next_startable()))?;
         let Some(card_id) = candidate else {
             return Ok(true);
         };
@@ -237,8 +227,6 @@ impl BoardService {
 
         struct ClaimedCard {
             card_id: CardId,
-            is_merge: bool,
-            base_ref: Option<String>,
             title: String,
         }
 
@@ -246,21 +234,16 @@ impl BoardService {
         //
         // 认领即占槽：卡片一旦进了 `Running`，它就必须有租约兜着，所以租约在
         // 认领**之前**就拿到了；队空时把它原地丢掉（drop 即释放）。
+        //
+        // `claim_next_launch` 只认实现卡：合并卡（`CardKind::Merge`）永不经这条
+        // 通路启动，只走合并队列（`MergeQueued` → `promote_merge_queue`），由
+        // `merge_gate` 与 attempt 记录保护。
         let claimed = persist::with_board(&self.state_dir, |board| {
             let Some(card_id) = board.claim_next_launch() else {
                 return Ok(None);
             };
-            let (is_merge, base_ref) = board
-                .get(&card_id)
-                .map(|card| (card.kind == CardKind::Merge, card.base_ref.clone()))
-                .unwrap_or((false, None));
             let title = title_for(board, &card_id);
-            Ok(Some(ClaimedCard {
-                card_id,
-                is_merge,
-                base_ref,
-                title,
-            }))
+            Ok(Some(ClaimedCard { card_id, title }))
         })?;
         let Some(claimed) = claimed else {
             drop(lease);
@@ -269,19 +252,12 @@ impl BoardService {
 
         // 阶段 2：双锁皆无，在锁外执行 git 子进程准备 worktree。
         //
-        // 这是本函数唯一做重活的地方，也正是必须两阶段的原因：`merge::prepare`
-        // 与 `ensure_worktree` 会 fork git、可能跑几秒。若还把 `inner` 或
-        // `board.lock` 攥在手里，整个 daemon 这一拍都被一次 git 调用拖住。
-        let workdir_result = if claimed.is_merge {
-            let base = claimed
-                .base_ref
-                .unwrap_or_else(|| merge::default_branch(&self.project_root));
-            merge::prepare(&self.project_root, &base).map(|worktree| worktree.path)
-        } else {
-            let branch = format!("kanban/{}", slugify(&claimed.card_id));
-            ensure_worktree(&self.project_root, &claimed.card_id, &branch)
-                .map_err(|error| error.to_string())
-        };
+        // 这是本函数唯一做重活的地方，也正是必须两阶段的原因：`ensure_worktree`
+        // 会 fork git、可能跑几秒。若还把 `inner` 或 `board.lock` 攥在手里，
+        // 整个 daemon 这一拍都被一次 git 调用拖住。
+        let branch = format!("kanban/{}", slugify(&claimed.card_id));
+        let workdir_result = ensure_worktree(&self.project_root, &claimed.card_id, &branch)
+            .map_err(|error| error.to_string());
 
         // 阶段 3：短 `board.lock` 落账（写 workdir 或标 Failed），再短锁 Inner
         // 入库租约。
@@ -329,7 +305,6 @@ impl BoardService {
             card_id: claimed.card_id.0,
             workdir,
             title: claimed.title,
-            is_merge: claimed.is_merge,
         }))
     }
 }

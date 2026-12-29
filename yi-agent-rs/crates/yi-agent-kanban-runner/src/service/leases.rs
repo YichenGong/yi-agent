@@ -39,22 +39,22 @@ impl BoardService {
         // 树」。它们的会话这一拍哪怕没被完整快照命中，也**不能**凭一次未加载
         // 就把 lease 提前放走——放走的一瞬间别的项目就会在同一个名额上再起一个
         // 会话。记录坏读时同样不启动新动作：宁可本拍不动，也不猜。
-        let protected: std::collections::HashSet<CardId> =
-            match crate::merge_attempt::read(&self.state_dir) {
-                Ok(Some(record)) => match record.phase {
-                    crate::merge_attempt::MergePhase::Pending
-                    | crate::merge_attempt::MergePhase::Accepted
-                    | crate::merge_attempt::MergePhase::Uncertain => {
-                        std::collections::HashSet::from([CardId::new(record.card_id)])
-                    } // 未知阶段是坏记录，上面 `read` 已经会报错；这里保守不保护。
-                },
-                // 坏 journal：不新增动作（下面的 retain/acquire 全部跳过）。
-                Err(error) => {
-                    eprintln!("yi-agent kanban: {error}; leaving leases untouched");
-                    return;
-                }
-                Ok(None) => std::collections::HashSet::new(),
-            };
+        let protected: std::collections::HashSet<CardId> = match self.merge_journal().read_attempt()
+        {
+            Ok(Some(record)) => match record.phase {
+                crate::merge_journal::MergePhase::Pending
+                | crate::merge_journal::MergePhase::Accepted
+                | crate::merge_journal::MergePhase::Uncertain => {
+                    std::collections::HashSet::from([CardId::new(record.card_id)])
+                } // 未知阶段是坏记录，上面 `read` 已经会报错；这里保守不保护。
+            },
+            // 坏 journal：不新增动作（下面的 retain/acquire 全部跳过）。
+            Err(error) => {
+                eprintln!("yi-agent kanban: {error}; leaving leases untouched");
+                return;
+            }
+            Ok(None) => std::collections::HashSet::new(),
+        };
 
         // 短锁：计算活会话集合、抽离过期租约（留到锁外 drop）、并列出待补领卡号。
         let (stale, missing) = {
