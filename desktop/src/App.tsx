@@ -68,12 +68,6 @@ import type {
   WorkspaceGroup,
 } from "./lib/protocol";
 import {
-  wireSubagentTotalsToTotals,
-  wireTotalsToTotals,
-  wireTurnTimingsToTurnTimings,
-  wireUsageToUsage,
-} from "./lib/protocol";
-import {
   activeSubagentCount,
   SubagentRailStore,
 } from "./lib/subagents";
@@ -102,7 +96,6 @@ import {
   normalizeForCache,
 } from "./lib/contentStore";
 import {
-  derivePaginationFromRead,
   REMOTE_HISTORY_LIMITS,
   type ReadItemsResponse,
 } from "./lib/remoteHistory";
@@ -121,7 +114,7 @@ import { subscribeDragDrop } from "./lib/dragDropSubscribe";
 import { insertDroppedPaths } from "./lib/droppedPaths";
 import { PairingShell } from "./components/PairingShell";
 import { evictIdleTranscripts as evictIdleTranscriptsImpl } from "./lib/evictIdleTranscripts";
-import { adoptReadItems } from "./lib/adoptReadItems";
+import { adoptReadItems, adoptReadPayloadIntoView } from "./lib/adoptReadItems";
 import { getVersion } from "@tauri-apps/api/app";
 import { MainLayout, type MainLayoutModel } from "./components/MainLayout";
 
@@ -2275,27 +2268,12 @@ export default function App() {
             const v = store.peek(id);
             // 期间换了会话/连接：这批条目属于旧视图，丢弃。
             if (!v || v !== view || clientRef.current !== client) return;
-            v.session.upsertItems(r.items);
             // 同 selectThread 的补齐分支：`after` 缺失或服务端退化成尾部窗口时，
             // 分页状态必须跟着这次回包走，否则上翻入口与实际内容脱节。
-            const pg = remote && (!after || r.hasOlder === true)
-              ? derivePaginationFromRead(r, v.session.firstServerItemId())
-              : null;
             store.mutateThread(id, (view2) => {
-              if (pg) {
-                view2.hasOlder = pg.hasOlder;
-                view2.oldestItemId = pg.oldestItemId;
-              }
-              view2.session.adoptPersistedUsage(wireUsageToUsage(r.usage));
-              view2.session.adoptPersistedTotals(wireTotalsToTotals(r.totals));
-              // 只读路径不会有 live subagent 用量通知：用回包里的汇总垫底；
-              // 已收到 live 值时 `Session` 会自行拒绝覆盖。
-              view2.session.adoptPersistedSubagentTotals(
-                wireSubagentTotalsToTotals(r.subagentTotals),
-              );
-              // 静默补齐同样带回每回合耗时：老服务端 / 空会话缺键 ⇒ 不动现有状态。
-              const timings = wireTurnTimingsToTurnTimings(r.turnTimings);
-              if (timings !== null) view2.session.adoptTurnTimings(timings);
+              adoptReadPayloadIntoView(view2, r, {
+                pagination: !remote ? "none" : !after ? "tail" : "after",
+              });
             });
           } catch {
             // 静默：补齐是附加能力，读失败就保留已有内容。

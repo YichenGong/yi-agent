@@ -21,10 +21,11 @@ import type { SelectPath } from "../lib/handshakePerf";
 import type { TranslateFn } from "../lib/i18n";
 import { isRemoteClient } from "../lib/platform";
 import {
-  wireSubagentTotalsToTotals,
-  wireTotalsToTotals,
+  adoptReadFields,
+  adoptReadPayloadIntoView,
+} from "../lib/adoptReadItems";
+import {
   wireTurnTimingsToTurnTimings,
-  wireUsageToUsage,
   type Item,
   type ProcessInfo,
   type ThreadResumeResult,
@@ -472,30 +473,14 @@ export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
                   ));
               if (store.peek(id)) {
                 store.mutateThread(id, (v) => {
-                  v.session.upsertItems(r.items);
                   // 远端的补齐读一律有界（`initialSize`）。`after` 正常命中时服务端只
                   // 回增量，分页状态不动；否则 `after` 缺失或锚点失效退化成了尾部
                   // 窗口，`v.hasOlder`/`v.oldestItemId` 必须按这次回包重建，否则用户
                   // 拿到一段被截断的尾部却翻不到更早的历史。
-                  if (reuseMode === "tail" || !after || r.hasOlder === true) {
-                    const pg = derivePaginationFromRead(r, v.session.firstServerItemId());
-                    v.hasOlder = pg.hasOlder;
-                    v.oldestItemId = pg.oldestItemId;
-                  }
-                  // 这条路径上不会有 live 用量通知（会话在跑、只读补齐、不 resume）：
-                  // 不垫上服务端回传的上一轮快照，`/usage` 就永远显示「没有用量」。
-                  v.session.adoptPersistedUsage(wireUsageToUsage(r.usage));
-                  // 累计值同理：它是会话历史之和，只从服务端来，本地无从推导。
-                  v.session.adoptPersistedTotals(wireTotalsToTotals(r.totals));
-                  // 只读路径不会有 live subagent 用量通知：用回包里的汇总垫底；
-                  // 已收到 live 值时 `Session` 会自行拒绝覆盖。
-                  v.session.adoptPersistedSubagentTotals(
-                    wireSubagentTotalsToTotals(r.subagentTotals),
-                  );
-                  // 每回合耗时：只读补齐读不 resume，不 adopt 的话耗时就永远是空的。
-                  // 老服务端与空会话不带该键（`null`），保持现有状态。
-                  const timings = wireTurnTimingsToTurnTimings(r.turnTimings);
-                  if (timings !== null) v.session.adoptTurnTimings(timings);
+                  adoptReadPayloadIntoView(v, r, {
+                    pagination:
+                      reuseMode === "tail" || !after ? "tail" : "after",
+                  });
                 });
               }
             } catch (e) {
@@ -695,17 +680,8 @@ export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
                   view.session.apply({ method: "items/completed", params: { thread_id: id, items: r.items } });
                   view.session.endReplay();
                 } else view.session.upsertItems(r.items);
-                // 同远端分支：这是运行中会话唯一的数据来源。
-                view.session.adoptPersistedUsage(wireUsageToUsage(r.usage));
-                view.session.adoptPersistedTotals(wireTotalsToTotals(r.totals));
-                // 只读路径不会有 live subagent 用量通知：用回包里的汇总垫底；
-                // 已收到 live 值时 `Session` 会自行拒绝覆盖。
-                view.session.adoptPersistedSubagentTotals(
-                  wireSubagentTotalsToTotals(r.subagentTotals),
-                );
-                // 同远端分支：运行中会话的只读快照是耗时历史的唯一来源。
-                const timings = wireTurnTimingsToTurnTimings(r.turnTimings);
-                if (timings !== null) view.session.adoptTurnTimings(timings);
+                // 同远端分支：运行中会话唯一的数据来源（分页不动）。
+                adoptReadFields(view.session, r);
               });
             }
           } catch {
@@ -1006,19 +982,17 @@ export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
       ...(isRemoteClient() ? { compactToolCalls: true } : {}),
     });
     if (clientRef.current !== client || store.peek(id) !== v || v.session !== target) return;
-    const items = Array.isArray(r.items) ? r.items : [];
     store.mutateThread(id, (view) => {
-      view.session.upsertItems(items);
       // 分页游标必须在这批条目落进 `session` **之后**再算：服务端省略
       // `oldestItemId` 时会回落到 `firstServerItemId()`，而这个回落值正是刚从
       // 本次回包 upsert 进来的第一条——先算就会拿到 null 或上一次的陈旧 id，
       // 让 `loadOlderItems` 再也发不出请求。
-      const pg = derivePaginationFromRead(r, view.session.firstServerItemId());
-      view.hasOlder = pg.hasOlder;
-      view.oldestItemId = pg.oldestItemId;
-      // 尾部只读读同样带回每回合耗时（老服务端 / 空会话缺键 ⇒ 不动现有状态）。
-      const timings = wireTurnTimingsToTurnTimings(r.turnTimings);
-      if (timings !== null) view.session.adoptTurnTimings(timings);
+      // 尾部只读读同样带回每回合耗时（老服务端 / 空会话缺键 ⇒ 不动现有状态）；
+      // 它只补内容与耗时，不垫用量（原行为）。
+      adoptReadPayloadIntoView(view, r, {
+        pagination: "tail",
+        persistedUsage: false,
+      });
     });
   };
 
