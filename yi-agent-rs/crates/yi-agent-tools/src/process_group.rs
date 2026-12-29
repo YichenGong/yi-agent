@@ -31,6 +31,42 @@ pub(crate) fn configure_process_group(cmd: &mut Command) {
 #[cfg(not(unix))]
 pub(crate) fn configure_process_group(_cmd: &mut Command) {}
 
+/// 让 `cmd` spawn 出的子进程自任组长，并在 Linux 上登记 `PR_SET_PDEATHSIG`
+/// （父进程死亡时内核直接 `SIGKILL` 子进程）。
+///
+/// 仅用于「父死子必须死」的子进程（`bash` 工具、`OnExitPolicy::Kill` 的受管
+/// 进程、MCP stdio、Supervisor 插件）。`OnExitPolicy::Keep` 与脱离会话的
+/// daemon 绝不能走这条路——它们要能在父进程退出后存活。
+///
+/// Linux 上 fork 与 `prctl` 之间存在竞态：若父进程恰在这段窗口里死掉，
+/// `PR_SET_PDEATHSIG` 便不会触达（信号只在父进程存活时发送）。因此 `prctl`
+/// 之后立刻用 `getppid() == parent_pid` 复核；不等即父已死，子进程自行退出。
+#[cfg(unix)]
+pub(crate) fn configure_process_group_die_with_parent(cmd: &mut Command) {
+    #[cfg(target_os = "linux")]
+    let parent_pid = unsafe { libc::getpid() };
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setpgid(0, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    libc::_exit(128 + libc::SIGKILL);
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn configure_process_group_die_with_parent(_cmd: &mut Command) {}
+
 /// Prevent console window flashing for a tokio child process on Windows.
 ///
 /// Delegates to the shared [`yi_agent_paths::process_util::configure_no_window`]
@@ -408,8 +444,8 @@ pub mod win_job {
 
         /// Toggle `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` on an existing job.
         ///
-        /// Used when a short command exits normally: the tree must survive the
-        /// guard being dropped, so the kill-on-close limit is cleared first.
+        /// 保留给需要临时放开「关句柄即杀树」的调用方；`bash` 工具已不再在正常
+        /// 退出时放开它——调用结束即整组回收，需要长期存活的服务走 `process_start`。
         pub fn set_kill_on_close(&self, enabled: bool) -> Result<(), std::io::Error> {
             let handle = self.handle.lock().ok().and_then(|g| *g);
             let Some(job) = handle else {

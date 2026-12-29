@@ -13,14 +13,16 @@ use tokio::time;
 
 use crate::fs::path_util;
 use crate::process_group::WinJobHandle;
-#[cfg(windows)]
-use crate::process_group::configure_process_group;
 #[cfg(not(windows))]
 use crate::process_group::configure_tokio_no_window;
 #[cfg(windows)]
 use crate::process_group::configure_tokio_no_window_suspended;
 #[cfg(not(windows))]
-use crate::process_group::{self, configure_process_group, signal_process_group};
+use crate::process_group::{
+    self, configure_process_group, configure_process_group_die_with_parent, signal_process_group,
+};
+#[cfg(windows)]
+use crate::process_group::{configure_process_group, configure_process_group_die_with_parent};
 use crate::sandbox::{SandboxController, SandboxMode, SandboxPolicy};
 use crate::shell::blocklist;
 
@@ -682,7 +684,14 @@ impl ProcessManager {
             .stderr(Stdio::piped())
             .kill_on_drop(false);
         cmd.envs(opts.env.iter());
-        configure_process_group(&mut cmd);
+        // `OnExitPolicy::Kill` 的子进程在 Linux 上登记 PR_SET_PDEATHSIG：父进程
+        // 被强杀（收不到任何清理路径）时内核直接收掉它。`OnExitPolicy::Keep`
+        // 必须能在父进程退出后继续存活，绝不能设 pdeathsig（全局约束）。
+        if opts.on_exit == OnExitPolicy::Kill {
+            configure_process_group_die_with_parent(&mut cmd);
+        } else {
+            configure_process_group(&mut cmd);
+        }
         // Windows: create the child *suspended* so it cannot run a single
         // instruction before it is assigned to the Job Object; descendants it
         // spawns in that window would otherwise escape the job.
