@@ -69,7 +69,7 @@ pub(crate) fn production_attachments(
         // 开关。生产构造点共用同一个入口，避免各写一份「怎么算」。
         lead_gate: crate::feature_gates::flag_gate(crate::feature_gates::LEAD_AGENT_FLAG),
         peer_inbox: crate::peer_messaging::PeerInbox::new(),
-        peer_gate: crate::feature_gates::flag_gate(crate::feature_gates::SESSION_MESSAGING_FLAG),
+        peer_gate: crate::feature_gates::always_on(),
         persistent_gate: crate::feature_gates::flag_gate(
             crate::feature_gates::PERSISTENT_MODE_FLAG,
         ),
@@ -127,5 +127,21 @@ pub(crate) fn build_production_runtime(
     ProductionRuntime {
         attachments,
         factory,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn production_attachments_enables_peer_messaging_by_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let theme = crate::theme_tool::ThemeHandle::new(dir.path().to_path_buf());
+        let attachments = production_attachments(theme, None, dir.path().to_path_buf());
+        assert!(
+            crate::feature_gates::is_enabled(Some(&attachments.peer_gate)),
+            "session messaging is a default-on formal feature in production"
+        );
     }
 }

@@ -1,10 +1,10 @@
 //! 功能开关的统一判定。
 //!
 //! 本模块收口原先 7 个同构的 `*_gate.rs` 文件：
-//! - `yi-agent-flags` 实验开关：组长（[`LEAD_AGENT_FLAG`]）、会话互聊
-//!   （[`SESSION_MESSAGING_FLAG`]）、持久模式（[`PERSISTENT_MODE_FLAG`]）；
+//! - `yi-agent-flags` 实验开关：组长（[`LEAD_AGENT_FLAG`]）、持久模式
+//!   （[`PERSISTENT_MODE_FLAG`]）；
 //! - 已转正为默认功能的历史开关：看板（[`KANBAN_FLAG`]）、旁问
-//!   （[`SIDE_CONVERSATION_FLAG`]）；
+//!   （[`SIDE_CONVERSATION_FLAG`]）、会话互聊（[`SESSION_MESSAGING_FLAG`]）；
 //! - 进程级 `AtomicBool` 运行期闸门：实时演播台（`live_preview`）与
 //!   CES Demo（重导出 [`yi_agent_runtime::ces_demo_gate`]）。
 //!
@@ -84,8 +84,8 @@ pub fn is_enabled(gate: Option<&FeatureGate>) -> bool {
 /// 组长总开关的名字。与注册表同源：`flags_match_the_registry_...` 钉住一致。
 pub const LEAD_AGENT_FLAG: &str = "lead_agent";
 
-/// 会话互聊总开关的名字。与注册表同源。
-pub const SESSION_MESSAGING_FLAG: &str = yi_agent_flags::registry::SESSION_MESSAGING_FLAG;
+/// 会话互聊开关的历史键名，仅用于守住它不再回到实验注册表。
+pub const SESSION_MESSAGING_FLAG: &str = "session_messaging";
 
 /// 持久模式总开关的名字。与注册表同源。
 pub const PERSISTENT_MODE_FLAG: &str = yi_agent_flags::registry::PERSISTENT_MODE_FLAG;
@@ -204,18 +204,13 @@ mod tests {
         assert!(!is_enabled(Some(&off)));
     }
 
-    /// 三个实验开关的常量名必须与 `yi-agent-flags` 注册表一致；且 stable 构建
+    /// 两个实验开关的常量名必须与 `yi-agent-flags` 注册表一致；且 stable 构建
     /// 忽略 `flags.json` 里的显式打开，dev 构建采纳。
     #[test]
     fn flags_match_the_registry_and_a_stable_build_always_reports_off() {
         assert_eq!(LEAD_AGENT_FLAG, "lead_agent");
-        assert_eq!(SESSION_MESSAGING_FLAG, "session_messaging");
         assert_eq!(PERSISTENT_MODE_FLAG, "persistent_mode");
-        for flag in [
-            LEAD_AGENT_FLAG,
-            SESSION_MESSAGING_FLAG,
-            PERSISTENT_MODE_FLAG,
-        ] {
+        for flag in [LEAD_AGENT_FLAG, PERSISTENT_MODE_FLAG] {
             assert!(
                 yi_agent_flags::find(flag).is_some(),
                 "the gate and the registry must agree on the name: {flag}"
@@ -226,14 +221,10 @@ mod tests {
         let path = dir.path().join("flags.json");
         std::fs::write(
             &path,
-            r#"{"version":1,"flags":{"lead_agent":true,"session_messaging":true,"persistent_mode":true}}"#,
+            r#"{"version":1,"flags":{"lead_agent":true,"persistent_mode":true}}"#,
         )
         .expect("write flags");
-        for flag in [
-            LEAD_AGENT_FLAG,
-            SESSION_MESSAGING_FLAG,
-            PERSISTENT_MODE_FLAG,
-        ] {
+        for flag in [LEAD_AGENT_FLAG, PERSISTENT_MODE_FLAG] {
             assert!(
                 resolve_flag_from_store(&path, flag, "dev"),
                 "a dev build honors an explicit on: {flag}"
@@ -263,6 +254,15 @@ mod tests {
         assert!(
             yi_agent_flags::find(SIDE_CONVERSATION_FLAG).is_none(),
             "side_conversation graduated to a default feature and must not be in the experimental registry"
+        );
+    }
+
+    #[test]
+    fn session_messaging_is_no_longer_an_experimental_flag() {
+        assert_eq!(SESSION_MESSAGING_FLAG, "session_messaging");
+        assert!(
+            yi_agent_flags::find(SESSION_MESSAGING_FLAG).is_none(),
+            "session_messaging graduated to a default feature and must not be in the experimental registry"
         );
     }
 
