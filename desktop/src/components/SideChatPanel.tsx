@@ -345,8 +345,8 @@ export function SideChatPanel({
                 aria-busy={stopping || undefined}
                 className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-stop-bg text-stop-fg transition-colors hover:bg-stop-hover disabled:cursor-not-allowed disabled:opacity-50"
               >
-                <svg viewBox="0 0 12 12" aria-hidden="true" className="h-3 w-3 shrink-0">
-                  <rect x="2" y="2" width="8" height="8" rx="1.5" fill="currentColor" />
+                <svg viewBox="0 0 16 16" aria-hidden="true" className="h-4 w-4 shrink-0">
+                  <rect x="2" y="2" width="12" height="12" rx="2" fill="currentColor" />
                 </svg>
               </button>
             ) : (

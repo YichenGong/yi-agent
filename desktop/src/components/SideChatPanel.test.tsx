@@ -165,6 +165,25 @@ describe("SideChatPanel", () => {
     expect(onStop).toHaveBeenCalledTimes(1);
   });
 
+  it("renders the side Stop button with the shared 12px square icon inside a 32px circle", () => {
+    renderPanel({ side: makeSide({ running: true, status: "running" }) });
+    const stop = screen.getByRole("button", { name: /^stop$/i });
+    // 外圈槽位不变。
+    expect(stop.className).toContain("h-8");
+    expect(stop.className).toContain("w-8");
+    const svg = stop.querySelector("svg");
+    expect(svg).not.toBeNull();
+    expect(svg?.getAttribute("viewBox")).toBe("0 0 16 16");
+    expect(svg?.getAttribute("class")).toContain("h-4");
+    expect(svg?.getAttribute("class")).toContain("w-4");
+    const rect = stop.querySelector("svg rect");
+    expect(rect).not.toBeNull();
+    expect(rect?.getAttribute("width")).toBe("12");
+    expect(rect?.getAttribute("height")).toBe("12");
+    expect(rect?.getAttribute("rx")).toBe("2");
+    expect(rect?.getAttribute("fill")).toBe("currentColor");
+  });
+
   it("shows the side error banner with a dismiss action", () => {
     const onDismissError = vi.fn();
     render(
