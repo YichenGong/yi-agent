@@ -261,8 +261,34 @@ export function FileTabView({
   const [pdfTotalPages, setPdfTotalPages] = useState(0);
   const [pdfZoom, setPdfZoom] = useState<PdfZoom>("fit");
 
-  // 切线程 / 切文件时把模式与冲突状态归零。
+  const ready = textLoad.status === "ready" && fallback === null;
+  const dirty = ready && draft !== content;
+
+  /** 最新 dirty 值（供路径重映射时判断是否有未保存草稿）。 */
+  const dirtyRef = useRef(dirty);
   useEffect(() => {
+    dirtyRef.current = dirty;
+  }, [dirty]);
+
+  /**
+   * 上一次渲染的 (threadId, path)。同一会话内 `path` 变化（文件移动后
+   * `remapFileTabPaths` 原地改写同一标签实例的 `path`）且仍有未保存草稿时，
+   * 跳过模式归零与重新读盘，保留 `draft` / 编辑模式 / `content`，后续保存
+   * 自动写到新的 `path`。换会话、非 dirty 或主动 Reload（仅 `reloadToken` 变）
+   * 都按原行为处理。
+   */
+  const lastThreadIdRef = useRef(threadId);
+  const lastPathRef = useRef(path);
+  const pathRemappedOnSameThread =
+    lastThreadIdRef.current === threadId && lastPathRef.current !== path;
+  useEffect(() => {
+    lastThreadIdRef.current = threadId;
+    lastPathRef.current = path;
+  }, [threadId, path]);
+
+  // 切线程 / 切文件时把模式与冲突状态归零（dirty 状态下的原地路径重映射除外）。
+  useEffect(() => {
+    if (pathRemappedOnSameThread && dirtyRef.current) return;
     setMarkdownMode("preview");
     setSvgMode("preview");
     setCodeEditing(false);
@@ -278,6 +304,8 @@ export function FileTabView({
 
   // 文本文件（Markdown / 代码 / SVG）读取。
   useEffect(() => {
+    // 同一会话内路径被重映射且用户有未保存草稿：不重新读盘，保留草稿。
+    if (pathRemappedOnSameThread && dirtyRef.current) return;
     if (!needsText) {
       setTextLoad({ status: "idle" });
       setFallback(null);
@@ -319,9 +347,6 @@ export function FileTabView({
       active = false;
     };
   }, [threadId, path, needsText, reloadToken]);
-
-  const ready = textLoad.status === "ready" && fallback === null;
-  const dirty = ready && draft !== content;
 
   useEffect(() => {
     onDirtyChangeRef.current?.(dirty);

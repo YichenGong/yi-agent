@@ -215,6 +215,36 @@ export function setFileTabDirty(
 }
 
 /**
+ * 文件被移动后重映射已打开的文件标签路径（`fromPath` → `toPath`）：
+ * - 精确匹配 `tab.path === fromPath`：路径换成 `toPath`；
+ * - 目录前缀匹配 `tab.path.startsWith(`${fromPath}/`)`：前缀换成 `${toPath}/`；
+ * 两者都把 `title` 更新为新路径的 basename，`id` / `dirty` 原样保留。
+ * 没有任何标签变化时返回**同一个** `state` 引用。
+ */
+export function remapFileTabPathsInState(
+  state: ThreadWorkspaceState,
+  fromPath: string,
+  toPath: string,
+): ThreadWorkspaceState {
+  const prefix = `${fromPath}/`;
+  let changed = false;
+  const tabs = state.tabs.map((tab) => {
+    if (tab.kind !== "file") return tab;
+    let nextPath: string | null = null;
+    if (tab.path === fromPath) {
+      nextPath = toPath;
+    } else if (tab.path.startsWith(prefix)) {
+      nextPath = `${toPath}/${tab.path.slice(prefix.length)}`;
+    }
+    if (nextPath === null || nextPath === tab.path) return tab;
+    changed = true;
+    return { ...tab, path: nextPath, title: basename(nextPath) };
+  });
+  if (!changed) return state;
+  return { tabs, activeTabId: state.activeTabId };
+}
+
+/**
  * 在所有已存会话的桶里移除指定单例标签。
  *
  * 开关关掉时该单例在所有会话的 per-thread 记忆里都不可再用（props 被门控掉，
@@ -263,6 +293,11 @@ export interface UseWorkspaceTabsResult {
    * 激活着该单例的桶落在「子 agent」上。
    */
   removeSingletonTabEverywhere: (kind: SingletonTabKind) => void;
+  /**
+   * 文件移动后重映射指定会话桶里已打开的文件标签路径（精确匹配 + 目录前缀）。
+   * 目标桶由传入的 `threadId` 决定，不跟随 hook 当前激活的会话。
+   */
+  remapFileTabPaths: (threadId: string, fromPath: string, toPath: string) => void;
 }
 
 /**
@@ -330,6 +365,19 @@ export function useWorkspaceTabs(
       setStates((prev) => removeSingletonTabEverywhere(prev, kind)),
     [],
   );
+  const remapFileTabs = useCallback(
+    (targetThreadId: string, fromPath: string, toPath: string) =>
+      setStates((prev) => {
+        const targetKey = threadKey(targetThreadId);
+        const current = prev.get(targetKey) ?? createInitialWorkspaceState();
+        const next = remapFileTabPathsInState(current, fromPath, toPath);
+        if (next === current) return prev;
+        const copy = new Map(prev);
+        copy.set(targetKey, next);
+        return copy;
+      }),
+    [],
+  );
 
   const activeTab =
     state.tabs.find((tab) => tab.id === state.activeTabId) ?? state.tabs[0];
@@ -345,5 +393,6 @@ export function useWorkspaceTabs(
     setFileTabDirty: markFileDirty,
     removeSingletonTab: removeSingleton,
     removeSingletonTabEverywhere: removeSingletonEverywhere,
+    remapFileTabPaths: remapFileTabs,
   };
 }

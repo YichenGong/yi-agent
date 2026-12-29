@@ -125,6 +125,60 @@ function renderTab(props: Partial<FileTabViewProps> & { call: RpcCall }) {
 }
 
 describe("FileTabView", () => {
+  it("preserves the unsaved draft across a path remap on the same thread and saves to the new path", async () => {
+    const { call, calls } = makeBackend({
+      readText: (params) =>
+        readResult(String(params.path), `disk:${String(params.path)}`, 1000),
+      writeText: (params) => ({ path: params.path, size: 12, modifiedMs: 2000 }),
+    });
+    const onDirtyChange = vi.fn();
+    const registerSaveHandler = vi.fn();
+    const view = render(
+      <I18nProvider language="en">
+        <FileTabView
+          threadId="thread-1"
+          path="src/a.txt"
+          call={call}
+          onDirtyChange={onDirtyChange}
+          registerSaveHandler={registerSaveHandler}
+        />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => expect(document.querySelector("[data-file-view='code']")).not.toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "unsaved edit" } });
+    await waitFor(() => expect(onDirtyChange).toHaveBeenCalledWith(true));
+    expect(callsOf(calls, "thread/fs/readText")).toHaveLength(1);
+
+    // Same tab instance (stable React key), same threadId, path remapped after a move.
+    view.rerender(
+      <I18nProvider language="en">
+        <FileTabView
+          threadId="thread-1"
+          path="dst/a.txt"
+          call={call}
+          onDirtyChange={onDirtyChange}
+          registerSaveHandler={registerSaveHandler}
+        />
+      </I18nProvider>,
+    );
+
+    // Draft and edit mode are preserved; disk content is not re-read.
+    expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("unsaved edit");
+    expect(callsOf(calls, "thread/fs/readText")).toHaveLength(1);
+    expect(document.querySelector("[data-file-path='']")?.textContent ?? "").toBe("dst/a.txt");
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(callsOf(calls, "thread/fs/writeText")).toHaveLength(1));
+    expect(callsOf(calls, "thread/fs/writeText")[0].params).toEqual({
+      threadId: "thread-1",
+      path: "dst/a.txt",
+      content: "unsaved edit",
+      expectedModifiedMs: 1000,
+    });
+  });
+
   it("opens markdown in preview, toggles to editable source, marks dirty, and saves with expectedModifiedMs", async () => {
     const { call, calls } = makeBackend({
       readText: () => readResult("docs/guide.md", "# Hello\n\nBody text", 1000),
