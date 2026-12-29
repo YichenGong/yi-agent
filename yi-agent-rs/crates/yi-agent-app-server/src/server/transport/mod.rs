@@ -78,6 +78,38 @@ pub(crate) fn attach_lan_urls(
     }
 }
 
+/// 等待进程终止信号：Unix 上监听 `SIGINT`（Ctrl+C）与 `SIGTERM`（`kill`/supervisor），
+/// Windows 上监听 `Ctrl+C`。收到一次即完成，之后这些信号的默认处置恢复，
+/// 因而第二个 Ctrl+C 仍可立即强杀。
+///
+/// 放在 `serve()` 主循环的 `select!` 里：收到信号时 break 出循环、走完整的
+/// 退出收尾（power guard / 设置租约 / `teardown_threads` / 旁支 / root detach），
+/// 而不是被默认处置直接终止进程、把子进程留在背后。
+pub(crate) async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (Ok(mut interrupt), Ok(mut terminate)) = (
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::terminate()),
+        ) else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::future::pending::<()>().await;
+    }
+}
+
 /// 主循环的传输无关核心:agent 工厂由调用方注入(测试用 mock provider)。
 ///
 /// **取消安全**:入站读取由传输层任务负责(`read_lines` / WS 读循环),主循环只在
@@ -554,12 +586,19 @@ where
 
     let local_required = hub.is_connected(&crate::broadcast::ClientId::local());
     let mut local_health = tokio::time::interval(Duration::from_millis(200));
+    // 终止信号(`SIGINT` / `SIGTERM` / Ctrl+C):在主循环里选中即 break,走下面
+    // 与 EOF 完全相同的退出收尾,不再被默认处置直接终止进程。
+    let mut signal = Box::pin(shutdown_signal());
+    // 把主循环包进 async block:循环里的 `return Err(...)`(本地输出断连、传输
+    // 错误)也汇到同一处收尾,而不是绕过会话拆除直接离开 `serve()`。
+    let outcome: anyhow::Result<()> = async {
     loop {
         // 上传登记表的 TTL 清理：每轮循环开头收走超时的 staging 会话。放在这里
         // 而不是另起定时器，理由同通用会话驱动器——登记表是主循环局部量，`&mut`
         // 借用必须串行。
         uploads.sweep_expired();
         tokio::select! {
+            _ = &mut signal => break,
             _ = local_health.tick(), if local_required => {
                 if !hub.is_connected(&crate::broadcast::ClientId::local()) {
                     return Err(anyhow::anyhow!("local output disconnected; reconnect to recover final material"));
@@ -1423,6 +1462,9 @@ where
             }
         }
     }
+    Ok(())
+    }
+    .await;
 
     // 显式释放断言，再拆项目 root。
     //
@@ -1444,6 +1486,12 @@ where
         lease.shutdown().await;
     }
 
+    // 会话收口:取消在途 turn,再显式关闭每个会话去重后的 ProcessManager 与
+    // McpManager（总耗时受 `TEARDOWN_TIMEOUT` 5 秒约束）。必须放在 `side_bridge`
+    // 与 `binding.detach()` 之前:旁支 runner 里的工具可能还握着项目 root 的
+    // 资源,而 `Keep` 进程与 detached daemon 由 manager 自身语义保留。
+    crate::session::teardown_threads(&mut threads).await;
+
     // 旁支收口:先取消在途 RPC 任务,再让管理器把每个 runner 停干净(它要等
     // 核心任务真正 quiescent,所以必须 await)。顺序不能反——一个卡在父来源
     // 解析里的 `open` 若在收口之后才落地,会对着已经排空的管理器写一帧
@@ -1458,7 +1506,7 @@ where
         binding.detach();
     }
 
-    Ok(())
+    outcome
 }
 
 /// 收口一个**由 driver 自行放弃**的 turn：清占位，并把状态恢复为 `Idle`。

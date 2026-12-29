@@ -440,7 +440,12 @@ pub(crate) async fn delete_thread_core(
         paused.stop();
     }
     // 落盘已结束:现在从内存移除(drop prompt_tx 让 driver 收尾)并删文件。
-    ctx.threads.remove(thread_id);
+    let removed_session = ctx.threads.remove(thread_id);
+    if let Some(session) = &removed_session {
+        // 保险：正常情况下 driver 已在本轮中断里收尾；这里再投递一次，
+        // 避免等待路径失败时残留的 turn 仍持有进程。
+        session.request_cancel_active_turn();
+    }
     ctx.pending_activation.remove(thread_id);
     // End this conversation's own root before the shared binding is
     // considered for detach: the root is per conversation, the
@@ -460,6 +465,11 @@ pub(crate) async fn delete_thread_core(
         ctx.process_watches,
     )
     .await;
+    // 会话已从活表移除：若没有其它 thread 共享同一 ProcessManager/McpManager，
+    // 显式关闭它们（5s 有界），回收该会话管理的 Kill 进程与 MCP 子进程。
+    if let Some(session) = &removed_session {
+        crate::session::close_removed_session(session, ctx.threads).await;
+    }
     let live_cwds = ctx
         .threads
         .values()
@@ -605,7 +615,10 @@ pub(crate) async fn close_thread_runtime(
     if let Some(paused) = paused_writer {
         paused.stop();
     }
-    ctx.threads.remove(thread_id);
+    let removed_session = ctx.threads.remove(thread_id);
+    if let Some(session) = &removed_session {
+        session.request_cancel_active_turn();
+    }
     ctx.pending_activation.remove(thread_id);
     if let Some(root) = ctx
         .thread_roots
@@ -622,6 +635,9 @@ pub(crate) async fn close_thread_runtime(
         ctx.process_watches,
     )
     .await;
+    if let Some(session) = &removed_session {
+        crate::session::close_removed_session(session, ctx.threads).await;
+    }
     let live_cwds = ctx
         .threads
         .values()

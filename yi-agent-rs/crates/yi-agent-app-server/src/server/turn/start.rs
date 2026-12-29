@@ -321,7 +321,7 @@ pub(crate) async fn start_thread_core(
 
     let in_flight_interjections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
-    threads.insert(
+    let replaced_session = threads.insert(
         thread_id.clone(),
         ThreadSession {
             thread_id: thread_id.clone(),
@@ -332,6 +332,7 @@ pub(crate) async fn start_thread_core(
             persistent_mode,
             detected_urls: Arc::clone(&detected_urls),
             process_manager: Arc::clone(&process_manager),
+            mcp: mcp.clone(),
             prompt_tx,
             interrupt_tx,
             interject_tx,
@@ -354,6 +355,11 @@ pub(crate) async fn start_thread_core(
     // `process/list` 用的新 manager 脱节,`process/updated` 静默失联。
     if let Some(previous) = process_watches.remove(&thread_id) {
         previous.stop().await;
+    }
+    // 覆盖了旧活会话时：旧 manager 若不再被任何活会话共享，显式关闭。
+    if let Some(previous_session) = replaced_session {
+        previous_session.request_cancel_active_turn();
+        crate::session::close_removed_session(&previous_session, threads).await;
     }
     let rx = process_manager.subscribe();
     let handle = tokio::spawn(watch_processes(
