@@ -9206,6 +9206,10 @@ mod tests {
         assert!(prompt.contains("minimizing round-trips"));
         assert!(prompt.contains("MULTIPLE tool calls"));
         assert!(prompt.contains("&&"));
+        assert!(
+            prompt.contains("Always reply in the language the user writes in"),
+            "prompt must require replying in the user's language"
+        );
         // Unbounded glob is discouraged.
         assert!(prompt.contains("glob({\"path\":\".\",\"pattern\":\"**/*\"})"));
         assert!(prompt.contains("rg --files"));
