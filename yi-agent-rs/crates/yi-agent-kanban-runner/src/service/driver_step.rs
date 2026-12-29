@@ -12,8 +12,10 @@ impl BoardService {
     /// - 看板全体卡片的执行 `thread_id`（**含已归档**：归档卡的状态还要经
     ///   `list` 展示，剪掉就等于把它们的时间线抹了）；
     /// - 仍有效 merge attempt 记录里绑定的会话；
-    /// - 本进程 `ResumeForMerge` 待办里的派发身份；
-    /// - 命中本进程待办、且成功回报带来的 `Launch`/`LaunchForMerge` 会话。
+    /// - 本进程 `PendingKind::Merge`（`Resume` 模式）或 `ResumeForStale` 待办里的
+    ///   派发身份；
+    /// - 命中本进程待办、且成功回报带来的 `Launch` / 独立合并卡（`Standalone`）
+    ///   会话。
     ///
     /// 明确排除：`origin_thread_id`（它是「用户在哪里点的」来源会话，不是执行
     /// 绑定）、陌生 `action_id` 带回来的 ID、purge 掉的孤儿记录、空/纯空白 ID。
@@ -31,14 +33,28 @@ impl BoardService {
                 .pending_actions
                 .iter()
                 .map(|(action_id, action)| {
-                    (
-                        action_id.clone(),
-                        action.kind,
-                        action.card_id.clone(),
-                        action
+                    // 派发时绑定的会话（续跑合并 / 手动失联恢复）；独立合并卡的
+                    // 会话要等成功回报才出现，故这里是 `None`。
+                    let resume_thread = match &action.kind {
+                        PendingKind::Merge(PendingMergeAction {
+                            mode: MergeMode::Resume(ledger),
+                            ..
+                        }) => Some(ledger.thread_id.clone()),
+                        PendingKind::ResumeForStale => action
                             .resume
                             .as_ref()
                             .map(|ledger| ledger.thread_id.clone()),
+                        PendingKind::Launch
+                        | PendingKind::Merge(PendingMergeAction {
+                            mode: MergeMode::Standalone,
+                            ..
+                        }) => None,
+                    };
+                    (
+                        action_id.clone(),
+                        action.kind.clone(),
+                        action.card_id.clone(),
+                        resume_thread,
                     )
                 })
                 .collect()
@@ -61,7 +77,7 @@ impl BoardService {
         }
 
         // 3) 合并安全记录：它绑定的会话仍是本项目的一张卡在执行。
-        if let Some(record) = crate::merge_attempt::read(&self.state_dir)?
+        if let Some(record) = self.merge_journal().read_attempt()?
             && let Some(thread_id) = record.thread_id.as_deref()
         {
             insert(thread_id);
@@ -71,8 +87,11 @@ impl BoardService {
         //    手动恢复（`ResumeForStale`）同样回原会话，绑定一样要保住。
         for (_, kind, _, resume_thread) in &pending {
             if matches!(
-                *kind,
-                PendingKind::ResumeForMerge | PendingKind::ResumeForStale
+                kind,
+                PendingKind::Merge(PendingMergeAction {
+                    mode: MergeMode::Resume(_),
+                    ..
+                }) | PendingKind::ResumeForStale
             ) && let Some(thread_id) = resume_thread.as_deref()
             {
                 insert(thread_id);
@@ -89,7 +108,11 @@ impl BoardService {
             };
             match kind {
                 // 新会话：回报带来的 ID 本身就是绑定。
-                PendingKind::Launch | PendingKind::LaunchForMerge => {
+                PendingKind::Launch
+                | PendingKind::Merge(PendingMergeAction {
+                    mode: MergeMode::Standalone,
+                    ..
+                }) => {
                     if let Some(thread_id) = result.thread_id.as_deref() {
                         insert(thread_id);
                     }
@@ -97,7 +120,11 @@ impl BoardService {
                 // 续跑（合并或手动恢复）：只认**等于**派发身份的 ID。回别的 id
                 // 属于串线，结算层会把它标成 uncertain / 交人工，观测层更不能
                 // 替它建立新绑定。
-                PendingKind::ResumeForMerge | PendingKind::ResumeForStale => {
+                PendingKind::Merge(PendingMergeAction {
+                    mode: MergeMode::Resume(_),
+                    ..
+                })
+                | PendingKind::ResumeForStale => {
                     if let (Some(reported), Some(expected)) =
                         (result.thread_id.as_deref(), resume_thread.as_deref())
                         && reported == expected
@@ -283,7 +310,17 @@ impl BoardService {
                 let action_id = self.mint_action_id();
                 let card_id = CardId::new(claim.card_id.clone());
                 let kind = if claim.is_merge {
-                    PendingKind::LaunchForMerge
+                    // 遗留的 `CardKind::Merge` 经普通 `next_launch` 认领的路径（Task 4
+                    // 评估可达性）：这里没有合并门/安全记录，只按 `Standalone` 形状
+                    // 记账，保持既有行为不变。
+                    PendingKind::Merge(PendingMergeAction {
+                        action_id: action_id.clone(),
+                        card_id: claim.card_id.clone(),
+                        merge_queued_at: None,
+                        expected_workdir: claim.workdir.clone(),
+                        thread_id: None,
+                        mode: MergeMode::Standalone,
+                    })
                 } else {
                     PendingKind::Launch
                 };
@@ -327,10 +364,7 @@ impl BoardService {
             };
             // 两种合并动作都会「结算一次合并」：实现卡的续跑，以及独立合并卡的
             // 首次 Launch。后者过去漏在这里，于是它放门之后就允许同一拍再派一张。
-            if matches!(
-                pending.kind,
-                PendingKind::ResumeForMerge | PendingKind::LaunchForMerge
-            ) {
+            if matches!(pending.kind, PendingKind::Merge(_)) {
                 settled_merge = true;
             }
             // 迁移失败不再把条目放回：能失败的都是**不会再成功**的那种
@@ -348,7 +382,7 @@ impl BoardService {
 
     /// 把一条已认领的回报落到看板上。
     fn apply_result(&self, pending: &PendingAction, result: &DriverResult) -> Result<(), String> {
-        match (pending.kind, result.ok) {
+        match (&pending.kind, result.ok) {
             (PendingKind::Launch, true) => match result.thread_id.as_deref() {
                 // 映射落地：`running` + 记下 thread id。
                 Some(thread_id) => self.mark_running(&pending.card_id.0, thread_id),
@@ -372,13 +406,16 @@ impl BoardService {
                     .unwrap_or_else(|| "launch failed".to_string());
                 self.mark_terminal(&pending.card_id.0, "failed", Some(&reason))
             }
-            // 独立合并卡的会话回报：成功要升格安全记录（否则它永远停在
-            // `Pending`，放门判据永远不会满足），失败要真的把资源还回去。
-            (PendingKind::LaunchForMerge, ok) => self.settle_standalone_merge(pending, result, ok),
-            // 续跑原会话的结果。**所有分支都必须先证明这条结果属于我刚才发的那
-            // 一次**:动作 id 之外再核对绑定,迟到的旧结果、串线的结果才伤不到
-            // 当前的 attempt（spec §6.10）。
-            (PendingKind::ResumeForMerge, ok) => self.settle_resume_merge(pending, result, ok),
+            // 合并动作的回报（独立合并卡首次 Launch / 实现卡续跑原会话）：
+            // 统一由 `settle_merge_dispatch` 按 `MergeMode` 结算。**所有分支都必须
+            // 先证明这条结果属于我刚才发的那一次**:动作 id 之外再核对绑定,迟到的
+            // 旧结果、串线的结果才伤不到当前的 attempt（spec §6.10）。
+            (PendingKind::Merge(_), ok) => {
+                let PendingKind::Merge(merge) = &pending.kind else {
+                    unreachable!("matched Merge above");
+                };
+                self.settle_merge_dispatch(pending, merge, result, ok)
+            }
             // 手动恢复失联实现卡的结果：成功只说明指令进了原会话，卡片状态
             // 仍归模型；busy 只取消本次待办，其余交人工（见 `settle_resume_stale`）。
             (PendingKind::ResumeForStale, ok) => self.settle_resume_stale(pending, result, ok),

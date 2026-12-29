@@ -42,7 +42,7 @@ use yi_agent_kanban_core::board::Board;
 
 use crate::lease::Lease;
 
-pub(crate) use crate::merge_attempt::{ATTEMPT_FILE, ATTEMPT_VERSION};
+pub(crate) use crate::merge_attempt::ATTEMPT_VERSION;
 pub use crate::merge_attempt::{MergeAttemptRecord, MergePhase, StartupCheck};
 pub use crate::merge_lock::{Holder, MergeAttempt, MergeLock};
 
@@ -464,6 +464,7 @@ impl MergeJournal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::merge_attempt::ATTEMPT_FILE;
     use chrono::TimeZone;
     use std::path::PathBuf;
 

@@ -4048,11 +4048,24 @@ fn observation_sidecar_only_admits_owned_action_results() {
             }
             Setup::ResumeWrongThread => {
                 service.mark_running("card-1", "thread-1").unwrap();
-                service.remember_pending_with_resume(
+                // 合并（`Resume` 模式）的派发身份现在整体挂在 `PendingMergeAction`
+                // 上：动作 id、卡、原 thread、原 workdir 与原入队时刻。
+                service.remember_pending(
                     "act-resume",
                     &yi_agent_kanban_core::card::CardId::new("card-1"),
-                    PendingKind::ResumeForMerge,
-                    "thread-1",
+                    PendingKind::Merge(PendingMergeAction {
+                        action_id: "act-resume".to_string(),
+                        card_id: "card-1".to_string(),
+                        merge_queued_at: None,
+                        expected_workdir: service.project_root.clone(),
+                        thread_id: Some("thread-1".to_string()),
+                        mode: MergeMode::Resume(ResumeLedger {
+                            action_id: "act-resume".to_string(),
+                            thread_id: "thread-1".to_string(),
+                            expected_workdir: service.project_root.clone(),
+                            merge_queued_at: None,
+                        }),
+                    }),
                 );
                 let result = DriverResult {
                     action_id: "act-resume".to_string(),
@@ -5947,12 +5960,19 @@ fn rollback_undelivered_launch_ignores_merge_actions_and_already_bound_cards() {
     service.remember_pending(
         "act-merge-1",
         &CardId::new("card-1"),
-        PendingKind::LaunchForMerge,
+        PendingKind::Merge(PendingMergeAction {
+            action_id: "act-merge-1".to_string(),
+            card_id: "card-1".to_string(),
+            merge_queued_at: None,
+            expected_workdir: project.clone(),
+            thread_id: None,
+            mode: MergeMode::Standalone,
+        }),
     );
     service.rollback_undelivered_launch("act-merge-1");
     assert!(
         service.lock().pending_actions.contains_key("act-merge-1"),
-        "LaunchForMerge must not be rolled back by launch IPC failure handler"
+        "a pending merge action must not be rolled back by the launch IPC failure handler"
     );
 
     // 2) 已经绑定了 thread_id 的 Running 卡不被退回 Queued。
