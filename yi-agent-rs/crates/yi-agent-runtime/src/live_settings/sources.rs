@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::config::{self, ConfigOverrides};
-use crate::settings::{FIELDS, FieldType, Settings};
+use crate::settings::{FieldType, Settings};
 
 /// 一个值的固定来源。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
@@ -239,64 +239,6 @@ impl EffectiveRuntimeSettings {
             }),
             "vision.max_image_dimension" => Some(Value::from(self.max_image_dimension)),
             _ => None,
-        }
-    }
-
-    /// 从「每个 FIELDS 键都有一个有效 JSON 值」的表构造强类型结构。
-    ///
-    /// 这是历史解析口径的忠实落点：数字读 `as_u64()`，形状不符时回落到旧
-    /// 的逐字段兜底（`0` / `None` / 常量）。`from_pairs` 构造的畸形表因此
-    /// 也不会 panic。
-    fn from_effective_values(
-        values: &BTreeMap<String, Value>,
-        sources: BTreeMap<String, ValueSource>,
-    ) -> Self {
-        let number = |key: &str| values.get(key).and_then(Value::as_u64);
-        let optional_u32 = |key: &str| number(key).and_then(|value| u32::try_from(value).ok());
-        let optional_u16 = |key: &str| number(key).and_then(|value| u16::try_from(value).ok());
-        let optional_usize = |key: &str| number(key).and_then(|value| usize::try_from(value).ok());
-        let text = |key: &str| values.get(key).and_then(Value::as_str).map(str::to_string);
-        let flag = |key: &str| !matches!(text(key).as_deref(), Some("false"));
-
-        Self {
-            max_turns: optional_u32("agent.max_turns").unwrap_or_default(),
-            max_direct_children: optional_u16("agent.max_direct_children").unwrap_or_default(),
-            max_resident_subagents: optional_u16("agent.max_resident_subagents")
-                .unwrap_or_default(),
-            system_prompt: text("agent.system_prompt"),
-            skills_catalog_budget: optional_usize("agent.skills_catalog_budget")
-                .unwrap_or_default(),
-            compact_ratio: optional_u32("compact.ratio").unwrap_or(config::COMPACT_RATIO_DEFAULT),
-            max_context_length: optional_u32("compact.max_context_length"),
-            compact_user_budget_tokens: optional_usize("compact.user_budget_tokens")
-                .unwrap_or_default(),
-            compact_tool_budget_tokens: optional_usize("compact.tool_budget_tokens")
-                .unwrap_or_default(),
-            sandbox: text("startup.sandbox")
-                .as_deref()
-                .and_then(config::parse_sandbox_mode)
-                .unwrap_or_default(),
-            notifications: flag("tui.notifications"),
-            terminal_title: flag("tui.terminal_title"),
-            notification_method: TuiNotificationMethod::from_str_lossy(
-                text("tui.notification_method").as_deref().unwrap_or("auto"),
-            ),
-            notification_condition: TuiNotificationCondition::from_str_lossy(
-                text("tui.notification_condition")
-                    .as_deref()
-                    .unwrap_or("unfocused"),
-            ),
-            prevent_idle_sleep: text(crate::settings::PREVENT_IDLE_SLEEP_KEY)
-                .map(|value| !value.eq_ignore_ascii_case("false"))
-                .unwrap_or(true),
-            idle_grace_minutes: number("power.idle_grace_minutes")
-                .unwrap_or(crate::settings::POWER_IDLE_GRACE_MINUTES_DEFAULT),
-            remote_touch_minutes: number("power.remote_touch_minutes")
-                .unwrap_or(crate::settings::POWER_REMOTE_TOUCH_MINUTES_DEFAULT),
-            max_history_images: optional_u32("vision.max_history_images"),
-            max_image_dimension: optional_u32("vision.max_image_dimension")
-                .unwrap_or(config::MAX_IMAGE_DIMENSION_DEFAULT),
-            sources,
         }
     }
 }
@@ -554,20 +496,246 @@ impl FrozenRuntimeSources {
     /// 只接受经 [`Self::capture`] / [`Self::validate`] 构造的实例；`Default` 是
     /// 空表，等价于「没有固定来源」。
     pub fn resolve(&self, settings: &Settings) -> EffectiveRuntimeSettings {
-        let mut values = BTreeMap::new();
         let mut sources = BTreeMap::new();
-        for field in FIELDS {
-            let (value, source) = match self.values.get(field.key) {
-                Some(frozen) => (frozen.value.clone(), frozen.source),
-                None => match settings_value(settings, field.key) {
-                    Some(value) => (value, ValueSource::Settings),
-                    None => (default_value(field.key), ValueSource::Default),
-                },
-            };
-            values.insert(field.key.to_string(), value);
-            sources.insert(field.key.to_string(), source);
+
+        let (max_turns, source) = resolve_field(
+            self.values.get("agent.max_turns"),
+            || settings.agent.max_turns,
+            |value| value.as_u64().and_then(|value| u32::try_from(value).ok()),
+            0,
+            config::MAX_TURNS_DEFAULT,
+        );
+        sources.insert("agent.max_turns".to_string(), source);
+
+        let (max_direct_children, source) = resolve_field(
+            self.values.get("agent.max_direct_children"),
+            || settings.agent.max_direct_children,
+            |value| value.as_u64().and_then(|value| u16::try_from(value).ok()),
+            0,
+            config::DIRECT_CHILDREN_DEFAULT,
+        );
+        sources.insert("agent.max_direct_children".to_string(), source);
+
+        let (max_resident_subagents, source) = resolve_field(
+            self.values.get("agent.max_resident_subagents"),
+            || settings.agent.max_resident_subagents,
+            |value| value.as_u64().and_then(|value| u16::try_from(value).ok()),
+            0,
+            config::RESIDENT_SUBAGENTS_DEFAULT,
+        );
+        sources.insert("agent.max_resident_subagents".to_string(), source);
+
+        let (system_prompt, source) = resolve_optional_field(
+            self.values.get("agent.system_prompt"),
+            || settings.agent.system_prompt.clone(),
+            |value| value.as_str().map(str::to_string),
+        );
+        sources.insert("agent.system_prompt".to_string(), source);
+
+        let (skills_catalog_budget, source) = resolve_field(
+            self.values.get("agent.skills_catalog_budget"),
+            || settings.agent.skills_catalog_budget,
+            |value| value.as_u64().and_then(|value| usize::try_from(value).ok()),
+            0,
+            config::SKILLS_CATALOG_BUDGET_DEFAULT,
+        );
+        sources.insert("agent.skills_catalog_budget".to_string(), source);
+
+        let (compact_ratio, source) = resolve_field(
+            self.values.get("compact.ratio"),
+            || settings.compact.ratio,
+            |value| value.as_u64().and_then(|value| u32::try_from(value).ok()),
+            config::COMPACT_RATIO_DEFAULT,
+            config::COMPACT_RATIO_DEFAULT,
+        );
+        sources.insert("compact.ratio".to_string(), source);
+
+        let (max_context_length, source) = resolve_optional_field(
+            self.values.get("compact.max_context_length"),
+            || settings.compact.max_context_length,
+            |value| value.as_u64().and_then(|value| u32::try_from(value).ok()),
+        );
+        sources.insert("compact.max_context_length".to_string(), source);
+
+        let (compact_user_budget_tokens, source) = resolve_field(
+            self.values.get("compact.user_budget_tokens"),
+            || settings.compact.user_budget_tokens,
+            |value| value.as_u64().and_then(|value| usize::try_from(value).ok()),
+            0,
+            config::COMPACT_USER_BUDGET_DEFAULT,
+        );
+        sources.insert("compact.user_budget_tokens".to_string(), source);
+
+        let (compact_tool_budget_tokens, source) = resolve_field(
+            self.values.get("compact.tool_budget_tokens"),
+            || settings.compact.tool_budget_tokens,
+            |value| value.as_u64().and_then(|value| usize::try_from(value).ok()),
+            0,
+            config::COMPACT_TOOL_BUDGET_DEFAULT,
+        );
+        sources.insert("compact.tool_budget_tokens".to_string(), source);
+
+        let (sandbox, source) = resolve_field(
+            self.values.get("startup.sandbox"),
+            || {
+                settings
+                    .startup
+                    .sandbox
+                    .as_deref()
+                    .map(|text| config::parse_sandbox_mode(text).unwrap_or_default())
+            },
+            |value| value.as_str().and_then(config::parse_sandbox_mode),
+            yi_agent_tools::SandboxMode::default(),
+            yi_agent_tools::SandboxMode::default(),
+        );
+        sources.insert("startup.sandbox".to_string(), source);
+
+        let (notifications, source) = resolve_field(
+            self.values.get("tui.notifications"),
+            || {
+                settings
+                    .tui
+                    .notifications
+                    .as_deref()
+                    .map(|text| text != "false")
+            },
+            |value| Some(value.as_str() != Some("false")),
+            true,
+            true,
+        );
+        sources.insert("tui.notifications".to_string(), source);
+
+        let (terminal_title, source) = resolve_field(
+            self.values.get("tui.terminal_title"),
+            || {
+                settings
+                    .tui
+                    .terminal_title
+                    .as_deref()
+                    .map(|text| text != "false")
+            },
+            |value| Some(value.as_str() != Some("false")),
+            true,
+            true,
+        );
+        sources.insert("tui.terminal_title".to_string(), source);
+
+        let (notification_method, source) = resolve_field(
+            self.values.get("tui.notification_method"),
+            || {
+                settings
+                    .tui
+                    .notification_method
+                    .as_deref()
+                    .map(TuiNotificationMethod::from_str_lossy)
+            },
+            |value| {
+                Some(TuiNotificationMethod::from_str_lossy(
+                    value.as_str().unwrap_or("auto"),
+                ))
+            },
+            TuiNotificationMethod::Auto,
+            TuiNotificationMethod::Auto,
+        );
+        sources.insert("tui.notification_method".to_string(), source);
+
+        let (notification_condition, source) = resolve_field(
+            self.values.get("tui.notification_condition"),
+            || {
+                settings
+                    .tui
+                    .notification_condition
+                    .as_deref()
+                    .map(TuiNotificationCondition::from_str_lossy)
+            },
+            |value| {
+                Some(TuiNotificationCondition::from_str_lossy(
+                    value.as_str().unwrap_or("unfocused"),
+                ))
+            },
+            TuiNotificationCondition::Unfocused,
+            TuiNotificationCondition::Unfocused,
+        );
+        sources.insert("tui.notification_condition".to_string(), source);
+
+        let (prevent_idle_sleep, source) = resolve_field(
+            self.values.get(crate::settings::PREVENT_IDLE_SLEEP_KEY),
+            || {
+                settings
+                    .power
+                    .prevent_idle_sleep
+                    .as_deref()
+                    .map(|text| !text.eq_ignore_ascii_case("false"))
+            },
+            |value| {
+                Some(
+                    value
+                        .as_str()
+                        .map(|text| !text.eq_ignore_ascii_case("false"))
+                        .unwrap_or(true),
+                )
+            },
+            true,
+            true,
+        );
+        sources.insert(crate::settings::PREVENT_IDLE_SLEEP_KEY.to_string(), source);
+
+        let (idle_grace_minutes, source) = resolve_field(
+            self.values.get("power.idle_grace_minutes"),
+            || settings.power.idle_grace_minutes,
+            |value| value.as_u64(),
+            crate::settings::POWER_IDLE_GRACE_MINUTES_DEFAULT,
+            crate::settings::POWER_IDLE_GRACE_MINUTES_DEFAULT,
+        );
+        sources.insert("power.idle_grace_minutes".to_string(), source);
+
+        let (remote_touch_minutes, source) = resolve_field(
+            self.values.get("power.remote_touch_minutes"),
+            || settings.power.remote_touch_minutes,
+            |value| value.as_u64(),
+            crate::settings::POWER_REMOTE_TOUCH_MINUTES_DEFAULT,
+            crate::settings::POWER_REMOTE_TOUCH_MINUTES_DEFAULT,
+        );
+        sources.insert("power.remote_touch_minutes".to_string(), source);
+
+        let (max_history_images, source) = resolve_optional_field(
+            self.values.get("vision.max_history_images"),
+            || settings.vision.max_history_images,
+            |value| value.as_u64().and_then(|value| u32::try_from(value).ok()),
+        );
+        sources.insert("vision.max_history_images".to_string(), source);
+
+        let (max_image_dimension, source) = resolve_field(
+            self.values.get("vision.max_image_dimension"),
+            || settings.vision.max_image_dimension,
+            |value| value.as_u64().and_then(|value| u32::try_from(value).ok()),
+            config::MAX_IMAGE_DIMENSION_DEFAULT,
+            config::MAX_IMAGE_DIMENSION_DEFAULT,
+        );
+        sources.insert("vision.max_image_dimension".to_string(), source);
+
+        EffectiveRuntimeSettings {
+            max_turns,
+            max_direct_children,
+            max_resident_subagents,
+            system_prompt,
+            skills_catalog_budget,
+            compact_ratio,
+            max_context_length,
+            compact_user_budget_tokens,
+            compact_tool_budget_tokens,
+            sandbox,
+            notifications,
+            terminal_title,
+            notification_method,
+            notification_condition,
+            prevent_idle_sleep,
+            idle_grace_minutes,
+            remote_touch_minutes,
+            max_history_images,
+            max_image_dimension,
+            sources,
         }
-        EffectiveRuntimeSettings::from_effective_values(&values, sources)
     }
 
     /// 测试专用：查一个冻结项（生产代码只经 `resolve` 使用本表）。
@@ -682,54 +850,50 @@ fn is_model_or_credential_key(key: &str) -> bool {
         || key.ends_with(".model")
 }
 
-/// settings 快照里的规范值；`None` = 该键未设置。
+/// 解析一个运行字段：冻结来源 > 当前 settings > 字段默认值。
 ///
-/// 直接委派 [`Settings::field_value`]：FIELDS 投影只有那里一份，本函数只保留
-/// 「必须区分 `Some`/`None`」这一层语义（`ValueSource::Settings` vs `Default`）。
-fn settings_value(settings: &Settings, key: &str) -> Option<Value> {
-    settings.field_value(key)
+/// `frozen` 命中时按旧口径解析其值，形状不符回落到 `malformed`（历史
+/// `unwrap_or_default` / `None` / 常量兜底），因此 `from_pairs` 构造的
+/// 畸形表也不会 panic；`settings` / `default` 层是强类型值，无需再解析。
+fn resolve_field<T>(
+    frozen: Option<&FrozenRuntimeValue>,
+    settings_value: impl FnOnce() -> Option<T>,
+    parse_frozen: impl FnOnce(&Value) -> Option<T>,
+    malformed: T,
+    default: T,
+) -> (T, ValueSource) {
+    if let Some(frozen) = frozen {
+        return (
+            parse_frozen(&frozen.value).unwrap_or(malformed),
+            frozen.source,
+        );
+    }
+    match settings_value() {
+        Some(value) => (value, ValueSource::Settings),
+        None => (default, ValueSource::Default),
+    }
 }
 
-/// 字段默认值的 JSON 形状：数字是 number，布尔选项仍是字符串，
-/// 未设置的 `system_prompt` 是 null。
-fn default_value(key: &str) -> Value {
-    match key {
-        "agent.max_turns" => Value::from(config::MAX_TURNS_DEFAULT),
-        "agent.max_direct_children" => Value::from(config::DIRECT_CHILDREN_DEFAULT),
-        "agent.max_resident_subagents" => Value::from(config::RESIDENT_SUBAGENTS_DEFAULT),
-        "agent.system_prompt" => Value::Null,
-        "agent.skills_catalog_budget" => Value::from(config::SKILLS_CATALOG_BUDGET_DEFAULT as u64),
-        "compact.ratio" => Value::from(config::COMPACT_RATIO_DEFAULT),
-        // 未设置的软上限在 JSON 里如实表达为 null：跟随模型声明窗口。
-        "compact.max_context_length" => Value::Null,
-        "compact.user_budget_tokens" => Value::from(config::COMPACT_USER_BUDGET_DEFAULT as u64),
-        "compact.tool_budget_tokens" => Value::from(config::COMPACT_TOOL_BUDGET_DEFAULT as u64),
-        "startup.sandbox" => {
-            Value::String(yi_agent_tools::SandboxMode::default().as_str().to_string())
-        }
-        "tui.notifications" => Value::String("true".to_string()),
-        "tui.terminal_title" => Value::String("true".to_string()),
-        "tui.notification_method" => Value::String("auto".to_string()),
-        "tui.notification_condition" => Value::String("unfocused".to_string()),
-        "power.prevent_idle_sleep" => Value::String("true".to_string()),
-        "power.idle_grace_minutes" => {
-            Value::from(crate::settings::POWER_IDLE_GRACE_MINUTES_DEFAULT)
-        }
-        "power.remote_touch_minutes" => {
-            Value::from(crate::settings::POWER_REMOTE_TOUCH_MINUTES_DEFAULT)
-        }
-        // 张数上限缺省是「不额外限制」，在 JSON 里如实表达为 null；长边永远
-        // 具体，缺省取 `config.rs` 的常量（不另写一份 2048）。
-        "vision.max_history_images" => Value::Null,
-        "vision.max_image_dimension" => Value::from(config::MAX_IMAGE_DIMENSION_DEFAULT),
-        _ => Value::Null,
+/// 同 [`resolve_field`]，但字段类型本身是 `Option`：畸形冻结值回落到 `None`
+/// （历史口径），settings / default 层都保持 `Option` 语义。
+fn resolve_optional_field<T>(
+    frozen: Option<&FrozenRuntimeValue>,
+    settings_value: impl FnOnce() -> Option<T>,
+    parse_frozen: impl FnOnce(&Value) -> Option<T>,
+) -> (Option<T>, ValueSource) {
+    if let Some(frozen) = frozen {
+        return (parse_frozen(&frozen.value), frozen.source);
+    }
+    match settings_value() {
+        Some(value) => (Some(value), ValueSource::Settings),
+        None => (None, ValueSource::Default),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::Settings;
+    use crate::settings::{FIELDS, Settings};
 
     /// 全 19 字段的表驱动覆盖：默认、settings、override/env、逐级撤掉。
     #[test]
