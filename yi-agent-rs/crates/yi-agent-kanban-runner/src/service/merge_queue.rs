@@ -482,6 +482,47 @@ impl BoardService {
         }
     }
 
+    /// 自动合并开启时，把所有未手动退队的 `AwaitingMerge` 卡片按 `(order, id)` 顺序排进合并队列。
+    ///
+    /// 先用只读严格读检查是否有候选卡，没有就直接返回，避免每拍空转写盘。
+    pub(super) fn enqueue_auto_merges(&self) {
+        let board = match persist::load_board_strict(&self.state_dir.join("board.json")) {
+            Ok(board) => board,
+            Err(error) => {
+                eprintln!("yi-agent kanban: {error}");
+                return;
+            }
+        };
+        let has_candidate = board
+            .cards()
+            .iter()
+            .any(|card| card.state == CardState::AwaitingMerge && !card.auto_merge_opt_out);
+        if !has_candidate {
+            return;
+        }
+        let now = chrono::Local::now();
+        if let Err(error) = persist::with_board(&self.state_dir, |board| {
+            let mut ids: Vec<(i64, CardId)> = board
+                .cards()
+                .iter()
+                .filter(|card| card.state == CardState::AwaitingMerge && !card.auto_merge_opt_out)
+                .map(|card| (card.order, card.id.clone()))
+                .collect();
+            ids.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, id) in ids {
+                board
+                    .transition(&id, CardState::MergeQueued)
+                    .map_err(|error| error.to_string())?;
+                if let Some(card) = board.get_mut(&id) {
+                    card.mark_merge_queued(now);
+                }
+            }
+            Ok(())
+        }) {
+            eprintln!("yi-agent kanban: auto-merge enqueue failed: {error}");
+        }
+    }
+
     /// 看板快照（克隆）：一次决策取一份，避免边决策边读到漂移的状态。
     ///
     /// 直接读盘（`persist::read_board`）而不是读内存：board.json 是唯一真相
@@ -1156,6 +1197,7 @@ impl BoardService {
                 .map_err(|error| error.to_string())?;
             if let Some(card) = board.get_mut(&id) {
                 card.mark_merge_queued(chrono::Local::now());
+                card.auto_merge_opt_out = false;
             }
             // 名次落在**写入之后**再数：入队时刻就是名次的第一个排序键，写之前
             // 只能猜。判据与幂等分支、`promote_merge_queue`、`list` 共用同一份。
@@ -1190,6 +1232,7 @@ impl BoardService {
                 .map_err(|error| error.to_string())?;
             if let Some(card) = board.get_mut(&id) {
                 card.clear_merge_queued();
+                card.auto_merge_opt_out = true;
             }
             Ok(())
         })

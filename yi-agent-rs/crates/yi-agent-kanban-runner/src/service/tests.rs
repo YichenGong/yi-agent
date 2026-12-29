@@ -7458,3 +7458,180 @@ fn stale_resume_settlement_keeps_or_releases_the_machine_slot() {
         "a card handed to human must release its machine slot"
     );
 }
+
+#[test]
+fn auto_merge_disabled_leaves_awaiting_merge_cards_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = project_with_worktree(dir.path());
+    let service = service_with_card(&root);
+    service
+        .set_state("card-1", CardState::AwaitingMerge, None)
+        .unwrap();
+
+    let action = service
+        .driver_step(&[], &[], Some(0), &DriverCapabilities::default())
+        .unwrap();
+    assert!(action.is_none());
+
+    let board = persist::read_board(&service.state_dir);
+    assert_eq!(
+        board.get(&CardId::new("card-1")).unwrap().state,
+        CardState::AwaitingMerge
+    );
+}
+
+#[test]
+fn auto_merge_enabled_enqueues_existing_awaiting_merge_cards() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = project_with_worktree(dir.path());
+    let service = service_with_card(&root);
+    // Set default_max_tasks = 0 so promote_merge_queue does not consume MergeQueued yet,
+    // allowing direct verification of enqueue_auto_merges ordering.
+    yi_agent_kanban_core::calendar::ConcurrencyCalendar {
+        default_max_tasks: 0,
+        auto_merge: true,
+        ..Default::default()
+    }
+    .save_global_in(&root.join("home"))
+    .unwrap();
+
+    service
+        .set_state("card-1", CardState::AwaitingMerge, None)
+        .unwrap();
+
+    let action = service
+        .driver_step(&[], &[], Some(0), &DriverCapabilities::default())
+        .unwrap();
+    assert!(action.is_none());
+
+    let board = persist::read_board(&service.state_dir);
+    let card = board.get(&CardId::new("card-1")).unwrap();
+    assert_eq!(card.state, CardState::MergeQueued);
+    assert!(card.merge_queued_at.is_some());
+}
+
+#[test]
+fn merge_cancel_opts_card_out_of_auto_merge_until_running_or_manual_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = project_with_worktree(dir.path());
+    let service = service_with_card(&root);
+    yi_agent_kanban_core::calendar::ConcurrencyCalendar {
+        default_max_tasks: 0,
+        auto_merge: true,
+        ..Default::default()
+    }
+    .save_global_in(&root.join("home"))
+    .unwrap();
+
+    service
+        .set_state("card-1", CardState::AwaitingMerge, None)
+        .unwrap();
+    service
+        .driver_step(&[], &[], Some(0), &DriverCapabilities::default())
+        .unwrap();
+    assert_eq!(
+        persist::read_board(&service.state_dir)
+            .get(&CardId::new("card-1"))
+            .unwrap()
+            .state,
+        CardState::MergeQueued
+    );
+
+    // Manual cancel opts the card out of auto-merge
+    service.merge_cancel("card-1").unwrap();
+    let after_cancel = persist::read_board(&service.state_dir)
+        .get(&CardId::new("card-1"))
+        .unwrap()
+        .clone();
+    assert_eq!(after_cancel.state, CardState::AwaitingMerge);
+    assert!(after_cancel.auto_merge_opt_out);
+
+    // Subsequent tick must NOT re-enqueue it
+    service
+        .driver_step(&[], &[], Some(0), &DriverCapabilities::default())
+        .unwrap();
+    assert_eq!(
+        persist::read_board(&service.state_dir)
+            .get(&CardId::new("card-1"))
+            .unwrap()
+            .state,
+        CardState::AwaitingMerge
+    );
+
+    // Moving back to Running clears opt-out; returning to AwaitingMerge re-enables auto-merge
+    service
+        .set_state("card-1", CardState::Running, None)
+        .unwrap();
+    assert!(
+        !persist::read_board(&service.state_dir)
+            .get(&CardId::new("card-1"))
+            .unwrap()
+            .auto_merge_opt_out
+    );
+    service
+        .set_state("card-1", CardState::AwaitingMerge, None)
+        .unwrap();
+    service
+        .driver_step(&[], &[], Some(0), &DriverCapabilities::default())
+        .unwrap();
+    assert_eq!(
+        persist::read_board(&service.state_dir)
+            .get(&CardId::new("card-1"))
+            .unwrap()
+            .state,
+        CardState::MergeQueued
+    );
+
+    // Manual merge_request also clears opt-out
+    service.merge_cancel("card-1").unwrap();
+    assert!(
+        persist::read_board(&service.state_dir)
+            .get(&CardId::new("card-1"))
+            .unwrap()
+            .auto_merge_opt_out
+    );
+    assert!(matches!(
+        service.merge_request("card-1").unwrap(),
+        MergeRequest::Queued { position: 0 }
+    ));
+    assert!(
+        !persist::read_board(&service.state_dir)
+            .get(&CardId::new("card-1"))
+            .unwrap()
+            .auto_merge_opt_out
+    );
+}
+
+#[test]
+fn auto_merge_does_not_enqueue_when_board_switch_is_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = project_with_worktree(dir.path());
+    let service = service_with_card(&root);
+    yi_agent_kanban_core::calendar::ConcurrencyCalendar {
+        default_max_tasks: 0,
+        auto_merge: true,
+        ..Default::default()
+    }
+    .save_global_in(&root.join("home"))
+    .unwrap();
+    yi_agent_kanban_core::switch::write_layer(
+        &root.join(".yi-agent/preferences.json"),
+        yi_agent_kanban_core::switch::SwitchValue::Disabled,
+    )
+    .unwrap();
+
+    service
+        .set_state("card-1", CardState::AwaitingMerge, None)
+        .unwrap();
+    let action = service
+        .driver_step(&[], &[], Some(0), &DriverCapabilities::default())
+        .unwrap();
+    assert!(action.is_none());
+    assert_eq!(
+        persist::read_board(&service.state_dir)
+            .get(&CardId::new("card-1"))
+            .unwrap()
+            .state,
+        CardState::AwaitingMerge
+    );
+}

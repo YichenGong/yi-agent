@@ -783,7 +783,13 @@ impl BoardService {
             };
             board
                 .set_detail(&id, detail)
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string())?;
+            if state == CardState::Running
+                && let Some(card) = board.get_mut(&id)
+            {
+                card.auto_merge_opt_out = false;
+            }
+            Ok(())
         })
     }
 
