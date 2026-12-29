@@ -51,6 +51,44 @@ function useLiveElapsed(startedAt: number | null): number | null {
   return Math.max(0, now - startedAt);
 }
 
+function FoldChevron({
+  direction,
+  rotated = false,
+  reduced = false,
+  slot,
+}: {
+  direction: "right" | "up";
+  rotated?: boolean;
+  reduced?: boolean;
+  slot: "top" | "bottom";
+}) {
+  const path =
+    direction === "right" ? "M6 3.5L10.5 8L6 12.5" : "M3.5 10L8 5.5L12.5 10";
+  const classes = [
+    "size-4 shrink-0",
+    !reduced && direction === "right" ? "motion-safe:transition-transform" : "",
+    rotated ? "rotate-90" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      data-turn-process-chevron={slot}
+      className={classes}
+    >
+      <path d={path} />
+    </svg>
+  );
+}
+
 export function TurnProcessFold({
   groupKey,
   isActive,
@@ -110,11 +148,8 @@ export function TurnProcessFold({
         data-turn-process-top-toggle=""
         aria-expanded={expanded}
         onClick={() => onToggle("top")}
-        className="flex w-full max-w-full items-center gap-1.5 rounded-md border border-line bg-raised/40 px-2.5 py-1 text-left text-xs text-fg-muted transition-colors hover:bg-raised/70"
+        className="group inline-flex max-w-full cursor-pointer items-center gap-1.5 border-0 bg-transparent px-0 py-0.5 text-left text-base leading-normal text-fg-muted transition-colors hover:text-fg focus-visible:rounded-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-fg-muted/40"
       >
-        <span aria-hidden="true" className="shrink-0">
-          {expanded ? "▾" : "▸"}
-        </span>
         {isActive && (
           <span
             aria-hidden="true"
@@ -127,15 +162,21 @@ export function TurnProcessFold({
               .join(" ")}
           />
         )}
-        <span className="min-w-0 flex-1 truncate">{title}</span>
+        <span className="min-w-0 truncate">{title}</span>
         {showStepsMeta && (
           <span
             data-turn-process-steps=""
-            className="shrink-0 text-[11px] text-fg-faint"
+            className="shrink-0 text-base text-fg-faint transition-colors group-hover:text-fg"
           >
             {stepsMeta}
           </span>
         )}
+        <FoldChevron
+          direction="right"
+          rotated={expanded}
+          reduced={reduced}
+          slot="top"
+        />
       </button>
       {expanded && (
         <div
@@ -149,12 +190,10 @@ export function TurnProcessFold({
               data-turn-process-bottom-toggle=""
               aria-expanded={true}
               onClick={() => onToggle("bottom")}
-              className="inline-flex items-center gap-1 rounded-md border border-line bg-raised/40 px-2 py-0.5 text-xs text-fg-muted transition-colors hover:bg-raised/70 hover:text-fg"
+              className="inline-flex cursor-pointer items-center gap-1.5 border-0 bg-transparent px-0 py-0.5 text-left text-base leading-normal text-fg-muted transition-colors hover:text-fg focus-visible:rounded-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-fg-muted/40"
             >
-              <span aria-hidden="true" className="shrink-0">
-                ▴
-              </span>
               <span>{t("chat.turnProcess.collapseBottom")}</span>
+              <FoldChevron direction="up" reduced={reduced} slot="bottom" />
             </button>
           </div>
         </div>
