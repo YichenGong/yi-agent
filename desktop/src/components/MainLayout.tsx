@@ -30,14 +30,13 @@ import type { ThreadTelemetrySnapshot } from "../lib/inferenceTelemetry";
 import type { PreviewState } from "../hooks/usePreviewState";
 import type { TranscriptWindowApi } from "../hooks/useTranscriptWindow";
 import type { ViewAnchor } from "../lib/viewAnchor";
-import type { ThreadStore, ThreadView } from "../lib/threadStore";
+import type { ThreadView } from "../lib/threadStore";
 import type { DraftInlineLink } from "../lib/inlineLinks";
 import type { ThreadMode } from "../lib/threadPermissionMode";
 import { DRAFT_ATTACHMENT_KEY, type DraftThread } from "../lib/draftThread";
 import { WorkspaceBubble } from "./WorkspaceBubble";
 import type { SubagentRailStore } from "../lib/subagents";
 import type { UseSideSession } from "../hooks/useSideSession";
-import type { ClientRegistry } from "../lib/clientRegistry";
 import type { ThreadStatus, TurnStatus } from "../lib/protocol";
 import type { SideCommand } from "../lib/sideCommands";
 import type { CurrentConversation } from "../lib/currentConversation";
@@ -71,6 +70,7 @@ import { ProjectKanban } from "./ProjectKanban";
 import { HomeHero } from "./HomeHero";
 import { CacheNotice } from "./CacheNotice";
 import { WorkspaceActionsProvider } from "../contexts/WorkspaceActionsContext";
+import { useAppServices } from "../contexts/AppServicesContext";
 import { SideBackBar } from "./SideBackBar";
 import { SideChatPanel } from "./SideChatPanel";
 import { ErrorBoundary } from "../ui/ErrorBoundary";
@@ -334,9 +334,6 @@ export interface MainLayoutModel {
     tr: TranslateFn;
     isMobile: boolean;
     activeSlotRef: { current: Slot };
-    registryRef: { current: ClientRegistry<RpcClient> };
-    clientRef: { current: RpcClient | null };
-    store: ThreadStore;
     cachedAt: { current: Map<string, number> };
     rejectImageRead: ImageReadCall;
     islandEnabled: boolean | null;
@@ -511,9 +508,6 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     tr,
     isMobile,
     activeSlotRef,
-    registryRef,
-    clientRef,
-    store,
     cachedAt,
     rejectImageRead,
     islandEnabled,
@@ -528,6 +522,17 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     appVersion,
     restartSidecar,
   } = model.misc;
+  /*
+   * `store` 与按槽位的注册表已经由 `AppServicesContext` 以稳定身份提供
+   * （`App.tsx` 的 `useMemo(..., [])`），不再经 `misc` 逐字段透传——两者都是
+   * 整应用共享的稳定句柄，正是那份上下文存在的理由。
+   */
+  const { store, registry: registryRef, rpc } = useAppServices();
+  /*
+   * `clientRef.current` 的读取口同样是共享服务里的 `rpc()`（`App.tsx` 里它就是
+   * `() => clientRef.current`）：同一份 ref，经 Context 取比再透传一个
+   * `{ current }` 字段更符合「稳定句柄走 Context」的约定。
+   */
 
   /*
    * 右侧详情栏的**常驻**入口：收起动作够不着的地方必须
@@ -922,14 +927,14 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
       <RemoteDirPicker
         open={remotePickerOpen}
         serverLabel={activeRemoteEnvironment?.label ?? activeSlot}
-        client={registryRef.current.get(activeSlot) ?? null}
+        client={registryRef.get(activeSlot) ?? null}
         onSelect={selectRemoteDir}
         onClose={closeRemotePicker}
       />
       {prefs.onboarding.needed && (
         <OnboardingWizard
           reasons={prefs.onboarding.reasons}
-          call={(m, p) => (clientRef.current as RpcClient).request(m, p)}
+          call={(m, p) => (rpc() as RpcClient).request(m, p)}
           onDone={() => {
             prefs.setOnboarding({ needed: false, reasons: [] });
             // 新配置要重启侧车才生效（cfg/清单在启动时读入）。宿主重启后会经
@@ -948,7 +953,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
         <OnboardingWizard
           targetServer={activeRemoteEnvironment}
           reasons={["model"]}
-          call={(m, p) => (clientRef.current as RpcClient).request(m, p)}
+          call={(m, p) => (rpc() as RpcClient).request(m, p)}
           onDone={() => {
             setRemoteNeedsModels(false);
             // 远端侧车在每次新会话时读清单，无需重启；刷一次下拉即可。
@@ -1088,7 +1093,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                   // 打开列表等于用户说「我要看最新的列表」：已连接就顺手对账一次，
                   // 兜住其它端改过列表而本端没收到（或漏收）通知的情况。离线时不发
                   // ——`refreshThreads` 走 `rpc()`，没有客户端时只会安静地返回 null。
-                  if (clientRef.current !== null && status === "connected") {
+                  if (rpc() !== null && status === "connected") {
                     void sess.refreshThreads();
                     void refreshKanbanAdded();
                   }
@@ -1402,9 +1407,9 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                               // 的请求。`sourceSlot` 由路由在收到时盖上；老路径（没有
                               // 来源戳）按当前活动槽位兜底。
                               const target =
-                                registryRef.current.get(
+                                registryRef.get(
                                   approval.sourceSlot ?? activeSlotRef.current,
-                                ) ?? clientRef.current;
+                                ) ?? rpc();
                               await target?.respond(approval.id, decision);
                             } catch (e) {
                               store.setSessionError(
@@ -1629,7 +1634,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                 output: proc.processOutput,
                 onKill: async () => {
                   try {
-                    await clientRef.current?.request("process/kill", {
+                    await rpc()?.request("process/kill", {
                       thread_id: sess.currentId,
                       process_id: proc.openProcessId,
                     });

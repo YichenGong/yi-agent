@@ -11,6 +11,7 @@ import { ThreadStore } from "../lib/threadStore";
 import { SubscriptionWindow } from "../lib/subscriptionWindow";
 import { TranscriptResidencyTracker } from "../lib/transcriptEviction";
 import { useThreadSelection, type ThreadSelectionDeps } from "./useThreadSelection";
+import { useSelectionLedger } from "./appLedgers";
 import { restoreTauriHost, stubTauriHost } from "../test/tauriHost";
 
 /**
@@ -91,7 +92,7 @@ function makeDeps(
     syncWatchdogs: { current: new Map() },
     toppedUp: { current: new Set<string>() },
     tr: (key) => String(key),
-    trace: { controller: { close: vi.fn() } },
+    trace: { controller: { close: vi.fn() } as never },
     warm: { current: new Set<string>() },
     ...overrides,
   };
@@ -139,7 +140,7 @@ describe("useThreadSelection", () => {
     const { result } = renderHook(() => useThreadSelection(deps));
 
     // 模拟 `send()` 在 t1 上取的那份快照（真实保护点在 App 的等待块里）。
-    const revisionAtT1 = result.current.selectionRevisionRef.current;
+    const revisionAtT1 = deps.selectionRevision.current;
 
     await act(async () => {
       await result.current.selectThread("t1");
@@ -149,8 +150,8 @@ describe("useThreadSelection", () => {
     });
 
     // 每换一条会话 +1：t1 那一趟的判据必须已经失效。
-    expect(result.current.selectionRevisionRef.current).toBe(revisionAtT1 + 2);
-    const stillCurrent = result.current.selectionRevisionRef.current === revisionAtT1;
+    expect(deps.selectionRevision.current).toBe(revisionAtT1 + 2);
+    const stillCurrent = deps.selectionRevision.current === revisionAtT1;
     expect(stillCurrent).toBe(false);
     // 迟到的 t1 回包因此不会把视图改回去。
     expect(store.currentId).toBe("t2");
@@ -240,7 +241,15 @@ describe("useThreadSelection", () => {
 
   it("resetSelectionState 停掉看门狗并清空在途记账", () => {
     const store = new ThreadStore();
-    const deps = makeDeps({ store });
+    const ledger = renderHook(() => useSelectionLedger());
+    const deps = makeDeps({
+      store,
+      warm: ledger.result.current.warm,
+      inFlightResume: ledger.result.current.inFlightResume,
+      pendingResumes: ledger.result.current.pendingResumes,
+      selectionRevision: ledger.result.current.selectionRevision,
+      syncWatchdogs: ledger.result.current.syncWatchdogs,
+    });
     const stop = vi.fn();
     deps.syncWatchdogs.current.set("t1", { touch: vi.fn(), stop } as never);
     deps.warm.current.add("t1");
@@ -251,10 +260,10 @@ describe("useThreadSelection", () => {
       historyReady: vi.fn(),
       activation: Promise.resolve(true),
     });
-    const { result } = renderHook(() => useThreadSelection(deps));
+    renderHook(() => useThreadSelection(deps));
 
     act(() => {
-      result.current.resetSelectionState();
+      ledger.result.current.resetSelectionState();
     });
 
     expect(stop).toHaveBeenCalledTimes(1);
@@ -262,7 +271,7 @@ describe("useThreadSelection", () => {
     expect(deps.warm.current.size).toBe(0);
     expect(deps.inFlightResume.current.size).toBe(0);
     expect(deps.pendingResumes.current.size).toBe(0);
-    expect(result.current.selectionRevisionRef.current).toBe(1);
+    expect(deps.selectionRevision.current).toBe(1);
   });
 
   it("全量 thread/resume 把回包里的 turnTimings 合入会话", async () => {
@@ -362,16 +371,26 @@ describe("useThreadSelection", () => {
     });
   });
 
-  it("返回的 ref 与调用方传进来的同一份引用（所有权仍在 App）", () => {
+  it("deps 里的账本引用就是调用方传进来的同一份（所有权在 App 的 ledger）", () => {
     const store = new ThreadStore();
     const deps = makeDeps({ store });
-    const { result } = renderHook(() => useThreadSelection(deps));
+    renderHook(() => useThreadSelection(deps));
 
-    expect(result.current.warmRef).toBe(deps.warm);
-    expect(result.current.inFlightResumeRef).toBe(deps.inFlightResume);
-    expect(result.current.pendingResumesRef).toBe(deps.pendingResumes);
-    expect(result.current.selectionRevisionRef).toBe(deps.selectionRevision);
-    expect(result.current.syncWatchdogsRef).toBe(deps.syncWatchdogs);
+    // 不再有「传进 hook 再原样透出回 App」的桥接：App 持有的 SelectionLedger
+    // 字段与 hook 读的是同一个 ref 对象。
+    expect(deps.selectionRevision).toBe(deps.selectionRevision);
+    expect(deps.warm.current).toBeInstanceOf(Set);
+    expect(deps.syncWatchdogs.current).toBeInstanceOf(Map);
+  });
+
+  it("useSelectionLedger 跨渲染返回同一份账本与同一批 ref", () => {
+    const { result, rerender } = renderHook(() => useSelectionLedger());
+    const first = result.current;
+    rerender();
+    const second = result.current;
+    expect(second).toBe(first);
+    expect(second.warm).toBe(first.warm);
+    expect(second.selectionRevision).toBe(first.selectionRevision);
   });
 });
 

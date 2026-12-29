@@ -11,6 +11,11 @@
  * 依赖数组与搬移前一致：它们作为回调传进 `ChatView`，每次渲染换身份会击穿
  * `ChatItem` 的 memo。
  */
+import type {
+  ConnectionContext,
+  ContentCacheLedger,
+  SelectionLedger,
+} from "./appLedgers";
 import { useCallback, useEffect, useState } from "react";
 
 import {
@@ -42,9 +47,8 @@ import type {
 } from "../lib/protocol";
 import type { CompactStats } from "../lib/session";
 import { canRunSlashDuringTurn, SLASH_COMMANDS } from "../lib/slash";
-import type { ThreadStore, ThreadView } from "../lib/threadStore";
+import type { ThreadView } from "../lib/threadStore";
 import type { RpcClient } from "../lib/rpc";
-import type { TranslateFn } from "../lib/i18n";
 import { buildUsageReport } from "../lib/usageCommand";
 import {
   buildContextAnchor,
@@ -130,15 +134,25 @@ type SendInternalOpts = {
   quotesOverride?: PendingQuote[];
 };
 
-export interface ComposerActionsDeps {
-  clientRef: { current: RpcClient | null };
-  store: ThreadStore;
+/**
+ * `useComposerActions` 的依赖 = 三份领域账本的窄切片 + 本 hook 专属的渲染
+ * 快照/App 闭包。
+ */
+export interface ComposerActionsDeps
+  extends Pick<
+      ConnectionContext,
+      "clientRef" | "store" | "listSyncedRef" | "tr"
+    >,
+    Pick<
+      SelectionLedger,
+      "warm" | "inFlightResume" | "pendingResumes" | "selectionRevision"
+    >,
+    Pick<ContentCacheLedger, "cachedAt" | "deleteCachedContent"> {
   /** 连接状态（桌面端本地模式下用它判断是否已连上侧车）。 */
   status: string;
   offline: boolean;
   /** 远端移动端：斜杠命令在回合运行中的限制只对桌面生效。 */
   isMobile: boolean;
-  listSyncedRef: { current: boolean };
   /**
    * 轻量激活的**最新**实现。传 ref 而不是函数本身：`runCompact` 被 `useCallback`
    * 固定在 `[store]` 上，闭包捕获的函数会被冻在首次渲染那一版；搬移前读的也是
@@ -151,14 +165,8 @@ export interface ComposerActionsDeps {
     id: string,
     opts?: { reveal?: boolean; forceResume?: boolean },
   ) => Promise<unknown>;
-  pendingResumes: { current: Map<string, { activation: Promise<boolean> }> };
-  selectionRevision: { current: number };
   /** 旁支会话句柄；`active !== null` 表示侧栏正开着一条旁支。 */
   sideSessionRef: { current: { active: unknown } };
-  warm: { current: Set<string> };
-  inFlightResume: { current: Set<string> };
-  cachedAt: { current: Map<string, number> };
-  deleteCachedContent: (id: string) => void;
   pending: Record<string, PendingAttachment[]>;
   setPending: (
     update: (
@@ -181,7 +189,6 @@ export interface ComposerActionsDeps {
   /** 转发到当前活动 client 的 RPC 接缝（图片上传走 `image/upload`）。 */
   rpcCall: RpcCall;
   maybePrewarmRuntime: (id: string) => void;
-  tr: TranslateFn;
   /** 当前草稿态（null = 不在草稿态）。草稿提交、附件归属都据它分流。 */
   draftThread?: DraftThread | null;
   /** 草稿提交时若 cwd 为 null：唤起目录选择并返回选中路径（取消为 null）。 */

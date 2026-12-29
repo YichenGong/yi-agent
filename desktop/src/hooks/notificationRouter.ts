@@ -1,7 +1,11 @@
+import type {
+  ConnectionContext,
+  ContentCacheLedger,
+  SelectionLedger,
+} from "./appLedgers";
 import type { RpcClient } from "../lib/rpc";
 import type { SelectPath } from "../lib/handshakePerf";
 import { LOCAL_SLOT, type Slot } from "../lib/slots";
-import type { ThreadStore } from "../lib/threadStore";
 import type { useSettingsState } from "./useSettingsState";
 import type { useSessionState } from "./useSessionState";
 import type { useProcessState } from "./useProcessState";
@@ -216,21 +220,29 @@ function persistThreadId(n: Notification): string | null {
  * 要么写全（每次渲染换新身份，把下游 effect 拖进重跑）。故保留「调用方在
  * effect 里现建」的形式：依赖由参数显式传入，`tsc` 保证一个不漏。
  */
-export interface NotificationRouterDeps {
-  activeSlotRef: React.MutableRefObject<Slot>;
+/**
+ * `createNotificationRouter` 的依赖 = 领域账本的窄切片 + 本模块专属的渲染快照
+ * `/ App` 闭包。
+ *
+ * `sess` / `prefs` / `proc` 是渲染快照（按帧重建的 state 聚合），不进账本。
+ */
+export interface NotificationRouterDeps
+  extends Pick<
+      ConnectionContext,
+      "activeSlotRef" | "store" | "subWindow"
+    >,
+    Pick<SelectionLedger, "toppedUp" | "warm">,
+    Pick<
+      ContentCacheLedger,
+      "schedulePersist" | "markThreadRead"
+    > {
   sess: SessionState;
   prefs: SettingsState;
   proc: ProcessState;
   railStore: SubagentRailStore;
-  store: ThreadStore;
-  subWindow: React.MutableRefObject<SubscriptionWindow>;
-  toppedUp: React.MutableRefObject<Set<string>>;
-  warm: React.MutableRefObject<Set<string>>;
   setStatus: (v: string) => void;
   /** 与握手同口径：只存用户覆盖项，默认名由 `App` 按当前 locale 现算。 */
   setTagOverrides: (v: Record<string, string>) => void;
-  markThreadRead: (id: string) => void;
-  schedulePersist: (id: string) => void;
   /**
    * 服务端列表是否已对账（`thread/listAll` 成功）。
    *

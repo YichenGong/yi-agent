@@ -14,12 +14,10 @@
  * `syncWatchdogs` 仍归调用方所有：它们同时被连接生命周期、看门狗与重连重置
  * 路径读写，由 `App` 创建后传进来，这里只负责读写同一份引用。
  */
-import { useCallback } from "react";
-import type { AsyncContentStore } from "../lib/contentStore";
-import type { ContentMetaItem } from "../lib/contentMetaIndex";
-import type { SelectPath } from "../lib/handshakePerf";
-import type { TranslateFn } from "../lib/i18n";
 import { isRemoteClient } from "../lib/platform";
+import type { SelectPath } from "../lib/handshakePerf";
+import { createWatchdog, SYNC_IDLE_TIMEOUT_MS, type Watchdog } from "../lib/syncWatchdog";
+import type { ThreadView as ThreadView_ } from "../lib/threadStore";
 import {
   adoptReadFields,
   adoptReadPayloadIntoView,
@@ -56,15 +54,13 @@ import {
 import type { RpcClient } from "../lib/rpc";
 import { writeSelectedThread } from "../lib/selectedThread";
 import type { Session } from "../lib/session";
-import type { Slot } from "../lib/slots";
-import { SubscriptionWindow } from "../lib/subscriptionWindow";
-import type { SyncAction } from "../lib/syncPlan";
-import { createWatchdog, SYNC_IDLE_TIMEOUT_MS, type Watchdog } from "../lib/syncWatchdog";
-import type { ThreadStore, ThreadView as ThreadView_ } from "../lib/threadStore";
-import type { TranscriptResidencyTracker } from "../lib/transcriptEviction";
-import type { PersistOptions, PersistOutcome } from "../lib/contentStore";
 import { DEFAULT_LIMITS } from "../lib/transcriptWindow";
 import type { PrefetchedTail } from "./handshakeRecovery";
+import type {
+  ConnectionContext,
+  ContentCacheLedger,
+  SelectionLedger,
+} from "./appLedgers";
 
 /** `selectThread` 的可选开关（原内联参数类型的具名版）。 */
 export interface SelectThreadOptions {
@@ -98,8 +94,42 @@ export interface ThreadSelectionProcessState {
   ) => void;
 }
 
-export interface ThreadSelectionDeps {
-  activeSlotRef: { current: Slot };
+/**
+ * `useThreadSelection` 的依赖 = 三份领域账本的窄切片 + 本 hook 专属的渲染
+ * 快照/App 闭包。
+ *
+ * 共享引用全部从账本 `Pick`，不再逐字段手抄：字段形状变了由账本的唯一声明
+ * 兜底，漏接仍是 tsc 编译错误。
+ */
+export interface ThreadSelectionDeps
+  extends Pick<
+      ConnectionContext,
+      "store" | "clientRef" | "activeSlotRef" | "subWindow" | "tr" | "trace"
+    >,
+    Pick<
+      SelectionLedger,
+      | "warm"
+      | "inFlightResume"
+      | "pendingResumes"
+      | "selectionRevision"
+      | "syncWatchdogs"
+      | "toppedUp"
+    >,
+    Pick<
+      ContentCacheLedger,
+      | "getContentStore"
+      | "cacheMetaRef"
+      | "cachedAt"
+      | "persistedFp"
+      | "confirmedHistory"
+      | "evictedTranscripts"
+      | "syncPlanRef"
+      | "residencyRef"
+      | "syncMetaIndex"
+      | "flushContent"
+      | "prefillFromCache"
+      | "markThreadRead"
+    > {
   adoptReadItems: (
     id: string,
     view: ThreadView_,
@@ -107,38 +137,17 @@ export interface ThreadSelectionDeps {
     response: ReadItemsResponse,
   ) => void;
   bumpNavRev: () => void;
-  cacheMetaRef: { current: Map<string, ContentMetaItem> };
-  cachedAt: { current: Map<string, number> };
   captureTranscriptRef: { current: (() => void) | null };
-  clientRef: { current: RpcClient | null };
-  confirmedHistory: { current: WeakSet<Session> };
   evictIdleTranscripts: (keepIds: readonly string[]) => void;
-  evictedTranscripts: { current: Set<string> };
   failSync: (id: string, error: string) => void;
-  flushContent: (
-    id: string,
-    options?: PersistOptions,
-  ) => Promise<PersistOutcome | null>;
-  getContentStore: () => AsyncContentStore;
-  inFlightResume: { current: Set<string> };
   isEvictedAndEmpty: (id: string) => boolean;
   isMobile: boolean;
   kanbanProject: string | null;
-  markThreadRead: (id: string) => void;
-  pendingResumes: { current: Map<string, {
-    token: string;
-    client: RpcClient;
-    historyReady: () => void;
-    activation: Promise<boolean>;
-  }> };
-  persistedFp: { current: Map<string, string> };
-  prefillFromCache: (id: string) => void;
+  /** `useProcessState` 的窄视图（进程列表与详情面板）。 */
   proc: ThreadSelectionProcessState;
-  residencyRef: { current: TranscriptResidencyTracker };
   revealNonce: { current: number };
-  selectionRevision: { current: number };
   sess: {
-      currentId: string | null;
+    currentId: string | null;
     currentIdRef: { current: string | null };
     pinned: ThreadSummary[];
     groups: WorkspaceGroup[];
@@ -151,21 +160,12 @@ export interface ThreadSelectionDeps {
   setKanbanProject: (threadId: string | null) => void;
   setRevealRequest: (request: { threadId: string; nonce: number } | null) => void;
   sideSessionRef: { current: { closeSide: (reason: string) => void } };
-  store: ThreadStore;
-  subWindow: { current: SubscriptionWindow };
-  syncMetaIndex: () => void;
-  syncPlanRef: { current: Map<string, { action: SyncAction; epoch: number }> };
-  syncWatchdogs: { current: Map<string, Watchdog> };
-  toppedUp: { current: Set<string> };
-  tr: TranslateFn;
   /** 从 `thread/listAll` 的列表里读回某会话的权限模式（`App.tsx` 的同名模块函数）。 */
   modeForThread: (
     groups: WorkspaceGroup[],
     pinned: ThreadSummary[],
     id: string,
   ) => ThreadMode | null;
-  trace: { controller: { close: () => void } };
-  warm: { current: Set<string> };
   /** 选中已有会话时退出新建草稿态（可选，省略时等同无草稿）。 */
   onClearDraft?: () => void;
 }
@@ -175,25 +175,6 @@ export interface ThreadSelection {
   loadOlderItems: (id: string) => Promise<void>;
   readTailIntoView: (id: string, target: Session, limit: number) => Promise<void>;
   ensureRuntimeActive: (id: string) => Promise<boolean>;
-  /** `App` 的连接生命周期与重连重置共用这些引用，原样透出即可。 */
-  warmRef: { current: Set<string> };
-  inFlightResumeRef: { current: Set<string> };
-  pendingResumesRef: { current: Map<string, {
-    token: string;
-    client: RpcClient;
-    historyReady: () => void;
-    activation: Promise<boolean>;
-  }> };
-  selectionRevisionRef: { current: number };
-  syncWatchdogsRef: { current: Map<string, Watchdog> };
-  /**
-   * 重连换槽时清空内存态（配对成功路径）。
-   *
-   * 只清「本 hook 拥有的在途跟踪」：正文缓存、指纹与 plan 的清理归调用方
-   * （它们各有自己的 reset 语义）。看门狗必须 stop 再清，否则 15s 后它们会
-   * 对着一个已经重置的 store 报失败（设计 §6 不变量 5）。
-   */
-  resetSelectionState: () => void;
 }
 
 export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
@@ -1198,30 +1179,11 @@ export function useThreadSelection(deps: ThreadSelectionDeps): ThreadSelection {
   };
 
 
-  /**
-   * 配对成功后的内存重置：与 `onPaired` 里原来那段逐行等价。
-   *
-   * `notifyHistoryReady` / `notifySyncActivity` 是 App 里的桥接 ref，不在这里。
-   */
-  const resetSelectionState = useCallback((): void => {
-    warm.current.clear();
-    inFlightResume.current.clear();
-    pendingResumes.current.clear();
-    selectionRevision.current += 1;
-    for (const wd of syncWatchdogs.current.values()) wd.stop();
-    syncWatchdogs.current.clear();
-  }, [warm, inFlightResume, pendingResumes, selectionRevision, syncWatchdogs]);
 
   return {
     selectThread,
     loadOlderItems,
     readTailIntoView,
     ensureRuntimeActive,
-    warmRef: warm,
-    inFlightResumeRef: inFlightResume,
-    pendingResumesRef: pendingResumes,
-    selectionRevisionRef: selectionRevision,
-    syncWatchdogsRef: syncWatchdogs,
-    resetSelectionState,
   };
 }
