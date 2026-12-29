@@ -99,7 +99,8 @@ impl Tool for ViewImageTool {
             Err(e) => return ToolsError::ArgsParse(e).into(),
         };
 
-        let resolved = match resolve_and_check_roots(self.ctx.roots(), &args.path) {
+        let read_roots = self.ctx.read_roots();
+        let resolved = match resolve_and_check_roots(&read_roots, &args.path) {
             Ok(p) => p,
             Err(e) => return e.into(),
         };
@@ -330,6 +331,65 @@ mod tests {
             .call(serde_json::json!({"path": "../../etc/passwd"}))
             .await;
         assert!(result.is_error);
+    }
+
+    #[tokio::test]
+    async fn view_image_allows_image_inside_read_only_root_but_rejects_escape() {
+        let primary = TempDir::new().unwrap();
+        let skills = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        write_png(&skills.path().join("pic.png"), 8, 8);
+        write_png(&outside.path().join("secret.png"), 8, 8);
+
+        let tool = ViewImageTool::new(Arc::new(
+            ToolsContext::with_roots(vec![primary.path().to_path_buf()])
+                .with_read_only_roots(vec![skills.path().to_path_buf()]),
+        ));
+
+        let ok = tool
+            .call(serde_json::json!({"path": skills.path().join("pic.png").to_string_lossy()}))
+            .await;
+        assert!(
+            !ok.is_error,
+            "view_image must allow images inside read_only_roots: {ok:?}"
+        );
+        let (media_type, _) = base64_bytes(image_block(&ok));
+        assert_eq!(media_type, "image/png");
+
+        let escaped = tool
+            .call(serde_json::json!({"path": outside.path().join("secret.png").to_string_lossy()}))
+            .await;
+        assert!(
+            escaped.is_error,
+            "view_image must reject images outside all roots: {escaped:?}"
+        );
+        let escaped_text = format!("{escaped:?}");
+        assert!(escaped_text.contains("escapes root"), "got: {escaped_text}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn view_image_rejects_symlink_inside_read_only_root_pointing_outside() {
+        let primary = TempDir::new().unwrap();
+        let skills = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        write_png(&outside.path().join("secret.png"), 8, 8);
+        let link = skills.path().join("escape.png");
+        std::os::unix::fs::symlink(outside.path().join("secret.png"), &link).unwrap();
+
+        let tool = ViewImageTool::new(Arc::new(
+            ToolsContext::with_roots(vec![primary.path().to_path_buf()])
+                .with_read_only_roots(vec![skills.path().to_path_buf()]),
+        ));
+        let result = tool
+            .call(serde_json::json!({"path": link.to_string_lossy()}))
+            .await;
+        let text = format!("{result:?}");
+        assert!(
+            result.is_error,
+            "an escaping symlink inside a read-only root must be rejected: {text}"
+        );
+        assert!(text.contains("escapes root"), "got: {text}");
     }
 
     #[tokio::test]

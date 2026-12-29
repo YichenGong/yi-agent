@@ -74,10 +74,15 @@ impl Tool for GlobTool {
             Err(e) => return ToolsError::ArgsParse(e).into(),
         };
 
+        // `~/` 必须先展开：展开后 `~/...` 是绝对路径，会走下面「绝对值按原样解释」
+        // 的分支，而不再拼主根（否则会在工作区里找字面 `~` 目录）。
+        let expanded_pattern = crate::fs::path_util::expand_tilde(&args.pattern);
+        let expanded_path = args.path.as_deref().map(crate::fs::path_util::expand_tilde);
+
         let warn_unbounded_root_glob =
-            is_unbounded_root_recursive_scan(args.path.as_deref(), &args.pattern);
+            is_unbounded_root_recursive_scan(expanded_path.as_deref(), &expanded_pattern);
         // 绝对路径按原样解释（可落在根集任一根内）；相对路径一律拼**主根**。
-        let base = match &args.path {
+        let base = match expanded_path.as_deref() {
             Some(p) if Path::new(p).is_absolute() => PathBuf::from(p),
             Some(p) => self.ctx.root().join(p),
             None => self.ctx.root().to_path_buf(),
@@ -87,21 +92,25 @@ impl Tool for GlobTool {
         // entirely, so a pattern outside `base` is legal. We therefore walk
         // from the pattern's static prefix when it is absolute, and from
         // `base` otherwise.
-        let pattern = match glob::Pattern::new(&args.pattern) {
+        let pattern = match glob::Pattern::new(&expanded_pattern) {
             Ok(p) => p,
             Err(e) => return ToolsError::Glob(e).into(),
         };
         // `glob::Pattern` has no `is_absolute()`; the raw pattern is the only
         // reliable source for this bit.
-        let pattern_is_absolute = Path::new(&args.pattern).is_absolute();
+        let pattern_is_absolute = Path::new(&expanded_pattern).is_absolute();
 
         let walk_base = if pattern_is_absolute {
-            static_prefix(&args.pattern).unwrap_or_else(|| base.clone())
+            static_prefix(&expanded_pattern).unwrap_or_else(|| base.clone())
         } else {
             base.clone()
         };
 
-        let roots = self.ctx.roots().to_vec();
+        // 命中过滤（read_roots）：工作区 + 只读根都可命中。
+        // 展示（display_roots）：只相对**可写根**报相对路径；只读根内的命中
+        // 退回绝对路径，模型才能把该路径原样回传给 `read`（否则会错拼主根）。
+        let read_roots = self.ctx.read_roots();
+        let display_roots = self.ctx.roots().to_vec();
         let walk_base_for_scan = walk_base.clone();
         let pattern_for_scan = pattern.clone();
 
@@ -115,13 +124,13 @@ impl Tool for GlobTool {
             let (paths, timed_out) = scan(
                 &walk_base_for_scan,
                 &pattern_for_scan,
-                &roots,
+                &read_roots,
                 Some(deadline),
             );
             let shown: Vec<String> = paths
                 .iter()
                 .map(|path| {
-                    crate::context::relative_to_roots(&roots, path)
+                    crate::context::relative_to_roots(&display_roots, path)
                         .unwrap_or_else(|| crate::fs::path_util::display_path(path))
                 })
                 .collect();
@@ -701,6 +710,86 @@ mod tests {
         assert!(
             kept.iter().any(|p| p.ends_with("ok.rs")),
             "root-internal hit must survive, got {kept:?}"
+        );
+    }
+
+    // ---- read_only_roots 接入 / `~/` 展开 ----
+
+    /// 只读根内的命中必须报**绝对路径**（模型可原样回传给 `read`）；只读根不在
+    /// `display_roots`（可写根）里，所以相对化必然失败并退回 `display_path`。
+    /// 工作区内的命中仍保持相对路径。
+    #[tokio::test]
+    async fn glob_matches_read_only_root_and_reports_absolute_path() {
+        let primary = TempDir::new().unwrap();
+        let skills = TempDir::new().unwrap();
+        fs::write(primary.path().join("local.md"), "# local").unwrap();
+        fs::write(skills.path().join("ref.md"), "# skill ref").unwrap();
+
+        let ctx = Arc::new(
+            ToolsContext::with_roots(vec![primary.path().to_path_buf()])
+                .with_read_only_roots(vec![skills.path().to_path_buf()]),
+        );
+        let tool = GlobTool::new(ctx);
+
+        // 传规范路径（macOS 上 TempDir 的 `/var` 是 `/private/var` 的链接），
+        // 这样 walker 产出的命中路径与期望的规范绝对路径逐字一致。
+        let skills_root = skills.path().canonicalize().unwrap();
+        let result = tool
+            .call(serde_json::json!({
+                "pattern": "*.md",
+                "path": skills_root.to_string_lossy(),
+            }))
+            .await;
+        let text = text_result(&result);
+        assert!(!result.is_error, "got: {text}");
+        let expected_abs = skills_root.join("ref.md").to_string_lossy().to_string();
+        assert!(
+            text.lines().any(|line| line == expected_abs),
+            "read-only-root match must be reported as an absolute path, got: {text}"
+        );
+
+        // 工作区内的命中仍是相对路径。
+        let workspace = tool.call(serde_json::json!({"pattern": "*.md"})).await;
+        let workspace_text = text_result(&workspace);
+        assert!(
+            workspace_text.lines().any(|line| line == "local.md"),
+            "workspace match must stay relative, got: {workspace_text}"
+        );
+        assert!(
+            !workspace_text.contains(&*primary.path().to_string_lossy()),
+            "workspace match must not be absolute, got: {workspace_text}"
+        );
+    }
+
+    /// `~/` 必须先展开：工作区里故意放一个字面 `~` 目录。若 `~/` 未展开，
+    /// 相对 pattern 会命中这个字面目录并输出 `~/...`；展开了则 pattern 变成
+    /// 绝对路径，指向真实 home 下的不存在目录，结果必为 `no matches`。
+    #[tokio::test]
+    async fn glob_expands_tilde_in_pattern() {
+        let Some(home) = yi_agent_paths::os_home() else {
+            return; // 无 HOME 时 `~/` 不展开，这条断言不适用。
+        };
+        let dir_name = ".yi-agent-tools-tilde-glob-nonexistent";
+        assert!(
+            !home.join(dir_name).exists(),
+            "test home subdir must not exist: {}",
+            home.join(dir_name).display()
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let literal_tilde = tmp.path().join("~").join(dir_name);
+        fs::create_dir_all(&literal_tilde).unwrap();
+        fs::write(literal_tilde.join("ref.md"), "# literal tilde").unwrap();
+
+        let tool = make_tool(&tmp);
+        let result = tool
+            .call(serde_json::json!({"pattern": format!("~/{dir_name}/*.md")}))
+            .await;
+
+        let text = text_result(&result);
+        assert_eq!(
+            text, "no matches",
+            "`~/` must expand to $HOME, not match a literal `~` dir in the workspace: {text}"
         );
     }
 }

@@ -263,4 +263,82 @@ mod tests {
             );
         }
     }
+
+    // ---- edit 严格拒绝 read_only_roots / `~/` 逃逸 ----
+
+    fn edit_tool_with_read_only_skills(primary: &TempDir, skills: &TempDir) -> EditTool {
+        EditTool::new(Arc::new(
+            ToolsContext::with_roots(vec![primary.path().to_path_buf()])
+                .with_read_only_roots(vec![skills.path().to_path_buf()]),
+        ))
+    }
+
+    /// `read_only_roots` 绝不能进入 `edit` 的根集：原文件必须原样保留。
+    #[tokio::test]
+    async fn edit_rejects_path_inside_read_only_root() {
+        let primary = TempDir::new().unwrap();
+        let skills = TempDir::new().unwrap();
+        let target = skills.path().join("ref.md");
+        fs::write(&target, "original content").unwrap();
+        let tool = edit_tool_with_read_only_skills(&primary, &skills);
+
+        let result = tool
+            .call(serde_json::json!({
+                "path": target.to_string_lossy(),
+                "old_string": "original",
+                "new_string": "hacked"
+            }))
+            .await;
+
+        assert!(result.is_error, "got: {result:?}");
+        assert!(
+            format!("{result:?}").contains("escapes root"),
+            "got: {result:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "original content",
+            "edit must not modify a file inside a read-only root"
+        );
+    }
+
+    /// `~/` 路径展开后落在根集之外必须被拒，且**不得**在工作区里建字面 `~` 目录。
+    #[tokio::test]
+    async fn edit_rejects_tilde_path_outside_roots_without_creating_literal_tilde_dir() {
+        let Some(home) = yi_agent_paths::os_home() else {
+            return; // 无 HOME 时 `~/` 不展开，这条断言不适用。
+        };
+        let dir_name = "yi-agent-tools-edit-tilde-nonexistent";
+        assert!(
+            !home.join(dir_name).exists(),
+            "test home subdir must not exist: {}",
+            home.join(dir_name).display()
+        );
+
+        let primary = TempDir::new().unwrap();
+        let skills = TempDir::new().unwrap();
+        let tool = edit_tool_with_read_only_skills(&primary, &skills);
+
+        let result = tool
+            .call(serde_json::json!({
+                "path": format!("~/{dir_name}/foo.md"),
+                "old_string": "a",
+                "new_string": "b"
+            }))
+            .await;
+
+        assert!(result.is_error, "got: {result:?}");
+        assert!(
+            format!("{result:?}").contains("escapes root"),
+            "got: {result:?}"
+        );
+        assert!(
+            !primary.path().join("~").exists(),
+            "edit must not create a literal `~` directory in the workspace"
+        );
+        assert!(
+            !home.join(dir_name).exists(),
+            "edit must not create directories under the real home"
+        );
+    }
 }

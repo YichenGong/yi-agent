@@ -65,7 +65,8 @@ impl Tool for ReadTool {
             Err(e) => return ToolsError::ArgsParse(e).into(),
         };
 
-        let resolved = match resolve_and_check_roots(self.ctx.roots(), &args.path) {
+        let read_roots = self.ctx.read_roots();
+        let resolved = match resolve_and_check_roots(&read_roots, &args.path) {
             Ok(p) => p,
             Err(e) => return e.into(),
         };
@@ -222,5 +223,97 @@ mod tests {
             .await;
         // Should not panic; should return success with empty content
         assert!(!result.is_error);
+    }
+
+    fn read_tool_with_read_only_roots(primary: &TempDir, skills: &TempDir) -> ReadTool {
+        ReadTool::new(Arc::new(
+            ToolsContext::with_roots(vec![primary.path().to_path_buf()])
+                .with_read_only_roots(vec![skills.path().to_path_buf()]),
+        ))
+    }
+
+    fn result_error_text(result: &ToolResult) -> String {
+        result
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                yi_agent_core::ContentBlock::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn read_allows_file_inside_read_only_root() {
+        let primary = TempDir::new().unwrap();
+        let skills = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        fs::write(skills.path().join("ref.md"), "skill reference body\n").unwrap();
+        fs::write(outside.path().join("secret.txt"), "top secret\n").unwrap();
+
+        let tool = read_tool_with_read_only_roots(&primary, &skills);
+
+        // 只读根内的文件可以读。
+        let ok = tool
+            .call(serde_json::json!({"path": skills.path().join("ref.md").to_string_lossy()}))
+            .await;
+        assert!(
+            !ok.is_error,
+            "read must allow a file inside read_only_roots: {ok:?}"
+        );
+        let ok_text = result_error_text(&ok);
+        assert!(
+            ok_text.contains("skill reference body"),
+            "read must return the file content: {ok_text}"
+        );
+
+        // 根集之外的绝对路径必须拒绝。
+        let escaped_abs = tool
+            .call(serde_json::json!({"path": outside.path().join("secret.txt").to_string_lossy()}))
+            .await;
+        assert!(
+            escaped_abs.is_error,
+            "read must reject a path outside all roots: {escaped_abs:?}"
+        );
+        assert!(
+            result_error_text(&escaped_abs).contains("escapes root"),
+            "got: {escaped_abs:?}"
+        );
+        assert!(!result_error_text(&escaped_abs).contains("top secret"));
+
+        // 相对路径里的 `..` 逃逸也必须拒绝（只读根绝不能成为相对路径基准）。
+        let escaped_rel = tool
+            .call(serde_json::json!({"path": "../outside/secret.txt"}))
+            .await;
+        assert!(escaped_rel.is_error, "got: {escaped_rel:?}");
+        assert!(
+            result_error_text(&escaped_rel).contains("escapes root"),
+            "got: {escaped_rel:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_rejects_symlink_inside_read_only_root_pointing_outside() {
+        let primary = TempDir::new().unwrap();
+        let skills = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        fs::write(outside.path().join("secret.txt"), "top secret\n").unwrap();
+        let link = skills.path().join("escape.txt");
+        std::os::unix::fs::symlink(outside.path().join("secret.txt"), &link).unwrap();
+
+        let tool = read_tool_with_read_only_roots(&primary, &skills);
+        let result = tool
+            .call(serde_json::json!({"path": link.to_string_lossy()}))
+            .await;
+
+        assert!(
+            result.is_error,
+            "a symlink inside a read-only root must not leak an outside file: {result:?}"
+        );
+        let text = result_error_text(&result);
+        assert!(text.contains("escapes root"), "got: {text}");
+        assert!(!text.contains("top secret"), "got: {text}");
     }
 }

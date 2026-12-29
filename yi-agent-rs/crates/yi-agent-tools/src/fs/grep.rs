@@ -87,8 +87,11 @@ impl Tool for GrepTool {
             Err(e) => return ToolsError::Regex(e).into(),
         };
 
+        // `~/` 必须先展开：展开后 `~/...` 是绝对路径，走「绝对值按原样解释」
+        // 的分支，而不再拼主根。
+        let expanded_path = args.path.as_deref().map(crate::fs::path_util::expand_tilde);
         // 绝对路径按原样解释（可落在根集任一根内）；相对路径一律拼**主根**。
-        let base = match &args.path {
+        let base = match expanded_path.as_deref() {
             Some(p) if Path::new(p).is_absolute() => PathBuf::from(p),
             Some(p) => self.ctx.root().join(p),
             None => self.ctx.root().to_path_buf(),
@@ -107,7 +110,11 @@ impl Tool for GrepTool {
         // on a tokio worker would park that thread for the whole scan and slow
         // down every other tool call in the same turn.
         let base_for_scan = base.clone();
-        let roots = self.ctx.roots().to_vec();
+        // 扫描过滤（read_roots）：工作区 + 只读根，根外路径一律跳过。
+        // 展示（display_roots）：只相对**可写根**报相对路径；只读根内的命中
+        // 退回绝对路径，模型才能把该路径原样回传给 `read`。
+        let read_roots = self.ctx.read_roots();
+        let display_roots = self.ctx.roots().to_vec();
         let glob_for_scan = glob_pattern.clone();
 
         let joined = tokio::task::spawn_blocking(move || {
@@ -123,7 +130,8 @@ impl Tool for GrepTool {
                 glob_for_scan.as_ref(),
                 mode,
                 context,
-                &roots,
+                &read_roots,
+                &display_roots,
                 Some(deadline),
             )
         })
@@ -283,13 +291,18 @@ fn append_entry(output: &mut String, entry_count: &mut usize, entry: String) -> 
     true
 }
 
+// 签名按 brief 固定为 (base, re, glob_filter, mode, context, read_roots,
+// display_roots, deadline)；与 `glob.rs::scan` 同口径：read_roots 决定命中
+// 过滤，display_roots 决定相对/绝对展示。8 个参数是有意为之，不合并成结构体。
+#[allow(clippy::too_many_arguments)]
 fn grep_search(
     base: &Path,
     re: &regex::Regex,
     glob_filter: Option<&glob::Pattern>,
     mode: OutputMode,
     context: usize,
-    roots: &[PathBuf],
+    read_roots: &[PathBuf],
+    display_roots: &[PathBuf],
     deadline: Option<Instant>,
 ) -> Result<(String, bool), ToolsError> {
     let mut output = String::new();
@@ -298,11 +311,22 @@ fn grep_search(
     let mut truncated = false;
     let mut skipped_non_utf8 = 0usize;
 
+    // 根包含性必须在**规范路径**上判定：`path` 可以是相对路径（如 `../outside`），
+    // 词法前缀会因为 `..` 而看起来落在根内；根集与命中路径也可能一侧走了符号链接
+    // （macOS 的 `/var` → `/private/var`）。与 `glob.rs::scan` 同一口径。
+    let canonical_read_roots = crate::fs::path_util::canonicalize_roots(read_roots);
+
     let walked = walk::walk_with_deadline(base, walk::FILES, deadline);
     let timed_out = matches!(walked.truncated, walk::Truncated::Deadline);
 
     'walk: for path in walked.paths.iter() {
         let path = path.as_path();
+
+        // 根包含性过滤：根集之外（含 symlink 逃逸）的路径一律跳过，绝不读出内容。
+        let canonical_path = crate::fs::path_util::canonicalize_for_containment(path);
+        if !crate::fs::path_util::contained_in_any(&canonical_path, &canonical_read_roots) {
+            continue;
+        }
 
         // Apply glob filter (matches file name).
         if let Some(pat) = glob_filter {
@@ -335,9 +359,10 @@ fn grep_search(
         }
         found_any = true;
 
-        // 命中哪个根就相对哪个根报，避免副根的匹配被报成主根下的路径；任一含它的
-        // 根都没有时退回绝对路径（例如 `path` 直接传了根集之外的目录）。
-        let rel = crate::context::relative_to_roots(roots, path)
+        // 命中哪个可写根就相对哪个根报，避免副根的匹配被报成主根下的路径；
+        // 可写根都不含它时退回绝对路径——只读根内的命中正是这种情况：报绝对
+        // 路径，模型才能原样回传给 `read`（相对化后会错拼主根）。
+        let rel = crate::context::relative_to_roots(display_roots, path)
             .unwrap_or_else(|| crate::fs::path_util::display_path(path));
         let shown = rel.as_str();
 
@@ -671,6 +696,7 @@ mod tests {
             OutputMode::FilesWithMatches,
             0,
             &[tmp.path().to_path_buf()],
+            &[tmp.path().to_path_buf()],
             // `Instant` 由模块顶部的 `use std::time::Instant` 带入；
             // `Duration` 这里用全路径，避免测试模块再加一行 import。
             Some(
@@ -872,6 +898,147 @@ mod tests {
         assert!(
             !text.contains("skipped_non_utf8"),
             "all-UTF-8 tree must not carry the notice, got: {text:?}"
+        );
+    }
+
+    // ---- read_only_roots 接入 / 根包含性校验 / `~/` 展开 ----
+
+    /// `grep` 之前不做根包含性校验：传根外目录（绝对或 `../outside`）会直接读出
+    /// 根外内容。现在必须一律返回 `no matches` 且不泄漏任何内容。
+    #[tokio::test]
+    async fn grep_rejects_matches_outside_all_roots() {
+        let parent = TempDir::new().unwrap();
+        let root = parent.path().join("root");
+        let outside = parent.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("leak.txt"), "OUTSIDE_NEEDLE\n").unwrap();
+
+        let tool = GrepTool::new(Arc::new(ToolsContext::new(root)));
+
+        // 绝对路径指向根外目录。
+        let abs = tool
+            .call(serde_json::json!({
+                "pattern": "OUTSIDE_NEEDLE",
+                "path": outside.to_string_lossy(),
+            }))
+            .await;
+        assert!(!abs.is_error, "got: {abs:?}");
+        assert_eq!(
+            text_result(&abs),
+            "no matches",
+            "an out-of-root absolute `path` must not leak matches"
+        );
+        assert!(!text_result(&abs).contains("OUTSIDE_NEEDLE"));
+
+        // 绝对路径指向根外**文件**。
+        let abs_file = tool
+            .call(serde_json::json!({
+                "pattern": "OUTSIDE_NEEDLE",
+                "path": outside.join("leak.txt").to_string_lossy(),
+            }))
+            .await;
+        assert_eq!(
+            text_result(&abs_file),
+            "no matches",
+            "an out-of-root file `path` must not leak matches"
+        );
+
+        // 相对 `../outside` 经词法规范化后落在根外。
+        let rel = tool
+            .call(serde_json::json!({
+                "pattern": "OUTSIDE_NEEDLE",
+                "path": "../outside",
+            }))
+            .await;
+        assert!(!rel.is_error, "got: {rel:?}");
+        assert_eq!(
+            text_result(&rel),
+            "no matches",
+            "`../outside` must not leak matches"
+        );
+    }
+
+    /// 只读根内的命中报**绝对路径**（模型可原样回传给 `read`）；只读根内指向
+    /// 根外的 symlink 仍被跳过。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grep_searches_read_only_root_and_reports_absolute_path() {
+        let primary = TempDir::new().unwrap();
+        let skills = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        fs::write(skills.path().join("ref.md"), "skill needle\n").unwrap();
+        fs::write(
+            outside.path().join("secret.txt"),
+            "skill needle in secret\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.txt"),
+            skills.path().join("escape.txt"),
+        )
+        .unwrap();
+
+        let ctx = Arc::new(
+            ToolsContext::with_roots(vec![primary.path().to_path_buf()])
+                .with_read_only_roots(vec![skills.path().to_path_buf()]),
+        );
+        let tool = GrepTool::new(ctx);
+
+        // 传规范路径，使 walker 命中路径与期望的规范绝对路径逐字一致。
+        let skills_root = skills.path().canonicalize().unwrap();
+        let result = tool
+            .call(serde_json::json!({
+                "pattern": "skill needle",
+                "path": skills_root.to_string_lossy(),
+                "output_mode": "files_with_matches",
+            }))
+            .await;
+        let text = text_result(&result);
+        assert!(!result.is_error, "got: {text}");
+        let expected = format!("{}\n", skills_root.join("ref.md").to_string_lossy());
+        assert_eq!(
+            text, expected,
+            "read-only-root hit must be shown as its absolute path; escaping symlink must be skipped"
+        );
+        assert!(
+            !text.contains("escape.txt") && !text.contains("secret.txt"),
+            "symlink escape must not leak, got: {text}"
+        );
+    }
+
+    /// `~/` 必须先展开：工作区里故意放一个字面 `~` 目录。若 `~/` 未展开，
+    /// `path` 会指向工作区里的字面目录并搜出匹配；展开了则指向真实 home 下的
+    /// 不存在目录，结果必为 `no matches`。
+    #[tokio::test]
+    async fn grep_expands_tilde_in_path() {
+        let Some(home) = yi_agent_paths::os_home() else {
+            return; // 无 HOME 时 `~/` 不展开，这条断言不适用。
+        };
+        let dir_name = ".yi-agent-tools-tilde-grep-nonexistent";
+        assert!(
+            !home.join(dir_name).exists(),
+            "test home subdir must not exist: {}",
+            home.join(dir_name).display()
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let literal_tilde = tmp.path().join("~").join(dir_name);
+        fs::create_dir_all(&literal_tilde).unwrap();
+        fs::write(literal_tilde.join("needle.txt"), "TILDE_NEEDLE\n").unwrap();
+
+        let tool = make_tool(&tmp);
+        let result = tool
+            .call(serde_json::json!({
+                "pattern": "TILDE_NEEDLE",
+                "path": format!("~/{dir_name}"),
+            }))
+            .await;
+
+        let text = text_result(&result);
+        assert_eq!(
+            text, "no matches",
+            "`~/` must expand to $HOME, not search a literal `~` dir in the workspace: {text}"
         );
     }
 }

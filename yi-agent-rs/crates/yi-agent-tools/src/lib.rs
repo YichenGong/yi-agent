@@ -145,10 +145,19 @@ pub fn register_builtin_tools_with_controller_and_env(
     );
 }
 
+/// 默认只读根：仅用户技能目录（`yi_agent_paths::skills_dir()`），
+/// **不**放行 `~/.yi-agent` 下的兄弟文件（`models.json` 等）。
+fn default_read_only_roots() -> Vec<PathBuf> {
+    yi_agent_paths::skills_dir().into_iter().collect()
+}
+
 /// 同 [`register_builtin_tools_with_controller_and_env`]，但可为 `view_image`
 /// 注入「当前生效最大长边」的读取回调（`vision.max_image_dimension` 热生效）。
 ///
 /// `None` 表示使用默认上限（`image_prep::DEFAULT_MAX_IMAGE_DIMENSION`）。
+///
+/// 只读根固定注入 [`default_read_only_roots`]（用户技能目录）；生产代码统一
+/// 经此入口注册，从而都获得该默认只读根。
 pub fn register_builtin_tools_with_controller_env_and_image_dim(
     registry: &mut ToolRegistry,
     roots: Vec<PathBuf>,
@@ -157,9 +166,34 @@ pub fn register_builtin_tools_with_controller_env_and_image_dim(
     session_env: Vec<(String, String)>,
     image_max_dim: Option<ImageMaxDimResolver>,
 ) {
-    // FS 根集 = 整集（关联根也进工具层）；shell 沙箱的主根仍取 `ctx.root()`（主根），
-    // 额外可写根只认调用方给的沙箱汇总项。
-    let ctx = Arc::new(ToolsContext::with_roots_and_env(roots, session_env));
+    register_builtin_tools_with_options(
+        registry,
+        roots,
+        default_read_only_roots(),
+        controller,
+        sandbox_writable_roots,
+        session_env,
+        image_max_dim,
+    );
+}
+
+/// [`register_builtin_tools_with_controller_env_and_image_dim`] 的底层实现：
+/// 显式接受 `read_only_roots`（只进读工具的根集，绝不进写工具或 shell 沙箱）。
+fn register_builtin_tools_with_options(
+    registry: &mut ToolRegistry,
+    roots: Vec<PathBuf>,
+    read_only_roots: Vec<PathBuf>,
+    controller: SandboxController,
+    sandbox_writable_roots: Vec<PathBuf>,
+    session_env: Vec<(String, String)>,
+    image_max_dim: Option<ImageMaxDimResolver>,
+) {
+    // FS 读写根集 = 整集（关联根也进工具层）；`read_only_roots`（如 skills 目录）
+    // 只供读工具使用，写/编辑工具严格限定在 `roots`；shell 沙箱的主根仍取
+    // `ctx.root()`（主根），额外可写根只认调用方给的沙箱汇总项。
+    let ctx = Arc::new(
+        ToolsContext::with_roots_and_env(roots, session_env).with_read_only_roots(read_only_roots),
+    );
     let sandbox = SandboxPolicy::with_controller(ctx.root(), sandbox_writable_roots, controller);
     // A read-only session has no write/edit tool surface, in addition to the
     // process-level file-write denial enforced for shell commands.
@@ -318,5 +352,130 @@ mod tests {
         } else {
             panic!("expected text block");
         }
+    }
+
+    #[tokio::test]
+    async fn builtin_registration_allows_reading_default_skills_dir_only() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let fake_instance = tempfile::TempDir::new().unwrap();
+        let skills = fake_instance.path().join("skills");
+        std::fs::create_dir_all(skills.join("demo")).unwrap();
+        let skill_ref = skills.join("demo/reference.md");
+        std::fs::write(&skill_ref, "skill reference content\n").unwrap();
+        let sibling_secret = fake_instance.path().join("models.json");
+        std::fs::write(&sibling_secret, r#"{"api_key":"secret"}"#).unwrap();
+
+        let mut registry = yi_agent_core::ToolRegistry::new();
+        let controller = SandboxController::new(
+            yi_agent_core::autonomy::YoloSwitch::new(false),
+            SandboxMode::WorkspaceWrite,
+            false,
+        );
+        register_builtin_tools_with_options(
+            &mut registry,
+            vec![workspace.path().to_path_buf()],
+            vec![skills.clone()],
+            controller,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+
+        let read = registry.get("read").expect("read registered");
+        let ok_res = read
+            .call(serde_json::json!({ "path": skill_ref.to_string_lossy() }))
+            .await;
+        assert!(
+            !ok_res.is_error,
+            "reading skills_dir must succeed: {:?}",
+            ok_res.content
+        );
+
+        let secret_res = read
+            .call(serde_json::json!({ "path": sibling_secret.to_string_lossy() }))
+            .await;
+        assert!(secret_res.is_error, "sibling models.json must be rejected");
+
+        let write = registry.get("write").expect("write registered");
+        let write_res = write
+            .call(serde_json::json!({
+                "path": skills.join("demo/hack.md").to_string_lossy(),
+                "content": "nope"
+            }))
+            .await;
+        assert!(
+            write_res.is_error,
+            "writing inside skills_dir must be rejected"
+        );
+    }
+
+    /// Restores `YI_AGENT_SKILLS_DIR` even when an assertion fails.
+    struct SkillsDirEnvGuard {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl Drop for SkillsDirEnvGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => unsafe { std::env::set_var("YI_AGENT_SKILLS_DIR", value) },
+                None => unsafe { std::env::remove_var("YI_AGENT_SKILLS_DIR") },
+            }
+        }
+    }
+
+    /// 真实生产注入路径：`register_builtin_tools_with_sandbox` →
+    /// `default_read_only_roots()` → `yi_agent_paths::skills_dir()`。
+    /// 只覆盖 `YI_AGENT_SKILLS_DIR`（不碰 `YI_AGENT_HOME`，以免改到
+    /// `websearch_path()`），把伪 skills 目录放到临时目录里验证。
+    #[tokio::test]
+    async fn default_registration_injects_skills_dir_as_read_only_root() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let instance = tempfile::TempDir::new().unwrap();
+        let skills = instance.path().join("skills");
+        std::fs::create_dir_all(&skills).unwrap();
+        let skill_ref = skills.join("ref.md");
+        std::fs::write(&skill_ref, "skill reference content\n").unwrap();
+        let sibling_secret = instance.path().join("models.json");
+        std::fs::write(&sibling_secret, r#"{"api_key":"secret"}"#).unwrap();
+
+        let _guard = SkillsDirEnvGuard {
+            previous: std::env::var_os("YI_AGENT_SKILLS_DIR"),
+        };
+        unsafe { std::env::set_var("YI_AGENT_SKILLS_DIR", &skills) };
+
+        let mut registry = yi_agent_core::ToolRegistry::new();
+        register_builtin_tools_with_sandbox(
+            &mut registry,
+            vec![workspace.path().to_path_buf()],
+            SandboxMode::WorkspaceWrite,
+            Vec::new(),
+        );
+
+        let read = registry.get("read").expect("read registered");
+        let ok_res = read
+            .call(serde_json::json!({ "path": skill_ref.to_string_lossy() }))
+            .await;
+        assert!(
+            !ok_res.is_error,
+            "reading skills_dir must succeed: {:?}",
+            ok_res.content
+        );
+
+        let secret_res = read
+            .call(serde_json::json!({ "path": sibling_secret.to_string_lossy() }))
+            .await;
+        assert!(secret_res.is_error, "sibling models.json must be rejected");
+
+        let write = registry.get("write").expect("write registered");
+        let write_res = write
+            .call(serde_json::json!({
+                "path": skills.join("hack.md").to_string_lossy(),
+                "content": "nope"
+            }))
+            .await;
+        assert!(
+            write_res.is_error,
+            "writing inside skills_dir must be rejected"
+        );
     }
 }

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 pub const INSTANCE_DIR_NAME: &str = ".yi-agent";
 pub const ENV_INSTANCE_HOME: &str = "YI_AGENT_INSTANCE_HOME";
 pub const ENV_HOME_OVERRIDE: &str = "YI_AGENT_HOME";
+pub const ENV_SKILLS_DIR: &str = "YI_AGENT_SKILLS_DIR";
 
 fn non_blank_os(value: Option<&OsStr>) -> Option<&OsStr> {
     let val = value?;
@@ -127,6 +128,25 @@ pub fn instance_home_for_sockets() -> Option<PathBuf> {
 
 pub fn home_join(rel: impl AsRef<Path>) -> Option<PathBuf> {
     instance_home().map(|dir| dir.join(rel))
+}
+
+/// 用户技能根来源优先级：显式覆盖（`YI_AGENT_SKILLS_DIR`，逐字采用）→
+/// `<instance_home>/skills`。空串与纯空白一律视作未设置。
+pub fn skills_dir_from_env(
+    skills_override: Option<&OsStr>,
+    instance_home: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(raw) = non_blank_os(skills_override) {
+        return Some(PathBuf::from(raw));
+    }
+    non_blank_path(instance_home).map(|home| home.join("skills"))
+}
+
+/// 用户技能根。`YI_AGENT_SKILLS_DIR` 优先，否则 `<instance_home>/skills`。
+pub fn skills_dir() -> Option<PathBuf> {
+    let override_val = std::env::var_os(ENV_SKILLS_DIR);
+    let inst = instance_home();
+    skills_dir_from_env(override_val.as_deref(), inst.as_deref())
 }
 
 /// Strip Windows extended-length verbatim prefixes (`\\?\C:\...` -> `C:\...`,
@@ -386,5 +406,51 @@ mod tests {
         assert!(cleaned.is_absolute());
         let raw = cleaned.to_string_lossy();
         assert!(!raw.starts_with(r"\\?\"), "verbatim prefix leaked: {raw}");
+    }
+
+    /// 用户技能根来源优先级：`YI_AGENT_SKILLS_DIR`（逐字采用）→
+    /// `<instance_home>/skills`。空串与纯空白一律视作未设置。
+    #[test]
+    fn skills_dir_precedence_is_table_driven() {
+        type SkillsCase<'a> = (
+            &'a str,
+            Option<&'a OsStr>,
+            Option<&'a Path>,
+            Option<PathBuf>,
+        );
+        let cases: [SkillsCase; 5] = [
+            ("both missing", None, None, None),
+            (
+                "instance home only appends skills",
+                None,
+                Some(Path::new("/Users/me/.yi-agent")),
+                Some(PathBuf::from("/Users/me/.yi-agent/skills")),
+            ),
+            (
+                "explicit override wins over instance home",
+                Some(OsStr::new("/opt/custom-skills")),
+                Some(Path::new("/Users/me/.yi-agent")),
+                Some(PathBuf::from("/opt/custom-skills")),
+            ),
+            (
+                "empty override falls back to instance home",
+                Some(OsStr::new("")),
+                Some(Path::new("/Users/me/.yi-agent")),
+                Some(PathBuf::from("/Users/me/.yi-agent/skills")),
+            ),
+            (
+                "whitespace-only override falls back to instance home",
+                Some(OsStr::new("   ")),
+                Some(Path::new("/Users/me/.yi-agent")),
+                Some(PathBuf::from("/Users/me/.yi-agent/skills")),
+            ),
+        ];
+        for (name, override_val, inst, expected) in cases {
+            assert_eq!(
+                skills_dir_from_env(override_val, inst),
+                expected,
+                "case `{name}`"
+            );
+        }
     }
 }

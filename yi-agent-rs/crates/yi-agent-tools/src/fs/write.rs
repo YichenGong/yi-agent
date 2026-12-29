@@ -220,4 +220,98 @@ mod tests {
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "existing permissions must survive the replace");
     }
+
+    // ---- write 严格拒绝 read_only_roots / `~/` 逃逸 ----
+
+    fn write_tool_with_read_only_skills(primary: &TempDir, skills: &TempDir) -> WriteTool {
+        WriteTool::new(Arc::new(
+            ToolsContext::with_roots(vec![primary.path().to_path_buf()])
+                .with_read_only_roots(vec![skills.path().to_path_buf()]),
+        ))
+    }
+
+    /// `read_only_roots` 绝不能进入 `write` 的根集：新建与覆盖都必须被拒。
+    #[tokio::test]
+    async fn write_rejects_path_inside_read_only_root() {
+        let primary = TempDir::new().unwrap();
+        let skills = TempDir::new().unwrap();
+        let existing = skills.path().join("ref.md");
+        fs::write(&existing, "original content").unwrap();
+        let tool = write_tool_with_read_only_skills(&primary, &skills);
+
+        // 新建：不能创建文件。
+        let new_target = skills.path().join("new.md");
+        let created = tool
+            .call(serde_json::json!({
+                "path": new_target.to_string_lossy(),
+                "content": "hacked"
+            }))
+            .await;
+        assert!(created.is_error, "got: {created:?}");
+        assert!(
+            format!("{created:?}").contains("escapes root"),
+            "got: {created:?}"
+        );
+        assert!(
+            !new_target.exists(),
+            "write must not create a file inside a read-only root"
+        );
+
+        // 覆盖：原内容必须保持不变。
+        let overwritten = tool
+            .call(serde_json::json!({
+                "path": existing.to_string_lossy(),
+                "content": "hacked"
+            }))
+            .await;
+        assert!(overwritten.is_error, "got: {overwritten:?}");
+        assert!(
+            format!("{overwritten:?}").contains("escapes root"),
+            "got: {overwritten:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&existing).unwrap(),
+            "original content",
+            "write must not modify a file inside a read-only root"
+        );
+    }
+
+    /// `~/` 路径展开后落在根集之外必须被拒，且**不得**在工作区里建字面 `~` 目录。
+    #[tokio::test]
+    async fn write_rejects_tilde_path_outside_roots_without_creating_literal_tilde_dir() {
+        let Some(home) = yi_agent_paths::os_home() else {
+            return; // 无 HOME 时 `~/` 不展开，这条断言不适用。
+        };
+        let dir_name = "yi-agent-tools-write-tilde-nonexistent";
+        assert!(
+            !home.join(dir_name).exists(),
+            "test home subdir must not exist: {}",
+            home.join(dir_name).display()
+        );
+
+        let primary = TempDir::new().unwrap();
+        let skills = TempDir::new().unwrap();
+        let tool = write_tool_with_read_only_skills(&primary, &skills);
+
+        let result = tool
+            .call(serde_json::json!({
+                "path": format!("~/{dir_name}/foo.md"),
+                "content": "nope"
+            }))
+            .await;
+
+        assert!(result.is_error, "got: {result:?}");
+        assert!(
+            format!("{result:?}").contains("escapes root"),
+            "got: {result:?}"
+        );
+        assert!(
+            !primary.path().join("~").exists(),
+            "write must not create a literal `~` directory in the workspace"
+        );
+        assert!(
+            !home.join(dir_name).exists(),
+            "write must not create directories under the real home"
+        );
+    }
 }
