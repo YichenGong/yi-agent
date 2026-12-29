@@ -28,7 +28,7 @@
 - Consumes: `TurnProcessFoldProps`, `TurnProcessToggleSource` (unchanged exports from `desktop/src/components/TurnProcessFold.tsx`).
 - Produces: Same `TurnProcessFold` component export and DOM contract, plus `data-turn-process-chevron="top" | "bottom"` on the inline SVG chevrons.
 
-- [ ] **Step 1: Write failing unit tests for the frameless inline UI and right-side SVG chevrons**
+- [x] **Step 1: Write failing unit tests for the frameless inline UI and right-side SVG chevrons**
 
 Append the following tests inside `describe("TurnProcessFold", ...)` in `desktop/src/components/TurnProcessFold.test.tsx`:
 
@@ -98,7 +98,7 @@ Append the following tests inside `describe("TurnProcessFold", ...)` in `desktop
   });
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 Run:
 ```bash
@@ -106,7 +106,7 @@ cd desktop && npx vitest run src/components/TurnProcessFold.test.tsx
 ```
 Expected: FAIL on the two newly added tests (top/bottom buttons still have `border-line`, `bg-raised`, `text-xs`, and Unicode `▸`/`▾`/`▴` instead of right-side SVG chevrons).
 
-- [ ] **Step 3: Implement the frameless inline style and SVG chevron helper in `TurnProcessFold.tsx`**
+- [x] **Step 3: Implement the frameless inline style and SVG chevron helper in `TurnProcessFold.tsx`**
 
 In `desktop/src/components/TurnProcessFold.tsx`, add the internal SVG chevron helper right before `export function TurnProcessFold`:
 
@@ -218,7 +218,7 @@ Then replace the `return (...)` JSX in `TurnProcessFold` (`desktop/src/component
   );
 ```
 
-- [ ] **Step 4: Run unit tests and typecheck to verify Task 1 passes**
+- [x] **Step 4: Run unit tests and typecheck to verify Task 1 passes**
 
 Run:
 ```bash
@@ -226,7 +226,7 @@ cd desktop && npx vitest run src/components/TurnProcessFold.test.tsx src/compone
 ```
 Expected: All tests in `TurnProcessFold.test.tsx` and `ChatView.test.tsx` PASS, `tsc --noEmit` exits 0.
 
-- [ ] **Step 5: Commit Task 1**
+- [x] **Step 5: Commit Task 1**
 
 ```bash
 git add desktop/src/components/TurnProcessFold.tsx desktop/src/components/TurnProcessFold.test.tsx
@@ -246,7 +246,7 @@ git commit -m "feat(desktop): redesign TurnProcessFold to frameless inline text 
 - Consumes: `TurnProcessFold` from `desktop/src/components/TurnProcessFold.tsx`, `AgentMessage` from `desktop/src/components/MarkdownText.tsx`, `I18nProvider` from `desktop/src/lib/i18n`.
 - Produces: Registered `"turn-process-fold"` page in `desktop/scripts/browser/shot.mjs` runnable via `npm run shot -- --page turn-process-fold`.
 
-- [ ] **Step 1: Create `desktop/scripts/browser/turn-process-fold.html`**
+- [x] **Step 1: Create `desktop/scripts/browser/turn-process-fold.html`**
 
 ```html
 <!doctype html>
@@ -262,7 +262,7 @@ git commit -m "feat(desktop): redesign TurnProcessFold to frameless inline text 
 </html>
 ```
 
-- [ ] **Step 2: Create `desktop/scripts/browser/turn-process-fold.tsx`**
+- [x] **Step 2: Create `desktop/scripts/browser/turn-process-fold.tsx`**
 
 ```tsx
 import { useState } from "react";
@@ -336,7 +336,7 @@ function Fixture() {
 createRoot(document.getElementById("root")!).render(<Fixture />);
 ```
 
-- [ ] **Step 3: Register `"turn-process-fold"` in `desktop/scripts/browser/shot.mjs`**
+- [x] **Step 3: Register `"turn-process-fold"` in `desktop/scripts/browser/shot.mjs`**
 
 Add the entry to `PAGES` in `desktop/scripts/browser/shot.mjs`:
 
@@ -344,7 +344,7 @@ Add the entry to `PAGES` in `desktop/scripts/browser/shot.mjs`:
   "turn-process-fold": "/scripts/browser/turn-process-fold.html",
 ```
 
-- [ ] **Step 4: Capture light and dark screenshots and visually inspect them**
+- [x] **Step 4: Capture light and dark screenshots and visually inspect them**
 
 Run:
 ```bash
@@ -357,7 +357,7 @@ Expected: Both PNGs are written with exit code 0. Use `view_image` on both PNGs 
 - Expanded turn shows the left vertical guide line and the frameless bottom collapse button with right-side `^` chevron.
 - Active turn shows the pulsing dot + live timer inline with the same typography.
 
-- [ ] **Step 5: Run full desktop verification and commit Task 2**
+- [x] **Step 5: Run full desktop verification and commit Task 2**
 
 Run:
 ```bash
