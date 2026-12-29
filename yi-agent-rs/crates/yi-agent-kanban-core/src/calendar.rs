@@ -95,6 +95,8 @@ pub struct ConcurrencyCalendar {
     pub archive_grace_hours: u32,
     /// 拿不到 plugin.lock 时的等待预算（秒）。`0` = 不等待、只试一次。
     pub instance_wait_secs: u32,
+    /// 全局自动合并总开关。缺省 `false`；只认全局层（与并发字段同归属）。
+    pub auto_merge: bool,
     pub windows: Vec<ConcurrencyWindow>,
 }
 
@@ -105,6 +107,7 @@ impl Default for ConcurrencyCalendar {
             interval_secs: DEFAULT_INTERVAL_SECS,
             archive_grace_hours: DEFAULT_ARCHIVE_GRACE_HOURS,
             instance_wait_secs: DEFAULT_INSTANCE_WAIT_SECS,
+            auto_merge: false,
             windows: Vec::new(),
         }
     }
@@ -138,6 +141,7 @@ impl ConcurrencyCalendar {
             instance_wait_secs: file
                 .instance_wait_secs
                 .unwrap_or(DEFAULT_INSTANCE_WAIT_SECS),
+            auto_merge: file.auto_merge,
             windows,
         })
     }
@@ -185,6 +189,7 @@ impl ConcurrencyCalendar {
         let project = Self::load_project(state_dir);
         Self {
             default_max_tasks: global.default_max_tasks,
+            auto_merge: global.auto_merge,
             windows: global.windows,
             interval_secs: project.interval_secs,
             archive_grace_hours: project.archive_grace_hours,
@@ -202,6 +207,7 @@ impl ConcurrencyCalendar {
                 let project = Self::load_project(state_dir);
                 Self {
                     default_max_tasks: DEFAULT_MAX_TASKS,
+                    auto_merge: false,
                     windows: Vec::new(),
                     ..project
                 }
@@ -228,11 +234,12 @@ impl ConcurrencyCalendar {
     /// 语义等价的往返才是目标，不追求与原文件逐字节相同。
     pub fn to_toml(&self) -> String {
         let mut out = format!(
-            "default_max_tasks = {}\ninterval_secs = {}\narchive_grace_hours = {}\ninstance_wait_secs = {}\n",
+            "default_max_tasks = {}\ninterval_secs = {}\narchive_grace_hours = {}\ninstance_wait_secs = {}\nauto_merge = {}\n",
             self.default_max_tasks,
             self.interval_secs,
             self.archive_grace_hours,
-            self.instance_wait_secs
+            self.instance_wait_secs,
+            self.auto_merge
         );
         for window in &self.windows {
             out.push_str("\n[[window]]\n");
@@ -271,6 +278,7 @@ impl ConcurrencyCalendar {
             "interval_secs": self.interval_secs,
             "archive_grace_hours": self.archive_grace_hours,
             "instance_wait_secs": self.instance_wait_secs,
+            "auto_merge": self.auto_merge,
             "windows": windows,
         })
     }
@@ -325,11 +333,13 @@ impl ConcurrencyCalendar {
                     .map_err(|error| SettingsError(format!("window #{index}: {error}")))?,
             );
         }
+        let auto_merge = parse_optional_auto_merge(value, false)?;
         Ok(Self {
             default_max_tasks,
             interval_secs,
             archive_grace_hours,
             instance_wait_secs,
+            auto_merge,
             windows,
         })
     }
@@ -360,11 +370,13 @@ impl ConcurrencyCalendar {
                     .map_err(|error| SettingsError(format!("window #{index}: {error}")))?,
             );
         }
+        let auto_merge = parse_optional_auto_merge(value, self.auto_merge)?;
         Ok(Self {
             default_max_tasks,
             interval_secs: self.interval_secs,
             archive_grace_hours: self.archive_grace_hours,
             instance_wait_secs: self.instance_wait_secs,
+            auto_merge,
             windows,
         })
     }
@@ -428,6 +440,8 @@ struct CalendarFile {
     interval_secs: Option<u64>,
     archive_grace_hours: Option<u32>,
     instance_wait_secs: Option<u32>,
+    #[serde(default)]
+    auto_merge: bool,
     #[serde(default)]
     window: Vec<RawWindow>,
 }
@@ -572,6 +586,20 @@ fn render_time(time: NaiveTime) -> String {
 /// 非法开始时间把整条时段丢掉（默认新加的 `00:00-09:00` 时段正踩这条）。
 fn render_start_time(time: NaiveTime) -> String {
     time.format("%H:%M").to_string()
+}
+
+/// 解析可选的 `auto_merge` 布尔字段：缺失或 `null` 用 `default`，
+/// 非布尔一律拒绝（写路径零落盘的契约）。
+fn parse_optional_auto_merge(
+    value: &serde_json::Value,
+    default: bool,
+) -> Result<bool, SettingsError> {
+    match value.get("auto_merge") {
+        None | Some(serde_json::Value::Null) => Ok(default),
+        Some(raw) => raw
+            .as_bool()
+            .ok_or_else(|| SettingsError("auto_merge must be a boolean".into())),
+    }
 }
 
 /// 解一个 `windows` 数组元素；非法即报错。
@@ -975,6 +1003,7 @@ max_tasks = 3
             interval_secs: 10,
             archive_grace_hours: 24,
             instance_wait_secs: 30,
+            auto_merge: false,
             windows: vec![
                 ConcurrencyWindow {
                     days: vec![Weekday::Mon],
@@ -1143,6 +1172,7 @@ max_tasks = 3
             interval_secs: 45,
             archive_grace_hours: 72,
             instance_wait_secs: 25,
+            auto_merge: false,
             windows: Vec::new(),
         };
         let patch = serde_json::json!({
@@ -1282,5 +1312,76 @@ max_tasks = 3
         );
         assert!(!text.contains("window"));
         assert!(text.contains("interval_secs = 45"));
+    }
+
+    #[test]
+    fn auto_merge_defaults_false_and_roundtrips_toml_and_global_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+
+        let default_cal = ConcurrencyCalendar::default();
+        assert!(!default_cal.auto_merge);
+
+        let parsed_legacy = ConcurrencyCalendar::from_toml("default_max_tasks = 4\n").unwrap();
+        assert!(!parsed_legacy.auto_merge);
+
+        let enabled = ConcurrencyCalendar {
+            auto_merge: true,
+            ..ConcurrencyCalendar::default()
+        };
+        let toml_text = enabled.to_toml();
+        assert!(toml_text.contains("auto_merge = true"));
+        let roundtripped = ConcurrencyCalendar::from_toml(&toml_text).unwrap();
+        assert!(roundtripped.auto_merge);
+        assert_eq!(roundtripped.settings_json()["auto_merge"], true);
+
+        enabled.save_global_in(&home).unwrap();
+        std::fs::write(
+            state.join("superpowers-kanban.toml"),
+            "interval_secs = 15\nauto_merge = false\n",
+        )
+        .unwrap();
+        let merged = ConcurrencyCalendar::load_merged_in(&state, &home);
+        assert!(merged.auto_merge, "auto_merge must come from global layer");
+        assert_eq!(merged.interval_secs, 15);
+    }
+
+    #[test]
+    fn from_global_patch_json_updates_preserves_and_validates_auto_merge() {
+        let base = ConcurrencyCalendar {
+            auto_merge: true,
+            ..ConcurrencyCalendar::default()
+        };
+
+        // Omitted auto_merge preserves existing value
+        let preserved = base
+            .from_global_patch_json(&serde_json::json!({
+                "default_max_tasks": 2,
+                "windows": []
+            }))
+            .unwrap();
+        assert!(preserved.auto_merge);
+
+        // Explicit boolean updates value
+        let disabled = base
+            .from_global_patch_json(&serde_json::json!({
+                "default_max_tasks": 2,
+                "windows": [],
+                "auto_merge": false
+            }))
+            .unwrap();
+        assert!(!disabled.auto_merge);
+
+        // Non-boolean is rejected
+        let err = base
+            .from_global_patch_json(&serde_json::json!({
+                "default_max_tasks": 2,
+                "windows": [],
+                "auto_merge": "yes"
+            }))
+            .unwrap_err();
+        assert!(err.to_string().contains("auto_merge must be a boolean"));
     }
 }

@@ -1516,6 +1516,7 @@ mod tests {
             interval_secs: 45,
             archive_grace_hours: 72,
             instance_wait_secs: 20,
+            auto_merge: false,
             windows: Vec::new(),
         };
         initial.save_global_in(dir.path()).unwrap();
