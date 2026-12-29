@@ -241,4 +241,25 @@ describe("ReasoningBlock", () => {
     expect(block.querySelector("[data-reasoning-preview]")?.textContent).toBe(text);
     expect(block.querySelector("[data-reasoning-cursor]")).toBeNull();
   });
+
+  it("stretches the card to the expanded 38rem width cap in both collapsed and expanded states", () => {
+    render(
+      <ReasoningBlock
+        text={"第一行历史思考。\n第二行历史思考。\n第三行历史思考。\n第四行历史思考。"}
+        streaming={false}
+      />,
+    );
+    const block = screen.getByTestId("reasoning-block");
+
+    // Collapsed: fill the available width but keep the expanded-state 38rem cap.
+    expect(block.className).toContain("w-full");
+    expect(block.className).toContain("max-w-[min(100%,38rem)]");
+    expect(block.className).not.toContain("self-start");
+
+    // Expanded: the same width rules must stay applied after toggling.
+    fireEvent.click(screen.getByRole("button", { name: /思考/ }));
+    expect(block.className).toContain("w-full");
+    expect(block.className).toContain("max-w-[min(100%,38rem)]");
+    expect(block.className).not.toContain("self-start");
+  });
 });

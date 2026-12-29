@@ -338,7 +338,7 @@ export function ReasoningBlock({
   return (
     <div
       data-testid="reasoning-block"
-      className="my-1 max-w-[min(100%,38rem)] self-start rounded-md border border-line px-2.5 py-1.5 text-xs text-fg-subtle"
+      className="my-1 w-full max-w-[min(100%,38rem)] rounded-md border border-line px-2.5 py-1.5 text-xs text-fg-subtle"
     >
       <button
         type="button"
