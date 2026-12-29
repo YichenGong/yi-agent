@@ -410,11 +410,9 @@ impl BoardService {
             // 统一由 `settle_merge_dispatch` 按 `MergeMode` 结算。**所有分支都必须
             // 先证明这条结果属于我刚才发的那一次**:动作 id 之外再核对绑定,迟到的
             // 旧结果、串线的结果才伤不到当前的 attempt（spec §6.10）。
-            (PendingKind::Merge(_), ok) => {
-                let PendingKind::Merge(merge) = &pending.kind else {
-                    unreachable!("matched Merge above");
-                };
-                self.settle_merge_dispatch(pending, merge, result, ok)
+            (PendingKind::Merge(merge), ok) => {
+                debug_assert_eq!(merge.card_id, pending.card_id.0);
+                self.settle_merge_dispatch(merge, result, ok)
             }
             // 手动恢复失联实现卡的结果：成功只说明指令进了原会话，卡片状态
             // 仍归模型；busy 只取消本次待办，其余交人工（见 `settle_resume_stale`）。

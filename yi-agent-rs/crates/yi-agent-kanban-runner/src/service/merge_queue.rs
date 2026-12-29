@@ -47,6 +47,22 @@ fn thread_fact<'a>(threads: &'a [ThreadFacts], thread_id: &str) -> Option<&'a Th
     threads.iter().find(|fact| fact.thread_id == thread_id)
 }
 
+/// 这条盘上的安全记录是否**属于**本次合并派发。
+///
+/// `Resume` 还要求记录里的 thread 绑定与派发身份逐字一致（派发时原会话被换掉
+/// 的迟到回报必须对不上）；`Standalone` 的记录在成功回报前没有 thread，只看
+/// `(card_id, action_id)`。调用方另需校验 `phase`（通常在同一个 `board.lock` 内）。
+fn merge_attempt_belongs_to(record: &MergeAttemptRecord, merge: &PendingMergeAction) -> bool {
+    record.action_id == merge.action_id
+        && record.card_id == merge.card_id
+        && match &merge.mode {
+            MergeMode::Resume(ledger) => {
+                record.thread_id.as_deref() == Some(ledger.thread_id.as_str())
+            }
+            MergeMode::Standalone => true,
+        }
+}
+
 /// 合并队列的先后判据：FIFO 只看入队时刻；同一时刻（旧数据没有时间戳）按
 /// `order` 再按 `id` 兜底，保证每次挑中的都是同一张。
 ///
@@ -115,27 +131,18 @@ impl BoardService {
     ///   未知错误转 `Uncertain` 保住安全门。
     pub(super) fn settle_merge_dispatch(
         &self,
-        pending: &PendingAction,
         merge: &PendingMergeAction,
         result: &DriverResult,
         ok: bool,
     ) -> Result<(), String> {
-        debug_assert_eq!(merge.card_id, pending.card_id.0);
         debug_assert_eq!(merge.action_id, result.action_id);
         let journal = self.merge_journal();
         let current = journal.read_attempt()?;
         // 安全记录必须仍是**我这一条**。别人的记录说明世界已经变了，这时唯一
         // 正确的动作是什么都不做（既不结算也不清门）。
-        let matching = current.as_ref().filter(|record| {
-            record.action_id == merge.action_id
-                && record.card_id == merge.card_id
-                && match &merge.mode {
-                    MergeMode::Resume(ledger) => {
-                        record.thread_id.as_deref() == Some(ledger.thread_id.as_str())
-                    }
-                    MergeMode::Standalone => true,
-                }
-        });
+        let matching = current
+            .as_ref()
+            .filter(|record| merge_attempt_belongs_to(record, merge));
         if ok {
             let Some(current) = matching else {
                 eprintln!(
@@ -188,9 +195,23 @@ impl BoardService {
             let thread_id_for_record = thread_id.clone();
             // 升档必须在 `board.lock` 内完成：并发的 `merge_recover` 整段在
             // `with_board` 里，只有同一把锁才能保证它读不到一条它无权观察的中途状态。
+            //
+            // `with_board` 在闭包返回 `Ok(false)` 时**仍会落盘看板**，所以闭包内
+            // 必须先取锁复验归属，再改 `board`：读到盘上那条（`~read_attempt()`）
+            // 之后到拿到 `board.lock` 之间，记录可能已被 `merge_recover` 清掉、
+            // 降级成 `Uncertain`，或换成了另一次动作。归属不符时立刻返回
+            // `Ok(false)`，看板一字未改——绝不能在确认之前写 `card.thread_id`。
             let promoted = journal.with_board(|board, tx| {
+                let owned = journal.read_attempt()?.is_some_and(|record| {
+                    record.phase == MergePhase::Pending && merge_attempt_belongs_to(&record, merge)
+                });
+                if !owned {
+                    return Ok(false);
+                }
                 // 独立合并卡先落 `card → thread` 映射（与旧路径同一顺序：映射在
                 // 记录升档之前），再在同一把 `board.lock` 内升格安全记录。
+                // 归属已在同一把锁内确认，`promote_to_accepted_in_board` 的
+                // 身份/阶段校验不可能再失败（除 I/O 错误 → `?` 让闭包失败、不落盘）。
                 if standalone {
                     board
                         .set_thread_id(&CardId::new(&card_id), thread_id)
@@ -872,7 +893,10 @@ impl BoardService {
                     "yi-agent kanban: cannot prepare a tree for {}: {error}",
                     card.id.0
                 );
-                journal.clear_holder_if_card_matches(&card.id.0);
+                // 门刚拿到、记录还没写；按 CAS 清理并只清本进程自己的 holder
+                // （`release_dispatch_resources` 在无记录时用 `(card, 本进程 pid)`
+                // 判据，与旧路径逐字一致）。
+                self.clear_failed_merge_commit(&journal, &card.id.0, action_id);
                 drop(gate);
                 drop(lease);
                 return None;

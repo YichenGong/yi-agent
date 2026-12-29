@@ -3693,6 +3693,79 @@ fn standalone_merge_launch_outcomes_are_table_driven() {
 }
 
 #[test]
+fn late_standalone_success_never_writes_the_card_mapping_of_a_replaced_attempt() {
+    use crate::merge_attempt::{MergeAttemptRecord, MergePhase};
+    #[derive(Clone, Copy)]
+    enum Replacement {
+        ForeignAction,
+        DemotedUncertain,
+    }
+    let cases = [
+        (
+            "the attempt was replaced by another action while settlement waited for the board lock",
+            Replacement::ForeignAction,
+        ),
+        (
+            "the attempt was demoted to uncertain while settlement waited for the board lock",
+            Replacement::DemotedUncertain,
+        ),
+    ];
+    for (label, replacement) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let service = std::sync::Arc::new(service_with_card(&project));
+        let (card_id, action_id) =
+            dispatch_standalone_merge_for_test(&service, &project, "feat/manual");
+        let pending = crate::merge_attempt::read(&service.state_dir)
+            .unwrap()
+            .expect("dispatching records the attempt");
+        assert_eq!(pending.phase, MergePhase::Pending, "{label}");
+        // 清掉派发那一拍落下的观测旁路：它重新出现即「后台已走到结算前」。
+        let observations = crate::observation::path(&service.state_dir);
+        std::fs::remove_file(&observations).unwrap();
+        // 外部占住 board.lock：结算读完成盘上那条记录后必须在这里等锁。
+        let board_lock =
+            yi_agent_paths::flock::lock_blocking(&service.state_dir.join("board.lock")).unwrap();
+        let result = launch_result(&action_id, true, Some("thread-late"));
+        let background = std::sync::Arc::clone(&service);
+        let step =
+            std::thread::spawn(move || background.driver_step(&[], &[result], Some(0), &no_caps()));
+        assert!(
+            wait_until(|| observations.exists()),
+            "{label}: the background step must save its observation sidecar before settling"
+        );
+        // 让后台走完锁外那次 `read_attempt()` 并真正阻塞在 `board.lock` 上，再换掉
+        // 盘上的记录——这正是「锁外读过一次归属、锁内又变了」的那扇窗口。
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let swapped = match replacement {
+            Replacement::ForeignAction => MergeAttemptRecord {
+                action_id: "act-other".to_string(),
+                ..pending.clone()
+            },
+            Replacement::DemotedUncertain => MergeAttemptRecord {
+                phase: MergePhase::Uncertain,
+                reason: Some("recovered by another path".to_string()),
+                ..pending.clone()
+            },
+        };
+        crate::merge_attempt::save(&service.state_dir, &swapped).unwrap();
+        drop(board_lock);
+        step.join().unwrap().unwrap();
+
+        assert_eq!(
+            thread_of(&service, &card_id),
+            None,
+            "{label}: a stale success must not attach a thread to the card"
+        );
+        assert_eq!(
+            crate::merge_attempt::read(&service.state_dir).unwrap(),
+            Some(swapped),
+            "{label}: a stale success must not rewrite the attempt on record"
+        );
+    }
+}
+
+#[test]
 fn only_one_merge_starts_per_tick() {
     let dir = tempfile::tempdir().unwrap();
     let project = project_with_worktree(dir.path());
