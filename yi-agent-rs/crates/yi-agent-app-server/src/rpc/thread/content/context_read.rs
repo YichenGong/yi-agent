@@ -34,17 +34,9 @@ fn live_compact_fields(state: &AppState<'_>) -> Option<(Option<u32>, Option<u32>
     let binding = state.live_settings?;
     let snapshot = binding.live.refresh();
     let effective = binding.sources.resolve(&snapshot.settings);
-    let ratio = effective
-        .values
-        .get("compact.ratio")
-        .and_then(|v| v.as_u64())
-        .map(|v| v.min(u64::from(u32::MAX)) as u32);
-    let max_context_length = effective
-        .values
-        .get("compact.max_context_length")
-        .and_then(|v| v.as_u64())
-        .and_then(|v| u32::try_from(v).ok());
-    Some((max_context_length, ratio))
+    // 强类型字段直读：比例恒有值（`resolve` 填默认），软上限 `None` 即跟随
+    // 模型声明窗口。元组顺序保持 (max_context_length, ratio)。
+    Some((effective.max_context_length, Some(effective.compact_ratio)))
 }
 
 pub(crate) async fn handle(

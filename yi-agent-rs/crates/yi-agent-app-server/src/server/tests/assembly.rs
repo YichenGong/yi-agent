@@ -1263,8 +1263,8 @@ fn rebuilt_agent_keeps_live_settings_binding() {
         binding
             .sources
             .resolve(&binding.live.refresh().settings)
-            .values
-            .contains_key("agent.max_turns"),
+            .field_json_value("agent.max_turns")
+            .is_some(),
         "the frozen table must still resolve runtime keys"
     );
 }

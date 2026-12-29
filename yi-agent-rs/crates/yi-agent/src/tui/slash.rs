@@ -342,27 +342,28 @@ impl TuiLiveSettings {
 
     /// 从一份已解析的设置里读出 TUI 的三个行为开关。
     ///
-    /// 与 `RuntimeConfig` 的解析规则逐字一致（字符串 `"false"` 才是关闭，
-    /// 键缺失保持默认 true）：两处若不一致，保存后 `/config` 显示的值与
-    /// 实际行为就会分叉。
+    /// 直接读 `EffectiveRuntimeSettings` 的强类型 `tui.*` 字段：运行期已按
+    /// 与 `RuntimeConfig` 逐字一致的规则解析成 `bool` / 枚举（字符串
+    /// `"false"` 才是关闭，键缺失保持默认 true；未知枚举值回落默认）。
     fn controls_from(&self, settings: &yi_agent_runtime::settings::Settings) -> TuiLiveControls {
-        let effective = self.binding.sources.resolve(settings);
-        let text = |key: &str| {
-            effective
-                .values
-                .get(key)
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
+        use yi_agent_runtime::live_settings::sources::{
+            TuiNotificationCondition, TuiNotificationMethod,
         };
+
+        let effective = self.binding.sources.resolve(settings);
         TuiLiveControls {
-            notifications: !matches!(text("tui.notifications").as_deref(), Some("false")),
-            notification_method: text("tui.notification_method")
-                .and_then(|value| crate::tui::notify::Method::parse(&value))
-                .unwrap_or(crate::tui::notify::Method::Auto),
-            notification_condition: text("tui.notification_condition")
-                .and_then(|value| crate::tui::notify::Condition::parse(&value))
-                .unwrap_or(crate::tui::notify::Condition::Unfocused),
-            terminal_title: !matches!(text("tui.terminal_title").as_deref(), Some("false")),
+            notifications: effective.notifications,
+            // 穷尽匹配：运行期枚举新增变体时这里必须先决定映射，而不是静默回落。
+            notification_method: match effective.notification_method {
+                TuiNotificationMethod::Auto => crate::tui::notify::Method::Auto,
+                TuiNotificationMethod::Osc9 => crate::tui::notify::Method::Osc9,
+                TuiNotificationMethod::Bel => crate::tui::notify::Method::Bel,
+            },
+            notification_condition: match effective.notification_condition {
+                TuiNotificationCondition::Unfocused => crate::tui::notify::Condition::Unfocused,
+                TuiNotificationCondition::Always => crate::tui::notify::Condition::Always,
+            },
+            terminal_title: effective.terminal_title,
         }
     }
 
@@ -406,12 +407,12 @@ impl TuiLiveSettings {
                 == yi_agent_runtime::live_settings::HealthState::Degraded,
             health_code: snapshot.health.code.clone(),
             invalid_keys: snapshot.health.invalid_keys.clone(),
-            max_turns: effective.values.get("agent.max_turns").cloned(),
-            compact_ratio: effective.values.get("compact.ratio").cloned(),
-            notifications: effective.values.get("tui.notifications").cloned(),
-            notification_method: effective.values.get("tui.notification_method").cloned(),
-            notification_condition: effective.values.get("tui.notification_condition").cloned(),
-            terminal_title: effective.values.get("tui.terminal_title").cloned(),
+            max_turns: effective.field_json_value("agent.max_turns"),
+            compact_ratio: effective.field_json_value("compact.ratio"),
+            notifications: effective.field_json_value("tui.notifications"),
+            notification_method: effective.field_json_value("tui.notification_method"),
+            notification_condition: effective.field_json_value("tui.notification_condition"),
+            terminal_title: effective.field_json_value("tui.terminal_title"),
             sources: effective
                 .sources
                 .iter()
