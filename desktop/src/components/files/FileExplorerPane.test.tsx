@@ -1,8 +1,11 @@
 /** @vitest-environment jsdom */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { FileExplorerPane } from "./FileExplorerPane";
 import { I18nProvider, setActiveLocale } from "../../lib/i18n";
+import { DragDropProvider } from "../../contexts/DragDropContext";
+import type { DragDropPayload, DragDropSubscribe } from "../../hooks/useDragDropPaths";
+import { parentDir } from "../../lib/fileTreeDnd";
 import type { RpcCall } from "../../lib/rpcCall";
 import type { ThreadFsEntry, ThreadFsListResult } from "../../lib/protocol";
 
@@ -58,7 +61,11 @@ function makeBackend(dirs: Record<string, ThreadFsEntry[]>, root = "/Users/me/pr
 
 function renderPane(
   call: RpcCall,
-  overrides: Partial<{ threadId: string; onOpenFile: (path: string) => void }> = {},
+  overrides: Partial<{
+    threadId: string;
+    onOpenFile: (path: string) => void;
+    onEntryMoved: (fromPath: string, toPath: string) => void;
+  }> = {},
 ) {
   const onOpenFile = overrides.onOpenFile ?? vi.fn();
   const view = render(
@@ -67,6 +74,7 @@ function renderPane(
         threadId={overrides.threadId ?? "thread-1"}
         call={call}
         onOpenFile={onOpenFile}
+        onEntryMoved={overrides.onEntryMoved}
       />
     </I18nProvider>,
   );
@@ -444,4 +452,626 @@ describe("FileExplorerPane", () => {
     const nameNode = await screen.findByText("project");
     expect(nameNode.getAttribute("title")).toBe("/Users/me/project");
   });
+
+  // ---- 拖放（Pointer Events 内部拖拽 + 窗口级外部拖入） ----------------------
+
+  it("moves a file into a folder on pointer drag, remaps tabs, expands the target and reloads both dirs", async () => {
+    const backend = makeDndBackend({
+      "": [entry("a.txt", false), entry("docs", true)],
+      docs: [],
+    });
+    const onEntryMoved = vi.fn();
+    const { container } = renderPane(backend.call, { onEntryMoved });
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(2));
+    const layout = layoutTree(container);
+
+    beginDrag(layout, "a.txt", layout.pointOn("docs"));
+
+    // 悬停中的落点目录要有可见高亮，且拖动中有跟手的 ghost。
+    expect(rowByPath(container, "docs").getAttribute("data-fs-drop-target")).toBe("true");
+    expect(container.querySelector("[data-fs-drag-ghost]")).not.toBeNull();
+
+    dropDrag();
+
+    await waitFor(() => expect(backend.callsOf("thread/fs/move")).toHaveLength(1));
+    expect(backend.callsOf("thread/fs/move")[0].params).toEqual({
+      threadId: "thread-1",
+      sourcePath: "a.txt",
+      targetDir: "docs",
+      overwrite: false,
+    });
+    expect(onEntryMoved).toHaveBeenCalledWith("a.txt", "docs/a.txt");
+
+    // 落点目录自动展开、搬进去的条目可见；旧父目录（根）也重拉过。
+    await waitFor(() =>
+      expect(container.querySelector('[data-fs-path="docs/a.txt"]')).not.toBeNull(),
+    );
+    expect(rowByPath(container, "docs").getAttribute("aria-expanded")).toBe("true");
+    const listedPaths = backend.callsOf("thread/fs/list").map((c) => c.params.path);
+    expect(listedPaths.filter((p) => p === "").length).toBeGreaterThanOrEqual(2);
+    expect(listedPaths).toContain("docs");
+
+    // 拖拽结束后不残留 ghost 与高亮。
+    expect(container.querySelector("[data-fs-drag-ghost]")).toBeNull();
+    expect(container.querySelector("[data-fs-drop-target]")).toBeNull();
+  });
+
+  it("resolves a drop on a file row to its parent directory and a drop on empty tree surface to the root", async () => {
+    const backend = makeDndBackend({
+      "": [entry("docs", true), entry("README.md", false)],
+      docs: [entry("docs/guide.md", false)],
+    });
+    const { container } = renderPane(backend.call);
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(2));
+    fireEvent.click(rowByPath(container, "docs"));
+    await waitFor(() =>
+      expect(container.querySelector('[data-fs-path="docs/guide.md"]')).not.toBeNull(),
+    );
+
+    const layout = layoutTree(container);
+    dragTo(layout, "README.md", layout.pointOn("docs/guide.md"));
+    await waitFor(() => expect(backend.callsOf("thread/fs/move")).toHaveLength(1));
+    expect(backend.callsOf("thread/fs/move")[0].params).toMatchObject({
+      sourcePath: "README.md",
+      targetDir: "docs",
+    });
+
+    // 等搬动完成、树刷新后再拖第二件：落到树内空白处 = 根目录。
+    await waitFor(() =>
+      expect(container.querySelector('[data-fs-path="docs/README.md"]')).not.toBeNull(),
+    );
+    const nextLayout = layoutTree(container);
+    beginDrag(nextLayout, "docs/guide.md", nextLayout.emptyPoint);
+    // 落点是根目录时，树容器本身给出高亮（数据属性 + 底色）。
+    expect(container.querySelector('[data-fs-drop-root="true"]')).not.toBeNull();
+    dropDrag();
+    await waitFor(() => expect(backend.callsOf("thread/fs/move")).toHaveLength(2));
+    expect(backend.callsOf("thread/fs/move")[1].params).toMatchObject({
+      sourcePath: "docs/guide.md",
+      targetDir: "",
+    });
+    expect(container.querySelector('[data-fs-drop-root="true"]')).toBeNull();
+  });
+
+  it("ignores invalid drop targets: itself, its own subtree, or the directory it already lives in", async () => {
+    const backend = makeDndBackend({
+      "": [entry("docs", true), entry("a.txt", false)],
+      docs: [entry("docs/sub", true), entry("docs/guide.md", false)],
+      "docs/sub": [],
+    });
+    const { container } = renderPane(backend.call);
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(2));
+    fireEvent.click(rowByPath(container, "docs"));
+    await waitFor(() =>
+      expect(container.querySelector('[data-fs-path="docs/sub"]')).not.toBeNull(),
+    );
+    const layout = layoutTree(container);
+
+    // 1) 目录落到自身
+    beginDrag(layout, "docs", layout.pointOn("docs"));
+    expect(container.querySelector("[data-fs-drop-target]")).toBeNull();
+    dropDrag();
+    // 2) 目录落到自己的子目录
+    beginDrag(layout, "docs", layout.pointOn("docs/sub"));
+    expect(container.querySelector("[data-fs-drop-target]")).toBeNull();
+    dropDrag();
+    // 3) 文件落到它已经所在的目录
+    beginDrag(layout, "docs/guide.md", layout.pointOn("docs"));
+    expect(container.querySelector("[data-fs-drop-target]")).toBeNull();
+    dropDrag();
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(backend.callsOf("thread/fs/move")).toHaveLength(0);
+  });
+
+  it("moves an expanded directory into another folder, remapping its expanded subtree", async () => {
+    const backend = makeDndBackend({
+      "": [entry("docs", true), entry("src", true)],
+      docs: [entry("docs/sub", true), entry("docs/guide.md", false)],
+      "docs/sub": [],
+      src: [],
+    });
+    const { container } = renderPane(backend.call);
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(2));
+    fireEvent.click(rowByPath(container, "docs"));
+    await waitFor(() =>
+      expect(container.querySelector('[data-fs-path="docs/guide.md"]')).not.toBeNull(),
+    );
+    fireEvent.click(rowByPath(container, "docs/sub"));
+    await waitFor(() =>
+      expect(backend.callsOf("thread/fs/list").map((c) => c.params.path)).toContain("docs/sub"),
+    );
+
+    const layout = layoutTree(container);
+    dragTo(layout, "docs", layout.pointOn("src"));
+
+    await waitFor(() => expect(backend.callsOf("thread/fs/move")).toHaveLength(1));
+    expect(backend.callsOf("thread/fs/move")[0].params).toMatchObject({
+      sourcePath: "docs",
+      targetDir: "src",
+      overwrite: false,
+    });
+
+    // 搬动后子树按新前缀重新挂出来（展开态跟着搬）。
+    await waitFor(() =>
+      expect(container.querySelector('[data-fs-path="src/docs/guide.md"]')).not.toBeNull(),
+    );
+    expect(container.querySelector('[data-fs-path="docs/guide.md"]')).toBeNull();
+    expect(rowByPath(container, "src").getAttribute("aria-expanded")).toBe("true");
+
+    // 旧父目录（根）与落点目录（src）都各自重拉过，旧条目才会从列表里消失。
+    const listPaths = backend.callsOf("thread/fs/list").map((c) => c.params.path);
+    expect(listPaths[listPaths.length - 2]).toBe("");
+    expect(listPaths[listPaths.length - 1]).toBe("src");
+  });
+
+  it("cancels an active drag on Escape so the pointerup does not move anything", async () => {
+    const backend = makeDndBackend({
+      "": [entry("a.txt", false), entry("docs", true)],
+      docs: [],
+    });
+    const { container } = renderPane(backend.call);
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(2));
+    const layout = layoutTree(container);
+
+    beginDrag(layout, "a.txt", layout.pointOn("docs"));
+    expect(container.querySelector("[data-fs-drag-ghost]")).not.toBeNull();
+    expect(rowByPath(container, "docs").getAttribute("data-fs-drop-target")).toBe("true");
+
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    expect(container.querySelector("[data-fs-drag-ghost]")).toBeNull();
+    expect(container.querySelector("[data-fs-drop-target]")).toBeNull();
+
+    dropDrag();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(backend.callsOf("thread/fs/move")).toHaveLength(0);
+  });
+
+  it("auto-expands a collapsed folder after 600ms of hover", async () => {
+    const backend = makeDndBackend({
+      "": [entry("a.txt", false), entry("docs", true)],
+      docs: [entry("docs/guide.md", false)],
+    });
+    const { container } = renderPane(backend.call);
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(2));
+    const layout = layoutTree(container);
+
+    vi.useFakeTimers();
+    try {
+      beginDrag(layout, "a.txt", layout.pointOn("docs"));
+      expect(rowByPath(container, "docs").getAttribute("aria-expanded")).toBe("false");
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(599);
+      });
+      expect(rowByPath(container, "docs").getAttribute("aria-expanded")).toBe("false");
+      expect(backend.callsOf("thread/fs/list")).toHaveLength(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(rowByPath(container, "docs").getAttribute("aria-expanded")).toBe("true");
+      expect(backend.callsOf("thread/fs/list").map((c) => c.params.path)).toEqual(["", "docs"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("asks before overwriting on already_exists, cancels without retry, and retries with overwrite on Replace", async () => {
+    const backend = makeDndBackend(
+      { "": [entry("a.txt", false), entry("docs", true)], docs: [entry("docs/a.txt", false)] },
+      {
+        moveError: (req) =>
+          req.overwrite
+            ? null
+            : {
+                code: -32602,
+                message: "already exists",
+                data: { code: "already_exists", targetPath: "docs/a.txt", isDir: false },
+              },
+      },
+    );
+    const { container } = renderPane(backend.call);
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(2));
+
+    const dragIntoDocs = async () => {
+      const layout = layoutTree(container);
+      dragTo(layout, "a.txt", layout.pointOn("docs"));
+      return await screen.findByRole("dialog");
+    };
+
+    // 取消：关闭弹窗，不重试。
+    const firstDialog = await dragIntoDocs();
+    expect(within(firstDialog).getByText("Replace existing items?")).toBeTruthy();
+    expect(
+      within(firstDialog).getByText(
+        '"docs/a.txt" already exists at the destination. Replace it?',
+      ),
+    ).toBeTruthy();
+    fireEvent.click(within(firstDialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(backend.callsOf("thread/fs/move")).toHaveLength(1);
+    expect(backend.callsOf("thread/fs/move")[0].params).toMatchObject({ overwrite: false });
+
+    // 覆盖：以 overwrite: true 重试同一操作。
+    const secondDialog = await dragIntoDocs();
+    fireEvent.click(within(secondDialog).getByRole("button", { name: "Replace" }));
+    await waitFor(() => expect(backend.callsOf("thread/fs/move")).toHaveLength(3));
+    expect(backend.callsOf("thread/fs/move")[2].params).toEqual({
+      threadId: "thread-1",
+      sourcePath: "a.txt",
+      targetDir: "docs",
+      overwrite: true,
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("shows a dismissible error banner when the move fails for a reason other than a conflict", async () => {
+    const backend = makeDndBackend(
+      { "": [entry("a.txt", false), entry("docs", true)], docs: [] },
+      { moveError: () => new Error("permission denied") },
+    );
+    const { container } = renderPane(backend.call);
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(2));
+    const layout = layoutTree(container);
+
+    dragTo(layout, "a.txt", layout.pointOn("docs"));
+
+    const dismiss = await screen.findByRole("button", { name: "Dismiss error" });
+    expect(screen.getByText("permission denied")).toBeTruthy();
+
+    fireEvent.click(dismiss);
+    expect(screen.queryByText("permission denied")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Dismiss error" })).toBeNull();
+  });
+
+  it("imports external files dropped on a folder row through the window drag-drop router", async () => {
+    const backend = makeDndBackend({ "": [entry("docs", true)], docs: [] });
+    const { container, fireDrop } = renderWithDragDrop(backend.call);
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(1));
+    const layout = layoutTree(container);
+
+    // 悬停时高亮落点目录；离开后高亮消失。
+    act(() => {
+      fireDrop({ type: "over", position: layout.pointOn("docs") });
+    });
+    expect(rowByPath(container, "docs").getAttribute("data-fs-drop-target")).toBe("true");
+    act(() => {
+      fireDrop({ type: "leave" });
+    });
+    expect(container.querySelector("[data-fs-drop-target]")).toBeNull();
+
+    act(() => {
+      fireDrop({
+        type: "drop",
+        paths: ["/Users/me/pic.png"],
+        position: layout.pointOn("docs"),
+      });
+    });
+
+    await waitFor(() => expect(backend.callsOf("thread/fs/importExternal")).toHaveLength(1));
+    expect(backend.callsOf("thread/fs/importExternal")[0].params).toEqual({
+      threadId: "thread-1",
+      sourcePaths: ["/Users/me/pic.png"],
+      targetDir: "docs",
+      overwrite: false,
+    });
+    await waitFor(() =>
+      expect(container.querySelector('[data-fs-path="docs/pic.png"]')).not.toBeNull(),
+    );
+  });
+
+  it("scopes an external drop to a file row's parent folder in the elementsFromPoint path", async () => {
+    const backend = makeDndBackend({
+      "": [entry("docs", true), entry("README.md", false)],
+      docs: [entry("docs/guide.md", false)],
+    });
+    const { container, fireDrop } = renderWithDragDrop(backend.call);
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(2));
+    // 展开 docs，让 guide.md 行出现（不依赖矩形扫描）。
+    fireEvent.click(rowByPath(container, "docs"));
+    await waitFor(() =>
+      expect(container.querySelector('[data-fs-path="docs/guide.md"]')).not.toBeNull(),
+    );
+    const layout = layoutTree(container);
+    const guideRow = rowByPath(container, "docs/guide.md");
+
+    // 用真实的绘制层叠路径：命中文件行 → 落点是它的父目录 docs。
+    const original = document.elementsFromPoint;
+    Object.defineProperty(document, "elementsFromPoint", {
+      configurable: true,
+      value: (x: number, y: number) => {
+        const point = layout.pointOn("docs/guide.md");
+        const nearGuide = x === point.x && y === point.y;
+        return nearGuide ? [guideRow, container.firstElementChild as Element] : [];
+      },
+    });
+    try {
+      act(() => {
+        fireDrop({
+          type: "drop",
+          paths: ["/Users/me/pic.png"],
+          position: layout.pointOn("docs/guide.md"),
+        });
+      });
+    } finally {
+      if (original === undefined) {
+        delete (document as { elementsFromPoint?: unknown }).elementsFromPoint;
+      } else {
+        document.elementsFromPoint = original;
+      }
+    }
+
+    await waitFor(() => expect(backend.callsOf("thread/fs/importExternal")).toHaveLength(1));
+    expect(backend.callsOf("thread/fs/importExternal")[0].params).toMatchObject({
+      targetDir: "docs",
+      sourcePaths: ["/Users/me/pic.png"],
+    });
+  });
+
+  it("lists multiple import conflicts in the modal and retries with overwrite on Replace", async () => {
+    const conflicts = ["docs/pic.png", "docs/a.txt", "docs/b.txt", "docs/c.txt"];
+    const backend = makeDndBackend(
+      { "": [entry("docs", true)], docs: [] },
+      {
+        importError: (params) =>
+          params.overwrite === true
+            ? null
+            : { code: -32602, message: "already exists", data: { code: "already_exists", conflicts } },
+      },
+    );
+    const { container, fireDrop } = renderWithDragDrop(backend.call);
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(1));
+    const layout = layoutTree(container);
+
+    act(() => {
+      fireDrop({
+        type: "drop",
+        paths: ["/Users/me/pic.png", "/Users/me/a.txt", "/Users/me/b.txt", "/Users/me/c.txt"],
+        position: layout.pointOn("docs"),
+      });
+    });
+
+    const dialog = await screen.findByRole("dialog");
+    expect(
+      within(dialog).getByText("4 items already exist at the destination. Replace all?"),
+    ).toBeTruthy();
+    expect(within(dialog).getByText("and 1 more")).toBeTruthy();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Replace" }));
+    await waitFor(() => expect(backend.callsOf("thread/fs/importExternal")).toHaveLength(2));
+    expect(backend.callsOf("thread/fs/importExternal")[1].params).toMatchObject({
+      overwrite: true,
+      targetDir: "docs",
+    });
+  });
 });
+
+// ---- 拖放测试脚手架 --------------------------------------------------------
+
+function nameOf(path: string): string {
+  return path.slice(path.lastIndexOf("/") + 1);
+}
+
+interface MoveParams {
+  threadId: string;
+  sourcePath: string;
+  targetDir: string;
+  overwrite: boolean;
+}
+
+/**
+ * 假的 `thread/fs/*` 后端：在 `makeBackend` 之上接管 `move` / `importExternal`，
+ * 并真的改动内存里的目录表，后续 `list` 才能反映搬动结果（否则「重拉受影响
+ * 目录」无从验证）。`moveError` / `importError` 返回非 null 时以该值拒绝本次调用。
+ */
+function makeDndBackend(
+  dirs: Record<string, ThreadFsEntry[]>,
+  options: {
+    root?: string;
+    moveError?: (params: MoveParams) => unknown | null;
+    importError?: (params: Record<string, unknown>) => unknown | null;
+  } = {},
+) {
+  const root = options.root ?? "/Users/me/project";
+  const calls: CallLog[] = [];
+  const call: RpcCall = async <T,>(method: string, params: unknown): Promise<T> => {
+    const record = params as Record<string, unknown>;
+    calls.push({ method, params: record });
+    if (method === "thread/fs/list") {
+      const path = typeof record.path === "string" ? record.path : "";
+      return listResult(root, path, dirs[path] ?? []) as unknown as T;
+    }
+    if (method === "thread/fs/move") {
+      const req = record as unknown as MoveParams;
+      const rejection = options.moveError?.(req) ?? null;
+      if (rejection !== null) throw rejection;
+      const moved = dirs[parentDir(req.sourcePath)]?.some((e) => e.path === req.sourcePath) ?? false;
+      const toPath =
+        req.targetDir === "" ? nameOf(req.sourcePath) : `${req.targetDir}/${nameOf(req.sourcePath)}`;
+      applyMoveToDirs(dirs, req.sourcePath, toPath);
+      return { fromPath: req.sourcePath, toPath, moved } as unknown as T;
+    }
+    if (method === "thread/fs/importExternal") {
+      const rejection = options.importError?.(record) ?? null;
+      if (rejection !== null) throw rejection;
+      const targetDir = String(record.targetDir ?? "");
+      const sourcePaths = (record.sourcePaths as string[] | undefined) ?? [];
+      const importedPaths: string[] = [];
+      for (const absolute of sourcePaths) {
+        const name = nameOf(absolute);
+        const path = targetDir === "" ? name : `${targetDir}/${name}`;
+        dirs[targetDir] = [
+          ...(dirs[targetDir] ?? []).filter((e) => e.path !== path),
+          { name, path, isDir: false, size: 2048, modifiedMs: null },
+        ];
+        importedPaths.push(path);
+      }
+      return { importedPaths, skippedPaths: [] } as unknown as T;
+    }
+    throw new Error(`unexpected method ${method}`);
+  };
+  return {
+    call,
+    calls,
+    callsOf: (method: string): CallLog[] => calls.filter((c) => c.method === method),
+  };
+}
+
+/** 把一次移动落到假目录表里（覆盖同名项；目录移动时后代一并改前缀）。 */
+function applyMoveToDirs(
+  dirs: Record<string, ThreadFsEntry[]>,
+  sourcePath: string,
+  toPath: string,
+): void {
+  const fromDir = parentDir(sourcePath);
+  const toDir = parentDir(toPath);
+  const fromList = dirs[fromDir] ?? [];
+  const moved = fromList.find((e) => e.path === sourcePath);
+  dirs[fromDir] = fromList.filter((e) => e.path !== sourcePath);
+  if (moved === undefined) return;
+  dirs[toDir] = [
+    ...(dirs[toDir] ?? []).filter((e) => e.path !== toPath),
+    { ...moved, name: nameOf(toPath), path: toPath },
+  ];
+  if (!moved.isDir) return;
+  for (const key of Object.keys(dirs)) {
+    if (key !== sourcePath && !key.startsWith(`${sourcePath}/`)) continue;
+    const mappedKey = `${toPath}${key.slice(sourcePath.length)}`;
+    if (mappedKey === key) continue;
+    dirs[mappedKey] = (dirs[key] ?? []).map((item) => {
+      const mappedPath = `${toPath}${item.path.slice(sourcePath.length)}`;
+      return { ...item, name: nameOf(mappedPath), path: mappedPath };
+    });
+    delete dirs[key];
+  }
+}
+
+const ROW_HEIGHT = 24;
+const TREE_LEFT = 12;
+const TREE_TOP = 80;
+const TREE_WIDTH = 260;
+
+function rectOf(left: number, top: number, width: number, height: number): DOMRect {
+  return {
+    left,
+    top,
+    right: left + width,
+    bottom: top + height,
+    width,
+    height,
+    x: left,
+    y: top,
+    toJSON: () => ({}),
+  } as DOMRect;
+}
+
+interface TreeLayout {
+  /** 按 `data-fs-path` 定位行按钮。 */
+  row: (path: string) => HTMLElement;
+  /** 行中心点（内部拖拽的悬停/落点坐标）。 */
+  pointOn: (path: string) => { x: number; y: number };
+  /** 树内空白处：不属于任何行，落点是根目录。 */
+  emptyPoint: { x: number; y: number };
+}
+
+/**
+ * 给树容器与每个行按钮铺上合成矩形。
+ *
+ * jsdom 的 `getBoundingClientRect` 恒为 0，命中检测（无论 `elementsFromPoint`
+ * 还是矩形回退扫描）都无从谈起；这里按 DOM 顺序把行自上而下堆叠，并在末尾
+ * 留出一行高的空白供「落到根」使用。
+ */
+function layoutTree(container: HTMLElement): TreeLayout {
+  const surface = container.querySelector<HTMLElement>("[data-fs-tree-surface]");
+  if (surface === null) throw new Error("tree surface is not rendered");
+  const rows = Array.from(container.querySelectorAll<HTMLElement>("[data-fs-path]"));
+  surface.getBoundingClientRect = () =>
+    rectOf(TREE_LEFT, TREE_TOP, TREE_WIDTH, (rows.length + 1) * ROW_HEIGHT);
+  rows.forEach((rowEl, index) => {
+    rowEl.getBoundingClientRect = () =>
+      rectOf(TREE_LEFT, TREE_TOP + index * ROW_HEIGHT, TREE_WIDTH, ROW_HEIGHT);
+  });
+  const row = (path: string): HTMLElement => {
+    const found = container.querySelector<HTMLElement>(`[data-fs-path="${path}"]`);
+    if (found === null) throw new Error(`row ${path} not rendered`);
+    return found;
+  };
+  return {
+    row,
+    pointOn: (path) => {
+      const rect = row(path).getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    },
+    emptyPoint: {
+      x: TREE_LEFT + TREE_WIDTH / 2,
+      y: TREE_TOP + rows.length * ROW_HEIGHT + ROW_HEIGHT / 2,
+    },
+  };
+}
+
+/** 按下起手行并把指针移到 `target`（越过 4px 阈值，不松手）。 */
+function beginDrag(
+  layout: TreeLayout,
+  sourcePath: string,
+  target: { x: number; y: number },
+): void {
+  const start = layout.pointOn(sourcePath);
+  fireEvent.pointerDown(layout.row(sourcePath), {
+    clientX: start.x,
+    clientY: start.y,
+    button: 0,
+    pointerId: 1,
+  });
+  fireEvent.pointerMove(window, { clientX: target.x, clientY: target.y, pointerId: 1 });
+}
+
+function dropDrag(): void {
+  fireEvent.pointerUp(window, { pointerId: 1 });
+}
+
+/** 一次完整的内部拖拽手势：按下 → 移到落点 → 松手。 */
+function dragTo(
+  layout: TreeLayout,
+  sourcePath: string,
+  target: { x: number; y: number },
+): void {
+  beginDrag(layout, sourcePath, target);
+  dropDrag();
+}
+
+/** 把面板包进 `DragDropProvider`，返回一个可直接派发窗口拖放事件的口子。 */
+function renderWithDragDrop(
+  call: RpcCall,
+  overrides: { onEntryMoved?: (fromPath: string, toPath: string) => void } = {},
+) {
+  const handlers: Array<(event: DragDropPayload) => void> = [];
+  const subscribe: DragDropSubscribe = async (handler) => {
+    handlers.push(handler);
+    return () => {};
+  };
+  const view = render(
+    <I18nProvider language="en">
+      <DragDropProvider subscribe={subscribe} isRemote={false}>
+        <FileExplorerPane
+          threadId="thread-1"
+          call={call}
+          onOpenFile={vi.fn()}
+          onEntryMoved={overrides.onEntryMoved}
+        />
+      </DragDropProvider>
+    </I18nProvider>,
+  );
+  const fireDrop = (event: DragDropPayload): void => {
+    if (handlers.length === 0) throw new Error("drag-drop handler not subscribed");
+    for (const handler of handlers) handler(event);
+  };
+  return { ...view, fireDrop };
+}
+
+function rowByPath(container: HTMLElement, path: string): HTMLElement {
+  const found = container.querySelector<HTMLElement>(`[data-fs-path="${path}"]`);
+  if (found === null) throw new Error(`row ${path} not rendered`);
+  return found;
+}

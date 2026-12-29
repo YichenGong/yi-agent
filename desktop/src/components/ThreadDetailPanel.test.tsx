@@ -1134,4 +1134,111 @@ describe("ThreadDetailPanel workspace", () => {
       expect(screen.queryByRole("separator", { name: "调整会话详情栏宽度" })).toBeNull();
     });
   });
+
+  // ---- 5. 文件树搬动后重映射已打开的文件标签 -------------------------------
+
+  it("remaps an open file tab's path when the explorer moves that file into a folder", async () => {
+    const docsEntry: ThreadFsEntry = {
+      name: "docs",
+      path: "docs",
+      isDir: true,
+      size: null,
+      modifiedMs: null,
+    };
+    const dirs: Record<string, ThreadFsEntry[]> = {
+      "": [readmeEntry(), docsEntry],
+      docs: [],
+    };
+    const handlers = {
+      dirs,
+      readText: (params: Record<string, unknown>) => ({
+        path: String(params.path),
+        content: README_CONTENT,
+        size: new TextEncoder().encode(README_CONTENT).length,
+        modifiedMs: 1000,
+      }),
+    };
+    const backend = makeBackend(handlers);
+    // 包一层接管 `thread/fs/move`：把移动落进内存目录表，后续 list 才看得到结果。
+    const call: RpcCall = async <T,>(method: string, params: unknown): Promise<T> => {
+      if (method === "thread/fs/move") {
+        const record = (params ?? {}) as Record<string, unknown>;
+        backend.calls.push({ method, params: record });
+        const sourcePath = String(record.sourcePath);
+        const targetDir = String(record.targetDir ?? "");
+        const toPath = targetDir === "" ? sourcePath : `${targetDir}/${sourcePath}`;
+        const fromDir = sourcePath.includes("/") ? sourcePath.slice(0, sourcePath.lastIndexOf("/")) : "";
+        dirs[fromDir] = (dirs[fromDir] ?? []).filter((e) => e.path !== sourcePath);
+        dirs[targetDir] = [
+          ...(dirs[targetDir] ?? []),
+          { ...readmeEntry(), name: "README.md", path: toPath },
+        ];
+        return { fromPath: sourcePath, toPath, moved: true } as unknown as T;
+      }
+      return backend.call<T>(method, params);
+    };
+
+    renderPanel({ call });
+
+    // 从文件树打开根目录的 README.md 文件标签。
+    fireEvent.click(card("files"));
+    const readmeRow = await waitFor(() => {
+      const node = document.querySelector<HTMLElement>('[data-fs-path="README.md"]');
+      if (node === null) throw new Error("README.md row not rendered");
+      return node;
+    });
+    fireEvent.click(readmeRow);
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "README.md" }).getAttribute("title")).toBe(
+        "README.md",
+      ),
+    );
+
+    // 铺合成矩形后把 README.md 拖到 docs 行上。
+    // 打开文件后活动标签变成文件标签、文件树被换下（切回来是新挂载的树，需重新列举）。
+    fireEvent.click(screen.getByRole("tab", { name: "文件" }));
+    const readmeRowAgain = await waitFor(() => {
+      const node = document.querySelector<HTMLElement>('[data-fs-path="README.md"]');
+      if (node === null) throw new Error("README.md row not re-rendered");
+      return node;
+    });
+    const surface = document.querySelector<HTMLElement>("[data-fs-tree-surface]")!;
+    const docsRow = document.querySelector<HTMLElement>('[data-fs-path="docs"]')!;
+    const rectOf = (top: number, height = 24): DOMRect =>
+      ({
+        left: 0,
+        top,
+        right: 200,
+        bottom: top + height,
+        width: 200,
+        height,
+        x: 0,
+        y: top,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    surface.getBoundingClientRect = () => rectOf(0, 200);
+    readmeRowAgain.getBoundingClientRect = () => rectOf(0);
+    docsRow.getBoundingClientRect = () => rectOf(24);
+
+    fireEvent.pointerDown(readmeRowAgain, { clientX: 100, clientY: 12, button: 0, pointerId: 1 });
+    fireEvent.pointerMove(window, { clientX: 100, clientY: 36, pointerId: 1 });
+    fireEvent.pointerUp(window, { pointerId: 1 });
+
+    await waitFor(() =>
+      expect(callsOf(backend.calls, "thread/fs/move")).toHaveLength(1),
+    );
+    expect(callsOf(backend.calls, "thread/fs/move")[0].params).toMatchObject({
+      threadId: "t1",
+      sourcePath: "README.md",
+      targetDir: "docs",
+      overwrite: false,
+    });
+
+    // 已打开的 README.md 标签跟着搬走：标签 title（路径）更新为 docs/README.md。
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "README.md" }).getAttribute("title")).toBe(
+        "docs/README.md",
+      ),
+    );
+  });
 });

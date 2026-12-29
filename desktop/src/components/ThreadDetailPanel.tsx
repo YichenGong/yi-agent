@@ -603,6 +603,9 @@ export function ThreadDetailPanel({
             threadId={threadId}
             call={call}
             onOpenFile={openFileTab}
+            onEntryMoved={(fromPath, toPath) =>
+              workspaceTabs.remapFileTabPaths(threadId, fromPath, toPath)
+            }
           />
         ) : activeKind === "subagents" ? (
           selectedTaskId && traceProps ? (

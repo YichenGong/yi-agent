@@ -10,13 +10,40 @@
  *   后代命中就保留，过滤期间自动展开命中的目录以便看到匹配项在树里的位置。
  * - **排序**：目录优先、其余按名称不区分大小写升序——与后端 `list_dir_inner`
  *   同口径，但前端再排一次，响应顺序不参与决定展示顺序。
+ * - **拖放**：内部条目搬动用 Pointer Events（`pointerdown` → window
+ *   `pointermove`/`pointerup`，绝不挂 HTML5 `draggable`）；外部文件从系统文件
+ *   管理器拖入走窗口级拖放路由（`useDragDropTarget`），本组件**不**自己订阅
+ *   `onDragDropEvent`——全局只允许一次订阅，它在 `App` 的 `DragDropProvider`。
+ *   落点冲突（`already_exists`）弹确认框，其余失败给可关闭的错误横幅。
  * - **状态**：空目录、无关联工作区、列举失败（可重试）各有明确文案。
  *
- * 只消费 `RpcCall` 与 `threadFs` 的纯封装，不碰具体传输层；所有界面文案走 i18n，
- * 不新增文案键（复用 `app.files.*` 与既有的 `app.loadFailed` / `chat.retry`）。
+ * 只消费 `RpcCall` 与 `threadFs` 的纯封装，不碰具体传输层；所有界面文案走 i18n。
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { listThreadDir, formatFileSize } from "../../lib/threadFs";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
+import {
+  listThreadDir,
+  formatFileSize,
+  importExternalFiles,
+  moveThreadFsEntry,
+  ThreadFsError,
+} from "../../lib/threadFs";
+import {
+  isValidMoveTarget,
+  parentDir,
+  remapEntriesCache,
+  remapExpandedDirs,
+  resolveDropTargetDir,
+} from "../../lib/fileTreeDnd";
+import { useDragDropTarget } from "../../contexts/DragDropContext";
+import { Modal } from "../../ui/Modal";
 import { formatError } from "../../lib/errorMessage";
 import { useI18n } from "../../lib/i18n";
 import type { RpcCall } from "../../lib/rpcCall";
@@ -30,7 +57,21 @@ export interface FileExplorerPaneProps {
   call: RpcCall;
   /** 点文件行时触发；参数是相对线程 cwd、以 `/` 分隔的路径。 */
   onOpenFile: (path: string) => void;
+  /**
+   * 条目搬动成功后触发（参数都是相对线程 cwd 的路径）。
+   * 上层的「文件」标签据此重映射已打开的文件标签路径。
+   */
+  onEntryMoved?: (fromPath: string, toPath: string) => void;
 }
+
+/** 起手判定阈值：手抖一两像素仍是点击，不算拖拽。 */
+const DRAG_THRESHOLD_PX = 4;
+/** 悬停折叠目录多久自动展开。 */
+const AUTO_EXPAND_MS = 600;
+/** 拖拽收尾后吞掉紧随其后的那次 click 的时限（与长按的吞 click 同口径）。 */
+const CLICK_SUPPRESS_MS = 400;
+/** 冲突弹窗里直接列出的路径条数，其余折成「以及另外 N 项」。 */
+const CONFLICT_PREVIEW_LIMIT = 3;
 
 /** 排序口径：目录在前，再按小写名称升序（与后端同口径）。 */
 function sortEntries(entries: ThreadFsEntry[]): ThreadFsEntry[] {
@@ -57,7 +98,103 @@ interface TreeRow {
   depth: number;
 }
 
-export function FileExplorerPane({ threadId, call, onOpenFile }: FileExplorerPaneProps) {
+/** 一次指针按下的起手信息；是否成拖由 window 上的位移决定。 */
+interface PressOrigin {
+  entry: ThreadFsEntry;
+  startX: number;
+  startY: number;
+  pointerId: number;
+}
+
+/** 命中检测结果：指针在不在树里、落在哪一行、那个目录是否折叠着。 */
+interface TreeHit {
+  /** 指针是否落在树容器（含行间空白）内。 */
+  inside: boolean;
+  /** 命中的行路径；命中空白或树外为 `null`。 */
+  hitPath: string | null;
+  hitIsDir: boolean;
+  /** 命中的是折叠中的目录行（`aria-expanded="false"`）。 */
+  hitCollapsed: boolean;
+}
+
+/** 等待用户确认覆盖的冲突操作。 */
+type PendingConflict =
+  | {
+      kind: "move";
+      sourcePath: string;
+      sourceIsDir: boolean;
+      targetDir: string;
+      /** 冲突目标路径（`ThreadFsError.targetPath` 归一成的单元素列表）。 */
+      paths: string[];
+    }
+  | {
+      kind: "import";
+      sourcePaths: string[];
+      targetDir: string;
+      /** 冲突路径列表（`ThreadFsError.conflicts`）。 */
+      paths: string[];
+    };
+
+const OUTSIDE_TREE: TreeHit = {
+  inside: false,
+  hitPath: null,
+  hitIsDir: false,
+  hitCollapsed: false,
+};
+
+/**
+ * 把窗口坐标落到树里的某一行（或空白处）。
+ *
+ * 优先用 `document.elementsFromPoint`（真实 WebView 里按绘制层叠取，滚动、
+ * ghost 遮挡一概天然正确）；它不存在（jsdom）或被桩掉时退回对 `[data-fs-path]`
+ * 按钮做矩形扫描。两条路都只看 DOM 属性，不依赖 React 状态，故在事件回调里
+ * 读到的一定是最新布局。
+ */
+function hitTestTreeAt(container: HTMLElement | null, x: number, y: number): TreeHit {
+  if (container === null) return OUTSIDE_TREE;
+
+  const readRow = (row: HTMLElement): TreeHit => ({
+    inside: true,
+    hitPath: row.getAttribute("data-fs-path"),
+    hitIsDir: row.getAttribute("data-fs-is-dir") === "true",
+    hitCollapsed: row.getAttribute("aria-expanded") === "false",
+  });
+
+  let stack: Element[] | null = null;
+  if (typeof document.elementsFromPoint === "function") {
+    try {
+      stack = document.elementsFromPoint(x, y) ?? null;
+    } catch {
+      stack = null;
+    }
+  }
+  if (stack !== null && stack.length > 0) {
+    const withinTree = stack.some((el) => el === container || container.contains(el));
+    if (!withinTree) return OUTSIDE_TREE;
+    for (const el of stack) {
+      const rowEl = el.closest<HTMLElement>("[data-fs-path]");
+      if (rowEl !== null && container.contains(rowEl)) return readRow(rowEl);
+    }
+    return { ...OUTSIDE_TREE, inside: true };
+  }
+
+  const surface = container.getBoundingClientRect();
+  const inSurface =
+    x >= surface.left && x < surface.right && y >= surface.top && y < surface.bottom;
+  if (!inSurface) return OUTSIDE_TREE;
+  for (const rowEl of Array.from(container.querySelectorAll<HTMLElement>("[data-fs-path]"))) {
+    const rect = rowEl.getBoundingClientRect();
+    if (x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom) return readRow(rowEl);
+  }
+  return { ...OUTSIDE_TREE, inside: true };
+}
+
+export function FileExplorerPane({
+  threadId,
+  call,
+  onOpenFile,
+  onEntryMoved,
+}: FileExplorerPaneProps) {
   const { t } = useI18n();
 
   // 所有目录项按目录路径缓存；根目录用 `""`。
@@ -84,6 +221,62 @@ export function FileExplorerPane({ threadId, call, onOpenFile }: FileExplorerPan
   useEffect(() => {
     callRef.current = call;
   });
+  /** 最新缓存表：600ms 自动展开的计时器回调要据此决定是否需要拉取。 */
+  const entriesRef = useRef(entriesByDir);
+  useEffect(() => {
+    entriesRef.current = entriesByDir;
+  });
+
+  // ---- 拖放状态 ------------------------------------------------------------
+
+  const treeContainerRef = useRef<HTMLDivElement | null>(null);
+  /** 树里被命中的落点目录：`""` 为根，`null` 表示无效 / 树外。 */
+  const dropTargetRef = useRef<string | null>(null);
+  const [dropTargetDir, setDropTargetDir] = useState<string | null>(null);
+  /** 悬停中的折叠目录（等 600ms 自动展开）。 */
+  const [hoveredCollapsedDir, setHoveredCollapsedDir] = useState<string | null>(null);
+  const [press, setPress] = useState<PressOrigin | null>(null);
+  /** 越过阈值后正在拖的条目；为 null 即没有内部拖拽。 */
+  const [draggingEntry, setDraggingEntry] = useState<ThreadFsEntry | null>(null);
+  const [ghostPos, setGhostPos] = useState<{ x: number; y: number } | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [pendingConflict, setPendingConflict] = useState<PendingConflict | null>(null);
+  const conflictTitleId = useId();
+  /** 拖拽收尾后吞掉紧随其后的 click（否则「拖回原位松手」会顺带打开文件）。 */
+  const suppressClickRef = useRef(false);
+  const suppressTimerRef = useRef<number | null>(null);
+  /** 覆盖重试在途：挡住同一 tick 里的重复点击。 */
+  const overwriteInFlightRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      if (suppressTimerRef.current !== null) window.clearTimeout(suppressTimerRef.current);
+    };
+  }, []);
+
+  const setDropTarget = useCallback((dir: string | null) => {
+    dropTargetRef.current = dir;
+    setDropTargetDir(dir);
+  }, []);
+
+  const clearDrag = useCallback(() => {
+    setPress(null);
+    setDraggingEntry(null);
+    setGhostPos(null);
+    setDropTarget(null);
+    setHoveredCollapsedDir(null);
+  }, [setDropTarget]);
+
+  const suppressNextClick = useCallback(() => {
+    suppressClickRef.current = true;
+    if (suppressTimerRef.current !== null) window.clearTimeout(suppressTimerRef.current);
+    suppressTimerRef.current = window.setTimeout(() => {
+      suppressTimerRef.current = null;
+      suppressClickRef.current = false;
+    }, CLICK_SUPPRESS_MS);
+  }, []);
+
+  // ---- 目录列举 ------------------------------------------------------------
 
   const loadDir = useCallback(
     async (path: string, generation: number) => {
@@ -175,6 +368,22 @@ export function FileExplorerPane({ threadId, call, onOpenFile }: FileExplorerPan
     }
   }, [beginReset, loadDir, expandedDirs, threadId]);
 
+  const ensureExpanded = useCallback((path: string) => {
+    if (path === "") return;
+    setExpandedDirs((prev) => (prev.has(path) ? prev : new Set(prev).add(path)));
+  }, []);
+
+  /** 展开目录；缓存里还没有它的条目就补拉一次。 */
+  const expandDir = useCallback(
+    (path: string) => {
+      ensureExpanded(path);
+      if (entriesRef.current[path] === undefined) {
+        void loadDir(path, generationRef.current);
+      }
+    },
+    [ensureExpanded, loadDir],
+  );
+
   const toggleDir = useCallback(
     (path: string) => {
       if (expandedDirs.has(path)) {
@@ -193,8 +402,229 @@ export function FileExplorerPane({ threadId, call, onOpenFile }: FileExplorerPan
     [expandedDirs, entriesByDir, loadDir],
   );
 
+  /** 悬停折叠目录满 600ms 自动展开（内部拖拽与外部拖入共用）。 */
+  useEffect(() => {
+    if (hoveredCollapsedDir === null) return;
+    if (draggingEntry !== null && hoveredCollapsedDir === draggingEntry.path) return;
+    if (expandedDirs.has(hoveredCollapsedDir)) return;
+    const timer = window.setTimeout(() => {
+      expandDir(hoveredCollapsedDir);
+    }, AUTO_EXPAND_MS);
+    return () => window.clearTimeout(timer);
+  }, [hoveredCollapsedDir, draggingEntry, expandedDirs, expandDir]);
+
+  // ---- 搬动 / 导入 ----------------------------------------------------------
+
+  const runMove = useCallback(
+    async (sourcePath: string, sourceIsDir: boolean, targetDir: string, overwrite: boolean) => {
+      setActionError(null);
+      try {
+        const result = await moveThreadFsEntry(
+          callRef.current,
+          threadId,
+          sourcePath,
+          targetDir,
+          overwrite,
+        );
+        if (!result.moved) return;
+        onEntryMoved?.(result.fromPath, result.toPath);
+        if (sourceIsDir) {
+          setExpandedDirs((prev) => remapExpandedDirs(prev, result.fromPath, result.toPath));
+          setEntriesByDir((prev) => remapEntriesCache(prev, result.fromPath, result.toPath));
+        }
+        ensureExpanded(targetDir);
+        // 旧父目录里还挂着被搬走的条目、落点目录少了新条目：两处都以服务端为准
+        // 重拉一次（目录搬动时 `remap*` 只改了前缀，缓存里仍然没有新父目录的对位）。
+        const generation = generationRef.current;
+        for (const dir of new Set<string>([parentDir(result.fromPath), targetDir])) {
+          void loadDir(dir, generation);
+        }
+      } catch (thrown) {
+        const failure = ThreadFsError.from(thrown);
+        if (failure.code === "already_exists") {
+          // 宿主总会带 `targetPath`；缺口时按落点目录推一个，别让弹窗里出现空引号。
+          const fallbackPath =
+            targetDir === "" ? basenameOf(sourcePath) : `${targetDir}/${basenameOf(sourcePath)}`;
+          setPendingConflict({
+            kind: "move",
+            sourcePath,
+            sourceIsDir,
+            targetDir,
+            paths: [failure.targetPath ?? fallbackPath],
+          });
+          return;
+        }
+        setActionError(formatError(failure));
+      }
+    },
+    [threadId, loadDir, onEntryMoved, ensureExpanded],
+  );
+
+  const runImport = useCallback(
+    async (sourcePaths: string[], targetDir: string, overwrite: boolean) => {
+      setActionError(null);
+      try {
+        await importExternalFiles(callRef.current, threadId, sourcePaths, targetDir, overwrite);
+        ensureExpanded(targetDir);
+        void loadDir(targetDir, generationRef.current);
+      } catch (thrown) {
+        const failure = ThreadFsError.from(thrown);
+        if (failure.code === "already_exists") {
+          // 宿主批量冲突会带完整 `conflicts`；缺省时退回源文件的末段名，别让弹窗空着。
+          const paths =
+            failure.conflicts !== undefined && failure.conflicts.length > 0
+              ? failure.conflicts
+              : sourcePaths.map((path) => basenameOf(path));
+          setPendingConflict({
+            kind: "import",
+            sourcePaths,
+            targetDir,
+            paths,
+          });
+          return;
+        }
+        setActionError(formatError(failure));
+      }
+    },
+    [threadId, loadDir, ensureExpanded],
+  );
+
+  /** 内部拖拽的松手回调只在起手时装一次监听，故最新 `runMove` 经 ref 取。 */
+  const runMoveRef = useRef(runMove);
+  const runImportRef = useRef(runImport);
+  useEffect(() => {
+    runMoveRef.current = runMove;
+    runImportRef.current = runImport;
+  });
+
+  // ---- 内部拖拽（Pointer Events） -------------------------------------------
+
+  const handleRowPointerDown = useCallback(
+    (entry: ThreadFsEntry, event: ReactPointerEvent<HTMLButtonElement>) => {
+      // 只认主键，且按住修饰键时不起手（那是选区 / 多选手势）。
+      if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+        return;
+      }
+      // 必须挡住原生文本拖拽：行标题是可选中文本，WebKit 在「按下 + 拖动」时会先
+      // 启动原生 NSDragging 会话，Tauri 装的原生处理器会把它判为「已消费」，后续
+      // pointermove / pointerup 一个都不再派发到页面——拖拽永远走不到 4px 阈值。
+      event.preventDefault();
+      suppressClickRef.current = false;
+      setPress({
+        entry,
+        startX: event.clientX,
+        startY: event.clientY,
+        pointerId: event.pointerId,
+      });
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (press === null) return;
+    const { entry, startX, startY, pointerId } = press;
+    let active = false;
+
+    const onMove = (event: PointerEvent) => {
+      if (event.pointerId !== pointerId) return;
+      if (!active) {
+        if (Math.hypot(event.clientX - startX, event.clientY - startY) < DRAG_THRESHOLD_PX) return;
+        active = true;
+        setDraggingEntry(entry);
+      }
+      setGhostPos({ x: event.clientX, y: event.clientY });
+      const hit = hitTestTreeAt(treeContainerRef.current, event.clientX, event.clientY);
+      const targetDir = hit.inside ? resolveDropTargetDir(hit.hitPath, hit.hitIsDir) : null;
+      const valid = targetDir !== null && isValidMoveTarget(entry.path, entry.isDir, targetDir);
+      setDropTarget(valid ? targetDir : null);
+      setHoveredCollapsedDir(valid && hit.hitIsDir && hit.hitCollapsed ? hit.hitPath : null);
+    };
+
+    const onUp = (event: PointerEvent) => {
+      if (event.pointerId !== pointerId) return;
+      const targetDir = dropTargetRef.current;
+      const wasActive = active;
+      clearDrag();
+      if (!wasActive) return;
+      suppressNextClick();
+      if (targetDir !== null) {
+        void runMoveRef.current(entry.path, entry.isDir, targetDir, false);
+      }
+    };
+
+    const onCancel = (event: PointerEvent) => {
+      if (event.pointerId !== pointerId) return;
+      if (active) suppressNextClick();
+      clearDrag();
+    };
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (active) suppressNextClick();
+      clearDrag();
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [press, clearDrag, setDropTarget, suppressNextClick]);
+
+  // ---- 外部拖入（窗口级路由） -----------------------------------------------
+
+  const dragDropEnabled = !noWorkspace && error === null && threadId !== "";
+
+  /** 由 CSS 坐标解出落点目录与「悬停中的折叠目录」。 */
+  const resolveExternalHit = useCallback(
+    (cssPos: { x: number; y: number }) => {
+      const hit = hitTestTreeAt(treeContainerRef.current, cssPos.x, cssPos.y);
+      if (!hit.inside) return { targetDir: null as string | null, collapsedDir: null as string | null };
+      return {
+        targetDir: resolveDropTargetDir(hit.hitPath, hit.hitIsDir),
+        collapsedDir: hit.hitIsDir && hit.hitCollapsed ? hit.hitPath : null,
+      };
+    },
+    [],
+  );
+
+  useDragDropTarget({
+    id: "file-explorer",
+    elementRef: treeContainerRef,
+    enabled: dragDropEnabled,
+    onHover: (cssPos) => {
+      const { targetDir, collapsedDir } = resolveExternalHit(cssPos);
+      setDropTarget(targetDir);
+      setHoveredCollapsedDir(collapsedDir);
+    },
+    onLeave: () => {
+      setDropTarget(null);
+      setHoveredCollapsedDir(null);
+    },
+    onDrop: (paths, cssPos) => {
+      const { targetDir } = resolveExternalHit(cssPos);
+      setDropTarget(null);
+      setHoveredCollapsedDir(null);
+      if (paths.length === 0) return;
+      // 路由只把落在容器矩形内的 drop 交过来；真到不了的话按根目录处理。
+      void runImportRef.current(paths, targetDir ?? "", false);
+    },
+  });
+
+  // ---- 点击 / 渲染 ----------------------------------------------------------
+
   const handleRowClick = useCallback(
     (entry: ThreadFsEntry) => {
+      // 刚结束一次拖拽：这次 click 是手势的尾巴，不是「打开」。
+      if (suppressClickRef.current) {
+        suppressClickRef.current = false;
+        return;
+      }
       if (entry.isDir) {
         toggleDir(entry.path);
       } else {
@@ -203,6 +633,20 @@ export function FileExplorerPane({ threadId, call, onOpenFile }: FileExplorerPan
     },
     [toggleDir, onOpenFile],
   );
+
+  const confirmOverwrite = useCallback(() => {
+    const pending = pendingConflict;
+    if (pending === null || overwriteInFlightRef.current) return;
+    overwriteInFlightRef.current = true;
+    setPendingConflict(null);
+    const task =
+      pending.kind === "move"
+        ? runMove(pending.sourcePath, pending.sourceIsDir, pending.targetDir, true)
+        : runImport(pending.sourcePaths, pending.targetDir, true);
+    void task.finally(() => {
+      overwriteInFlightRef.current = false;
+    });
+  }, [pendingConflict, runMove, runImport]);
 
   const normalizedFilter = filter.trim().toLowerCase();
   const filtering = normalizedFilter.length > 0;
@@ -237,6 +681,9 @@ export function FileExplorerPane({ threadId, call, onOpenFile }: FileExplorerPan
   }, [entriesByDir, expandedDirs, filtering, matchesFilter]);
 
   const rootLoaded = entriesByDir[""] !== undefined;
+  const conflictPaths = pendingConflict?.paths ?? [];
+  const conflictPreview = conflictPaths.slice(0, CONFLICT_PREVIEW_LIMIT);
+  const conflictMore = conflictPaths.length - conflictPreview.length;
 
   return (
     <section aria-label={t("app.detail.tab.files")} className="flex min-h-0 flex-1 flex-col bg-surface">
@@ -280,7 +727,35 @@ export function FileExplorerPane({ threadId, call, onOpenFile }: FileExplorerPan
         </button>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto py-1">
+      {actionError !== null ? (
+        <div
+          role="alert"
+          data-fs-action-error="true"
+          className="flex items-start gap-2 border-b border-line bg-panel px-2.5 py-1.5"
+        >
+          <span className="min-w-0 flex-1 break-words text-[11px] leading-4 text-fg-muted">
+            {actionError}
+          </span>
+          <button
+            type="button"
+            aria-label={t("app.files.dnd.errorDismiss")}
+            title={t("app.files.dnd.errorDismiss")}
+            onClick={() => setActionError(null)}
+            className="shrink-0 rounded px-1 text-[11px] leading-none text-fg-subtle hover:bg-raised hover:text-fg-muted focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fg-subtle"
+          >
+            ✕
+          </button>
+        </div>
+      ) : null}
+
+      <div
+        ref={treeContainerRef}
+        data-fs-tree-surface="true"
+        data-fs-drop-root={dropTargetDir === "" ? "true" : undefined}
+        className={`min-h-0 flex-1 overflow-auto py-1 ${
+          dropTargetDir === "" ? "bg-accent-soft" : ""
+        }`}
+      >
         {noWorkspace ? (
           <p className="px-3 py-4 text-center text-xs text-fg-subtle">
             {t("app.files.noWorkspace")}
@@ -313,15 +788,23 @@ export function FileExplorerPane({ threadId, call, onOpenFile }: FileExplorerPan
               const expanded = expandedDirs.has(entry.path);
               const loading = loadingDirs.has(entry.path);
               const displayExpanded = expanded || (filtering && entriesByDir[entry.path] !== undefined);
+              const isDropTarget = entry.isDir && dropTargetDir === entry.path;
+              const isDragged = draggingEntry?.path === entry.path;
               return (
                 <button
                   key={entry.path}
                   type="button"
                   aria-expanded={entry.isDir ? displayExpanded : undefined}
                   data-fs-path={entry.path}
+                  data-fs-is-dir={entry.isDir ? "true" : undefined}
+                  data-fs-drop-target={isDropTarget ? "true" : undefined}
+                  data-fs-dragging={isDragged ? "true" : undefined}
+                  onPointerDown={(event) => handleRowPointerDown(entry, event)}
                   onClick={() => handleRowClick(entry)}
                   style={{ paddingLeft: depth * 14 + 8 }}
-                  className="flex h-6 w-full items-center gap-1.5 pr-2 text-left text-xs text-fg-muted transition-colors duration-150 hover:bg-raised hover:text-fg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-fg-subtle motion-reduce:transition-none"
+                  className={`flex h-6 w-full items-center gap-1.5 pr-2 text-left text-xs text-fg-muted transition-colors duration-150 hover:bg-raised hover:text-fg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-fg-subtle motion-reduce:transition-none ${
+                    isDropTarget ? "bg-accent-soft text-accent-fg" : ""
+                  } ${isDragged ? "opacity-50" : ""}`}
                 >
                   {entry.isDir ? (
                     <span
@@ -353,6 +836,66 @@ export function FileExplorerPane({ threadId, call, onOpenFile }: FileExplorerPan
           </div>
         )}
       </div>
+
+      {draggingEntry !== null && ghostPos !== null ? (
+        <div
+          data-fs-drag-ghost="true"
+          aria-hidden="true"
+          style={{ left: ghostPos.x + 12, top: ghostPos.y + 12 }}
+          className="pointer-events-none fixed z-50 flex items-center gap-1 rounded border border-line-strong bg-panel px-1.5 py-0.5 text-[11px] text-fg shadow-lg"
+        >
+          <FileIcon
+            kind={draggingEntry.isDir ? "folder" : fileIconKindForPath(draggingEntry.path)}
+            className="h-3 w-3 text-fg-subtle"
+          />
+          <span className="max-w-[12rem] truncate">{draggingEntry.name}</span>
+        </div>
+      ) : null}
+
+      <Modal
+        open={pendingConflict !== null}
+        onClose={() => setPendingConflict(null)}
+        overlayClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+        panelClassName="w-full max-w-sm rounded-xl border border-line-strong bg-surface p-4 shadow-2xl"
+        labelledBy={conflictTitleId}
+      >
+        <h2 id={conflictTitleId} className="text-sm font-semibold text-fg">
+          {t("app.files.overwrite.title")}
+        </h2>
+        <p className="mt-2 text-xs leading-relaxed text-fg-muted">
+          {conflictPaths.length <= 1
+            ? t("app.files.overwrite.bodySingle", { path: conflictPaths[0] ?? "" })
+            : t("app.files.overwrite.bodyMultiple", { count: conflictPaths.length })}
+        </p>
+        {conflictPaths.length > 1 ? (
+          <ul className="mt-2 space-y-0.5 text-[11px] text-fg-subtle">
+            {conflictPreview.map((path) => (
+              <li key={path} className="truncate font-mono">
+                {path}
+              </li>
+            ))}
+            {conflictMore > 0 ? (
+              <li>{t("app.files.overwrite.more", { count: conflictMore })}</li>
+            ) : null}
+          </ul>
+        ) : null}
+        <div className="mt-4 flex justify-end gap-2">
+          <button
+            type="button"
+            onClick={() => setPendingConflict(null)}
+            className="rounded border border-line bg-panel px-2.5 py-1 text-xs text-fg-muted hover:bg-raised hover:text-fg focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fg-subtle"
+          >
+            {t("app.files.overwrite.cancel")}
+          </button>
+          <button
+            type="button"
+            onClick={confirmOverwrite}
+            className="rounded border border-accent-border bg-accent-soft px-2.5 py-1 text-xs text-accent-fg hover:bg-raised focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fg-subtle"
+          >
+            {t("app.files.overwrite.confirm")}
+          </button>
+        </div>
+      </Modal>
     </section>
   );
 }

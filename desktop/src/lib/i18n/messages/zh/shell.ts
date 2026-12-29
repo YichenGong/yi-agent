@@ -186,6 +186,13 @@ export const zhShell = {
   "app.files.fallback.tooLarge": "文件超过内嵌预览大小限制（{size}）。",
   "app.files.zoom.fit": "适应",
   "app.files.pdf.pageOf": "{page} / {total}", // [both-en]
+  "app.files.overwrite.title": "目标已存在同名项",
+  "app.files.overwrite.bodySingle": "目标位置已存在「{path}」，是否覆盖？",
+  "app.files.overwrite.bodyMultiple": "以下 {count} 个目标路径已存在，是否全部覆盖？",
+  "app.files.overwrite.more": "以及另外 {count} 项",
+  "app.files.overwrite.confirm": "覆盖",
+  "app.files.overwrite.cancel": "取消",
+  "app.files.dnd.errorDismiss": "关闭错误提示",
 
   // ══════════════════════════════════════════════════════════════════════════
   // app.preview.* —— 实时演播台（设置 → 特色功能 `live_stage_enabled`，默认关闭）
