@@ -1,4 +1,6 @@
 /** @vitest-environment jsdom */
+// @ts-ignore -- node 内置模块;本包不依赖 @types/node
+import { readFileSync } from "node:fs";
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { render, fireEvent, createEvent, cleanup, screen, act, waitFor } from "@testing-library/react";
 import type { ComponentProps } from "react";
@@ -3175,6 +3177,19 @@ describe("ThreadSidebar 行内浮层 containment 豁免标记", () => {
 
     fireEvent.keyDown(document, { key: "Escape" });
     expect(leadRow.hasAttribute("data-row-popover-open")).toBe(false);
+  });
+
+  it("index.css 对开启 content-visibility: auto 的会话行提供 data-row-popover-open 豁免", () => {
+    const css = readFileSync(
+      String((import.meta as unknown as { dirname: string }).dirname) + "/../index.css",
+      "utf8",
+    );
+    expect(css).toMatch(
+      /\[data-thread-row\]\s*\{[^}]*content-visibility:\s*auto\s*;/,
+    );
+    expect(css).toMatch(
+      /\[data-thread-row\]\[data-row-popover-open\]\s*\{[^}]*content-visibility:\s*visible\s*;/,
+    );
   });
 });
 

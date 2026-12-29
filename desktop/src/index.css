@@ -583,6 +583,18 @@ html[data-platform="windows"] {
 }
 
 /*
+ * 会话行内渲染了两个锚定 Popover（右键菜单 `data-thread-menu` 与组长头像选择器），
+ * 它们用 `absolute top-full` 展开在行盒外、用 `fixed inset-0` 遮罩覆盖视口。
+ * `content-visibility: auto` 即使在视口内也会施加 `layout style paint` containment，
+ * 会直接裁剪溢出内容并将 `fixed` 包含块锁在单行内。打开任一行内浮层时切回
+ * `visible` 解除 containment，其余未展开的屏外行仍保留跳过布局/绘制的收益。
+ */
+[data-thread-row][data-row-popover-open] {
+  content-visibility: visible;
+  contain-intrinsic-size: auto none;
+}
+
+/*
  * 手机端长按（= 右键）的前提：按住会话行时，iOS 会先弹文字选择 / 放大镜 callout，
  * 把长按手势整个抢走——`useLongPress` 便永远等不到那 500ms。这三条把原生手势关掉，
  * 长按才是「打开菜单」而不是「选中文字」。
