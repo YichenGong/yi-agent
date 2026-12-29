@@ -18,7 +18,8 @@
  * 最新实现——与 `App` 里的 `ensureRuntimeActiveRef` 同一模式，避免 const 的 TDZ；
  * `browseDraftWorkspace` 只由用户交互触发，届时 ref 已指向真实实现，行为不变。
  */
-import { DRAFT_ATTACHMENT_KEY, type DraftThread } from "../lib/draftThread";
+import { useRef } from "react";
+import { DRAFT_ATTACHMENT_KEY, hasDraftContent, type DraftThread } from "../lib/draftThread";
 import {
   patchNewThreadDefaults,
   readNewThreadDefaults,
@@ -83,6 +84,10 @@ export interface UseDraftThreadLifecycleDeps {
   store: ThreadStore;
   /** 子代理轨迹（草稿进入要收起轨迹视图）。 */
   trace: { controller: { close: () => void } };
+  /** 当前草稿待发附件（`pending[DRAFT_ATTACHMENT_KEY]`），用于判断离开时是否暂存草稿。 */
+  draftAttachments?: readonly PendingAttachment[];
+  /** 当前草稿待发引用（`pendingQuotes[DRAFT_ATTACHMENT_KEY]`），用于判断离开时是否暂存草稿。 */
+  draftQuotes?: readonly PendingQuote[];
 }
 
 export function useDraftThreadLifecycle({
@@ -100,17 +105,14 @@ export function useDraftThreadLifecycle({
   sideSessionRef,
   store,
   trace,
+  draftAttachments = [],
+  draftQuotes = [],
 }: UseDraftThreadLifecycleDeps) {
-  /**
-   * 退出新建草稿态：清 `draftThread`、草稿错误与 `__draft__` 附件。
-   *
-   * 注意不能先调 `store.view`/`setDraftState` 之类去「清空」草稿——草稿没有
-   * 真实 thread id，不往 store 写任何东西。
-   */
-  const clearDraftState = (): void => {
-    draftThreadRef.current = null;
-    setDraftThread(null);
-    setDraftError(null);
+  /** 离开视图时暂存的非空草稿；仅存客户端内存，切槽位/发送成功时彻底清空。 */
+  const stashedDraftRef = useRef<DraftThread | null>(null);
+
+  /** 清空 `__draft__` 下的待发附件与待发引用（键不存在时保持原 map 引用）。 */
+  const clearDraftBuckets = (): void => {
     setPending((prev) => {
       if (!(DRAFT_ATTACHMENT_KEY in prev)) return prev;
       return { ...prev, [DRAFT_ATTACHMENT_KEY]: [] };
@@ -121,20 +123,93 @@ export function useDraftThreadLifecycle({
     });
   };
 
+  /** 进入/恢复草稿页共用的导航收尾：清选中并收起会话附属视图。 */
+  const focusDraftNavigation = (): void => {
+    setDraftError(null);
+    store.clearSelection();
+    sess.setCurrentId(null);
+    // 与切会话同款：新建草稿也是导航，活动旁问要退出并销毁（迟到的 `side/open`
+    // 回包不得把用户拽回旁支，且草稿首页要求 `conversation.kind === "main"`）。
+    sideSessionRef.current.closeSide("new-draft");
+    sess.setPanelOpen(false);
+    trace.controller.close();
+    setKanbanProject(null);
+  };
+
+  /**
+   * 彻底销毁新建草稿态：清 `draftThread`、暂存草稿、草稿错误与 `__draft__`
+   * 附件/引用。发送首条消息成功、切换环境槽位时调用——这些边界必须连暂存草稿
+   * 一起清掉，避免旧草稿（或本机路径 / 远端 uploadId）泄漏到下一次新建。
+   *
+   * 注意不能先调 `store.view`/`setDraftState` 之类去「清空」草稿——草稿没有
+   * 真实 thread id，不往 store 写任何东西。
+   */
+  const clearDraftState = (): void => {
+    stashedDraftRef.current = null;
+    draftThreadRef.current = null;
+    setDraftThread(null);
+    setDraftError(null);
+    clearDraftBuckets();
+  };
+
+  /**
+   * 离开新建草稿视图（切到已有会话或打开看板）：
+   * - 当前不在草稿态时直接早退，绝不覆盖此前已暂存的草稿；
+   * - 草稿有未发送内容（非空白文本、链接、附件或引用）时暂存并保留 `__draft__` 桶；
+   * - 草稿为空时彻底清空，避免空草稿抢占下次进入时的默认 cwd。
+   */
+  const leaveDraftThread = (): void => {
+    const active = draftThreadRef.current;
+    if (active === null) return;
+    if (hasDraftContent(active, draftAttachments, draftQuotes)) {
+      stashedDraftRef.current = active;
+      draftThreadRef.current = null;
+      setDraftThread(null);
+      setDraftError(null);
+      return;
+    }
+    clearDraftState();
+  };
+
   /**
    * 进入新建会话草稿态（spec §2.1 / §3.1）。
    *
-   * - 先抓当前会话的工作区（清选中后就读不到了）；
-   * - 默认值按优先级解析：显式 `preferredCwd` → 当前会话 cwd → 记忆 cwd →
-   *   第一个可用 workspace → null；
-   * - mode / modelRef / reasoningEffort 取本槽位记忆，mode 回退 `"normal"`；
-   * - 清选中并收起会话附属视图（看板/旁支/轨迹），发首条消息时才真正建线；
-   *   离开活动的旁问必须先 closeSide，否则 `conversation.kind === "side"` 会让用户
-   *   停在旁支视图里，既看不到草稿首页也看不到工作区气泡。
+   * 共用导航收尾见 `focusDraftNavigation`。分四条路径：
+   * - 显式 `preferredCwd`（工作区右键「New thread here」/「+ 添加工作区」）：
+   *   清空暂存草稿与旧附件/引用，按指定工作区开空白草稿；
+   * - 通用入口且已在草稿态：保留当前草稿与附件/引用，只做导航收尾；
+   * - 通用入口且有暂存草稿：校验 `cwd`（已删除工作区回退到有效工作区），
+   *   恢复文本/链接/配置并保留附件/引用；
+   * - 通用入口且无活动/暂存草稿：按既有优先级解析 `cwd` 与默认值开空白草稿。
    */
   const enterDraftThread = (preferredCwd?: string | null): void => {
+    const explicitWorkspace = preferredCwd != null;
     const currentThreadCwd = current?.info?.cwd ?? null;
     const defaults = readNewThreadDefaults(activeSlotRef.current);
+
+    if (!explicitWorkspace) {
+      if (draftThreadRef.current !== null) {
+        focusDraftNavigation();
+        return;
+      }
+      const stashed = stashedDraftRef.current;
+      if (stashed !== null) {
+        stashedDraftRef.current = null;
+        const cwd = resolveDraftCwd({
+          preferredCwd: stashed.cwd ?? undefined,
+          currentThreadCwd,
+          rememberedCwd: defaults.cwd ?? undefined,
+          workspaces: sess.workspaces,
+        });
+        const restored: DraftThread = { ...stashed, cwd };
+        draftThreadRef.current = restored;
+        setDraftThread(restored);
+        focusDraftNavigation();
+        return;
+      }
+    }
+
+    stashedDraftRef.current = null;
     const cwd = resolveDraftCwd({
       preferredCwd: preferredCwd ?? undefined,
       currentThreadCwd,
@@ -151,25 +226,10 @@ export function useDraftThreadLifecycle({
     };
     draftThreadRef.current = draft;
     setDraftThread(draft);
-    setDraftError(null);
     // 草稿态重入（如草稿 A 里挂了附件，又从工作区 B 右键「新建会话」）：旧草稿的
     // 文本/链接随新 draft 重置，待发附件也必须一并清掉，否则 A 的附件会带给 B。
-    setPending((prev) => {
-      if (!(DRAFT_ATTACHMENT_KEY in prev)) return prev;
-      return { ...prev, [DRAFT_ATTACHMENT_KEY]: [] };
-    });
-    setPendingQuotes?.((prev) => {
-      if (!(DRAFT_ATTACHMENT_KEY in prev)) return prev;
-      return { ...prev, [DRAFT_ATTACHMENT_KEY]: [] };
-    });
-    store.clearSelection();
-    sess.setCurrentId(null);
-    // 与切会话同款：新建草稿也是导航，活动旁问要退出并销毁（迟到的 `side/open`
-    // 回包不得把用户拽回旁支，且草稿首页要求 `conversation.kind === "main"`）。
-    sideSessionRef.current.closeSide("new-draft");
-    sess.setPanelOpen(false);
-    trace.controller.close();
-    setKanbanProject(null);
+    clearDraftBuckets();
+    focusDraftNavigation();
   };
 
   const dismissDraftError = (): void => setDraftError(null);
@@ -239,14 +299,15 @@ export function useDraftThreadLifecycle({
     patchNewThreadDefaults(activeSlotRef.current, patch);
   };
 
-  /** 打开看板时退出草稿态；关闭看板（null）不动草稿。 */
+  /** 打开看板时离开草稿视图（非空暂存）；关闭看板（null）不动草稿。 */
   const setKanbanProjectSafe = (cwd: string | null): void => {
-    if (cwd !== null) clearDraftState();
+    if (cwd !== null) leaveDraftThread();
     setKanbanProject(cwd);
   };
 
   return {
     clearDraftState,
+    leaveDraftThread,
     enterDraftThread,
     dismissDraftError,
     updateDraft,

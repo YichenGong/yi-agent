@@ -111,6 +111,12 @@ function makeHarness(
     sideSessionRef: { current: { closeSide } },
     store,
     trace: { controller: { close: closeTrace } },
+    get draftAttachments() {
+      return pending.current[DRAFT_ATTACHMENT_KEY] ?? [];
+    },
+    get draftQuotes() {
+      return pendingQuotes.current[DRAFT_ATTACHMENT_KEY] ?? [];
+    },
   };
 
   return {
@@ -575,8 +581,35 @@ describe("useDraftThreadLifecycle", () => {
       expect(h.setKanbanProject).toHaveBeenCalledWith(null);
     });
 
-    it("clears the draft and opens the kanban project for a non-null cwd", () => {
+    it("clears an empty draft and opens the kanban project for a non-null cwd", () => {
       const h = makeHarness({
+        workspaces: [{ path: "/w", exists: true }],
+        initialDraft: {
+          cwd: "/w",
+          mode: "normal",
+          modelRef: null,
+          reasoningEffort: null,
+          text: "",
+          links: [],
+        },
+      });
+      const { result } = renderHook(() => useDraftThreadLifecycle(h.deps));
+
+      act(() => result.current.setKanbanProjectSafe("/w"));
+
+      expect(h.draftThreadRef.current).toBeNull();
+      expect(h.setDraftThread).toHaveBeenCalledWith(null);
+      expect(h.setKanbanProject).toHaveBeenCalledWith("/w");
+
+      // 空草稿未被暂存：再次进入按默认值重新解析空白草稿。
+      act(() => result.current.enterDraftThread());
+      expect(h.draftThreadRef.current?.text).toBe("");
+      expect(h.draftThreadRef.current?.links).toEqual([]);
+    });
+
+    it("stashes a non-empty draft (attachment only) when opening the kanban and restores it on re-entry", () => {
+      const h = makeHarness({
+        workspaces: [{ path: "/w", exists: true }],
         initialDraft: {
           cwd: "/w",
           mode: "normal",
@@ -593,8 +626,228 @@ describe("useDraftThreadLifecycle", () => {
 
       expect(h.draftThreadRef.current).toBeNull();
       expect(h.setDraftThread).toHaveBeenCalledWith(null);
-      expect(h.pending.current[DRAFT_ATTACHMENT_KEY]).toEqual([]);
+      expect(h.pending.current[DRAFT_ATTACHMENT_KEY]).toEqual([attachment()]);
       expect(h.setKanbanProject).toHaveBeenCalledWith("/w");
+
+      act(() => result.current.enterDraftThread());
+      expect(h.draftThreadRef.current).toEqual({
+        cwd: "/w",
+        mode: "normal",
+        modelRef: null,
+        reasoningEffort: null,
+        text: "",
+        links: [],
+      });
+      expect(h.pending.current[DRAFT_ATTACHMENT_KEY]).toEqual([attachment()]);
+    });
+  });
+
+  describe("leaveDraftThread and draft restoration", () => {
+    it("stashes a non-empty draft on leaveDraftThread and restores it on enterDraftThread()", () => {
+      const h = makeHarness({
+        workspaces: [{ path: "/w", exists: true }, { path: "/other", exists: true }],
+        initialDraft: {
+          cwd: "/w",
+          mode: "yolo",
+          modelRef: "claude",
+          reasoningEffort: "high",
+          text: "unfinished prompt",
+          links: [{ id: "l1", start: 0, end: 4, label: "@doc", url: "https://example.com" }],
+        },
+        initialPending: {
+          [DRAFT_ATTACHMENT_KEY]: [attachment({ path: "/draft.pdf" })],
+        },
+        initialPendingQuotes: {
+          [DRAFT_ATTACHMENT_KEY]: [
+            { id: "q1", itemId: "i1", text: "quoted", textOffset: 0 },
+          ],
+        },
+      });
+      const { result } = renderHook(() => useDraftThreadLifecycle(h.deps));
+
+      act(() => result.current.leaveDraftThread());
+
+      expect(h.draftThreadRef.current).toBeNull();
+      expect(h.setDraftThread).toHaveBeenLastCalledWith(null);
+      expect(h.setDraftError).toHaveBeenLastCalledWith(null);
+      expect(h.pending.current[DRAFT_ATTACHMENT_KEY]).toEqual([
+        attachment({ path: "/draft.pdf" }),
+      ]);
+      expect(h.pendingQuotes.current[DRAFT_ATTACHMENT_KEY]).toHaveLength(1);
+
+      // Subsequent thread switches call leaveDraftThread while draftThread is null:
+      // must NOT discard the stashed draft.
+      act(() => result.current.leaveDraftThread());
+
+      act(() => result.current.enterDraftThread());
+
+      expect(h.draftThreadRef.current).toEqual({
+        cwd: "/w",
+        mode: "yolo",
+        modelRef: "claude",
+        reasoningEffort: "high",
+        text: "unfinished prompt",
+        links: [{ id: "l1", start: 0, end: 4, label: "@doc", url: "https://example.com" }],
+      });
+      expect(h.pending.current[DRAFT_ATTACHMENT_KEY]).toEqual([
+        attachment({ path: "/draft.pdf" }),
+      ]);
+      expect(h.pendingQuotes.current[DRAFT_ATTACHMENT_KEY]).toHaveLength(1);
+    });
+
+    it("stashes a draft that has only attachments or quotes when leaving", () => {
+      const h = makeHarness({
+        workspaces: [{ path: "/w", exists: true }],
+        initialDraft: {
+          cwd: "/w",
+          mode: "normal",
+          modelRef: null,
+          reasoningEffort: null,
+          text: "",
+          links: [],
+        },
+        initialPending: {
+          [DRAFT_ATTACHMENT_KEY]: [attachment({ path: "/only-file.pdf" })],
+        },
+      });
+      const { result } = renderHook(() => useDraftThreadLifecycle(h.deps));
+
+      act(() => result.current.leaveDraftThread());
+      act(() => result.current.enterDraftThread());
+
+      expect(h.draftThreadRef.current?.cwd).toBe("/w");
+      expect(h.pending.current[DRAFT_ATTACHMENT_KEY]).toEqual([
+        attachment({ path: "/only-file.pdf" }),
+      ]);
+    });
+
+    it("does not stash an empty draft on leaveDraftThread so next entry resolves fresh defaults", () => {
+      const store = new ThreadStore();
+      const currentView = writeDraftThread(store, "t2", "/new-cur");
+      const h = makeHarness({
+        current: currentView,
+        workspaces: [{ path: "/old", exists: true }, { path: "/new-cur", exists: true }],
+        initialDraft: {
+          cwd: "/old",
+          mode: "normal",
+          modelRef: null,
+          reasoningEffort: null,
+          text: "   ",
+          links: [],
+        },
+      });
+      const { result } = renderHook(() => useDraftThreadLifecycle(h.deps));
+
+      act(() => result.current.leaveDraftThread());
+      act(() => result.current.enterDraftThread());
+
+      expect(h.draftThreadRef.current?.cwd).toBe("/new-cur");
+      expect(h.draftThreadRef.current?.text).toBe("");
+    });
+
+    it("keeps active draft intact when enterDraftThread() is called again without preferredCwd", () => {
+      const h = makeHarness({
+        workspaces: [{ path: "/w", exists: true }],
+        initialDraft: {
+          cwd: "/w",
+          mode: "normal",
+          modelRef: null,
+          reasoningEffort: null,
+          text: "keep typing",
+          links: [],
+        },
+        initialPending: {
+          [DRAFT_ATTACHMENT_KEY]: [attachment({ path: "/keep.pdf" })],
+        },
+      });
+      const { result } = renderHook(() => useDraftThreadLifecycle(h.deps));
+
+      act(() => result.current.enterDraftThread());
+
+      expect(h.draftThreadRef.current?.text).toBe("keep typing");
+      expect(h.pending.current[DRAFT_ATTACHMENT_KEY]).toEqual([
+        attachment({ path: "/keep.pdf" }),
+      ]);
+    });
+
+    it("discards stashed draft and attachments when enterDraftThread(preferredCwd) specifies a workspace", () => {
+      const h = makeHarness({
+        workspaces: [{ path: "/w", exists: true }, { path: "/other", exists: true }],
+        initialDraft: {
+          cwd: "/w",
+          mode: "normal",
+          modelRef: null,
+          reasoningEffort: null,
+          text: "old draft",
+          links: [],
+        },
+        initialPending: {
+          [DRAFT_ATTACHMENT_KEY]: [attachment({ path: "/old.pdf" })],
+        },
+      });
+      const { result } = renderHook(() => useDraftThreadLifecycle(h.deps));
+
+      act(() => result.current.leaveDraftThread());
+      act(() => result.current.enterDraftThread("/other"));
+
+      expect(h.draftThreadRef.current?.cwd).toBe("/other");
+      expect(h.draftThreadRef.current?.text).toBe("");
+      expect(h.pending.current[DRAFT_ATTACHMENT_KEY]).toEqual([]);
+    });
+
+    it("falls back to an existing workspace if the stashed cwd no longer exists", () => {
+      const h = makeHarness({
+        workspaces: [
+          { path: "/gone", exists: false },
+          { path: "/alive", exists: true },
+        ],
+        initialDraft: {
+          cwd: "/gone",
+          mode: "yolo",
+          modelRef: "m1",
+          reasoningEffort: "low",
+          text: "preserve me",
+          links: [],
+        },
+      });
+      const { result } = renderHook(() => useDraftThreadLifecycle(h.deps));
+
+      act(() => result.current.leaveDraftThread());
+      act(() => result.current.enterDraftThread());
+
+      expect(h.draftThreadRef.current).toEqual({
+        cwd: "/alive",
+        mode: "yolo",
+        modelRef: "m1",
+        reasoningEffort: "low",
+        text: "preserve me",
+        links: [],
+      });
+    });
+
+    it("clearDraftState also clears any stashed draft so next enterDraftThread starts empty", () => {
+      const h = makeHarness({
+        workspaces: [{ path: "/w", exists: true }],
+        initialDraft: {
+          cwd: "/w",
+          mode: "normal",
+          modelRef: null,
+          reasoningEffort: null,
+          text: "to be cleared",
+          links: [],
+        },
+        initialPending: {
+          [DRAFT_ATTACHMENT_KEY]: [attachment({ path: "/a.pdf" })],
+        },
+      });
+      const { result } = renderHook(() => useDraftThreadLifecycle(h.deps));
+
+      act(() => result.current.leaveDraftThread());
+      act(() => result.current.clearDraftState());
+      act(() => result.current.enterDraftThread());
+
+      expect(h.draftThreadRef.current?.text).toBe("");
+      expect(h.pending.current[DRAFT_ATTACHMENT_KEY]).toEqual([]);
     });
   });
 
