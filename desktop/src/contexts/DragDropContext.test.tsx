@@ -98,11 +98,8 @@ describe("DragDropProvider", () => {
     const router = createDragDropRouter(() => 1);
     const el = box(0, 0, 100, 100);
     const onDrop = vi.fn();
-    render(
-      <DragDropProvider subscribe={fakeSubscribe().subscribe} isRemote={false} router={router}>
-        <ExternalTarget el={el} onDrop={onDrop} router={router} />
-      </DragDropProvider>,
-    );
+    // No <DragDropProvider> ancestor: the target registers straight on the router.
+    render(<ExternalTarget el={el} onDrop={onDrop} router={router} />);
     act(() => router.dispatch({ type: "drop", paths: ["/b"], position: { x: 10, y: 10 } }));
     expect(onDrop).toHaveBeenCalledWith(["/b"], { x: 10, y: 10 });
   });

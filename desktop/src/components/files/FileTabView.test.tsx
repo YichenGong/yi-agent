@@ -179,6 +179,106 @@ describe("FileTabView", () => {
     });
   });
 
+  it("reloads disk content when a clean tab is remapped to a new path on the same thread", async () => {
+    let readAttempts = 0;
+    const { call, calls } = makeBackend({
+      readText: (params) => {
+        readAttempts += 1;
+        return readResult(
+          String(params.path),
+          params.path === "src/a.txt" ? "const x = 1;" : "const x = 2;",
+          1000,
+        );
+      },
+    });
+    const view = render(
+      <I18nProvider language="en">
+        <FileTabView
+          threadId="thread-1"
+          path="src/a.txt"
+          call={call}
+          onDirtyChange={vi.fn()}
+          registerSaveHandler={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => expect(document.querySelector("[data-file-view='code']")).not.toBeNull());
+    expect(screen.getByText("const x = 1;")).toBeTruthy();
+    await waitFor(() => expect(callsOf(calls, "thread/fs/readText")).toHaveLength(1));
+    expect(callsOf(calls, "thread/fs/readText")[0].params.path).toBe("src/a.txt");
+
+    // Same tab instance, same thread, path remapped while NOT dirty.
+    view.rerender(
+      <I18nProvider language="en">
+        <FileTabView
+          threadId="thread-1"
+          path="dst/a.txt"
+          call={call}
+          onDirtyChange={vi.fn()}
+          registerSaveHandler={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    // Disk content of the new path is loaded and the toolbar shows the new path.
+    await waitFor(() => expect(callsOf(calls, "thread/fs/readText")).toHaveLength(2));
+    expect(callsOf(calls, "thread/fs/readText")[1].params.path).toBe("dst/a.txt");
+    await waitFor(() => expect(screen.getByText("const x = 2;")).toBeTruthy());
+    expect(document.querySelector("[data-file-path='']")?.textContent ?? "").toBe("dst/a.txt");
+  });
+
+  it("post-remap toolbar Reload while dirty discards the kept draft and reads the new path", async () => {
+    const { call, calls } = makeBackend({
+      readText: (params) => readResult(String(params.path), `disk:${String(params.path)}`, 1000),
+    });
+    const view = render(
+      <I18nProvider language="en">
+        <FileTabView
+          threadId="thread-1"
+          path="src/a.txt"
+          call={call}
+          onDirtyChange={vi.fn()}
+          registerSaveHandler={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => expect(document.querySelector("[data-file-view='code']")).not.toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "unsaved edit" } });
+    await waitFor(() => expect(callsOf(calls, "thread/fs/readText")).toHaveLength(1));
+
+    // Remap while dirty: draft is kept, no reload.
+    view.rerender(
+      <I18nProvider language="en">
+        <FileTabView
+          threadId="thread-1"
+          path="dst/a.txt"
+          call={call}
+          onDirtyChange={vi.fn()}
+          registerSaveHandler={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+    expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("unsaved edit");
+    expect(callsOf(calls, "thread/fs/readText")).toHaveLength(1);
+
+    // Toolbar Reload after the remap still guards dirty edits with a confirmation.
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    expect(screen.getByText("You have unsaved changes in a.txt.")).toBeTruthy();
+    expect(callsOf(calls, "thread/fs/readText")).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(callsOf(calls, "thread/fs/readText")).toHaveLength(2));
+    expect(callsOf(calls, "thread/fs/readText")[1].params.path).toBe("dst/a.txt");
+    await waitFor(() =>
+      expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe(
+        "disk:dst/a.txt",
+      ),
+    );
+  });
+
   it("opens markdown in preview, toggles to editable source, marks dirty, and saves with expectedModifiedMs", async () => {
     const { call, calls } = makeBackend({
       readText: () => readResult("docs/guide.md", "# Hello\n\nBody text", 1000),

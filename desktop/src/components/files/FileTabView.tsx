@@ -279,16 +279,18 @@ export function FileTabView({
    */
   const lastThreadIdRef = useRef(threadId);
   const lastPathRef = useRef(path);
-  const pathRemappedOnSameThread =
+  /**
+   * 本 effect 内判断：同一会话内 `path` 是否相对上一次已提交的 (threadId, path)
+   * 发生了变化。必须在 effect 体内调用（而不是渲染时读 ref）：渲染时读 ref 属于
+   * 渲染期副作用，且在 ref 更新后可能读到中间态。ref 的更新放在所有消费该判断
+   * 的 effect 之后声明的 `useEffect([threadId, path])` 里。
+   */
+  const isSameThreadPathRemap = () =>
     lastThreadIdRef.current === threadId && lastPathRef.current !== path;
-  useEffect(() => {
-    lastThreadIdRef.current = threadId;
-    lastPathRef.current = path;
-  }, [threadId, path]);
 
   // 切线程 / 切文件时把模式与冲突状态归零（dirty 状态下的原地路径重映射除外）。
   useEffect(() => {
-    if (pathRemappedOnSameThread && dirtyRef.current) return;
+    if (isSameThreadPathRemap() && dirtyRef.current) return;
     setMarkdownMode("preview");
     setSvgMode("preview");
     setCodeEditing(false);
@@ -305,7 +307,7 @@ export function FileTabView({
   // 文本文件（Markdown / 代码 / SVG）读取。
   useEffect(() => {
     // 同一会话内路径被重映射且用户有未保存草稿：不重新读盘，保留草稿。
-    if (pathRemappedOnSameThread && dirtyRef.current) return;
+    if (isSameThreadPathRemap() && dirtyRef.current) return;
     if (!needsText) {
       setTextLoad({ status: "idle" });
       setFallback(null);
@@ -347,6 +349,13 @@ export function FileTabView({
       active = false;
     };
   }, [threadId, path, needsText, reloadToken]);
+
+  // 记录本次已提交的 (threadId, path)。必须声明在两个消费方 effect 之后，
+  // 这样它们体内读到的是「上一次」的值。
+  useEffect(() => {
+    lastThreadIdRef.current = threadId;
+    lastPathRef.current = path;
+  }, [threadId, path]);
 
   useEffect(() => {
     onDirtyChangeRef.current?.(dirty);

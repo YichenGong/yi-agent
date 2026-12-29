@@ -414,23 +414,13 @@ pub(crate) fn parse_op(method: &str, params: &Value) -> Result<FsOp, RpcError> {
     }
 }
 
-/// 把调用方给的**相对路径**限定到 `root` 内。
-///
-/// 返回 `(canonical_root, canonical_target, normalized_rel)`：
-/// - `canonical_root`：`root` 的 canonical 形式（用于 `starts_with` 与响应回显）；
-/// - `canonical_target`：`root.join(rel)` 的 canonical 形式——`..` 与符号链接
-///   都已解掉，逃逸一定在此现形；
-/// - `normalized_rel`：以 `/` 分隔、去掉 `.` 的相对路径，根为 `""`。
-///
-/// 先做**不碰磁盘**的语法拒绝：NUL 字节、前导 `/` 或 `\`、任何反斜杠（跨平台
-/// 拒绝 Windows 路径写法）、`X:` 盘符前缀、以及 `..` / 根 / 前缀 Component。
-/// 目标必须存在（`canonicalize` 要求）；`allow_root` 控制 `""` / `"."` 是否合法
-/// （`list` 允许列根，读写不允许对根操作）。
-pub(crate) fn resolve_confined_path(
-    root: &Path,
+/// 不碰磁盘地把相对路径规范化成路径段：NUL 字节、前导 `/` 或 `\`、任何反斜杠
+/// （跨平台拒绝 Windows 路径写法）、`X:` 盘符前缀、`..` / 根 / 前缀 Component
+/// 一律拒绝。返回 `(parts, "/" 分隔的规范化相对路径)`，根为 `""`。
+fn normalize_relative_path(
     rel: &str,
     allow_root: bool,
-) -> Result<(PathBuf, PathBuf, String), FsRpcError> {
+) -> Result<(Vec<String>, String), FsRpcError> {
     if rel.contains('\0') {
         return Err(FsRpcError::invalid("path contains a NUL byte"));
     }
@@ -472,7 +462,60 @@ pub(crate) fn resolve_confined_path(
             "path must name a file or directory inside the workspace",
         ));
     }
+    Ok((parts, normalized))
+}
 
+/// 把 `root` 经语法校验的相对路径拼成绝对路径，**不解引用最后一段**。
+///
+/// 用于移动的源路径：若最后一段是符号链接，调用方要移动/拒绝的是链接本身，
+/// 而不是它指向的目标（`canonicalize` 会把链接解掉）。父目录若含符号链接在这里
+/// 解析掉，但最后一段仍要求 `symlink_metadata` 存在（涵盖断链链接）。
+fn resolve_confined_leaf(root: &Path, rel: &str) -> Result<(PathBuf, PathBuf, String), FsRpcError> {
+    let (parts, normalized) = normalize_relative_path(rel, false)?;
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|e| FsRpcError::invalid(format!("cannot access workspace root: {e}")))?;
+    let shown = if normalized.is_empty() {
+        ".".to_string()
+    } else {
+        normalized.clone()
+    };
+    let Some((leaf, parents)) = parts.split_last() else {
+        return Err(FsRpcError::invalid(format!("cannot access `{shown}`")));
+    };
+    let mut resolved = canonical_root.clone();
+    for part in parents {
+        resolved.push(part);
+    }
+    let resolved = resolved
+        .canonicalize()
+        .map_err(|e| FsRpcError::invalid(format!("cannot access `{shown}`: {e}")))?;
+    if !resolved.starts_with(&canonical_root) {
+        return Err(FsRpcError::invalid("path escapes the workspace"));
+    }
+    let leaf_abs = resolved.join(leaf);
+    std::fs::symlink_metadata(&leaf_abs)
+        .map_err(|e| FsRpcError::invalid(format!("cannot access `{shown}`: {e}")))?;
+    Ok((canonical_root, leaf_abs, normalized))
+}
+
+/// 把调用方给的**相对路径**限定到 `root` 内。
+///
+/// 返回 `(canonical_root, canonical_target, normalized_rel)`：
+/// - `canonical_root`：`root` 的 canonical 形式（用于 `starts_with` 与响应回显）；
+/// - `canonical_target`：`root.join(rel)` 的 canonical 形式——`..` 与符号链接
+///   都已解掉，逃逸一定在此现形；
+/// - `normalized_rel`：以 `/` 分隔、去掉 `.` 的相对路径，根为 `""`。
+///
+/// 先做**不碰磁盘**的语法拒绝（见 [`normalize_relative_path`]）。目标必须存在
+/// （`canonicalize` 要求）；`allow_root` 控制 `""` / `"."` 是否合法（`list`
+/// 允许列根，读写不允许对根操作）。
+pub(crate) fn resolve_confined_path(
+    root: &Path,
+    rel: &str,
+    allow_root: bool,
+) -> Result<(PathBuf, PathBuf, String), FsRpcError> {
+    let (parts, normalized) = normalize_relative_path(rel, allow_root)?;
     let canonical_root = root
         .canonicalize()
         .map_err(|e| FsRpcError::invalid(format!("cannot access workspace root: {e}")))?;
@@ -791,27 +834,72 @@ pub(crate) fn read_binary_inner(
     })
 }
 
+/// 确认 `dest_abs` 位于 `canonical_root` 内部（且不是根本身）；否则拒绝。
+///
+/// `overwrite` 删除旧目标前的第一道防线，`move_inner` 与
+/// [`prepare_overwrite_dest`] 共用。
+fn ensure_dest_within_root(dest_abs: &Path, canonical_root: &Path) -> Result<(), FsRpcError> {
+    if !dest_abs.starts_with(canonical_root) || dest_abs == canonical_root {
+        return Err(FsRpcError::invalid("path escapes the workspace"));
+    }
+    Ok(())
+}
+
+/// 判断非符号链接、已存在的目标目录是否是源路径的祖先（含自身）。
+///
+/// `canonical_source` 必须是源的**真实**规范路径。比较前把 `dest_abs` 也
+/// canonicalize：大小写不敏感文件系统（macOS 默认 APFS）上 `dst/inner` 可能
+/// 实际就是 `dst/Inner`，只比字面路径会漏判，随后 `remove_dir_all` 会连源一起
+/// 删掉。符号链接目标只删链接本身，不算祖先。
+fn dest_meta_is_ancestor_of_source(
+    dest_abs: &Path,
+    dest_meta: &std::fs::Metadata,
+    canonical_source: &Path,
+) -> bool {
+    if dest_meta.file_type().is_symlink() {
+        return false;
+    }
+    let canonical_dest = match std::fs::canonicalize(dest_abs) {
+        Ok(path) => path,
+        Err(_) => return false,
+    };
+    canonical_source.starts_with(&canonical_dest)
+}
+
 /// 在沙箱内移动一个文件或目录（`rename`；目标已存在时按 `overwrite` 决定）。
 ///
-/// `source_rel` 与 `target_dir_rel` 都经 [`resolve_confined_path`] 限定在 `root`
-/// 内（`target_dir_rel` 允许为 `""` 表示根）。`overwrite: false` 且目标已存在时
-/// 返回 `already_exists`（`targetPath` / `isDir`），**不碰磁盘**；`overwrite: true`
-/// 先删掉目标（目录递归删）再 `rename`。源与目标同路径时是 no-op（`moved: false`）。
-/// 目录不能被移进自身或自己的子目录。
+/// `source_rel` 与 `target_dir_rel` 都限定在 `root` 内（`target_dir_rel` 允许为
+/// `""` 表示根）。源路径的父目录会解析掉符号链接，但最后一段**不解引用**：
+/// 源本身若是符号链接则拒绝（spec 要求符号链接逃逸拒绝，且直接 `rename`
+/// 会挪走链接指向的真实目标而不是链接本身）。
+/// `overwrite: false` 且目标已存在时返回 `already_exists`（`targetPath` /
+/// `isDir`），**不碰磁盘**；`overwrite: true` 先删掉目标（目录递归删）再
+/// `rename`。源与目标同路径时是 no-op（`moved: false`）。目录不能被移进自身或
+/// 自己的子目录，覆盖时也绝不删除源的祖先目录。
 pub(crate) fn move_inner(
     root: &Path,
     source_rel: &str,
     target_dir_rel: &str,
     overwrite: bool,
 ) -> Result<ThreadFsMoveResult, FsRpcError> {
-    let (canonical_root, canonical_source, from_path) =
-        resolve_confined_path(root, source_rel, false)?;
+    let (canonical_root, source_abs, from_path) = resolve_confined_leaf(root, source_rel)?;
+    let source_meta = std::fs::symlink_metadata(&source_abs)
+        .map_err(|e| FsRpcError::invalid(format!("cannot access `{from_path}`: {e}")))?;
+    if source_meta.file_type().is_symlink() {
+        return Err(FsRpcError::invalid("cannot move a symbolic link source"));
+    }
+    // 源已确认不是符号链接，canonicalize 只做大小写/别名归一，便于下面的
+    // starts_with 比较在大小写不敏感文件系统上不漏判。
+    let canonical_source = source_abs
+        .canonicalize()
+        .map_err(|e| FsRpcError::invalid(format!("cannot access `{from_path}`: {e}")))?;
     let (_dir_root, canonical_target_dir, norm_target_dir) =
         resolve_confined_path(root, target_dir_rel, true)?;
     if !canonical_target_dir.is_dir() {
         return Err(FsRpcError::invalid("target is not a directory"));
     }
-    let file_name = canonical_source
+    let source_is_dir = source_meta.is_dir();
+    let file_name = source_abs
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| FsRpcError::invalid("source has no file name"))?;
@@ -828,7 +916,7 @@ pub(crate) fn move_inner(
         });
     }
     // 目录移进自身或子目录会让源与目标互相嵌套，直接拒绝。
-    if canonical_source.is_dir()
+    if source_is_dir
         && (canonical_target_dir == canonical_source
             || canonical_target_dir.starts_with(&canonical_source))
     {
@@ -842,11 +930,9 @@ pub(crate) fn move_inner(
             if !overwrite {
                 return Err(FsRpcError::already_exists(to_path, meta.is_dir()));
             }
-            if !dest_abs.starts_with(&canonical_root) || dest_abs == canonical_root {
-                return Err(FsRpcError::invalid("path escapes the workspace"));
-            }
+            ensure_dest_within_root(&dest_abs, &canonical_root)?;
             // 绝不删除源的祖先目录（否则会连源一起删掉）。
-            if canonical_source.starts_with(&dest_abs) {
+            if dest_meta_is_ancestor_of_source(&dest_abs, &meta, &canonical_source) {
                 return Err(FsRpcError::invalid(
                     "cannot replace an ancestor of the source",
                 ));
@@ -863,7 +949,7 @@ pub(crate) fn move_inner(
             return Err(FsRpcError::invalid(format!("cannot stat `{to_path}`: {e}")));
         }
     }
-    std::fs::rename(&canonical_source, &dest_abs)
+    std::fs::rename(&source_abs, &dest_abs)
         .map_err(|e| FsRpcError::invalid(format!("cannot move `{from_path}`: {e}")))?;
     Ok(ThreadFsMoveResult {
         from_path,
@@ -961,15 +1047,10 @@ fn prepare_overwrite_dest(
         return Err(FsRpcError::already_exists_batch(vec![to_path.to_string()]));
     }
     // 严格位于根内才允许移除旧目标（顶层目标不可能是根本身）。
-    if !dest_abs.starts_with(canonical_root) || dest_abs == canonical_root {
-        return Err(FsRpcError::invalid("path escapes the workspace"));
-    }
-    // 绝不删除源的祖先目录（Symbolic link 只删链接本身，不算祖先）。
+    ensure_dest_within_root(dest_abs, canonical_root)?;
+    // 绝不删除源的祖先目录（符号链接目标只删链接本身，不算祖先）。
     let is_symlink = old_meta.file_type().is_symlink();
-    let canonical_is_ancestor = !is_symlink
-        && std::fs::canonicalize(dest_abs)
-            .is_ok_and(|dest_canon| canonical_src.starts_with(&dest_canon));
-    if canonical_src.starts_with(dest_abs) || canonical_is_ancestor {
+    if dest_meta_is_ancestor_of_source(dest_abs, &old_meta, canonical_src) {
         return Err(FsRpcError::invalid(
             "cannot replace an ancestor of the source",
         ));
@@ -1123,10 +1204,8 @@ pub(crate) fn import_external_inner(
         // 与 `move_inner` 的「绝不删除源的祖先」同一道防线。符号链接目标只删
         // 链接本身，因此只对非符号链接目标做 canonical 比较。
         let canonical_is_ancestor = match &dest_meta {
-            Ok(meta) if !meta.file_type().is_symlink() => dest_canon
-                .as_deref()
-                .is_some_and(|dest| canonical_src.starts_with(dest)),
-            _ => false,
+            Ok(meta) => dest_meta_is_ancestor_of_source(&dest_abs, meta, &canonical_src),
+            Err(_) => false,
         };
         if canonical_src.starts_with(&dest_abs) || canonical_is_ancestor {
             return Err(FsRpcError::invalid(
@@ -2153,6 +2232,137 @@ mod tests {
             "fresh"
         );
         assert!(!tmp.path().join("src").exists());
+    }
+
+    #[test]
+    fn move_rejects_non_dir_target_dir() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("dst")).unwrap();
+        fs::write(tmp.path().join("dst/note.txt"), "x").unwrap();
+        fs::write(tmp.path().join("a.txt"), "move me").unwrap();
+
+        let err = move_inner(tmp.path(), "a.txt", "dst/note.txt", false).unwrap_err();
+        assert_eq!(err.code_str(), None);
+        assert!(
+            err.message.contains("not a directory"),
+            "unexpected message: {}",
+            err.message
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("a.txt")).unwrap(),
+            "move me"
+        );
+        assert!(!tmp.path().join("dst/a.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_overwrite_replaces_symlink_destination_without_touching_its_target() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("dst")).unwrap();
+        fs::write(tmp.path().join("real.txt"), "real").unwrap();
+        fs::write(tmp.path().join("a.txt"), "fresh").unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("real.txt"), tmp.path().join("dst/a.txt"))
+            .unwrap();
+
+        // overwrite: false 时即使目标是符号链接也只报 already_exists，链接与源都不动。
+        let err = move_inner(tmp.path(), "a.txt", "dst", false).unwrap_err();
+        assert_eq!(err.code_str(), Some("already_exists"));
+        assert!(
+            fs::symlink_metadata(tmp.path().join("dst/a.txt"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(tmp.path().join("a.txt").exists());
+
+        // overwrite: true 只删链接本身，链接指向的真实文件保持不变。
+        let ok = move_inner(tmp.path(), "a.txt", "dst", true).unwrap();
+        assert!(ok.moved);
+        let dest_meta = fs::symlink_metadata(tmp.path().join("dst/a.txt")).unwrap();
+        assert!(!dest_meta.file_type().is_symlink());
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("dst/a.txt")).unwrap(),
+            "fresh"
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("real.txt")).unwrap(),
+            "real"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_rejects_symlink_source_and_preserves_link_and_target() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("dst")).unwrap();
+        fs::create_dir_all(tmp.path().join("dir")).unwrap();
+        fs::write(tmp.path().join("real.txt"), "real").unwrap();
+
+        std::os::unix::fs::symlink(tmp.path().join("real.txt"), tmp.path().join("link.txt"))
+            .unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("dir"), tmp.path().join("link_dir")).unwrap();
+
+        for source in ["link.txt", "link_dir"] {
+            let err = move_inner(tmp.path(), source, "dst", false).unwrap_err();
+            assert_eq!(err.code_str(), None);
+            assert!(
+                err.message.contains("symbolic link"),
+                "unexpected message: {}",
+                err.message
+            );
+        }
+        // 链接与其指向的目标都必须原样留在原地，dst 里不出现任何内容。
+        assert!(
+            fs::symlink_metadata(tmp.path().join("link.txt"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            fs::symlink_metadata(tmp.path().join("link_dir"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("real.txt")).unwrap(),
+            "real"
+        );
+        assert!(tmp.path().join("dir").is_dir());
+        assert!(
+            fs::read_dir(tmp.path().join("dst"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
+
+    /// 大小写不敏感文件系统（macOS 默认 APFS）上的祖先替换防护：源码里
+    /// `dst/Inner/inner` 拖回 `dst` 时 `dest_abs = dst/inner` 与真实路径大小写
+    /// 不同，必须经 `canonicalize(dest_abs)` 识别出它是源的祖先，否则
+    /// `remove_dir_all` 会连源一起删掉，随后 `rename` 报 ENOENT。
+    #[test]
+    fn move_overwrite_ancestor_guard_handles_case_insensitive_dest() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("dst/Inner/inner")).unwrap();
+        fs::write(tmp.path().join("dst/Inner/inner/f.txt"), "keep").unwrap();
+        if fs::symlink_metadata(tmp.path().join("dst/inner")).is_err() {
+            // 大小写敏感文件系统：`dst/inner` 并不存在，本场景不成立。
+            return;
+        }
+
+        let err = move_inner(tmp.path(), "dst/Inner/inner", "dst", true).unwrap_err();
+        assert_eq!(err.code_str(), None);
+        assert!(
+            err.message.contains("ancestor"),
+            "unexpected message: {}",
+            err.message
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("dst/Inner/inner/f.txt")).unwrap(),
+            "keep"
+        );
     }
 
     #[test]

@@ -75,9 +75,11 @@ export function createDragDropRouter(getRatio: () => number = defaultRatio): Dra
       if (activeId === target.id) leaveActive();
       targets.set(target.id, target);
       return () => {
+        // 同 id 被新注册覆盖时，旧注册的清理不得影响新目标：既不能摘掉它，
+        // 也不能因为 id 相同就对它触发 onLeave。
+        if (targets.get(target.id) !== target) return;
         if (activeId === target.id) leaveActive();
-        // 同 id 被新注册覆盖时，旧注册的清理不应摘掉新目标。
-        if (targets.get(target.id) === target) targets.delete(target.id);
+        targets.delete(target.id);
       };
     },
 
