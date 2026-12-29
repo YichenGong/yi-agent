@@ -238,6 +238,32 @@ describe("Session", () => {
     expect(s.turnActive).toBe(true);
   });
 
+  it("clears stale sidecar_exited and crashed interruption state when status becomes active", () => {
+    const s = new Session();
+    s.lastStatus = "interrupted";
+    s.lastInterruptedReason = "sidecar_exited";
+    s.syncTurnActiveFromStatus("running");
+    expect(s.turnActive).toBe(true);
+    expect(s.lastInterruptedReason).toBeNull();
+    expect(s.lastStatus).toBeNull();
+
+    // 服务端已确认在等审批 = 这一轮还活着，crashed 横幅同样是过期状态。
+    s.lastStatus = "interrupted";
+    s.lastInterruptedReason = "crashed";
+    s.syncTurnActiveFromStatus("awaiting_approval");
+    expect(s.lastInterruptedReason).toBeNull();
+    expect(s.lastStatus).toBeNull();
+  });
+
+  it("preserves sidecar_exited interruption state when status stays idle", () => {
+    const s = new Session();
+    s.lastStatus = "interrupted";
+    s.lastInterruptedReason = "sidecar_exited";
+    s.syncTurnActiveFromStatus("idle");
+    expect(s.lastInterruptedReason).toBe("sidecar_exited");
+    expect(s.lastStatus).toBe("interrupted");
+  });
+
   it("records token usage", () => {
     const s = new Session();
     s.apply({

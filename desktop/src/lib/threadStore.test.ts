@@ -787,6 +787,90 @@ describe("ThreadStore explicit mutation methods", () => {
     expect(store.isClientInterrupted("t1")).toBe(true);
   });
 
+  it("clears the client-side interrupted mark and stale banner when seed reports an active status", () => {
+    const store = new ThreadStore();
+    store.markThreadsInterrupted(["t1", "t2", "t3"]);
+    for (const id of ["t1", "t2"]) {
+      store.mutateSession(id, (session) => {
+        session.lastStatus = "interrupted";
+        session.lastInterruptedReason = "sidecar_exited";
+      });
+    }
+
+    // 重连后服务端 auto_resume 成功：t1 跑起来、t3 在等审批，t2 仍是 idle。
+    store.seed([
+      summary("t1", "running"),
+      summary("t2", "idle"),
+      summary("t3", "awaiting_approval"),
+    ]);
+
+    // 活跃态 = 服务端确认这一轮还活着：红点与旧中断横幅一起退役。
+    expect(store.isClientInterrupted("t1")).toBe(false);
+    expect(store.view("t1").session.lastInterruptedReason).toBeNull();
+    expect(store.view("t1").session.lastStatus).toBeNull();
+    expect(store.view("t1").session.turnActive).toBe(true);
+    expect(store.isClientInterrupted("t3")).toBe(false);
+
+    // 没续跑（idle）：红点与横幅保持，用户依然明确感知中断。
+    expect(store.isClientInterrupted("t2")).toBe(true);
+    expect(store.view("t2").session.lastInterruptedReason).toBe("sidecar_exited");
+    expect(store.view("t2").session.lastStatus).toBe("interrupted");
+    expect(store.view("t2").session.turnActive).toBe(false);
+  });
+
+  it("clears the client-side interrupted mark from a snapshot even when push set the status live", () => {
+    const store = new ThreadStore();
+    store.applyNotification({
+      method: "thread/status/updated",
+      params: { thread_id: "t1", status: "running" },
+    });
+    store.markThreadsInterrupted(["t1"]);
+    store.seed([summary("t1", "running")]);
+    expect(store.isClientInterrupted("t1")).toBe(false);
+  });
+
+  it("clears the client-side interrupted mark when the push stream reports an active status", () => {
+    const store = new ThreadStore();
+    store.markThreadsInterrupted(["t1", "t2"]);
+    store.mutateSession("t1", (session) => {
+      session.lastStatus = "interrupted";
+      session.lastInterruptedReason = "sidecar_exited";
+    });
+    const spy = vi.fn();
+    store.subscribeThread("t1", spy);
+
+    store.applyNotification({
+      method: "thread/status/updated",
+      params: { thread_id: "t1", status: "awaiting_approval" },
+    });
+
+    expect(store.isClientInterrupted("t1")).toBe(false);
+    expect(store.isClientInterrupted("t2")).toBe(true);
+    expect(store.view("t1").session.lastInterruptedReason).toBeNull();
+    expect(store.view("t1").session.lastStatus).toBeNull();
+    expect(store.view("t1").session.turnActive).toBe(true);
+    // emit 仍要发生：侧栏红点与横幅的消失靠这一帧刷新。
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the client-side interrupted mark when the push stream reports idle", () => {
+    const store = new ThreadStore();
+    store.markThreadsInterrupted(["t1"]);
+    store.mutateSession("t1", (session) => {
+      session.lastStatus = "interrupted";
+      session.lastInterruptedReason = "sidecar_exited";
+    });
+
+    store.applyNotification({
+      method: "thread/status/updated",
+      params: { thread_id: "t1", status: "idle" },
+    });
+
+    expect(store.isClientInterrupted("t1")).toBe(true);
+    expect(store.view("t1").session.lastInterruptedReason).toBe("sidecar_exited");
+    expect(store.view("t1").session.lastStatus).toBe("interrupted");
+  });
+
   it("setSyncState writes syncState and syncError and notifies", () => {
     const store = new ThreadStore();
     const globalSpy = vi.fn();
