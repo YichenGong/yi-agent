@@ -980,3 +980,171 @@ async fn boot_auto_resume_propagates_extra_session_env_to_restored_shell() {
 
     h.shutdown().await;
 }
+
+/// Task 1: a genuinely first turn (brand-new thread, empty history) interrupted
+/// before its very first `ItemCompleted` must still leave the current turn's
+/// `User` message inside `<tid>.partial.json`, so `restore_for_driver` does not
+/// reject it with "has items but no restorable messages" and boot auto-resume
+/// recovers the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn boot_auto_resume_recovers_first_turn_before_first_item_completes() {
+    const USER_TEXT: &str = "first turn before any item completes";
+    let dir = tempfile::TempDir::new().unwrap();
+    let workdir = dir.path().to_path_buf();
+
+    // Server 1: a brand-new thread whose first turn blocks inside the provider
+    // before producing any ItemCompleted. Only the turn-start checkpoint exists.
+    let blocked_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let provider1 = Arc::new(AutoResumeProvider {
+        hold_first_call: Some(Arc::clone(&blocked_gate)),
+        ..Default::default()
+    });
+    let mut h1 = Harness::with_boot_auto_resume(
+        auto_resume_cfg(&workdir),
+        provider_factory(Arc::clone(&provider1)),
+        crate::auto_resume_gate::constant(true),
+        false,
+        |_resident_dir, _workdir| {},
+    )
+    .await;
+    let init = initialize_response(&mut h1).await;
+    assert!(
+        init.get("result").is_some(),
+        "initialize must succeed: {init}"
+    );
+
+    let start = rpc(&mut h1, 2, "thread/start", json!({})).await;
+    let tid = start["result"]["thread_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("thread/start must return a thread_id: {start}"))
+        .to_string();
+    let turn = rpc(
+        &mut h1,
+        3,
+        "turn/start",
+        json!({
+            "threadId": tid,
+            "input": [{ "type": "text", "text": USER_TEXT }]
+        }),
+    )
+    .await;
+    assert!(
+        turn.get("error").is_none(),
+        "turn/start must succeed: {turn}"
+    );
+
+    let partial_path = workdir
+        .join(".yi-agent/threads")
+        .join(format!("{tid}.partial.json"));
+    let resident1 = h1.resident_dir.path().to_path_buf();
+    wait_until(
+        || {
+            partial_path.exists()
+                && provider1.call_count() >= 1
+                && ledger_entries(&resident1)
+                    .iter()
+                    .any(|e| e.thread_id == tid)
+        },
+        "the first turn's initial checkpoint, provider arrival and ledger entry",
+    )
+    .await;
+
+    // Invariant under test: the turn-start checkpoint carries the current turn's
+    // User message in `messages` (no ItemCompleted has triggered a flushed rewrite).
+    let partial: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&partial_path).unwrap()).unwrap();
+    let messages = partial["messages"]
+        .as_array()
+        .unwrap_or_else(|| panic!("checkpoint must carry a messages array: {partial}"));
+    let has_user_text = messages.iter().any(|m| {
+        m["role"] == json!("User")
+            && m["content"].as_array().is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|b| b["Text"].as_str().is_some_and(|t| t.contains(USER_TEXT)))
+            })
+    });
+    assert!(
+        has_user_text,
+        "turn-start checkpoint must include the current turn's User message; messages={messages:?}"
+    );
+
+    // Snapshot the ledger before h1 (and its TempDir resident_dir) is torn down,
+    // then simulate a crash: shut down server 1 without any ItemCompleted ever
+    // having been produced (the provider stays blocked forever).
+    let ledger_bytes =
+        std::fs::read(resident1.join(crate::active_session_ledger::LEDGER_FILE_NAME))
+            .expect("server 1 must have persisted an active-session ledger entry");
+    h1.shutdown().await;
+
+    // Server 2: boots against the same workdir + ledger with auto-resume on.
+    let provider2 = Arc::new(AutoResumeProvider::new());
+    let mut h2 = Harness::with_boot_auto_resume(
+        auto_resume_cfg(&workdir),
+        provider_factory(Arc::clone(&provider2)),
+        crate::auto_resume_gate::constant(true),
+        false,
+        move |resident_dir, _workdir| {
+            std::fs::write(
+                resident_dir.join(crate::active_session_ledger::LEDGER_FILE_NAME),
+                &ledger_bytes,
+            )
+            .unwrap();
+        },
+    )
+    .await;
+    let init = initialize_response(&mut h2).await;
+    assert!(
+        init.get("result").is_some(),
+        "initialize must succeed: {init}"
+    );
+
+    let resident2 = h2.resident_dir.path().to_path_buf();
+    let recovery_workdir = h2.workdir.clone();
+    wait_until(
+        || {
+            provider2.saw_exact_user_text(NORMAL_RECOVERY_PROMPT)
+                && ledger_entries(&resident2).is_empty()
+                && transcript_has(&recovery_workdir, &tid, "ok")
+        },
+        "boot auto-resume to restore the first-turn checkpoint and finish the recovery turn",
+    )
+    .await;
+
+    assert!(
+        provider2.saw_exact_user_text(NORMAL_RECOVERY_PROMPT),
+        "the recovered turn must receive the exact normal recovery prompt; calls={:?}",
+        provider2.calls()
+    );
+    assert!(
+        provider2.saw_user_text(USER_TEXT),
+        "the recovered history must preserve the original user message; calls={:?}",
+        provider2.calls()
+    );
+    assert!(
+        transcript_has(&recovery_workdir, &tid, USER_TEXT),
+        "the persisted recovered transcript must contain the original user message"
+    );
+    assert!(
+        ledger_entries(&resident2).is_empty(),
+        "the ledger entry must be cleared after the recovered turn completes"
+    );
+
+    // Once server 2 restored the checkpoint and finished the recovery turn, the
+    // persisted history must also pass the strict restore path used by the driver.
+    let loaded = crate::thread_store::ThreadStore::new(&recovery_workdir)
+        .restore_for_driver(&tid, &recovery_workdir)
+        .expect("strict restore must succeed after the recovered turn persisted")
+        .expect("the thread must have persisted history");
+    assert!(
+        loaded.messages.iter().any(|m| {
+            m.content.iter().any(|b| match b {
+                yi_agent_core::ContentBlock::Text(t) => t.contains(USER_TEXT),
+                _ => false,
+            })
+        }),
+        "strict restore must surface the original user message in history"
+    );
+
+    h2.shutdown().await;
+}
