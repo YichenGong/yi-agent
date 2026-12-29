@@ -1704,6 +1704,283 @@ fn startup_merge_recovery_outcomes_are_table_driven() {
     }
 }
 
+/// 隐患 #1（spec §1 / §3.1 / §4.3）：启动结算 `settle_pending_attempt_on_startup`
+/// 只在 CAS **确实删掉了自己那条**记录时才允许清 holder；记录已经换了归属
+/// 时 holder 属于别人，碰它就是把别人的安全门拆了。
+///
+/// 竞态用命名管道做成确定性的：把 `board.json` 换成 FIFO，结算读看板的那一下
+/// 会停在读上；并发写手**先**把 `merge.attempt.json` 换成另一张卡的记录、
+/// **再**关闭管道写端放行。于是「读完看板才发现记录已换主」这一真实时序被
+/// 逐字重演：没有第二条时间线能把它变成绿，也不靠 sleep 赌快慢。
+///
+/// 两行分别走两条分支：主仓库干净（`clear_if_matches` 返回 `false` 后今天仍
+/// 无条件 `clear_holder`）与主仓库有 git 事务（`demote_pending_attempt` →
+/// `mark_merge_uncertain` 裸 `save` 覆盖他卡记录）。两条都不能碰他卡记录，
+/// 也都不能清 holder。
+///
+/// FIFO 只在 Unix 上可用；Windows 上同一条不变量由 `MergeJournal` 的 CAS
+/// 语义单测覆盖。
+#[cfg(unix)]
+#[test]
+fn startup_settle_never_touches_a_foreign_attempt_or_its_holder() {
+    use crate::merge_attempt::MergePhase;
+    for (label, dirty_repo) in [
+        ("clean repo: the CAS miss must not clear the holder", false),
+        (
+            "dirty repo: demoting must not overwrite another card's attempt",
+            true,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let project = project_with_worktree(dir.path());
+        let (service, _source) = service_with_merge_bound_card(&project);
+        service
+            .set_state("card-1", CardState::Running, None)
+            .unwrap();
+        service.set_state("card-1", CardState::Done, None).unwrap();
+        crate::merge_attempt::save(
+            &service.state_dir,
+            &attempt_bound_to(&service, "card-1", "act-old", MergePhase::Pending),
+        )
+        .unwrap();
+        std::fs::write(
+            service.state_dir.join("merge.lock.holder"),
+            r#"{"card_id":"card-1","pid":0,"since":"2026-10-01T00:00:00+08:00"}"#,
+        )
+        .unwrap();
+        if dirty_repo {
+            std::fs::write(project.join(".git/index.lock"), b"").unwrap();
+        }
+        let board_path = service.state_dir.join("board.json");
+        let board_text = std::fs::read_to_string(&board_path).unwrap();
+        let foreign = attempt_for("card-2", "act-new", MergePhase::Pending);
+        let writer = pause_next_board_read(&board_path, board_text, move |state_dir| {
+            crate::merge_attempt::save(&state_dir, &foreign).unwrap();
+        });
+        // 结局由盘上的证据回答，不依赖返回值：修正后的口径既可能忽略、
+        // 也可能报一句阻塞原因，两种都不该动别人的记录。
+        let _ = service.recover_merge_attempt_on_startup();
+        writer.join().unwrap();
+        let record = crate::merge_attempt::read(&service.state_dir)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{label}: the replacement attempt must survive"));
+        assert_eq!(
+            record.card_id, "card-2",
+            "{label}: a foreign attempt must not be deleted or rewritten"
+        );
+        assert_eq!(
+            record.action_id, "act-new",
+            "{label}: a foreign attempt must not be deleted or rewritten"
+        );
+        assert!(
+            crate::merge_lock::read_holder_strict(&service.state_dir)
+                .unwrap()
+                .is_some(),
+            "{label}: a holder whose attempt was already replaced must not be cleared"
+        );
+    }
+}
+
+/// 把 `board.json` 换成命名管道，让下一次对它的读停住，直到并发方把世界改完。
+///
+/// 并发闭包在**关闭管道写端之前**执行：读者拿到的是旧看板、却面对一份被改过的
+/// 状态文件——与真实竞态里「读完之后世界变了」的赢家完全一致，且顺序由管道
+/// 关闭这一条因果保证。
+///
+/// 关管道之前先把 `board.json` 还原成普通文件：修正后的实现会在结算里再进
+/// `with_board`，路径上若还挂着没人写的 FIFO，那次读会永远阻塞（不是 bug，
+/// 是测试夹具的副作用）。读者手里的 fd 仍指向旧管道 inode，照常读到旧看板。
+#[cfg(unix)]
+fn pause_next_board_read(
+    board_path: &std::path::Path,
+    board_text: String,
+    concurrent: impl FnOnce(std::path::PathBuf) + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    let state_dir = board_path
+        .parent()
+        .expect("board.json lives in the state dir")
+        .to_path_buf();
+    std::fs::remove_file(board_path).unwrap();
+    let c_path = std::ffi::CString::new(board_path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: 路径来自 tempdir 内的真实路径；`mkfifo` 只创建目录项，不写内容。
+    let created = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+    assert_eq!(created, 0, "mkfifo {} failed", board_path.display());
+    let board_path = board_path.to_path_buf();
+    std::thread::spawn(move || {
+        // open(write) 阻塞到读者打开：那正是被挡在 board 读上的那一步。
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&board_path)
+            .unwrap();
+        writer.write_all(board_text.as_bytes()).unwrap();
+        // 还原成普通 board.json：读者已持有旧管道 inode，后续 with_board 走新文件。
+        let restore = board_path.with_extension("json.fifo-restore.tmp");
+        std::fs::write(&restore, board_text.as_bytes()).unwrap();
+        std::fs::rename(&restore, &board_path).unwrap();
+        concurrent(state_dir);
+        drop(writer);
+    })
+}
+
+/// 隐患 #2（spec §1 / §3.1 / §4.3）：合并结算的 attempt 阶段迁移必须经受控
+/// 锁路径（`with_board` 的 `board.lock`）执行，才能与并发的 `merge_recover`
+/// 串行化。
+///
+/// 今天的 `settle_resume_merge` 在 `with_board` 之外裸写 `merge.attempt.json`
+/// （merge_queue.rs:208），所以后台那一拍一跑到结算，盘上记录就会在本测试
+/// 仍持着 `board.lock` 时变成 `Accepted`——并发 `merge_recover`（整段在
+/// `with_board` 内）此刻若进场，读到的是一条它无权观察的中途状态。修正后的
+/// 结算在 `with_board` 内完成，必须卡在 `board.lock` 上：锁释放前记录保持
+/// `Pending`，释放后才变 `Accepted`。
+///
+/// 「已走到结算前」的同步点不用 sleep 赌：`driver_step` 的观测旁路
+/// （`observations.json`）在顺序上**先于**消费回报/结算落盘。先删掉派发那一拍
+/// 留下的旁路，再等它重新出现，就知道后台线程已经过了那个界。随后在仍持锁
+/// 期间有界观察记录是否被翻成 `Accepted`：一旦看见立即失败（红灯）；2 秒内
+/// 没看见则是修正后的行为——线程已经过了旁路落盘，正卡在 `board.lock` 上。
+#[test]
+fn merge_resume_settlement_waits_for_the_board_lock_against_merge_recover() {
+    use crate::merge_attempt::MergePhase;
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_with_worktree(dir.path());
+    let (service, _source) = service_with_merge_bound_card(&project);
+    let service = std::sync::Arc::new(service);
+    service.merge_request("card-1").unwrap();
+    let action = resume_action(&service, &[facts("thread-1", true, true)]).unwrap();
+    let DriverAction::ResumeAppend { action_id, .. } = &action else {
+        panic!("a merge resume dispatches via ResumeAppend: {action:?}");
+    };
+    assert_eq!(
+        crate::merge_attempt::read(&service.state_dir)
+            .unwrap()
+            .expect("dispatching records the attempt")
+            .phase,
+        MergePhase::Pending
+    );
+
+    // 清掉派发那一拍落下的观测旁路：它重新出现即「后台已走到结算前」。
+    let observations = crate::observation::path(&service.state_dir);
+    std::fs::remove_file(&observations).unwrap();
+
+    // 外部占住 board.lock，模拟并发 `merge_recover`（它整段在 `with_board` 内）。
+    let board_lock =
+        yi_agent_paths::flock::lock_blocking(&service.state_dir.join("board.lock")).unwrap();
+
+    let result = resume_ok(action_id);
+    let background = std::sync::Arc::clone(&service);
+    let step = std::thread::spawn(move || {
+        background.driver_step(&[], &[result], Some(0), &caps(&["resume_append"]))
+    });
+
+    assert!(
+        wait_until(|| observations.exists()),
+        "the background step must save its observation sidecar before settling"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        if crate::merge_attempt::read(&service.state_dir)
+            .unwrap()
+            .is_some_and(|record| record.phase == MergePhase::Accepted)
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let held = crate::merge_attempt::read(&service.state_dir)
+        .unwrap()
+        .expect("the attempt must not vanish");
+    assert_eq!(
+        held.phase,
+        MergePhase::Pending,
+        "settlement must promote the attempt only inside board.lock; promoting \
+         while merge_recover holds the lock races it"
+    );
+
+    drop(board_lock);
+    step.join().unwrap().unwrap();
+
+    let accepted = crate::merge_attempt::read(&service.state_dir)
+        .unwrap()
+        .expect("the attempt must survive settlement");
+    assert_eq!(accepted.phase, MergePhase::Accepted);
+    assert_eq!(accepted.card_id, "card-1");
+    assert_eq!(
+        accepted.action_id, *action_id,
+        "no other card's or action's attempt may be touched"
+    );
+    assert_eq!(
+        state_of(&service, "card-1"),
+        "running",
+        "a resume merge never rewrites the card state"
+    );
+    assert_eq!(
+        thread_of(&service, "card-1").as_deref(),
+        Some("thread-1"),
+        "an accepted merge keeps the card's original session"
+    );
+}
+
+/// 隐患 #2 的 CAS 一侧（spec §3.1 `release_if_matches`）：放门清理只能删
+/// **自己那条** attempt、只能清**自己那张卡**的 holder；盘上已经换成他卡记录
+/// 时，`release_dispatch_resources` 什么都不许碰。
+///
+/// 这一条今天已经成立（`clear_if_matches` / `clear_holder_if_matches` 本就是
+/// CAS），留作守卫：Task 2/3 把放门逻辑收进 `MergeJournal` 时不得退化。
+#[test]
+fn release_dispatch_resources_keeps_a_foreign_attempt_and_holder() {
+    use crate::merge_attempt::MergePhase;
+    let dir = tempfile::tempdir().unwrap();
+    let service = bare_service(dir.path());
+    let state_dir = service.state_dir.clone();
+    let pid = std::process::id();
+    let holder = |card: &str| {
+        format!(r#"{{"card_id":"{card}","pid":{pid},"since":"2026-10-01T00:00:00+08:00"}}"#)
+    };
+
+    // 他卡的那条：释放 card-1/act-old 不得删它、也不得清它的 holder。
+    crate::merge_attempt::save(
+        &state_dir,
+        &attempt_for("card-2", "act-new", MergePhase::Pending),
+    )
+    .unwrap();
+    std::fs::write(state_dir.join("merge.lock.holder"), holder("card-2")).unwrap();
+    service.release_dispatch_resources("card-1", "act-old");
+    let kept = crate::merge_attempt::read(&state_dir)
+        .unwrap()
+        .unwrap_or_else(|| panic!("a foreign attempt must survive release_dispatch_resources"));
+    assert_eq!(kept.card_id, "card-2");
+    assert_eq!(kept.action_id, "act-new");
+    assert_eq!(
+        crate::merge_lock::read_holder_strict(&state_dir)
+            .unwrap()
+            .map(|holder| holder.card_id),
+        Some("card-2".to_string()),
+        "a foreign card's holder must survive release_dispatch_resources"
+    );
+
+    // 对照：自己那条（card-1/act-old + 本进程 pid 的 holder）确实被清掉——
+    // 守卫不能因为「什么都不做」而通过。
+    crate::merge_attempt::save(
+        &state_dir,
+        &attempt_for("card-1", "act-old", MergePhase::Pending),
+    )
+    .unwrap();
+    std::fs::write(state_dir.join("merge.lock.holder"), holder("card-1")).unwrap();
+    service.release_dispatch_resources("card-1", "act-old");
+    assert_eq!(
+        crate::merge_attempt::read(&state_dir).unwrap(),
+        None,
+        "release must clear its own attempt"
+    );
+    assert_eq!(
+        crate::merge_lock::read_holder_strict(&state_dir).unwrap(),
+        None,
+        "release must clear its own holder"
+    );
+}
+
 #[test]
 fn merge_recovery_does_not_redispatch_after_a_restart() {
     let dir = tempfile::tempdir().unwrap();
