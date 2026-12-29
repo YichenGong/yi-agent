@@ -416,20 +416,40 @@ describe("MessageInput", () => {
       expect(onSend).toHaveBeenCalledWith("");
     });
 
-    it("renders the Stop button as a square-icon button on desktop", () => {
+    it("renders the Stop button as a larger square icon on desktop", () => {
       renderInput({ turnActive: true, value: "" });
       const stop = screen.getByRole("button", { name: /^stop$/i });
       expect(stop.textContent).toBe("");
       expect(stop.getAttribute("aria-label")).toBe("Stop");
       expect(stop.getAttribute("title")).toBe("Stop");
-      expect(stop.querySelector("svg rect")).not.toBeNull();
+      // 外圈仍是 32×32 圆形容器，只有内部图标变大。
+      expect(stop.className).toContain("h-8");
+      expect(stop.className).toContain("w-8");
+      const svg = stop.querySelector("svg");
+      expect(svg).not.toBeNull();
+      expect(svg?.getAttribute("viewBox")).toBe("0 0 16 16");
+      expect(svg?.getAttribute("class")).toContain("h-4");
+      expect(svg?.getAttribute("class")).toContain("w-4");
+      const rect = stop.querySelector("svg rect");
+      expect(rect).not.toBeNull();
+      expect(rect?.getAttribute("width")).toBe("12");
+      expect(rect?.getAttribute("height")).toBe("12");
+      expect(rect?.getAttribute("rx")).toBe("2");
+      expect(rect?.getAttribute("fill")).toBe("currentColor");
     });
 
-    it("renders the Stop button as a square-icon button on mobile", () => {
+    it("renders the same larger square icon on mobile", () => {
       renderInput({ isMobile: true, turnActive: true, value: "" });
       const stop = screen.getByRole("button", { name: /^stop$/i });
       expect(stop.textContent).toBe("");
-      expect(stop.querySelector("svg rect")).not.toBeNull();
+      const svg = stop.querySelector("svg");
+      expect(svg?.getAttribute("viewBox")).toBe("0 0 16 16");
+      expect(svg?.getAttribute("class")).toContain("h-4");
+      expect(svg?.getAttribute("class")).toContain("w-4");
+      const rect = stop.querySelector("svg rect");
+      expect(rect?.getAttribute("width")).toBe("12");
+      expect(rect?.getAttribute("height")).toBe("12");
+      expect(rect?.getAttribute("rx")).toBe("2");
     });
 
     it("renders a disabled Stopping state with a spinner while stopping", () => {
@@ -441,6 +461,8 @@ describe("MessageInput", () => {
       expect(stop.disabled).toBe(true);
       expect(stop.getAttribute("aria-busy")).toBe("true");
       expect(stop.querySelector("svg")).not.toBeNull();
+      expect(stop.querySelector("svg")?.getAttribute("class")).toContain("h-4");
+      expect(stop.querySelector("svg")?.getAttribute("class")).toContain("w-4");
       expect(stop.querySelector("svg")?.getAttribute("class")).toContain("animate-spin");
       fireEvent.click(stop);
       expect(onInterrupt).not.toHaveBeenCalled();
@@ -460,6 +482,8 @@ describe("MessageInput", () => {
       }) as HTMLButtonElement;
       expect(stop.disabled).toBe(true);
       expect(stop.getAttribute("aria-busy")).toBe("true");
+      expect(stop.querySelector("svg")?.getAttribute("class")).toContain("h-4");
+      expect(stop.querySelector("svg")?.getAttribute("class")).toContain("w-4");
       expect(stop.querySelector("svg")?.getAttribute("class")).toContain("animate-spin");
     });
 
