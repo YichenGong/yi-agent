@@ -26,6 +26,11 @@ import {
   type SingletonTabKind,
 } from "./hooks/useWorkspaceTabs";
 import { useThreadSelection } from "./hooks/useThreadSelection";
+import { useSelectionLedger } from "./hooks/appLedgers";
+import type {
+  ConnectionContext,
+  ContentCacheLedger,
+} from "./hooks/appLedgers";
 import { useThreadMutations } from "./hooks/useThreadMutations";
 import { useComposerActions } from "./hooks/useComposerActions";
 import { useAppShortcuts } from "./hooks/useAppShortcuts";
@@ -68,12 +73,6 @@ import type {
   WorkspaceGroup,
 } from "./lib/protocol";
 import {
-  wireSubagentTotalsToTotals,
-  wireTotalsToTotals,
-  wireTurnTimingsToTurnTimings,
-  wireUsageToUsage,
-} from "./lib/protocol";
-import {
   activeSubagentCount,
   SubagentRailStore,
 } from "./lib/subagents";
@@ -85,7 +84,6 @@ import type { UsageTotals } from "./lib/protocol";
 import type { CurrentConversation } from "./lib/currentConversation";
 import type { ImageReadCall } from "./lib/useImageData";
 import type { ViewAnchor } from "./lib/viewAnchor";
-import type { Watchdog } from "./lib/syncWatchdog";
 import { ConnectionError } from "./lib/connectionError";
 import { formatError } from "./lib/errorMessage";
 import { classifyDroppedPaths, type PendingAttachment } from "./lib/attachmentLimits";
@@ -102,7 +100,6 @@ import {
   normalizeForCache,
 } from "./lib/contentStore";
 import {
-  derivePaginationFromRead,
   REMOTE_HISTORY_LIMITS,
   type ReadItemsResponse,
 } from "./lib/remoteHistory";
@@ -122,7 +119,7 @@ import { subscribeDragDrop } from "./lib/dragDropSubscribe";
 import { insertDroppedPaths } from "./lib/droppedPaths";
 import { PairingShell } from "./components/PairingShell";
 import { evictIdleTranscripts as evictIdleTranscriptsImpl } from "./lib/evictIdleTranscripts";
-import { adoptReadItems } from "./lib/adoptReadItems";
+import { adoptReadItems, adoptReadPayloadIntoView } from "./lib/adoptReadItems";
 import { getVersion } from "@tauri-apps/api/app";
 import { MainLayout, type MainLayoutModel } from "./components/MainLayout";
 
@@ -364,39 +361,28 @@ export default function App() {
     () => registryRef.current.forGlobalReads() ?? null,
     [],
   );
-  // Threads whose history has already been replayed (resumed) this session;
-  // switching back to them must not replay again.
-  const warm = useRef(new Set<string>());
-  // Resume requests currently on the wire, so a rapid second click cannot
-  // interleave two histories into one session.
-  const inFlightResume = useRef(new Set<string>());
-  // Transcript readiness is independent of tool/runtime readiness. Keep the
-  // activation barrier even after historyReady allows reading and navigation.
-  const selectionRevision = useRef(0);
-  const pendingResumes = useRef(new Map<string, {
-    token: string;
-    client: RpcClient;
-    historyReady: () => void;
-    activation: Promise<boolean>;
-  }>());
+  // 会话选择与在途回放的共享账本（warm / inFlightResume / pendingResumes /
+  // selectionRevision / syncWatchdogs / toppedUp + resetSelectionState）。
+  // 它在整个 App 生命周期只建一次：连接生命周期、重连重置与 `useThreadSelection`
+  // 读写的是同一份引用——不再需要「传进 hook 再原样透出回 App」的循环桥接。
+  const selectionLedger = useSelectionLedger();
+  const {
+    warm,
+    inFlightResume,
+    pendingResumes,
+    syncWatchdogs,
+    toppedUp,
+    resetSelectionState,
+  } = selectionLedger;
   const notifyHistoryReady = useRef<(client: RpcClient, id: string, token: string) => void>(() => {});
   // Remote-only (S2): the LRU of threads we keep warm via `thread/subscribe`.
   // Content notifications are only delivered for subscribed threads, so the
   // window bounds how many histories stream live; the rest stay cold and are
   // caught up on demand with `thread/readItems`.
   const subWindow = useRef(new SubscriptionWindow());
-  // 每个正在全量回放的会话一个看门狗：连续收不到该 thread 的任何帧就判停滞。
-  // key 是 thread id；resume 落定（成功/失败）时删条目并 stop。
-  const syncWatchdogs = useRef(new Map<string, Watchdog>());
   // 通知回调（effect 内）→ 组件体的续命入口。两者不在同一作用域，用 ref 桥接
   // （与 captureTranscriptRef / storeRef 同一模式）。
   const notifySyncActivity = useRef<(threadId: string) => void>(() => {});
-  // 本连接里已为「plan 判 none 的缓存会话」补过尾部只读 readItems 的会话。按**连接**
-  // 记账（`connect()` 建新客户端时清空）：这样任何一次重连——sidecar 重启、或 socket
-  // 掉了但进程还在（经中继的瞬断、切回前台）——都会为这些会话重补一次；而同一连接内
-  // 切回它们不再重复发请求。若改用 `subWindow`（订阅窗口）判定则漏掉后一种重连
-  // （窗口只在 `exited` 时清），正是「warm idle 会话永远停在缓存尾部」的残留缺口。
-  const toppedUp = useRef(new Set<string>());
   // 非当前会话正文的 LRU 记账：超过 `MAX_RESIDENT_TRANSCRIPTS` 后，最旧的空闲
   // 会话正文被脱水（正文可透明重拉，几十个会话的全文没必要一直占着 JS 堆）。
   const residencyRef = useRef(new TranscriptResidencyTracker());
@@ -1834,6 +1820,42 @@ export default function App() {
       keepIds,
     );
 
+  /*
+   * 三份领域账本（`hooks/appLedgers.ts`）：App 与五个编排模块之间的稳定引用只在
+   * 这里组装一次，模块按需 `Pick<...>`。渲染快照不进账本（尤其是 `sess.pinned`）。
+   *
+   * 下面两个是普通对象字面量——成员全是 ref / store / 回调，身份本就稳定，
+   * 薄壳每次渲染重建不改变任何字段的身份，故不需要 `useMemo`。
+   */
+  const connectionContext: ConnectionContext = {
+    store,
+    clientRef,
+    registryRef,
+    activeSlotRef,
+    subWindow,
+    listSyncedRef,
+    tr,
+    trace,
+  };
+  const contentCacheLedger: ContentCacheLedger = {
+    getContentStore,
+    cacheMetaRef,
+    cachedAt,
+    persistedFp,
+    confirmedHistory,
+    evictedTranscripts,
+    syncPlanRef,
+    residencyRef,
+    persistTimers,
+    syncMetaIndex,
+    flushContent,
+    prefillFromCache,
+    markThreadRead,
+    schedulePersist,
+    buildResumeHints,
+    deleteCachedContent,
+  };
+
   // 会话选择、历史分页、尾部补齐与运行环境激活已抽到 `useThreadSelection`：
   // 它们共用 `warm` / `selectionRevision` / `pendingResumes` / `syncWatchdogs`
   // 这几份在途记账，散在组件体里很难看清谁在改。依赖仍是 App 自己的闭包与
@@ -1843,48 +1865,50 @@ export default function App() {
     selectThread,
     loadOlderItems,
     ensureRuntimeActive,
-    resetSelectionState,
   } = useThreadSelection({
-    activeSlotRef,
+    // ConnectionContext 的窄切片
+    store: connectionContext.store,
+    clientRef: connectionContext.clientRef,
+    activeSlotRef: connectionContext.activeSlotRef,
+    subWindow: connectionContext.subWindow,
+    tr: connectionContext.tr,
+    trace: connectionContext.trace,
+    // SelectionLedger 的窄切片
+    warm: selectionLedger.warm,
+    inFlightResume: selectionLedger.inFlightResume,
+    pendingResumes: selectionLedger.pendingResumes,
+    selectionRevision: selectionLedger.selectionRevision,
+    syncWatchdogs: selectionLedger.syncWatchdogs,
+    toppedUp: selectionLedger.toppedUp,
+    // ContentCacheLedger 的窄切片
+    getContentStore: contentCacheLedger.getContentStore,
+    cacheMetaRef: contentCacheLedger.cacheMetaRef,
+    cachedAt: contentCacheLedger.cachedAt,
+    persistedFp: contentCacheLedger.persistedFp,
+    confirmedHistory: contentCacheLedger.confirmedHistory,
+    evictedTranscripts: contentCacheLedger.evictedTranscripts,
+    syncPlanRef: contentCacheLedger.syncPlanRef,
+    residencyRef: contentCacheLedger.residencyRef,
+    syncMetaIndex: contentCacheLedger.syncMetaIndex,
+    flushContent: contentCacheLedger.flushContent,
+    prefillFromCache: contentCacheLedger.prefillFromCache,
+    markThreadRead: contentCacheLedger.markThreadRead,
     bumpNavRev,
-    cacheMetaRef,
-    cachedAt,
     captureTranscriptRef,
-    clientRef,
-    confirmedHistory,
     adoptReadItems: adoptReadItemsForStore,
     evictIdleTranscripts,
-    evictedTranscripts,
     failSync,
-    flushContent,
-    getContentStore,
-    inFlightResume,
     isEvictedAndEmpty,
     isMobile,
     kanbanProject,
-    markThreadRead,
     modeForThread,
-    pendingResumes,
-    persistedFp,
-    prefillFromCache,
     proc,
-    residencyRef,
     revealNonce,
-    selectionRevision,
     sess,
     setKanbanProject: setKanbanProjectSafe,
     onClearDraft: clearDraftState,
     setRevealRequest,
     sideSessionRef,
-    store,
-    subWindow,
-    syncMetaIndex,
-    syncPlanRef,
-    syncWatchdogs,
-    toppedUp,
-    tr,
-    trace,
-    warm,
   });
   // `openSubagentTask` 与握手恢复都在 Hook 调用之前就建好了闭包，靠这个 ref
   // 桥接到最新实现（原赋值点就在这几行之后）。
@@ -1921,22 +1945,31 @@ export default function App() {
     maybePrewarmRuntime,
     ensureDraftCwd,
   } = useThreadMutations({
-    activeSlotRef,
+    // ConnectionContext 的窄切片
+    activeSlotRef: connectionContext.activeSlotRef,
+    clientRef: connectionContext.clientRef,
+    registryRef: connectionContext.registryRef,
+    store: connectionContext.store,
+    subWindow: connectionContext.subWindow,
+    listSyncedRef: connectionContext.listSyncedRef,
+    tr: connectionContext.tr,
+    trace: connectionContext.trace,
+    // SelectionLedger 的窄切片
+    warm: selectionLedger.warm,
+    syncWatchdogs: selectionLedger.syncWatchdogs,
+    // ContentCacheLedger 的窄切片
+    cachedAt: contentCacheLedger.cachedAt,
+    deleteCachedContent: contentCacheLedger.deleteCachedContent,
+    evictedTranscripts: contentCacheLedger.evictedTranscripts,
+    persistTimers: contentCacheLedger.persistTimers,
+    residencyRef: contentCacheLedger.residencyRef,
     bumpNavRev,
-    cachedAt,
     captureTranscriptRef,
-    clientRef,
-    deleteCachedContent,
     dismissedApprovals,
-    evictedTranscripts,
     modeForThread,
     offline,
-    listSyncedRef,
     ensureRuntimeActive,
-    persistTimers,
-    registryRef,
     revealNonce,
-    residencyRef,
     // `sess` 自带渲染时的 `pinned` 快照（不是 ref）：搬移前 `newThread` 与
     // `onReorderPinned` 读的就是当次渲染的绑定值。
     sess,
@@ -1946,12 +1979,6 @@ export default function App() {
     onEnterDraft: enterDraftThread,
     setRevealRequest,
     sideSession: sideSessionRef.current,
-    store,
-    subWindow,
-    syncWatchdogs,
-    trace,
-    tr,
-    warm,
     serverBindingGeneration,
   });
   // `ensureDraftCwd` 的 ref 桥接：`useDraftThreadLifecycle` 在本 hook 之前创建，
@@ -1971,22 +1998,26 @@ export default function App() {
     stopTurn,
     stopping,
   } = useComposerActions({
-    clientRef,
-    store,
+    // ConnectionContext 的窄切片
+    clientRef: connectionContext.clientRef,
+    store: connectionContext.store,
+    listSyncedRef: connectionContext.listSyncedRef,
+    tr: connectionContext.tr,
+    // SelectionLedger 的窄切片
+    warm: selectionLedger.warm,
+    inFlightResume: selectionLedger.inFlightResume,
+    pendingResumes: selectionLedger.pendingResumes,
+    selectionRevision: selectionLedger.selectionRevision,
+    // ContentCacheLedger 的窄切片
+    cachedAt: contentCacheLedger.cachedAt,
+    deleteCachedContent: contentCacheLedger.deleteCachedContent,
     status,
     offline,
     isMobile,
-    listSyncedRef,
     ensureRuntimeActive,
     ensureRuntimeActiveRef,
     selectThread,
-    pendingResumes,
-    selectionRevision,
     sideSessionRef,
-    warm,
-    inFlightResume,
-    cachedAt,
-    deleteCachedContent,
     pending,
     setPending,
     pendingQuotes,
@@ -1999,7 +2030,6 @@ export default function App() {
     setKanbanGuideOpen,
     rpcCall,
     maybePrewarmRuntime,
-    tr,
     draftThread,
     ensureDraftCwd,
     persistNewThreadDefaults,
@@ -2048,21 +2078,22 @@ export default function App() {
     // 依赖由参数显式传入：这与原来「闭包直接抓 effect 局部量」等价，但把
     // 「漏抓一个就静默失效」变成 tsc 编译错误。
     const wireClient = createNotificationRouter({
-      activeSlotRef,
+      // ConnectionContext / SelectionLedger / ContentCacheLedger 的窄切片
+      activeSlotRef: connectionContext.activeSlotRef,
+      store: connectionContext.store,
+      subWindow: connectionContext.subWindow,
+      toppedUp: selectionLedger.toppedUp,
+      warm: selectionLedger.warm,
+      markThreadRead: contentCacheLedger.markThreadRead,
+      schedulePersist: contentCacheLedger.schedulePersist,
       sess,
       prefs,
       proc,
       railStore,
-      store,
-      subWindow,
-      toppedUp,
-      warm,
       setStatus,
       setTagOverrides,
-      markThreadRead,
       notifySyncActivity: (id) => notifySyncActivity.current(id),
       onHistoryReady: (client, id, token) => notifyHistoryReady.current(client, id, token),
-      schedulePersist,
       selectThread,
       disposed,
       scheduleReconnect: () => scheduleReconnectRef(),
@@ -2087,12 +2118,14 @@ export default function App() {
       },
     });
     const handshake = createHandshakeRecovery({
-      clientRef,
-      registryRef,
-      syncPlanRef,
+      // ConnectionContext / ContentCacheLedger 的窄切片
+      clientRef: connectionContext.clientRef,
+      registryRef: connectionContext.registryRef,
+      store: connectionContext.store,
+      syncPlanRef: contentCacheLedger.syncPlanRef,
+      buildResumeHints: contentCacheLedger.buildResumeHints,
       sess,
       prefs,
-      store,
       isMobile,
       setStatus,
       setTagOverrides,
@@ -2163,7 +2196,6 @@ export default function App() {
         attempt.current = 0;
       },
       setListSynced: updateListSynced,
-      buildResumeHints,
       sideCapability: sideCapabilityRef.current,
       // 按 client 的握手 epoch：同一条连接上后一轮握手会让前一轮的「就绪」失效。
       onTraceHandshakeStart: (client) => handshakeEpochFor(client),
@@ -2276,27 +2308,12 @@ export default function App() {
             const v = store.peek(id);
             // 期间换了会话/连接：这批条目属于旧视图，丢弃。
             if (!v || v !== view || clientRef.current !== client) return;
-            v.session.upsertItems(r.items);
             // 同 selectThread 的补齐分支：`after` 缺失或服务端退化成尾部窗口时，
             // 分页状态必须跟着这次回包走，否则上翻入口与实际内容脱节。
-            const pg = remote && (!after || r.hasOlder === true)
-              ? derivePaginationFromRead(r, v.session.firstServerItemId())
-              : null;
             store.mutateThread(id, (view2) => {
-              if (pg) {
-                view2.hasOlder = pg.hasOlder;
-                view2.oldestItemId = pg.oldestItemId;
-              }
-              view2.session.adoptPersistedUsage(wireUsageToUsage(r.usage));
-              view2.session.adoptPersistedTotals(wireTotalsToTotals(r.totals));
-              // 只读路径不会有 live subagent 用量通知：用回包里的汇总垫底；
-              // 已收到 live 值时 `Session` 会自行拒绝覆盖。
-              view2.session.adoptPersistedSubagentTotals(
-                wireSubagentTotalsToTotals(r.subagentTotals),
-              );
-              // 静默补齐同样带回每回合耗时：老服务端 / 空会话缺键 ⇒ 不动现有状态。
-              const timings = wireTurnTimingsToTurnTimings(r.turnTimings);
-              if (timings !== null) view2.session.adoptTurnTimings(timings);
+              adoptReadPayloadIntoView(view2, r, {
+                pagination: !remote ? "none" : !after ? "tail" : "after",
+              });
             });
           } catch {
             // 静默：补齐是附加能力，读失败就保留已有内容。
@@ -3324,9 +3341,6 @@ export default function App() {
       tr,
       isMobile,
       activeSlotRef,
-      registryRef,
-      clientRef,
-      store,
       cachedAt,
       rejectImageRead,
       islandEnabled,

@@ -1,6 +1,8 @@
+import type {
+  ConnectionContext,
+  ContentCacheLedger,
+} from "./appLedgers";
 import type { RpcClient } from "../lib/rpc";
-import type { ThreadStore } from "../lib/threadStore";
-import type { ClientRegistry } from "../lib/clientRegistry";
 import { isRemoteClient } from "../lib/platform";
 import type {
   ListAllResponse,
@@ -116,13 +118,20 @@ const timeNow = (): number =>
  * 旧实现把它们一路串起来，经公网中继时 7~8 次串行 RTT 全部叠加，用户体感就是
  * 「连接慢、加载慢」。
  */
-export interface HandshakeRecoveryDeps {
-  clientRef: React.MutableRefObject<RpcClient | null>;
-  registryRef: React.MutableRefObject<ClientRegistry<RpcClient>>;
-  syncPlanRef: React.MutableRefObject<unknown>;
+/**
+ * `createHandshakeRecovery` 的依赖 = 领域账本的窄切片 + 本模块专属的渲染快照
+ * / App 闭包。
+ *
+ * `sess` / `prefs` 仍是渲染快照（两者都是按帧重建的 state 聚合，不是 ref）。
+ */
+export interface HandshakeRecoveryDeps
+  extends Pick<
+      ConnectionContext,
+      "clientRef" | "registryRef" | "store"
+    >,
+    Pick<ContentCacheLedger, "syncPlanRef" | "buildResumeHints"> {
   sess: SessionState;
   prefs: SettingsState;
-  store: ThreadStore;
   isMobile: boolean;
   setStatus: (v: string) => void;
   /** 服务端只给**用户覆盖项**；默认名由 `App` 按当前 locale 现算，故这里存原始值。 */
@@ -250,7 +259,6 @@ export interface HandshakeRecoveryDeps {
   scheduleReconnect: () => void;
   /** 退避计数清零（握手成功即复位）。 */
   resetAttempt: () => void;
-  buildResumeHints: () => unknown;
   /**
    * 旁支能力登记处（按 client 身份）。每条连接各自解析能力位，不借 globalReader。
    *

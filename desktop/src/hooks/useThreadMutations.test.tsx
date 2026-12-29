@@ -72,7 +72,7 @@ function makeDeps(
     subWindow: { current: new SubscriptionWindow() },
     syncWatchdogs: { current: new Map() },
     tr: (key) => String(key),
-    trace: { controller: { close: vi.fn(), dropThread: vi.fn() } },
+    trace: { controller: { close: vi.fn(), dropThread: vi.fn() } as never },
     warm: { current: new Set<string>() },
     ...overrides,
   };

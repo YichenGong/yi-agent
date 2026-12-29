@@ -14,6 +14,11 @@
  * `refreshWorkspaces()`，与搬移前逐处一致。`refreshThreads` 是 `useCallback`
  * 稳定引用，闭包捕获它不会读到陈旧实现。
  */
+import type {
+  ConnectionContext,
+  ContentCacheLedger,
+  SelectionLedger,
+} from "./appLedgers";
 import { useRef } from "react";
 import { formatError } from "../lib/errorMessage";
 import { isRemoteClient, isTauriRuntime } from "../lib/platform";
@@ -24,29 +29,40 @@ import { applyAvatarChange } from "../lib/threadListUpdate";
 import { threadStartParams, usesLocalPaths, type ThreadStartOptions } from "../lib/threadStart";
 import { patchNewThreadDefaults } from "../lib/newThreadDefaults";
 import { clearUnsupportedRememberedEffort } from "../lib/newThreadEffort";
-import type { ThreadStore } from "../lib/threadStore";
-import type { ClientRegistry } from "../lib/clientRegistry";
-import type { RpcClient } from "../lib/rpc";
 import type { ThreadStartResult, ThreadSummary, WorkspaceGroup } from "../lib/protocol";
 import type { TagId } from "../lib/threadTags";
-import type { TranslateFn } from "../lib/i18n";
-import type { SubscriptionWindow } from "../lib/subscriptionWindow";
-import type { Watchdog } from "../lib/syncWatchdog";
-import type { TranscriptResidencyTracker } from "../lib/transcriptEviction";
 
-export interface ThreadMutationsDeps {
-  activeSlotRef: { current: Slot };
+/**
+ * `useThreadMutations` 的依赖 = 三份领域账本的窄切片 + 本 hook 专属的渲染
+ * 快照/App 闭包。
+ *
+ * `sess.pinned` 刻意**不**进账本：它是渲染时的快照、不是 ref（见 `sess` 注释），
+ * 按领域账本「只放稳定引用」的约束，它必须继续作为显式快照参数传入。
+ */
+export interface ThreadMutationsDeps
+  extends Pick<
+      ConnectionContext,
+      | "activeSlotRef"
+      | "clientRef"
+      | "registryRef"
+      | "store"
+      | "subWindow"
+      | "listSyncedRef"
+      | "tr"
+      | "trace"
+    >,
+    Pick<SelectionLedger, "warm" | "syncWatchdogs">,
+    Pick<
+      ContentCacheLedger,
+      | "cachedAt"
+      | "deleteCachedContent"
+      | "evictedTranscripts"
+      | "persistTimers"
+      | "residencyRef"
+    > {
   bumpNavRev: () => void;
-  cachedAt: { current: Map<string, number> };
   captureTranscriptRef: { current: (() => void) | null };
-  clientRef: { current: RpcClient | null };
-  /**
-   * 删掉某条会话的内容缓存。`App` 的同名局部函数，闭包了 store/refs；
-   * 原样注入，避免在这里再造一份缓存键。
-   */
-  deleteCachedContent: (id: string) => void;
   dismissedApprovals: { current: Set<string> };
-  evictedTranscripts: { current: Set<string> };
   /** 从 `thread/listAll` 的列表里读回某会话的权限模式（`App.tsx` 的同名模块函数）。 */
   modeForThread: (
     groups: WorkspaceGroup[],
@@ -57,14 +73,10 @@ export interface ThreadMutationsDeps {
   setRemotePickerOpen: (open: boolean) => void;
   /** 远端预热的前置：连接是否可用（生命周期 effect 维护的两个只读开关）。 */
   offline: boolean;
-  listSyncedRef: { current: boolean };
   /** 轻量激活（`useThreadSelection` 提供），预热只在判据全过时才调用。 */
   ensureRuntimeActive: (id: string) => Promise<boolean>;
-  persistTimers: { current: Map<string, number> };
-  registryRef: { current: ClientRegistry<RpcClient> };
   /** 清空「已选中会话」的持久化记录。 */
   revealNonce: { current: number };
-  residencyRef: { current: TranscriptResidencyTracker };
   sess: {
     currentId: string | null;
     groupsRef: { current: WorkspaceGroup[] };
@@ -90,17 +102,6 @@ export interface ThreadMutationsDeps {
   setKanbanProject: (threadId: string | null) => void;
   setRevealRequest: (request: { threadId: string; nonce: number } | null) => void;
   sideSession: { closeSide: () => void };
-  store: ThreadStore;
-  subWindow: { current: SubscriptionWindow };
-  syncWatchdogs: { current: Map<string, Watchdog> };
-  trace: {
-    controller: {
-      close: () => void;
-      dropThread: (slot: Slot, generation: number, threadId: string) => void;
-    };
-  };
-  tr: TranslateFn;
-  warm: { current: Set<string> };
   serverBindingGeneration: (slot: Slot) => number;
   /**
    * 进入草稿态（`App` 的 `enterDraftThread`）。

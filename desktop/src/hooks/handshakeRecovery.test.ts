@@ -156,7 +156,7 @@ function harness(
   const handshake = createHandshakeRecovery({
     clientRef,
     registryRef: { current: options.registry ?? new ClientRegistry<RpcClient>() },
-    syncPlanRef: { current: null },
+    syncPlanRef: { current: new Map() },
     sess: {
       refreshWorkspaces: async () => {
         requests.push("workspace/list");
