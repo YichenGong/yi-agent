@@ -7,11 +7,18 @@ import {
   useState,
   type FocusEvent,
   type KeyboardEvent,
+  type MouseEvent,
   type ReactElement,
   type RefObject,
 } from "react";
 import { formatWorkDuration } from "../lib/formatDuration";
 import { useI18n } from "../lib/i18n";
+import {
+  RAIL_TICK_STRIDE_PX,
+  computeTickWaveWeight,
+  computeTickWidthPx,
+  findNearestTickIndex,
+} from "../lib/railProximity";
 import { sampleRailIndices, type TurnMilestone } from "../lib/turnMilestones";
 
 export const MIN_RAIL_SLACK_PX = 48;
@@ -81,6 +88,33 @@ function findActiveMilestoneId(
   return found >= 0 ? milestones[found].id : milestones[0].id;
 }
 
+/** 优先用实测刻度列表高度推导步长，测不到布局时回退到设计步长。 */
+function resolveStridePx(ticksEl: HTMLDivElement | null, tickCount: number): number {
+  if (ticksEl !== null && tickCount > 0) {
+    const height = ticksEl.getBoundingClientRect().height;
+    if (height > 0) return height / tickCount;
+  }
+  return RAIL_TICK_STRIDE_PX;
+}
+
+/** 订阅 `prefers-reduced-motion: reduce`；环境不支持 matchMedia 时按未开启处理。 */
+function usePrefersReducedMotion(): boolean {
+  const [reduced, setReduced] = useState<boolean>(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      : false,
+  );
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    setReduced(mq.matches);
+    const onChange = (e: MediaQueryListEvent) => setReduced(e.matches);
+    mq.addEventListener?.("change", onChange);
+    return () => mq.removeEventListener?.("change", onChange);
+  }, []);
+  return reduced;
+}
+
 /** 按属性值逐个比对，避免 id 里的引号/反斜杠破坏选择器（jsdom 也没有 CSS.escape）。 */
 function findByMilestoneAttr(
   root: ParentNode,
@@ -148,8 +182,14 @@ export function TurnMilestoneRail({
   const closeTimerRef = useRef<number | null>(null);
   const navRef = useRef<HTMLElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const ticksRef = useRef<HTMLDivElement | null>(null);
   const seenIdsRef = useRef<ReadonlySet<string>>(new Set());
+  /** 上一次渲染的预选项 id：用于区分「释放预选」与「重新定位」。 */
+  const lastPreviewedIdRef = useRef<string | null>(null);
   const scrollerEl = useScrollerElement(scrollerRef);
+  const [pointerY, setPointerY] = useState<number | null>(null);
+  const [focusedTickIndex, setFocusedTickIndex] = useState<number | null>(null);
+  const reducedMotion = usePrefersReducedMotion();
 
   const leftSlack = leftSlackOverride ?? measuredSlack;
 
@@ -224,7 +264,11 @@ export function TurnMilestoneRail({
         break;
       }
     }
-    if (!overlaps) setOpen(false);
+    if (!overlaps) {
+      setOpen(false);
+      setPointerY(null);
+      setFocusedTickIndex(null);
+    }
     seenIdsRef.current = ids;
   }, [milestones]);
 
@@ -237,14 +281,44 @@ export function TurnMilestoneRail({
     };
   }, []);
 
-  // §3.3.1：浮层打开时把内部列表滚到当前活跃项（无活跃项则滚到最新项）。
+  const activeOrdinalIndex = useMemo(() => {
+    if (activeId === null) return null;
+    const idx = milestones.findIndex((m) => m.id === activeId);
+    return idx >= 0 ? idx : null;
+  }, [milestones, activeId]);
+
+  const sampledIndices = useMemo(
+    () => sampleRailIndices(milestones.length, MAX_RAIL_TICKS, activeOrdinalIndex),
+    [milestones.length, activeOrdinalIndex],
+  );
+
+  // 就近吸附 / 键盘聚焦的刻度：既要驱动左侧刻度状态，也要同步右侧浮层预选与滚入视野。
+  // 放在提前 return 之前，保证后续 useLayoutEffect 能安全依赖（不破坏 Hooks 顺序）。
+  const stridePx = resolveStridePx(ticksRef.current, sampledIndices.length);
+  const nearestTickIndex =
+    pointerY !== null
+      ? findNearestTickIndex(pointerY, sampledIndices.length, stridePx)
+      : focusedTickIndex !== null && focusedTickIndex < sampledIndices.length
+        ? focusedTickIndex
+        : null;
+  const previewedMilestoneId =
+    nearestTickIndex !== null && sampledIndices[nearestTickIndex] !== undefined
+      ? (milestones[sampledIndices[nearestTickIndex]]?.id ?? null)
+      : null;
+
+  // §3.3.1：浮层打开时把内部列表滚到当前预选项（其次活跃项，无则最新项）。
   // 只写浮层列表自身的 scrollTop，绝不触碰 transcript scroller。
   useLayoutEffect(() => {
+    const previousPreviewedId = lastPreviewedIdRef.current;
+    lastPreviewedIdRef.current = previewedMilestoneId;
     if (!open) return;
+    // 交还控制权给浮层（mouseenter 浮层 / 离开轨道）只是释放预选，
+    // 不应把列表重新滚回 active/latest，否则用户刚定位到的项会滚出视野。
+    if (previousPreviewedId !== null && previewedMilestoneId === null) return;
     const list = listRef.current;
     if (list === null) return;
     const latest = milestones.length > 0 ? milestones[milestones.length - 1] : undefined;
-    const targetId = activeId ?? latest?.id;
+    const targetId = previewedMilestoneId ?? activeId ?? latest?.id;
     if (targetId === undefined) return;
     const item = findByMilestoneAttr(list, "data-turn-milestone-item", targetId);
     if (item === undefined) return;
@@ -257,7 +331,7 @@ export function TurnMilestoneRail({
     } else if (top < list.scrollTop) {
       list.scrollTop = top;
     }
-  }, [open, activeId, milestones]);
+  }, [open, previewedMilestoneId, activeId, milestones]);
 
   const clearCloseTimer = useCallback(() => {
     if (closeTimerRef.current !== null) {
@@ -276,6 +350,8 @@ export function TurnMilestoneRail({
     closeTimerRef.current = window.setTimeout(() => {
       closeTimerRef.current = null;
       setOpen(false);
+      setPointerY(null);
+      setFocusedTickIndex(null);
     }, HOVER_CLOSE_DELAY_MS);
   }, [clearCloseTimer]);
 
@@ -287,6 +363,8 @@ export function TurnMilestoneRail({
       }
       clearCloseTimer();
       setOpen(false);
+      setPointerY(null);
+      setFocusedTickIndex(null);
     },
     [clearCloseTimer],
   );
@@ -296,6 +374,8 @@ export function TurnMilestoneRail({
       if (e.key === "Escape") {
         clearCloseTimer();
         setOpen(false);
+        setPointerY(null);
+        setFocusedTickIndex(null);
       }
     },
     [clearCloseTimer],
@@ -305,20 +385,48 @@ export function TurnMilestoneRail({
     (milestone: TurnMilestone) => {
       clearCloseTimer();
       setOpen(false);
+      setPointerY(null);
+      setFocusedTickIndex(null);
       onJump(milestone);
     },
     [clearCloseTimer, onJump],
   );
 
-  const activeOrdinalIndex = useMemo(() => {
-    if (activeId === null) return null;
-    const idx = milestones.findIndex((m) => m.id === activeId);
-    return idx >= 0 ? idx : null;
-  }, [milestones, activeId]);
+  /** 指针相对 `[data-turn-milestone-ticks]` 顶部的纵向偏移；未挂载时返回 null。 */
+  const resolvePointerY = useCallback((clientY: number): number | null => {
+    const ticksEl = ticksRef.current;
+    if (ticksEl === null) return null;
+    return clientY - ticksEl.getBoundingClientRect().top;
+  }, []);
 
-  const sampledIndices = useMemo(
-    () => sampleRailIndices(milestones.length, MAX_RAIL_TICKS, activeOrdinalIndex),
-    [milestones.length, activeOrdinalIndex],
+  const handleTrackMouseMove = useCallback(
+    (e: MouseEvent<HTMLDivElement>) => {
+      const y = resolvePointerY(e.clientY);
+      if (y === null) return;
+      setPointerY(y);
+      setFocusedTickIndex(null);
+    },
+    [resolvePointerY],
+  );
+
+  const handleTrackMouseLeave = useCallback(() => {
+    setPointerY(null);
+  }, []);
+
+  // 点击轨道任意位置（刻度间隙、上下内边距）都就近吸附到某一轮，消除命中死区。
+  const handleTrackClick = useCallback(
+    (e: MouseEvent<HTMLDivElement>) => {
+      const y = resolvePointerY(e.clientY);
+      if (y === null) return;
+      const tickCount = sampledIndices.length;
+      const stride = resolveStridePx(ticksRef.current, tickCount);
+      const nearest = findNearestTickIndex(y, tickCount, stride);
+      if (nearest === null) return;
+      const milestone = milestones[sampledIndices[nearest]];
+      if (milestone === undefined) return;
+      handleSelect(milestone);
+    },
+    [resolvePointerY, sampledIndices, milestones, handleSelect],
   );
 
   if (isMobile || milestones.length === 0 || leftSlack < MIN_RAIL_SLACK_PX) {
@@ -345,44 +453,84 @@ export function TurnMilestoneRail({
         className="pointer-events-auto relative flex max-h-[65%] items-center"
       >
         {/* 默认收起态：极简竖向刻度轨道，最多 MAX_RAIL_TICKS 个抽样刻度 */}
-        <div className="flex flex-col items-start gap-1.5 rounded-full px-1.5 py-2 transition-colors hover:bg-raised/60">
-          {sampledIndices.map((idx) => {
-            const m = milestones[idx];
-            const isActive = m.id === activeId;
-            const previewText = m.preview || t("chat.milestones.attachmentFallback");
-            return (
-              <button
-                key={m.id}
-                type="button"
-                data-turn-milestone-tick={m.id}
-                aria-label={t("chat.milestones.itemAria", {
-                  ordinal: m.ordinal,
-                  preview: previewText,
-                })}
-                aria-current={isActive ? "location" : undefined}
-                onClick={() => handleSelect(m)}
-                className="group flex h-2.5 items-center pr-1 focus:outline-none"
-              >
-                <span
-                  aria-hidden="true"
-                  className={[
-                    "block h-0.5 rounded-full transition-all",
-                    isActive
-                      ? "w-4 bg-fg"
-                      : m.isLatest
-                        ? "w-3.5 bg-blue-500/80 group-hover:w-4 group-hover:bg-blue-500"
-                        : "w-2.5 bg-fg-faint/55 group-hover:w-3.5 group-hover:bg-fg-muted",
-                  ].join(" ")}
-                />
-              </button>
-            );
-          })}
+        <div
+          data-turn-milestone-track=""
+          onMouseMove={handleTrackMouseMove}
+          onMouseLeave={handleTrackMouseLeave}
+          onClick={handleTrackClick}
+          className="cursor-pointer rounded-full px-1.5 py-2 transition-colors hover:bg-raised/60"
+        >
+          <div ref={ticksRef} data-turn-milestone-ticks="" className="flex w-6 flex-col items-start">
+            {sampledIndices.map((idx, tickPos) => {
+              const m = milestones[idx];
+              const isActive = m.id === activeId;
+              const isNearest = nearestTickIndex === tickPos;
+              const waveWeight =
+                pointerY !== null ? computeTickWaveWeight(pointerY, tickPos, stridePx) : 0;
+              const widthPx = computeTickWidthPx({
+                isActive,
+                isLatest: m.isLatest,
+                waveWeight,
+                isNearest,
+                reducedMotion,
+              });
+              const previewText = m.preview || t("chat.milestones.attachmentFallback");
+              const colorClass = isNearest
+                ? m.isLatest
+                  ? "bg-blue-500"
+                  : "bg-fg"
+                : !reducedMotion && waveWeight >= 0.25
+                  ? isActive
+                    ? "bg-fg"
+                    : m.isLatest
+                      ? "bg-blue-500/90"
+                      : "bg-fg-muted"
+                  : isActive
+                    ? "bg-fg"
+                    : m.isLatest
+                      ? "bg-blue-500/80"
+                      : "bg-fg-faint/55";
+              const transitionClass =
+                pointerY !== null
+                  ? "transition-colors duration-100 motion-reduce:transition-none"
+                  : "transition-[width,background-color] duration-150 ease-out motion-reduce:transition-none";
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  data-turn-milestone-tick={m.id}
+                  data-turn-milestone-nearest={isNearest ? "true" : undefined}
+                  aria-label={t("chat.milestones.itemAria", {
+                    ordinal: m.ordinal,
+                    preview: previewText,
+                  })}
+                  aria-current={isActive ? "location" : undefined}
+                  onFocus={() => setFocusedTickIndex(tickPos)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleSelect(m);
+                  }}
+                  className="flex h-4 w-full items-center focus:outline-none"
+                >
+                  <span
+                    aria-hidden="true"
+                    style={{ width: `${widthPx}px` }}
+                    className={["block h-0.5 rounded-full", colorClass, transitionClass].join(" ")}
+                  />
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         {/* 悬浮 / 聚焦展开态：紧贴轨道右侧的关键信息浮层 */}
         {open && (
           <div
             data-turn-milestone-popover=""
+            onMouseEnter={() => {
+              setPointerY(null);
+              setFocusedTickIndex(null);
+            }}
             className="absolute left-full top-1/2 ml-2 flex max-h-[360px] w-64 -translate-y-1/2 flex-col rounded-lg border border-line-strong bg-panel/95 p-2 shadow-lg backdrop-blur-sm"
           >
             <div className="mb-1.5 flex items-center justify-between gap-2 border-b border-line pb-1.5">
@@ -412,6 +560,7 @@ export function TurnMilestoneRail({
             >
               {milestones.map((m) => {
                 const isActive = m.id === activeId;
+                const isPreviewed = m.id === previewedMilestoneId;
                 const previewText = m.preview || t("chat.milestones.attachmentFallback");
                 const meta =
                   m.durationMs !== null
@@ -424,13 +573,16 @@ export function TurnMilestoneRail({
                     key={m.id}
                     type="button"
                     data-turn-milestone-item={m.id}
+                    data-turn-milestone-previewed={isPreviewed ? "true" : undefined}
                     aria-current={isActive ? "location" : undefined}
                     onClick={() => handleSelect(m)}
                     className={[
                       "flex w-full shrink-0 items-center gap-1.5 rounded-md px-2 py-1 text-left text-xs transition-colors",
-                      isActive
-                        ? "bg-raised text-fg"
-                        : "text-fg-muted hover:bg-raised/60 hover:text-fg",
+                      isPreviewed
+                        ? "bg-raised/90 text-fg ring-1 ring-inset ring-line-strong"
+                        : isActive
+                          ? "bg-raised text-fg"
+                          : "text-fg-muted hover:bg-raised/60 hover:text-fg",
                     ].join(" ")}
                   >
                     {isActive && (
