@@ -1194,6 +1194,57 @@ fn a_delivered_merge_card_is_started_by_the_queue() {
     assert_eq!(state_of(&service, &merge_id), "running");
 }
 
+/// 合并卡即便被旧数据或人工 `state queued` 放回 `Queued`，也绝不被普通
+/// `next_launch` / `driver_step` 认领：它只能走合并队列（`merge_gate` +
+/// attempt 记录），任何绕过安全门的普通启动通路都必须把它留在原地。
+#[test]
+fn ordinary_next_launch_never_claims_a_merge_card_even_in_queued() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_with_worktree(dir.path());
+    let state_dir = project.join(".yi-agent/superpowers-kanban");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let mut board = Board::new();
+    board.enqueue_merge(
+        CardId::new("merge-1"),
+        "feat/manual".into(),
+        "main".into(),
+        None,
+        at(),
+    );
+    board
+        .transition(&CardId::new("merge-1"), CardState::Queued)
+        .unwrap();
+    persist::save_board(&state_dir.join("board.json"), &board).unwrap();
+    let service = BoardService::new(state_dir, project.clone(), Some(dir.path().join("home")))
+        .with_instance_home(Some(dir.path().join("home/.yi-agent")));
+    make_ready(&dir.path().join("home/.yi-agent"));
+
+    // 只有一张 `Queued` 合并卡：普通认领通路不取它，driver_step 也不派动作。
+    assert!(
+        service.next_launch(1, at()).unwrap().is_none(),
+        "a Queued merge card must never be claimed by the ordinary launch path"
+    );
+    let action = service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
+    assert!(
+        action.is_none(),
+        "driver_step must not launch it: {action:?}"
+    );
+    assert_eq!(state_of(&service, "merge-1"), "queued");
+
+    // 后面排一张实现卡：合并卡被跳过，不钉死队列，也仍留在 `Queued`。
+    service.enqueue_card_for_test("card-next");
+    let claim = service
+        .next_launch(1, at())
+        .unwrap()
+        .expect("the implementation card behind the merge card");
+    assert_eq!(claim.card_id, "card-next");
+    assert_eq!(
+        state_of(&service, "merge-1"),
+        "queued",
+        "the merge card must stay Queued, never Running"
+    );
+}
+
 /// `list` 要能告诉人「谁在合并」——只靠状态看不出来：合并期间卡就是 running。
 #[test]
 fn list_marks_the_card_that_holds_the_merge_gate() {

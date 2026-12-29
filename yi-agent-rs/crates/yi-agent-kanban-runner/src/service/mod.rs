@@ -38,9 +38,6 @@ pub struct LaunchClaim {
     pub card_id: String,
     pub workdir: PathBuf,
     pub title: String,
-    /// 合并卡（`add-merge` 投递的那种）：没有实现计划，会话要做的是把
-    /// `source` 合进 `base`。objective 因此是另一段文案。
-    pub is_merge: bool,
 }
 
 /// 宿主报的一条会话事实。

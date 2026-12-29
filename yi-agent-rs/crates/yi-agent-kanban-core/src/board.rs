@@ -294,8 +294,9 @@ impl Board {
     /// 由 `BoardService::next_launch` 从宿主上报的计数算出。这里**不得**再减一次
     /// 看板内的 `running_count()`：那批会话已经算在全机运行数里了。
     ///
-    /// 只认领实现卡的会话通路：合并卡走的是合并轮（`driver_step` 的候选集，
-    /// 见 `yi_agent_kanban_runner`），绝不能经这里启动。
+    /// 只认领实现卡的会话通路：合并卡（`CardKind::Merge`）无论处于什么状态都
+    /// 不经这里启动，只走合并队列（`MergeQueued` → `promote_merge_queue`），
+    /// 由 `merge_gate` 与 attempt 记录护栏。
     pub fn claim_next_launch(&mut self) -> Option<CardId> {
         let next = self.next_startable()?;
         if let Some(card) = self.cards.iter_mut().find(|c| c.id == next) {
@@ -304,17 +305,22 @@ impl Board {
         Some(next)
     }
 
-    /// 队首（`order` 最小）可启动的卡。
+    /// 队首（`order` 最小）可启动的实现卡：`Queued`、前置全部满足。
     ///
-    /// 合并卡也走会话通路：会话照 §2b 的流程自己去 `merge-request` 取名额。
-    /// 名额是项目级锁，因此「同一时刻只有一个进程在合并」仍由 `merge.lock`
-    /// 保证——不靠「合并卡不启动」这种隐式串行。
+    /// 合并卡（`CardKind::Merge`）**永不**出现在这里：它只能由合并队列
+    /// （`MergeQueued` → `promote_merge_queue`）在 `merge_gate` 与 attempt
+    /// 记录的保护下启动。旧数据或人工 `state queued` 把合并卡放进 `Queued`
+    /// 时会被跳过，绝不绕过安全门走普通会话通路。
     pub fn next_startable(&self) -> Option<CardId> {
         self.cards
             .iter()
             // 队首被前置卡挡住时直接跳过它，去开排在后面且已就绪的卡：
             // 阻塞一张卡不该把整个队列钉死。
-            .filter(|card| card.state == CardState::Queued && self.is_ready_to_start(card))
+            .filter(|card| {
+                card.state == CardState::Queued
+                    && card.kind == CardKind::Implementation
+                    && self.is_ready_to_start(card)
+            })
             .min_by_key(|card| card.order)
             .map(|card| card.id.clone())
     }
@@ -1096,6 +1102,42 @@ mod tests {
         // 起点就比实现卡靠前，也不会抢走实现卡的会话通路。
         assert_eq!(board.claim_next_launch(), Some(CardId::new("a")));
         assert_eq!(board.claim_next_launch(), None);
+    }
+
+    /// 合并卡哪怕被旧数据/人工 `state queued` 放进了 `Queued`，也绝不能被
+    /// 普通认领通路取走（那条路没有 `merge_gate` 与 attempt 记录）。它要
+    /// 么被跳过让后面的实现卡照常启动，要么让队列保持空转——绝不 `Running`。
+    #[test]
+    fn a_merge_card_planted_in_queued_is_never_claimable() {
+        let mut board = Board::new();
+        board.enqueue_merge(
+            CardId::new("m1"),
+            "kanban/a".into(),
+            "main".into(),
+            None,
+            at(1, 0),
+        );
+        let m1 = CardId::new("m1");
+        board.transition(&m1, CardState::Queued).unwrap();
+        // 只有这张卡时：队列没有可启动项。
+        assert_eq!(board.next_startable(), None);
+        assert_eq!(board.claim_next_launch(), None);
+        assert_eq!(board.get(&m1).unwrap().state, CardState::Queued);
+
+        // 后面排着实现卡：跳过合并卡去开实现卡，不把整个队列钉死。
+        board.enqueue(
+            CardId::new("impl"),
+            "impl.spec.md".into(),
+            "impl.plan.md".into(),
+            at(1, 1),
+        );
+        assert_eq!(board.next_startable(), Some(CardId::new("impl")));
+        assert_eq!(board.claim_next_launch(), Some(CardId::new("impl")));
+        assert_eq!(
+            board.get(&m1).unwrap().state,
+            CardState::Queued,
+            "合并卡必须留在原地，绝不被认领成 Running"
+        );
     }
 
     #[test]

@@ -286,45 +286,23 @@ impl BoardService {
         match self.next_launch(budget, chrono::Local::now()) {
             Ok(Some(claim)) => {
                 let card = cards.iter().find(|card| card.id.0 == claim.card_id);
-                let objective = if claim.is_merge {
-                    let (source, base) = card
-                        .map(|card| {
-                            (
-                                card.source_ref.clone().unwrap_or_default(),
-                                card.base_ref.clone().unwrap_or_default(),
-                            )
-                        })
-                        .unwrap_or_default();
-                    crate::tick::merge_objective(&source, &base, &claim.workdir)
-                } else {
-                    card.map(|card| crate::tick::engagement_objective_in(card, &self.state_dir))
-                        .unwrap_or_else(|| {
-                            crate::tick::engagement_objective_for_paths_in(
-                                "",
-                                "",
-                                &claim.card_id,
-                                &self.state_dir,
-                            )
-                        })
-                };
+                // `next_launch` 只认领实现卡（`CardKind::Merge` 有核心层
+                // `next_startable` 的硬过滤，且不被任何合并队列路径覆盖），
+                // 所以这里的 objective 永远是实现卡文案；合并轮文案由
+                // `promote_merge_queue` 的 `queued_merge_objective` 负责。
+                let objective = card
+                    .map(|card| crate::tick::engagement_objective_in(card, &self.state_dir))
+                    .unwrap_or_else(|| {
+                        crate::tick::engagement_objective_for_paths_in(
+                            "",
+                            "",
+                            &claim.card_id,
+                            &self.state_dir,
+                        )
+                    });
                 let action_id = self.mint_action_id();
                 let card_id = CardId::new(claim.card_id.clone());
-                let kind = if claim.is_merge {
-                    // 遗留的 `CardKind::Merge` 经普通 `next_launch` 认领的路径（Task 4
-                    // 评估可达性）：这里没有合并门/安全记录，只按 `Standalone` 形状
-                    // 记账，保持既有行为不变。
-                    PendingKind::Merge(PendingMergeAction {
-                        action_id: action_id.clone(),
-                        card_id: claim.card_id.clone(),
-                        merge_queued_at: None,
-                        expected_workdir: claim.workdir.clone(),
-                        thread_id: None,
-                        mode: MergeMode::Standalone,
-                    })
-                } else {
-                    PendingKind::Launch
-                };
-                self.remember_pending(&action_id, &card_id, kind);
+                self.remember_pending(&action_id, &card_id, PendingKind::Launch);
                 Ok(Some(DriverAction::Launch {
                     action_id,
                     driver_project: self.project_root.to_string_lossy().into_owned(),
