@@ -16,8 +16,10 @@ import { fileNameOf } from "../lib/attachmentLimits";
 import type { NoticeItem, ReasoningItem } from "../lib/session";
 import {
   groupTranscriptByTurn,
+  projectVisibleTranscript,
   type TranscriptBlock,
   type TurnTiming,
+  type VisibleTranscriptProjection,
 } from "../lib/turnProcessGroup";
 import { useImageData, type ImageReadCall } from "../lib/useImageData";
 import { useTranscriptScroll } from "../hooks/useTranscriptScroll";
@@ -541,10 +543,10 @@ const HistoryWindow = memo(
  */
 function GroupedHistoryWindow({
   items,
-  total,
   start,
   end,
   blocks,
+  projection,
   manualOverrides,
   onToggleFold,
   turnTimings,
@@ -559,10 +561,10 @@ function GroupedHistoryWindow({
   onQuoteSelect,
 }: {
   items: (Item | NoticeItem | ReasoningItem)[];
-  total: number;
   start: number;
   end: number;
   blocks: readonly TranscriptBlock[];
+  projection: VisibleTranscriptProjection;
   manualOverrides: ReadonlyMap<string, boolean>;
   onToggleFold: (groupKey: string, expanded: boolean, source?: TurnProcessToggleSource) => void;
   turnTimings?: ReadonlyMap<string, TurnTiming>;
@@ -576,21 +578,29 @@ function GroupedHistoryWindow({
   activeReasoningId?: string | null;
   onQuoteSelect?: (quote: TextQuote) => void;
 }) {
-  const stop = Math.min(end, total - 1);
+  // 折叠模式下窗口化工作在**可见条目坐标**上（`visibleRawIndices` 的位置），
+  // 而不是原始 `items` 下标：被折叠的 `processIndices` 在投影里不存在，
+  // 因此既不占 spacer 高度、也不消耗 `maxMounted` 挂载预算。
+  const visibleTotal = projection.visibleRawIndices.length;
+  const stop = Math.min(end, Math.max(visibleTotal - 1, 0));
   const from = Math.min(start, stop);
   // 与 `HistoryWindow` 同口径的挂载区；尾部那条恒挂载（LiveTail）。
-  const visible = (index: number) =>
-    (index >= from && index < stop) || index === total - 1;
+  const visible = (rawIndex: number) => {
+    const pos = projection.rawToVisible[rawIndex] ?? -1;
+    if (pos < 0) return false;
+    return (pos >= from && pos < stop) || pos === visibleTotal - 1;
+  };
 
-  const renderRow = (index: number): ReactNode => {
-    const it = items[index];
-    if (!it) return null;
-    if (index === total - 1) {
+  const renderRow = (rawIndex: number): ReactNode => {
+    const it = items[rawIndex];
+    const pos = projection.rawToVisible[rawIndex] ?? -1;
+    if (!it || pos < 0) return null;
+    if (pos === visibleTotal - 1) {
       return (
         <LiveTail
           key={it.id ?? "tail"}
           item={it}
-          index={index}
+          index={pos}
           threadId={threadId}
           call={call}
           onLoadFullItem={onLoadFullItem}
@@ -605,7 +615,7 @@ function GroupedHistoryWindow({
     }
     return (
       <ChatItem
-        key={it.id ?? index}
+        key={it.id ?? rawIndex}
         item={it}
         text={itemText(it)}
         threadId={threadId}
@@ -613,7 +623,7 @@ function GroupedHistoryWindow({
         onLoadFullItem={onLoadFullItem}
         onOpenThread={onOpenThread}
         query={query}
-        index={index}
+        index={pos}
         region="history"
         onRetryCompact={onRetryCompact}
         compactRetryDisabled={compactRetryDisabled}
@@ -638,10 +648,12 @@ function GroupedHistoryWindow({
     // 进行中回合展开、已完结回合收起；`manualOverrides`（用户点击 / 搜索或锚点
     // 自动展开）优先。
     if (processIndices.length > 0) {
-      const visibleProcess = processIndices.filter(visible);
+      const expanded = manualOverrides.get(groupKey) ?? block.isActive;
+      // 折叠态下过程项不在可见投影里，因此 `visibleProcess` 必然为空：
+      // `showFold` 只取决于该回合的 `userMessage` 是否在窗内，折叠条紧随其后。
+      const visibleProcess = expanded ? processIndices.filter(visible) : [];
       const showFold = visible(userIndex) || visibleProcess.length > 0;
       if (showFold) {
-        const expanded = manualOverrides.get(groupKey) ?? block.isActive;
         out.push(
           <TurnProcessFold
             key={`__fold__:${groupKey}`}
@@ -963,17 +975,82 @@ export function ChatView({
     return measureTranscript(el);
   }, []);
 
+  // ---- 实验模式：可折叠执行过程（`collapsible_turn_process`）------------------
+  //
+  // 以下整段只在 `collapsibleTurnProcess === true` 时生效。`false`（默认）时：
+  // - `blocks` 恒为 `null`（不调用 `groupTranscriptByTurn`，归组零开销）；
+  // - 渲染走原 `<HistoryWindow>` + `<LiveTail>` 分支，不新增任何 DOM 节点。
+  //
+  // 折叠状态机（spec §3.5.1）：
+  // - 默认展开态由块的 `isActive` 决定（进行中展开、已完结收起）；
+  // - `manualOverrides` 保存用户点击 / 搜索自动展开这类显式覆盖，按 `threadId`
+  //   隔离（换会话清空）；
+  // - `turnActive` 从 `true -> false` 时清除当前活跃回合的手动覆盖，让回合结束
+  //   自动收起，并 `followIfAtBottom()`（贴底时保持看到最终报告）后 `planLayout()`。
+  //
+  // 这些状态必须**先于** `anchorIds` / `useTranscriptWindow` 计算：窗口化工作在
+  // 「可见条目投影」（`projection`）坐标上，依赖 `blocks` + `manualOverrides`。
+  const [overrideState, setOverrideState] = useState<{
+    owner: string | null;
+    overrides: Map<string, boolean>;
+  }>(() => ({ owner: threadId, overrides: new Map() }));
+  // 换会话重置：用 `threadId` 归属而非 effect，保证渲染期就读到本会话的覆盖表，
+  // 不会闪现上一条会话的展开态。空表是模块级常量，保证换成空表时引用稳定。
+  const manualOverrides: ReadonlyMap<string, boolean> =
+    overrideState.owner === threadId ? overrideState.overrides : EMPTY_FOLD_OVERRIDES;
+
+  const setFoldExpanded = useCallback(
+    (groupKey: string, expanded: boolean) => {
+      setOverrideState((prev) => {
+        const next = prev.owner === threadId ? new Map(prev.overrides) : new Map<string, boolean>();
+        next.set(groupKey, expanded);
+        return { owner: threadId, overrides: next };
+      });
+    },
+    [threadId],
+  );
+
+  const blocks = useMemo(
+    () =>
+      collapsibleTurnProcess
+        ? groupTranscriptByTurn(items, { turnActive, activeTurnId })
+        : null,
+    // `items` 原地变更（`Session.apply` 直接改它），引用不变；`items.length` 与
+    // `structuralVersion` 覆盖结构性增删换槽。纯文本增长不改块结构，不需要重算。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [collapsibleTurnProcess, items, items.length, structuralVersion, turnActive, activeTurnId],
+  );
+  // `blocks` / `items` 在本回调里按 ref 读取最新的，避免 `toggleFold` 的身份
+  // 每次内容变化都重建（`items` 还是同一实例原地变更）。
+  const blocksRef = useRef<TranscriptBlock[] | null>(null);
+  blocksRef.current = blocks;
+
+  // 折叠模式下的「可见条目投影」：窗口化、spacer 估算、几何测量与位置索引都
+  // 工作在 `visibleRawIndices` 的可见坐标上，被折叠的过程项不占高度也不耗 DOM
+  // 预算（spec §2.2）。`collapsibleTurnProcess === false` 时为 `null`，100% 走原
+  // 扁平路径。外部入口仍传原始 `items` 下标，经 `rawToVisible` O(1) 映射。
+  const projection = useMemo(
+    () => (blocks ? projectVisibleTranscript(blocks, manualOverrides, items.length) : null),
+    [blocks, manualOverrides, items.length],
+  );
+  const projectionRef = useRef<VisibleTranscriptProjection | null>(null);
+  projectionRef.current = projection;
+  const windowItemCount = projection ? projection.visibleRawIndices.length : items.length;
+
   // 条目 id 顺序：视口落进未挂载区间时，用它把 `scrollTop` 换算成条号并发一次
   // focus。依赖 `items.length` 而不是 `items`：`items` 是同一个数组实例原地变化，
   // 按引用比较永远不会更新；长度变化已经覆盖「结构性增删」，而纯文本增长不影响
-  // 条号对应关系。
+  // 条号对应关系。折叠模式下取**可见条目**的 id，与窗口坐标系保持一致。
   const anchorIds = useMemo(
-    () => items.map((it) => it.id ?? ""),
+    () =>
+      projection
+        ? projection.visibleRawIndices.map((idx) => items[idx]?.id ?? "")
+        : items.map((it) => it.id ?? ""),
     // `items` 是同一个数组实例原地变化（`Session.apply` 直接改它），按引用做依赖
     // 等于永不更新；`items.length` 覆盖结构性增删，`structuralVersion` 覆盖「同长度
     // 换槽」。纯文本增长不改变 id 顺序，不需要重建。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [items.length, structuralVersion, threadId],
+    [projection, items.length, structuralVersion, threadId],
   );
 
   // 窗口 hook 必须先于滚动 hook：滚动 hook 的 `windowSignature` 要读 `win.start`/
@@ -987,7 +1064,7 @@ export function ChatView({
   // `requestFocus` 由 Task 10（锚点恢复）与 Task 11（搜索跳转）消费；现在不取，
   // 否则 `noUnusedLocals` 会报错。
   const windowApi = useTranscriptWindow({
-    itemCount: items.length,
+    itemCount: windowItemCount,
     threadId,
     measure: measureVisible,
     book: windowBook,
@@ -1001,7 +1078,8 @@ export function ChatView({
     onUserScroll: () => userScrollTickRef.current(),
     onLayoutChange: () => layoutTickRef.current(),
     // 只有条目集合可能变化的输入才触发观察集合重扫：纯文本 delta（`textVersion`）
-    // 不改这些，不重扫 DOM。
+    // 不改这些，不重扫 DOM。`manualOverrides`：折叠切换会改变挂载的 `[data-item-id]`
+    // 集合（过程项卸载/挂载），必须重扫观察集合并同步窗口尺寸。
     windowSignature: [
       threadId,
       win.start,
@@ -1009,6 +1087,7 @@ export function ChatView({
       structuralVersion,
       items.length,
       collapsibleTurnProcess,
+      manualOverrides,
     ],
   });
   const {
@@ -1053,38 +1132,6 @@ export function ChatView({
   const tail = items.length > 0 ? items[items.length - 1] : undefined;
   const effectiveCall = call ?? NO_CALL;
 
-  // ---- 实验模式：可折叠执行过程（`collapsible_turn_process`）------------------
-  //
-  // 以下整段只在 `collapsibleTurnProcess === true` 时生效。`false`（默认）时：
-  // - `blocks` 恒为 `null`（不调用 `groupTranscriptByTurn`，归组零开销）；
-  // - 渲染走原 `<HistoryWindow>` + `<LiveTail>` 分支，不新增任何 DOM 节点。
-  //
-  // 折叠状态机（spec §3.5.1）：
-  // - 默认展开态由块的 `isActive` 决定（进行中展开、已完结收起）；
-  // - `manualOverrides` 保存用户点击 / 搜索自动展开这类显式覆盖，按 `threadId`
-  //   隔离（换会话清空）；
-  // - `turnActive` 从 `true -> false` 时清除当前活跃回合的手动覆盖，让回合结束
-  //   自动收起，并 `followIfAtBottom()`（贴底时保持看到最终报告）后 `planLayout()`。
-  const [overrideState, setOverrideState] = useState<{
-    owner: string | null;
-    overrides: Map<string, boolean>;
-  }>(() => ({ owner: threadId, overrides: new Map() }));
-  // 换会话重置：用 `threadId` 归属而非 effect，保证渲染期就读到本会话的覆盖表，
-  // 不会闪现上一条会话的展开态。空表是模块级常量，保证换成空表时引用稳定。
-  const manualOverrides: ReadonlyMap<string, boolean> =
-    overrideState.owner === threadId ? overrideState.overrides : EMPTY_FOLD_OVERRIDES;
-
-  const setFoldExpanded = useCallback(
-    (groupKey: string, expanded: boolean) => {
-      setOverrideState((prev) => {
-        const next = prev.owner === threadId ? new Map(prev.overrides) : new Map<string, boolean>();
-        next.set(groupKey, expanded);
-        return { owner: threadId, overrides: next };
-      });
-    },
-    [threadId],
-  );
-
   // 底部收起时需要锚定的目标（`keepBottom` 为贴底保位；否则按 `itemId` 回到
   // 该回合的用户消息）。由 `toggleFold` 写入，并由紧随其后的 `useLayoutEffect`
   // 在折叠提交后消费一次并清空。
@@ -1094,10 +1141,6 @@ export function ChatView({
     index: number;
     keepBottom: boolean;
   } | null>(null);
-
-  // `blocks` / `items` 在本回调里按 ref 读取最新的，避免 `toggleFold` 的身份
-  // 每次内容变化都重建（`items` 还是同一实例原地变更）。
-  const blocksRef = useRef<TranscriptBlock[] | null>(null);
 
   const toggleFold = useCallback(
     (groupKey: string, expanded: boolean, source: TurnProcessToggleSource = "top") => {
@@ -1132,18 +1175,6 @@ export function ChatView({
     },
     [isFollowing, setFoldExpanded],
   );
-
-  const blocks = useMemo(
-    () =>
-      collapsibleTurnProcess
-        ? groupTranscriptByTurn(items, { turnActive, activeTurnId })
-        : null,
-    // `items` 原地变更（`Session.apply` 直接改它），引用不变；`items.length` 与
-    // `structuralVersion` 覆盖结构性增删换槽。纯文本增长不改块结构，不需要重算。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [collapsibleTurnProcess, items, items.length, structuralVersion, turnActive, activeTurnId],
-  );
-  blocksRef.current = blocks;
 
   const prevTurnActiveRef = useRef(turnActive);
   const prevBlocksRef = useRef<TranscriptBlock[] | null>(null);
@@ -1308,7 +1339,7 @@ export function ChatView({
    *
    * 位置仍然只由协调器写（`requestRestore` → `planLayout`），不新增第二条写入路径。
    */
-  const pendingJumpRef = useRef<number | null>(null);
+  const pendingJumpRef = useRef<{ rawIndex: number; before: number; after: number } | null>(null);
   // hostApi 的身份必须稳定（见下），闭包里不能直接捕获渲染期的 `win`/`items`
   // ——那会让每次渲染都必须重建 hostApi。用 ref 在读的那一刻取最新值。
   const winRef = useRef(win);
@@ -1326,6 +1357,11 @@ export function ChatView({
   //    算出的窗口区间不变，消费 `pendingJumpRef` 的 effect 不会重跑——必须当场
   //    `requestRestore` + `planLayout` 对位，否则用户点了没有任何滚动反应；
   // 3. 目标未挂载时仍交给 hook 开窗，由下面的 effect 在挂载后对位。
+  //
+  // **外部协议不变**：入参 `f.index` 始终是原始 `items` 下标；折叠模式下经
+  // `projectionRef.current.rawToVisible` 映射到窗口坐标系（可见下标）。目标若正落
+  // 在已折叠的过程项内（`visIndex === -1`），先记下 pending 并自动展开该回合，
+  // 等投影更新后由下面的 effect 继续开窗对位。
   // 位置写入仍然只走 `requestRestore` → `planLayout`，不新增第二条写入路径。
   const hostApi = useMemo<TranscriptWindowApi>(
     () => ({
@@ -1334,18 +1370,25 @@ export function ChatView({
         releaseFollow();
         const curWin = winRef.current;
         const target = itemsRef.current[f.index];
-        const inWindow = f.index >= curWin.start && f.index < curWin.end;
+        const proj = projectionRef.current;
+        const visIndex = proj ? (proj.rawToVisible[f.index] ?? -1) : f.index;
+        if (visIndex < 0) {
+          pendingJumpRef.current = { rawIndex: f.index, before: f.before, after: f.after };
+          expandGroupForItem(target?.id);
+          return;
+        }
+        const inWindow = visIndex >= curWin.start && visIndex < curWin.end;
         if (inWindow && target?.id && findMountedItem(elRef.current, target.id) !== null) {
           pendingJumpRef.current = null;
           requestRestore({ itemId: target.id, offset: FOCUS_JUMP_OFFSET_PX });
           planLayout();
           return;
         }
-        pendingJumpRef.current = f.index;
-        windowApi.requestFocus(f);
+        pendingJumpRef.current = { rawIndex: f.index, before: f.before, after: f.after };
+        windowApi.requestFocus({ ...f, index: visIndex });
       },
     }),
-    [windowApi, releaseFollow, requestRestore, planLayout],
+    [windowApi, releaseFollow, requestRestore, planLayout, expandGroupForItem],
   );
   useLayoutEffect(() => {
     if (!windowApiRef) return;
@@ -1358,10 +1401,15 @@ export function ChatView({
   // 目标一进挂载区就对位一次。`win.start/end` 变了才可能「刚进来」，所以用它触发；
   // 目标仍在窗口外就继续等下一次提交（收敛器会自己续推，不需要外部滚动）。
   useLayoutEffect(() => {
-    const index = pendingJumpRef.current;
-    if (index === null) return;
-    if (index < win.start || index >= win.end) return;
-    const target = items[index];
+    const pending = pendingJumpRef.current;
+    if (pending === null) return;
+    const visIndex = projection ? (projection.rawToVisible[pending.rawIndex] ?? -1) : pending.rawIndex;
+    if (visIndex < 0) return;
+    if (visIndex < win.start || visIndex >= win.end) {
+      windowApi.requestFocus({ index: visIndex, before: pending.before, after: pending.after });
+      return;
+    }
+    const target = items[pending.rawIndex];
     if (!target?.id || elRef.current === null) return;
     // 还查不到节点说明这一帧节点尚未提交，等下一次。
     if (findMountedItem(elRef.current, target.id) === null) return;
@@ -1371,7 +1419,7 @@ export function ChatView({
     // `manualOverrides`：搜索跳转目标若落在折叠回合的过程项内，会被自动展开，
     // 节点在那次提交才挂载，需要再推进一次对位。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [win.start, win.end, items, requestRestore, planLayout, manualOverrides]);
+  }, [win.start, win.end, items, requestRestore, planLayout, manualOverrides, projection, windowApi]);
 
   // 底部折叠后的视口保位：`toggleFold` 在点击底部按钮收起时记下目标，这里在
   // 折叠提交（过程区卸载）之后用协调器的单一写入路径对位一次。
@@ -1545,8 +1593,8 @@ export function ChatView({
   // 在**同一个布局周期**里跟上新的中位数，而不是等下一次窗口移动。
   const medianH = spacerMedian;
   const spacerTop = win.start * medianH;
-  const windowStop = Math.min(win.end, Math.max(items.length - 1, 0));
-  const bottomSpacerCount = Math.max(0, items.length - 1 - windowStop);
+  const windowStop = Math.min(win.end, Math.max(windowItemCount - 1, 0));
+  const bottomSpacerCount = Math.max(0, windowItemCount - 1 - windowStop);
   const spacerBottom = bottomSpacerCount * medianH;
   // 「spacer 是否真的占位」决定中位数变化要不要触发渲染（见上面记账 effect）。
   const spacerVisible = spacerTop > 0 || spacerBottom > 0;
@@ -1560,6 +1608,9 @@ export function ChatView({
    * 增长，走 O(1) 尾部测量；签名变了 ⇒ 结构/窗口变化，走全量测量。
    */
   const lastLayoutStructureSigRef = useRef<string | null>(null);
+  // 折叠切换（`manualOverrides` 换新引用）不一定改变 `structureSig`（例如窗口区间
+  // 不变、条数不变），但挂载的 `[data-item-id]` 集合变了：必须走全量测量。
+  const lastManualOverridesRef = useRef(manualOverrides);
 
   useLayoutEffect(() => {
     const structureSig = [
@@ -1571,7 +1622,9 @@ export function ChatView({
       spacerVisible ? 1 : 0,
       collapsibleTurnProcess ? 1 : 0,
     ].join("\u0000");
-    const structureChanged = lastLayoutStructureSigRef.current !== structureSig;
+    const overridesChanged = lastManualOverridesRef.current !== manualOverrides;
+    lastManualOverridesRef.current = manualOverrides;
+    const structureChanged = lastLayoutStructureSigRef.current !== structureSig || overridesChanged;
     lastLayoutStructureSigRef.current = structureSig;
     // 先记账、再写 spacer、最后决策：本次布局测到的真实高度就是这一帧的位置依据。
     // 顺序不能换——先 `planLayout` 会把「还没校正的 scrollHeight」当成结论。
@@ -1638,8 +1691,8 @@ export function ChatView({
 
     // 第一步：在**数据层**找 index。不能按 DOM 找——窗口化后锚点通常不在挂载区，
     // 按 DOM 找不到会被误判成「锚点真的没了」而静默跳到底部，这正是要消除的退化。
-    const index = items.findIndex((it) => it.id === anchor.itemId);
-    if (index === -1) {
+    const rawIndex = items.findIndex((it) => it.id === anchor.itemId);
+    if (rawIndex === -1) {
       // 内容还在补齐：回放分帧到达，此刻可能只收到了前几帧（不含锚点那条）。
       // 不锁定，等内容继续到达再试。
       if (syncing || items.length === 0) return;
@@ -1650,8 +1703,12 @@ export function ChatView({
       return;
     }
 
-    // 第二步：开窗把锚点包进挂载区。用 limits 表达，不写字面量。
-    requestFocus({ index, before: DEFAULT_LIMITS.buffer, after: 3 * DEFAULT_LIMITS.buffer });
+    // 第二步：开窗把锚点包进挂载区。用 limits 表达，不写字面量。折叠模式下窗口
+    // 坐标是可见下标：`rawToVisible === -1` 表示锚点落在已折叠的过程项内，此时
+    // 先等 `anchorRevealedRef` 的自动展开提交（`projection` 变化会让本 effect 重跑）。
+    const visIndex = projection ? (projection.rawToVisible[rawIndex] ?? -1) : rawIndex;
+    if (visIndex < 0) return;
+    requestFocus({ index: visIndex, before: DEFAULT_LIMITS.buffer, after: 3 * DEFAULT_LIMITS.buffer });
     releaseFollow();
     // 第三步：**不在这里写 scrollTop**。锚点此刻还没挂载，`querySelector` 仍找
     // 不到它；等下面的「锚点已挂载」effect 在对的位置接手。
@@ -1659,7 +1716,17 @@ export function ChatView({
     // `items.length` 是"可恢复的时机"：冷会话回放是**分帧**到达的，而生产环境下
     // `anchor` 是 Map 里的同一个对象（引用恒定）。只依赖 `anchor` 会让这个 effect
     // 在内容真正出现时不再重跑，恢复永远补不上（实测停在 2424 而非 1200）。
-  }, [threadId, anchor, items.length, syncing, scrollToBottom, releaseFollow, items, requestFocus]);
+  }, [
+    threadId,
+    anchor,
+    items.length,
+    syncing,
+    scrollToBottom,
+    releaseFollow,
+    items,
+    requestFocus,
+    projection,
+  ]);
 
   // 锚点进入挂载区之后才由协调器对位：`planLayout` 会按 pending 目标行的真实
   // 位置算写入点，内容不足以容纳原偏移时保持 pending（不标已恢复）。
@@ -2287,13 +2354,13 @@ export function ChatView({
         />
         {/* 实验模式 `collapsibleTurnProcess === true`：按回合块渲染；`false`（默认）
             时走原 `<HistoryWindow>` + `<LiveTail>`，零 DOM/零行为变更（spec §3.5.3）。 */}
-        {collapsibleTurnProcess && blocks ? (
+        {collapsibleTurnProcess && blocks && projection ? (
           <GroupedHistoryWindow
             items={items}
-            total={items.length}
             start={win.start}
             end={win.end}
             blocks={blocks}
+            projection={projection}
             manualOverrides={manualOverrides}
             onToggleFold={toggleFold}
             turnTimings={turnTimings}

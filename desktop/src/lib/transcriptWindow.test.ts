@@ -235,6 +235,33 @@ describe("nextWindow / 增长与收缩", () => {
     const w = nextWindow({ current: before, itemCount: 30, limits: L, visible: null });
     expect(w).toEqual({ start: 0, end: 30, following: true });
   });
+
+  it("refills trailing window to initialSize when itemCount shrinks while following", () => {
+    // 197 条缩到 97 条（如收起尾部活跃回合），原 start=95 < 97：
+    // 若不回拉 start，窗口会被锁在 [95, 97) 仅 2 条并留下 95*medianH 的空白 spacerTop。
+    const next = nextWindow({
+      current: { start: 95, end: 197, following: true },
+      itemCount: 97,
+      limits: DEFAULT_LIMITS,
+      visible: { first: 95, last: 96, gapTopPx: 0, gapBottomPx: 0 },
+      following: true,
+    });
+    expect(next).toEqual({
+      start: 97 - DEFAULT_LIMITS.initialSize,
+      end: 97,
+      following: true,
+    });
+
+    // 再推一帧依然稳定，不乒乓、不裁尾。
+    const settled = nextWindow({
+      current: next,
+      itemCount: 97,
+      limits: DEFAULT_LIMITS,
+      visible: { first: 37, last: 96, gapTopPx: 0, gapBottomPx: 0 },
+      following: true,
+    });
+    expect(settled).toEqual(next);
+  });
 });
 
 describe("nextWindow / focus 定点开窗", () => {
