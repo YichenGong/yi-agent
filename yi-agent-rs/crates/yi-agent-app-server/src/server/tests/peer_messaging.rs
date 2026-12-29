@@ -415,7 +415,7 @@ async fn list_sessions_discovers_across_two_projects_and_filters() {
     );
     let off_result = off_tool.call(json!({})).await;
     assert!(off_result.is_error);
-    assert!(tool_text(&off_result).contains("会话互聊实验功能未开启。"));
+    assert!(tool_text(&off_result).contains("会话互聊功能未开启。"));
 }
 
 /// Task 4 acceptance 3: `send_to_session` delivers across projects to a hot-idle
@@ -968,7 +968,7 @@ async fn peer_exchange_guard_blocks_after_six_and_resets_on_user_turn() {
         )
         .await
         .unwrap_err();
-    assert_eq!(err, "会话互聊实验功能未开启。");
+    assert_eq!(err, "会话互聊功能未开启。");
 
     h.shutdown().await;
 }

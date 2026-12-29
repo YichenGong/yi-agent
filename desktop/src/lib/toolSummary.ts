@@ -27,7 +27,7 @@ const LEAD_CREATE_THREAD = "lead_create_thread";
 const LEAD_SEND_MESSAGE = "lead_send_message";
 const LEAD_CLOSE_THREAD = "lead_close_thread";
 const LEAD_DELETE_THREAD = "lead_delete_thread";
-/** 会话互聊工具（`session_messaging` 实验开关）：普通会话之间跨项目发现与异步发消息。 */
+/** 会话互聊工具：普通会话之间跨项目发现与异步发消息。 */
 const LIST_SESSIONS = "list_sessions";
 const SEND_TO_SESSION = "send_to_session";
 const MAX_COLUMNS = 80;

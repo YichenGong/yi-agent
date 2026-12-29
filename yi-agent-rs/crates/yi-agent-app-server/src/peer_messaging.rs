@@ -1,4 +1,4 @@
-//! 普通会话跨项目互聊（`session_messaging`）的信箱、防循环熔断与模型工具。
+//! 普通会话跨项目互聊的信箱、防循环熔断与模型工具。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -241,7 +241,7 @@ impl Tool for ListSessionsTool {
 
     async fn call(&self, args: Value) -> ToolResult {
         if !is_enabled(Some(&self.peer_gate)) {
-            return ToolResult::error("会话互聊实验功能未开启。");
+            return ToolResult::error("会话互聊功能未开启。");
         }
         let parsed: ListSessionsArgs = match serde_json::from_value(args) {
             Ok(a) => a,
@@ -376,7 +376,7 @@ impl Tool for SendToSessionTool {
 
     async fn call(&self, args: Value) -> ToolResult {
         if !is_enabled(Some(&self.peer_gate)) {
-            return ToolResult::error("会话互聊实验功能未开启。");
+            return ToolResult::error("会话互聊功能未开启。");
         }
         let parsed: SendToSessionArgs = match serde_json::from_value(args) {
             Ok(a) => a,
@@ -872,7 +872,7 @@ mod tests {
         let list_res = list_tool.call(serde_json::json!({})).await;
         assert!(list_res.is_error);
         assert!(
-            text_of(&list_res).contains("会话互聊实验功能未开启"),
+            text_of(&list_res).contains("会话互聊功能未开启"),
             "got: {}",
             text_of(&list_res)
         );
@@ -882,7 +882,7 @@ mod tests {
             .await;
         assert!(send_res.is_error);
         assert!(
-            text_of(&send_res).contains("会话互聊实验功能未开启"),
+            text_of(&send_res).contains("会话互聊功能未开启"),
             "got: {}",
             text_of(&send_res)
         );
