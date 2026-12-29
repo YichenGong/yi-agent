@@ -74,119 +74,17 @@ fn canonical_or_raw(path: &Path) -> std::path::PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// 一份 thread 转录的**流式**扫描结果。
-///
-/// 为什么不复用 `ThreadStore::load`：`load` 会把整份转录建成 `Vec<Item>`（还要合流
-/// partial、重建 meta）再返回。列表要为每个 thread 取「最后一条结论 + item 数」，
-/// 50 个 thread 就是 50 份完整转录同时进内存——正是 spec §4.2 / §10 要避免的。
-/// 这里改为逐行流式读：内存只占「一行」加尾部窗口（≤ `keep_tail` 条），不建整份
-/// items；`total_items` 顺带在流式过程中计数（列表要报「（N 条）」）。
-struct TranscriptScan {
-    /// 该 thread 的 item 总数（含尾部窗口之外的）。
-    total_items: usize,
-    /// 最后一条非空 `AgentMessage.text`（**未截断**；调用方按各自上限截断）。
-    last_agent_text: Option<String>,
-    /// 最后 `keep_tail` 条 item，时间升序（只有 `read_tail` 需要，故可为空）。
-    tail_items: Vec<crate::protocol::Item>,
-}
-
-/// 扫某 thread 的转录：迁移过的走 SQLite，未迁移的仍流式读 `.jsonl`。
+/// 扫某 thread 的转录（委托 `ThreadStore::scan_transcript_readonly`）。
 ///
 /// - `Ok(None)` = 该 id 在本 store 内既无 meta 也无历史（绝不读项目外路径）。
-///   判定用 `ThreadStore::exists`（只查 SQLite 行与文件是否存在），**不**用 `load`
-///   ——后者正是本函数要避开的整读。
-/// - 两条分支都**不**触发迁移、**不**写盘：组长工具是只读观察者。
-/// - 损坏行跳过并记 stderr（与 `ThreadStore::read_log` 的既有宽容口径一致，不让
-///   一行坏数据废掉整个列表）。
+/// - 只读、零磁盘副作用：不触发迁移、不建 `threads.db` / WAL / SHM。
 /// - `keep_tail = 0` 时不留尾部窗口（列表只要计数与最后结论，内存更省）。
 fn scan_transcript(
-    project_root: &Path,
+    store_root: &Path,
     thread_id: &str,
     keep_tail: usize,
-) -> std::io::Result<Option<TranscriptScan>> {
-    let store = crate::thread_store::ThreadStore::new(project_root);
-    if !store.exists(thread_id) {
-        return Ok(None);
-    }
-
-    // 未迁移的历史仍在 `.jsonl` 里：保留原来的流式分支，让迁移前的会话照常可用。
-    let legacy = store.root().join(format!("{thread_id}.jsonl"));
-    if legacy.exists() {
-        return scan_legacy_log(&legacy, keep_tail).map(Some);
-    }
-
-    // 已迁移：先尝试只读打开，再取数。`open_read_only` 不会创建文件。
-    let Some(conn) = crate::thread_db::open_read_only(&store.root().join("threads.db"))? else {
-        // 没有 DB 也没有 `.jsonl`：exists 只可能由 meta 命中（极老的空会话）。
-        return Ok(Some(TranscriptScan {
-            total_items: 0,
-            last_agent_text: None,
-            tail_items: Vec::new(),
-        }));
-    };
-    let scan = crate::thread_db::scan(&conn, thread_id, keep_tail)?;
-    Ok(Some(TranscriptScan {
-        total_items: scan.total_items,
-        last_agent_text: scan.last_agent_text,
-        tail_items: scan.tail_items,
-    }))
-}
-
-/// 迁移前的流式分支：逐行扫描 `.jsonl`，绝不把整份转录读进内存。
-fn scan_legacy_log(path: &Path, keep_tail: usize) -> std::io::Result<TranscriptScan> {
-    use std::collections::VecDeque;
-    use std::io::BufRead;
-
-    let mut total_items = 0usize;
-    let mut last_agent_text: Option<String> = None;
-    let mut tail: VecDeque<crate::protocol::Item> = VecDeque::new();
-
-    match std::fs::File::open(path) {
-        Ok(file) => {
-            for line in std::io::BufReader::new(file).lines() {
-                let line = match line {
-                    Ok(l) => l,
-                    Err(e) => {
-                        eprintln!("[app-server] skipping unreadable transcript line: {e}");
-                        continue;
-                    }
-                };
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let crate::thread_store::TurnLine::Turn { items, .. } =
-                    match serde_json::from_str::<crate::thread_store::TurnLine>(&line) {
-                        Ok(t) => t,
-                        Err(e) => {
-                            eprintln!("[app-server] skipping corrupt transcript line: {e}");
-                            continue;
-                        }
-                    };
-                for item in items {
-                    total_items += 1;
-                    if let crate::protocol::Item::AgentMessage { text, .. } = &item
-                        && !text.trim().is_empty()
-                    {
-                        last_agent_text = Some(text.clone());
-                    }
-                    if keep_tail > 0 {
-                        tail.push_back(item);
-                        while tail.len() > keep_tail {
-                            tail.pop_front();
-                        }
-                    }
-                }
-            }
-        }
-        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-
-    Ok(TranscriptScan {
-        total_items,
-        last_agent_text,
-        tail_items: tail.into_iter().collect(),
-    })
+) -> std::io::Result<Option<crate::thread_store::TranscriptScan>> {
+    crate::thread_store::ThreadStore::new(store_root).scan_transcript_readonly(thread_id, keep_tail)
 }
 
 /// 把一个 meta 连同它所在的 store 根变成一个概览。
