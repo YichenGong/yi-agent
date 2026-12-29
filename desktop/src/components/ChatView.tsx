@@ -11,6 +11,7 @@ import {
 } from "../lib/textQuoteAnchor";
 import { SelectionPopover } from "./SelectionPopover";
 import { QuoteCommentPopover } from "./QuoteCommentPopover";
+import { ScrollToBottomButton, shouldShowScrollToBottom } from "./ScrollToBottomButton";
 import { UserMessageQuotes } from "./UserMessageQuotes";
 import { fileNameOf } from "../lib/attachmentLimits";
 import type { NoticeItem, ReasoningItem } from "../lib/session";
@@ -1646,13 +1647,63 @@ export function ChatView({
     // `getBoundingClientRect()`。
   });
 
+  // 采集用的元素句柄：与 `useStickToBottom` 的 ref 指向同一个 DOM 节点。
+  const elRef = useRef<HTMLDivElement | null>(null);
+
+  // 右下角「回到底部」悬浮按钮的可见性：由滚动事件与布局变化（`layoutTickRef`）
+  // 共同推进，判定逻辑收在 `shouldShowScrollToBottom` 里。
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+
+  const syncScrollToBottomButton = useCallback(() => {
+    const el = elRef.current;
+    if (!el) {
+      setShowScrollToBottom(false);
+      return;
+    }
+    const next = shouldShowScrollToBottom({
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+      scrollTop: el.scrollTop,
+      itemCount: itemsRef.current.length,
+    });
+    setShowScrollToBottom(next);
+  }, []);
+
   // 尺寸变化的唯一落点：仍由协调器决定写不写、写哪里。
   layoutTickRef.current = () => {
     planLayout();
+    syncScrollToBottomButton();
   };
 
-  // 采集用的元素句柄：与 `useStickToBottom` 的 ref 指向同一个 DOM 节点。
-  const elRef = useRef<HTMLDivElement | null>(null);
+  // scroll 事件（用户滚动与程序化滚动）和换会话/条目数变化都重新求值可见性；
+  // 布局变化走上面的 `layoutTickRef`，容器尺寸变化也能立刻反映。
+  useEffect(() => {
+    const el = elRef.current;
+    if (!el) return;
+    syncScrollToBottomButton();
+    el.addEventListener("scroll", syncScrollToBottomButton, { passive: true });
+    return () => {
+      el.removeEventListener("scroll", syncScrollToBottomButton);
+    };
+  }, [threadId, items.length, syncScrollToBottomButton]);
+
+  const handleScrollToBottom = useCallback(() => {
+    setShowScrollToBottom(false);
+    if (bottomSpacerCount > 0 && windowItemCount > 0) {
+      // 尾部未挂载（超长会话）：直接把窗口拉回尾部再瞬时贴底，避免跨 spacer 空白动画。
+      requestFocus({
+        index: windowItemCount - 1,
+        before: DEFAULT_LIMITS.buffer,
+        after: 0,
+      });
+      scrollToBottom();
+    } else {
+      scrollToBottom({ smooth: true });
+    }
+    if (threadId) {
+      onRememberView?.(threadId, null);
+    }
+  }, [bottomSpacerCount, windowItemCount, requestFocus, scrollToBottom, threadId, onRememberView]);
   // 回调每次渲染都可能换身份（宿主内联箭头），用 ref 读最新的，避免把采集
   // effect 绑在它的身份上。
   const rememberRef = useRef(onRememberView);
@@ -2267,121 +2318,104 @@ export function ChatView({
   }, [selectionPopover]);
 
   return (
-    <div
-      ref={setScroller}
-      data-thread-id={threadId ?? undefined}
-      // 稳定的「这是转录滚动容器」标记：设计/验收脚本按它取元素（`data-thread-id`
-      // 只表达归属，换会话就变，且旁支的合成 id 也不适合当选择器）。
-      data-transcript-scroller=""
-      // 必须保持普通块级滚动容器（不加 flex / flex-col）：macOS WKWebView 对
-      // `display: flex; flex-direction: column` + `scrollbar-gutter: stable both-edges`
-      // 存在布局 bug，会把内层居中正文列往左多推 17px；竖向 flex 布局已由内层 content 承担。
-      className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-4 py-3 md:[scrollbar-gutter:stable_both-edges]"
-      onMouseUp={enableTextSelection ? handleTranscriptMouseUp : undefined}
-    >
-      {/* 居中限宽内容列：滚动容器本身铺满整列以保证滚动条贴右且两侧留白可滚，
-          正文/占位/spacer 统一收窄到 max-w-3xl，与空会话首页和底部输入卡对齐。 */}
+    <div className="relative flex min-h-0 flex-1 flex-col">
       <div
-        data-transcript-content=""
-        className="relative mx-auto flex w-full max-w-3xl flex-col"
+        ref={setScroller}
+        data-thread-id={threadId ?? undefined}
+        // 稳定的「这是转录滚动容器」标记：设计/验收脚本按它取元素（`data-thread-id`
+        // 只表达归属，换会话就变，且旁支的合成 id 也不适合当选择器）。
+        data-transcript-scroller=""
+        // 必须保持普通块级滚动容器（不加 flex / flex-col）：macOS WKWebView 对
+        // `display: flex; flex-direction: column` + `scrollbar-gutter: stable both-edges`
+        // 存在布局 bug，会把内层居中正文列往左多推 17px；竖向 flex 布局已由内层 content 承担。
+        className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-4 py-3 md:[scrollbar-gutter:stable_both-edges]"
+        onMouseUp={enableTextSelection ? handleTranscriptMouseUp : undefined}
       >
-        {/* `structuralVersion` travels as a **prop**, not a `key`. `items` is the
-            same array instance for the whole session, so without a changing input
-            the memoized prefix would never rebuild after an in-place slot replace.
-            A `key` would rebuild it by *remounting* it, which throws away the
-            local state underneath — an expanded reasoning block and an open tool
-            card — on every item event, and re-issues the
-            prefix bubbles' image reads. The prop re-renders in place instead, and
-            each `ChatItem` still memoizes, so unchanged messages stay untouched. */}
-        {/* 转录为空时才谈得上「占位」。有内容一律原样，绝不遮挡用户正在读的东西。
-            桌面端（`!isRemote`）永不渲染：不加任何新视觉元素（设计 §6.1）。 */}
-        {items.length === 0 && isRemote && (syncing || syncError !== null) ? (
-          syncError !== null ? (
-            <TranscriptPlaceholder kind="failed" reason={syncError} onRetry={onRetrySync} />
-          ) : (
-            <TranscriptPlaceholder kind="loading" />
-          )
-        ) : null}
-        {/* 未挂载历史的占位高度：滚动条比例因此真实，滚动仍由浏览器原生完成。
-            **必须 `shrink-0`**：容器是 `flex-col`，flex 子项默认 `flex-shrink: 1`，
-            而 spacer 没有内容、`min-height: auto` 也解析成 0，于是它会被压成 0 高度
-            ——占位完全失效，`scrollHeight` 只剩已挂载部分，滚动条比例失真，滚到
-            未挂载区间就是一片空白（真实浏览器实测：样式 53984px，实际 0px）。 */}
-        {/* 更早历史的入口 / 进度 / 失败重试（stage 2）。放在头部 spacer **之前**：
-            spacer 是未挂载区间的占位高度，这条状态条属于"头部之上还能再拉什么"，
-            必须始终可见，不能被 spacer 推到视口外。
-            `shrink-0` 与 spacer 同理：容器是 flex-col，不写会被压成 0 高。
-            三个标志全假时**一个节点都不渲染**（桌面端零视觉变化）。 */}
-        {(hasOlder || loadingOlder || olderError !== null) && (
-          <div
-            data-load-older-banner=""
-            className="shrink-0 py-1 text-center text-xs"
-          >
-            {loadingOlder ? (
-              <span className="text-fg-subtle">{t("chat.loadOlder")}</span>
-            ) : olderError !== null ? (
-              <span className="inline-flex items-center gap-2 text-[var(--trace-danger)]">
-                <span className="whitespace-pre-wrap break-words">{olderError}</span>
-                {onLoadOlder && (
+        {/* 居中限宽内容列：滚动容器本身铺满整列以保证滚动条贴右且两侧留白可滚，
+            正文/占位/spacer 统一收窄到 max-w-3xl，与空会话首页和底部输入卡对齐。 */}
+        <div
+          data-transcript-content=""
+          className="relative mx-auto flex w-full max-w-3xl flex-col"
+        >
+          {/* `structuralVersion` travels as a **prop**, not a `key`. `items` is the
+              same array instance for the whole session, so without a changing input
+              the memoized prefix would never rebuild after an in-place slot replace.
+              A `key` would rebuild it by *remounting* it, which throws away the
+              local state underneath — an expanded reasoning block and an open tool
+              card — on every item event, and re-issues the
+              prefix bubbles' image reads. The prop re-renders in place instead, and
+              each `ChatItem` still memoizes, so unchanged messages stay untouched. */}
+          {/* 转录为空时才谈得上「占位」。有内容一律原样，绝不遮挡用户正在读的东西。
+              桌面端（`!isRemote`）永不渲染：不加任何新视觉元素（设计 §6.1）。 */}
+          {items.length === 0 && isRemote && (syncing || syncError !== null) ? (
+            syncError !== null ? (
+              <TranscriptPlaceholder kind="failed" reason={syncError} onRetry={onRetrySync} />
+            ) : (
+              <TranscriptPlaceholder kind="loading" />
+            )
+          ) : null}
+          {/* 未挂载历史的占位高度：滚动条比例因此真实，滚动仍由浏览器原生完成。
+              **必须 `shrink-0`**：容器是 `flex-col`，flex 子项默认 `flex-shrink: 1`，
+              而 spacer 没有内容、`min-height: auto` 也解析成 0，于是它会被压成 0 高度
+              ——占位完全失效，`scrollHeight` 只剩已挂载部分，滚动条比例失真，滚到
+              未挂载区间就是一片空白（真实浏览器实测：样式 53984px，实际 0px）。 */}
+          {/* 更早历史的入口 / 进度 / 失败重试（stage 2）。放在头部 spacer **之前**：
+              spacer 是未挂载区间的占位高度，这条状态条属于"头部之上还能再拉什么"，
+              必须始终可见，不能被 spacer 推到视口外。
+              `shrink-0` 与 spacer 同理：容器是 flex-col，不写会被压成 0 高。
+              三个标志全假时**一个节点都不渲染**（桌面端零视觉变化）。 */}
+          {(hasOlder || loadingOlder || olderError !== null) && (
+            <div
+              data-load-older-banner=""
+              className="shrink-0 py-1 text-center text-xs"
+            >
+              {loadingOlder ? (
+                <span className="text-fg-subtle">{t("chat.loadOlder")}</span>
+              ) : olderError !== null ? (
+                <span className="inline-flex items-center gap-2 text-[var(--trace-danger)]">
+                  <span className="whitespace-pre-wrap break-words">{olderError}</span>
+                  {onLoadOlder && (
+                    <button
+                      type="button"
+                      onClick={onLoadOlder}
+                      className="rounded-md border border-line-strong px-2 py-0.5 text-xs hover:bg-raised"
+                    >
+                      {t("chat.retry")}
+                    </button>
+                  )}
+                </span>
+              ) : (
+                onLoadOlder && (
                   <button
                     type="button"
                     onClick={onLoadOlder}
                     className="rounded-md border border-line-strong px-2 py-0.5 text-xs hover:bg-raised"
                   >
-                    {t("chat.retry")}
+                    {t("chat.loadOlderButton")}
                   </button>
-                )}
-              </span>
-            ) : (
-              onLoadOlder && (
-                <button
-                  type="button"
-                  onClick={onLoadOlder}
-                  className="rounded-md border border-line-strong px-2 py-0.5 text-xs hover:bg-raised"
-                >
-                  {t("chat.loadOlderButton")}
-                </button>
-              )
-            )}
-          </div>
-        )}
-        <div
-          ref={spacerTopRef}
-          data-spacer="top"
-          aria-hidden="true"
-          className="shrink-0"
-          style={{ height: spacerTop }}
-        />
-        {/* 实验模式 `collapsibleTurnProcess === true`：按回合块渲染；`false`（默认）
-            时走原 `<HistoryWindow>` + `<LiveTail>`，零 DOM/零行为变更（spec §3.5.3）。 */}
-        {collapsibleTurnProcess && blocks && projection ? (
-          <GroupedHistoryWindow
-            items={items}
-            start={win.start}
-            end={win.end}
-            blocks={blocks}
-            projection={projection}
-            manualOverrides={manualOverrides}
-            onToggleFold={toggleFold}
-            turnTimings={turnTimings}
-            threadId={threadId}
-            call={effectiveCall}
-            onLoadFullItem={onLoadFullItem}
-            onOpenThread={onOpenThread}
-            query={query}
-            onRetryCompact={onRetryCompact}
-            compactRetryDisabled={compactRetryDisabled}
-            activeReasoningId={activeReasoningId}
-            onQuoteSelect={handleQuoteSelect}
+                )
+              )}
+            </div>
+          )}
+          <div
+            ref={spacerTopRef}
+            data-spacer="top"
+            aria-hidden="true"
+            className="shrink-0"
+            style={{ height: spacerTop }}
           />
-        ) : (
-          <>
-            <HistoryWindow
+          {/* 实验模式 `collapsibleTurnProcess === true`：按回合块渲染；`false`（默认）
+              时走原 `<HistoryWindow>` + `<LiveTail>`，零 DOM/零行为变更（spec §3.5.3）。 */}
+          {collapsibleTurnProcess && blocks && projection ? (
+            <GroupedHistoryWindow
               items={items}
-              total={items.length}
               start={win.start}
               end={win.end}
-              structuralVersion={structuralVersion}
+              blocks={blocks}
+              projection={projection}
+              manualOverrides={manualOverrides}
+              onToggleFold={toggleFold}
+              turnTimings={turnTimings}
               threadId={threadId}
               call={effectiveCall}
               onLoadFullItem={onLoadFullItem}
@@ -2389,13 +2423,17 @@ export function ChatView({
               query={query}
               onRetryCompact={onRetryCompact}
               compactRetryDisabled={compactRetryDisabled}
+              activeReasoningId={activeReasoningId}
               onQuoteSelect={handleQuoteSelect}
             />
-            {tail && (
-              <LiveTail
-                key={tail.id ?? "tail"}
-                item={tail}
-                index={items.length - 1}
+          ) : (
+            <>
+              <HistoryWindow
+                items={items}
+                total={items.length}
+                start={win.start}
+                end={win.end}
+                structuralVersion={structuralVersion}
                 threadId={threadId}
                 call={effectiveCall}
                 onLoadFullItem={onLoadFullItem}
@@ -2403,116 +2441,135 @@ export function ChatView({
                 query={query}
                 onRetryCompact={onRetryCompact}
                 compactRetryDisabled={compactRetryDisabled}
-                activeReasoningId={activeReasoningId}
                 onQuoteSelect={handleQuoteSelect}
               />
-            )}
-          </>
-        )}
-        <div
-          ref={spacerBottomRef}
-          data-spacer="bottom"
-          aria-hidden="true"
-          className="shrink-0"
-          style={{ height: spacerBottom }}
-        />
-        {retrying && (
-          <div className="my-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-[var(--trace-warning)]">
-            {t("chat.retrying", {
-              cause: t(RETRY_CAUSE_KEYS[retrying.cause]),
-              attempt: retrying.attempt,
-              max: retrying.max,
-            })}
-          </div>
-        )}
-        {error && (
-          <div
-            role="alert"
-            className="my-2 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs leading-relaxed text-[var(--trace-danger)] whitespace-pre-wrap break-words"
-          >
-            {error}
-          </div>
-        )}
-        {/*
-          引用高亮层：独立于 ReactMarkdown 的绝对定位覆盖层，只画半透明色块、
-          `pointer-events-none`，绝不改 Markdown 的 DOM 结构。坐标相对 content 列。
-        */}
-        {highlightRects.length > 0 && (
-          <div
-            data-testid="quote-highlight-layer"
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-0"
-          >
-            {highlightRects.map((group) =>
-              group.rects.map((rect, i) => (
-                <div
-                  key={`${group.quoteId}-${i}`}
-                  data-testid="quote-highlight-rect"
-                  data-quote-id={group.quoteId}
-                  data-active={group.active ? "true" : undefined}
-                  className={
-                    group.active
-                      ? "pointer-events-none absolute rounded-sm border-b-2 border-quote-highlight-active-border bg-quote-highlight-active-bg/60"
-                      : "pointer-events-none absolute rounded-sm bg-quote-highlight-bg/45"
-                  }
-                  style={{
-                    left: rect.left,
-                    top: rect.top,
-                    width: rect.width,
-                    height: rect.height,
-                  }}
+              {tail && (
+                <LiveTail
+                  key={tail.id ?? "tail"}
+                  item={tail}
+                  index={items.length - 1}
+                  threadId={threadId}
+                  call={effectiveCall}
+                  onLoadFullItem={onLoadFullItem}
+                  onOpenThread={onOpenThread}
+                  query={query}
+                  onRetryCompact={onRetryCompact}
+                  compactRetryDisabled={compactRetryDisabled}
+                  activeReasoningId={activeReasoningId}
+                  onQuoteSelect={handleQuoteSelect}
                 />
-              )),
-            )}
-          </div>
+              )}
+            </>
+          )}
+          <div
+            ref={spacerBottomRef}
+            data-spacer="bottom"
+            aria-hidden="true"
+            className="shrink-0"
+            style={{ height: spacerBottom }}
+          />
+          {retrying && (
+            <div className="my-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-[var(--trace-warning)]">
+              {t("chat.retrying", {
+                cause: t(RETRY_CAUSE_KEYS[retrying.cause]),
+                attempt: retrying.attempt,
+                max: retrying.max,
+              })}
+            </div>
+          )}
+          {error && (
+            <div
+              role="alert"
+              className="my-2 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs leading-relaxed text-[var(--trace-danger)] whitespace-pre-wrap break-words"
+            >
+              {error}
+            </div>
+          )}
+          {/*
+            引用高亮层：独立于 ReactMarkdown 的绝对定位覆盖层，只画半透明色块、
+            `pointer-events-none`，绝不改 Markdown 的 DOM 结构。坐标相对 content 列。
+          */}
+          {highlightRects.length > 0 && (
+            <div
+              data-testid="quote-highlight-layer"
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0"
+            >
+              {highlightRects.map((group) =>
+                group.rects.map((rect, i) => (
+                  <div
+                    key={`${group.quoteId}-${i}`}
+                    data-testid="quote-highlight-rect"
+                    data-quote-id={group.quoteId}
+                    data-active={group.active ? "true" : undefined}
+                    className={
+                      group.active
+                        ? "pointer-events-none absolute rounded-sm border-b-2 border-quote-highlight-active-border bg-quote-highlight-active-bg/60"
+                        : "pointer-events-none absolute rounded-sm bg-quote-highlight-bg/45"
+                    }
+                    style={{
+                      left: rect.left,
+                      top: rect.top,
+                      width: rect.width,
+                      height: rect.height,
+                    }}
+                  />
+                )),
+              )}
+            </div>
+          )}
+        </div>
+        {selectionPopover !== null && (
+          <SelectionPopover
+            anchorRect={selectionPopover.anchorRect}
+            canAskSide={canAskSide}
+            onAddToChat={() => {
+              const q = selectionPopover.quote;
+              onAddQuote?.({
+                itemId: q.itemId,
+                text: q.text,
+                prefix: q.prefix,
+                suffix: q.suffix,
+                textOffset: q.textOffset,
+              });
+              window.getSelection()?.removeAllRanges();
+              setSelectionPopover(null);
+            }}
+            onAskInSideChat={() => {
+              const q = selectionPopover.quote;
+              onAskSideQuote?.({ itemId: q.itemId, text: q.text });
+              window.getSelection()?.removeAllRanges();
+              setSelectionPopover(null);
+            }}
+            onDismiss={() => setSelectionPopover(null)}
+          />
+        )}
+        {commentTarget !== null && commentAnchorRect !== null && (
+          <QuoteCommentPopover
+            key={
+              commentTarget.quoteId ??
+              `${commentTarget.itemId}:${commentTarget.excerpt}`
+            }
+            anchorRect={commentAnchorRect}
+            excerpt={commentTarget.excerpt}
+            initialComment={commentTarget.initialComment}
+            sourceUnavailable={commentSourceUnavailable}
+            onSave={(comment) => {
+              if (commentTarget.quoteId) onUpdateQuoteComment?.(commentTarget.quoteId, comment);
+              closeEditFocus();
+            }}
+            onCancel={closeEditFocus}
+            onDelete={() => {
+              if (commentTarget.quoteId) onDeleteQuote?.(commentTarget.quoteId);
+              closeEditFocus();
+            }}
+          />
         )}
       </div>
-      {selectionPopover !== null && (
-        <SelectionPopover
-          anchorRect={selectionPopover.anchorRect}
-          canAskSide={canAskSide}
-          onAddToChat={() => {
-            const q = selectionPopover.quote;
-            onAddQuote?.({
-              itemId: q.itemId,
-              text: q.text,
-              prefix: q.prefix,
-              suffix: q.suffix,
-              textOffset: q.textOffset,
-            });
-            window.getSelection()?.removeAllRanges();
-            setSelectionPopover(null);
-          }}
-          onAskInSideChat={() => {
-            const q = selectionPopover.quote;
-            onAskSideQuote?.({ itemId: q.itemId, text: q.text });
-            window.getSelection()?.removeAllRanges();
-            setSelectionPopover(null);
-          }}
-          onDismiss={() => setSelectionPopover(null)}
-        />
-      )}
-      {commentTarget !== null && commentAnchorRect !== null && (
-        <QuoteCommentPopover
-          key={
-            commentTarget.quoteId ??
-            `${commentTarget.itemId}:${commentTarget.excerpt}`
-          }
-          anchorRect={commentAnchorRect}
-          excerpt={commentTarget.excerpt}
-          initialComment={commentTarget.initialComment}
-          sourceUnavailable={commentSourceUnavailable}
-          onSave={(comment) => {
-            if (commentTarget.quoteId) onUpdateQuoteComment?.(commentTarget.quoteId, comment);
-            closeEditFocus();
-          }}
-          onCancel={closeEditFocus}
-          onDelete={() => {
-            if (commentTarget.quoteId) onDeleteQuote?.(commentTarget.quoteId);
-            closeEditFocus();
-          }}
-        />
-      )}
+      <ScrollToBottomButton
+        visible={showScrollToBottom}
+        onClick={handleScrollToBottom}
+      />
     </div>
   );
 }
