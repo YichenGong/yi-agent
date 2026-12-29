@@ -1,12 +1,9 @@
+import type { ReadWriteStorage } from "./remoteConfig";
+
 export const LIVE_STAGE_GUIDE_STORAGE_KEY = "yi-agent.liveStage.guide.seen";
 export const LIVE_STAGE_GUIDE_VERSION = "v1";
 
-export interface StorageLike {
-  getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-}
-
-function defaultStorage(): StorageLike | null {
+function defaultStorage(): ReadWriteStorage | null {
   try {
     return typeof globalThis !== "undefined" && "localStorage" in globalThis
       ? globalThis.localStorage
@@ -16,7 +13,7 @@ function defaultStorage(): StorageLike | null {
   }
 }
 
-export function hasSeenLiveStageGuide(storage?: StorageLike | null): boolean {
+export function hasSeenLiveStageGuide(storage?: ReadWriteStorage | null): boolean {
   const s = storage === undefined ? defaultStorage() : storage;
   if (!s) return false;
   try {
@@ -26,7 +23,7 @@ export function hasSeenLiveStageGuide(storage?: StorageLike | null): boolean {
   }
 }
 
-export function markLiveStageGuideSeen(storage?: StorageLike | null): void {
+export function markLiveStageGuideSeen(storage?: ReadWriteStorage | null): void {
   const s = storage === undefined ? defaultStorage() : storage;
   if (!s) return;
   try {

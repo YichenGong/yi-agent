@@ -2,74 +2,14 @@
 //!
 //! 桌面壳写盘的三处（`preferences.json`、`remote.json`、`window-state.json`）都必须
 //! 先写唯一临时名、再原子替换：进程被杀在写了一半的位置时，读者只会看到旧文件或
-//! 新文件。Windows 上杀软 / 索引器可能短暂占用目标文件，`rename` 会瞬时返回
-//! `PermissionDenied` / `AlreadyExists`（Win32 5 / 32 / 33），必须退避重试。
-//!
-//! 退避表与 [`yi_agent_paths::fs_atomic`] 一致（8 步 10→300 ms），两处必须一起改：
-//! 全仓的原子替换语义只有这一份规则。
+//! 新文件。替换本身（含 Windows 上杀软 / 索引器占用目标文件时的退避重试）直接复用
+//! [`yi_agent_paths::fs_atomic::replace_file_atomic`]——全仓的原子替换语义只有那一份
+//! 规则，这里只补桌面壳独有的唯一临时名与跨进程排他锁。
 
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-
-#[cfg(windows)]
-use std::thread;
-#[cfg(windows)]
-use std::time::Duration;
-
-/// Windows 瞬时共享冲突的退避表（毫秒）。与 `yi-agent-paths::fs_atomic` 逐项相同。
-#[cfg(windows)]
-const BACKOFF_MS: [u64; 8] = [10, 20, 30, 50, 80, 120, 200, 300];
-
-/// Win32 `ERROR_ACCESS_DENIED` (5) / `ERROR_SHARING_VIOLATION` (32) /
-/// `ERROR_LOCK_VIOLATION` (33)。
-#[cfg(any(windows, test))]
-fn is_retryable_rename_error(err: &io::Error) -> bool {
-    matches!(
-        err.kind(),
-        io::ErrorKind::PermissionDenied | io::ErrorKind::AlreadyExists
-    ) || matches!(err.raw_os_error(), Some(5 | 32 | 33))
-}
-
-/// Atomically replace `dst` with `tmp`.
-///
-/// On Windows, retries transient AV/indexer sharing violations before failing.
-/// On failure the temporary file is removed so no `.tmp` litter survives.
-pub fn replace_file_atomic(tmp: &Path, dst: &Path) -> io::Result<()> {
-    #[cfg(not(windows))]
-    {
-        match std::fs::rename(tmp, dst) {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                let _ = std::fs::remove_file(tmp);
-                Err(err)
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    {
-        let mut last_err = None;
-        for (attempt, delay) in std::iter::once(0u64).chain(BACKOFF_MS).enumerate() {
-            if attempt > 0 {
-                thread::sleep(Duration::from_millis(delay));
-            }
-            match std::fs::rename(tmp, dst) {
-                Ok(()) => return Ok(()),
-                Err(err) if is_retryable_rename_error(&err) => {
-                    last_err = Some(err);
-                }
-                Err(err) => {
-                    let _ = std::fs::remove_file(tmp);
-                    return Err(err);
-                }
-            }
-        }
-        let _ = std::fs::remove_file(tmp);
-        Err(last_err.expect("at least one rename attempt ran"))
-    }
-}
 
 /// 一个跨进程排他锁的持有者；drop 时关闭句柄、内核释放锁。
 ///
@@ -128,60 +68,12 @@ pub fn write_file_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
     }
-    replace_file_atomic(&tmp, path)
+    yi_agent_paths::fs_atomic::replace_file_atomic(&tmp, path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn replace_file_atomic_replaces_existing_destination_and_removes_tmp() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let tmp = dir.path().join("value.tmp");
-        let dst = dir.path().join("value.txt");
-        std::fs::write(&tmp, b"new content").unwrap();
-        std::fs::write(&dst, b"old content").unwrap();
-
-        replace_file_atomic(&tmp, &dst).expect("replace should succeed");
-
-        assert_eq!(std::fs::read(&dst).unwrap(), b"new content");
-        assert!(!tmp.exists(), "tmp must be removed after replace");
-    }
-
-    #[test]
-    fn replace_file_atomic_missing_tmp_returns_not_found() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let tmp = dir.path().join("does-not-exist.tmp");
-        let dst = dir.path().join("value.txt");
-
-        let err = replace_file_atomic(&tmp, &dst).expect_err("missing tmp must error");
-        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
-    }
-
-    #[test]
-    fn is_retryable_rename_error_matches_kinds_and_win32_codes() {
-        assert!(is_retryable_rename_error(&io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "denied",
-        )));
-        assert!(is_retryable_rename_error(&io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "exists",
-        )));
-        assert!(is_retryable_rename_error(&io::Error::from_raw_os_error(32)));
-        assert!(is_retryable_rename_error(&io::Error::from_raw_os_error(5)));
-        assert!(!is_retryable_rename_error(&io::Error::new(
-            io::ErrorKind::NotFound,
-            "missing",
-        )));
-    }
-
-    #[test]
-    fn lock_violation_33_is_retryable() {
-        let err = io::Error::from_raw_os_error(33);
-        assert!(is_retryable_rename_error(&err));
-    }
 
     #[test]
     fn write_file_atomic_writes_and_leaves_no_temp_file() {

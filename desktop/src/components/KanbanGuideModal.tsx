@@ -8,7 +8,7 @@
  *
  * 本组件只负责「怎么讲清楚」和「怎么把安装动作交出去」；「什么时候弹」「往哪个
  * 会话发指令」都在宿主（`App`）里，因为那需要看板与会话的全局状态，组件拿不到
- * 也不该拿。`skillsCall` 从宿主注入而不是自己建连接，理由同 `SettingsSkillsTab`：
+ * 也不该拿。`rpcCall` 从宿主注入而不是自己建连接，理由同 `SettingsSkillsTab`：
  * 测试与宿主共用同一形状的接缝。
  *
  * 主题：全部颜色走语义 token（`bg-panel` / `text-fg` / `border-line` 与
@@ -25,13 +25,14 @@ import {
 } from "../lib/kanbanGuide";
 import { useI18n } from "../lib/i18n";
 import { getColumnTitles } from "../lib/kanbanColumns";
-import { listSkills, type SkillsCall, type SkillsRpc } from "../lib/skills";
+import { listSkills, type SkillsRpc } from "../lib/skills";
+import type { RpcCall } from "../lib/rpcCall";
 
 export interface KanbanGuideModalProps {
   open: boolean;
   /** 看板所属项目根。缺省时由服务端回落宿主 workdir（与技能面板同口径）。 */
   project?: string | null;
-  skillsCall: SkillsCall;
+  rpcCall: RpcCall;
   onClose: () => void;
   /**
    * 「一键安装 Superpowers」。宿主负责新建会话并发送安装指令——弹窗不自己发，
@@ -52,7 +53,7 @@ type Probe =
 export function KanbanGuideModal({
   open,
   project,
-  skillsCall,
+  rpcCall,
   onClose,
   onInstallSuperpowers,
 }: KanbanGuideModalProps) {
@@ -102,7 +103,7 @@ export function KanbanGuideModal({
     let cancelled = false;
     void (async () => {
       try {
-        const list = await listSkills(skillsCall as SkillsRpc, project ?? undefined);
+        const list = await listSkills(rpcCall as SkillsRpc, project ?? undefined);
         if (!cancelled) setProbe({ kind: "ready", status: detectSuperpowersInstall(list) });
       } catch {
         // 检测失败不该挡住引导：用户仍然可以一键安装或手动装，所以只降级文案。
@@ -112,7 +113,7 @@ export function KanbanGuideModal({
     return () => {
       cancelled = true;
     };
-  }, [open, project, skillsCall]);
+  }, [open, project, rpcCall]);
 
   useEffect(() => {
     if (!open) return;

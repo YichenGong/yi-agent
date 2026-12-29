@@ -4,7 +4,7 @@
 // `warn_on_build_kind_mismatch` 探针——它依赖壳自己读 sidecar 的
 // `--version`，而那套身份探测随控制面一起删除。这张表仍然成立：release 壳
 // 配 dev sidecar 会让前端以为开关已开、壳却没有窗口可落。所以判据保留在这里，
-// 由 `tests/build_kind_agreement.rs` 通过 `#[path]` 包含同一份代码来钉住；
+// 由 `tests/build_kind_agreement.rs` 通过 `#[path = "support/build_kind_agreement.rs"]` 包含同一份代码来钉住；
 // 等发布链重建构建类型门禁时再接回生产路径，不要另抄一份。
 //
 // Why this matters enough to have its own module: the two binaries are built

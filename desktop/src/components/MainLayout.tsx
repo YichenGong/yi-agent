@@ -135,12 +135,9 @@ export interface MainLayoutModel {
     | "setThreadMode"
   >;
   seams: {
-    modelCall: (method: string, params: unknown) => Promise<unknown>;
-    skillsCall: (method: string, params: unknown) => Promise<unknown>;
-    kanbanCall: RpcCall;
-    imageCall: ImageReadCall;
+    /** 转发到当前活动 client 的单一 RPC 接缝（模型/技能/看板/图片/宿主设置共用）。 */
+    rpcCall: RpcCall;
     loadFullToolItem: (itemId: string) => Promise<void>;
-    hostCall: (method: string, params: unknown) => Promise<unknown>;
   };
   composer: Pick<
     ComposerActions,
@@ -386,8 +383,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     changeThreadEffort,
     setThreadMode,
   } = model.mutations;
-  const { modelCall, skillsCall, kanbanCall, imageCall, loadFullToolItem, hostCall } =
-    model.seams;
+  const { rpcCall, loadFullToolItem } = model.seams;
   const {
     send,
     onSlashCommand,
@@ -790,9 +786,9 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
       onSelectQuote={onSelectQuote}
       onRemoveQuote={onDeleteQuote}
       threadId={draftActive ? null : conversation.kind === "side" ? null : sess.currentId}
-      // 稳定的 `imageCall`（见上）：待发图片 chip 的缩略图也经它读取，
+      // 稳定的 `rpcCall`（见上）：待发图片 chip 的缩略图也经它读取，
       // 内联箭头会让每张缩略图每次渲染都重拉。
-      call={imageCall}
+      call={rpcCall}
       disabled={conversation.kind === "main" && current === null && !draftActive}
       isMobile={isMobile}
       // 本会话压缩中时把 Send 切成「压缩中…」并拦提交；旁支没有压缩，
@@ -808,7 +804,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
       modelPicker={
         draftActive ? (
           <ModelPicker
-            call={modelCall}
+            call={rpcCall}
             threadId={null}
             draftMode
             currentRef={draftThread.modelRef}
@@ -824,7 +820,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
           current !== null &&
           sess.currentId !== null ? (
           <ModelPicker
-            call={modelCall}
+            call={rpcCall}
             threadId={sess.currentId}
             currentRef={current.info?.model_ref ?? null}
             currentModel={current.info?.model ?? null}
@@ -939,7 +935,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
             // 新配置要重启侧车才生效（cfg/清单在启动时读入）。宿主重启后会经
             // 既有 exited → 重新握手路径刷回来；顺带尽力刷一次模型清单。
             void restartSidecar();
-            void modelCall("model/list", {}).catch(() => {});
+            void rpcCall("model/list", {}).catch(() => {});
           }}
         />
       )}
@@ -956,7 +952,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
           onDone={() => {
             setRemoteNeedsModels(false);
             // 远端侧车在每次新会话时读清单，无需重启；刷一次下拉即可。
-            void modelCall("model/list", {}).catch(() => {});
+            void rpcCall("model/list", {}).catch(() => {});
           }}
         />
       )}
@@ -1129,7 +1125,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                 enabled
                 isMobile={isMobile}
                 project={kanbanProject}
-                call={kanbanCall}
+                call={rpcCall}
                 onOpenThread={(threadId) => {
                   setKanbanProject(null);
                   void selectThread(threadId, { reveal: true });
@@ -1236,7 +1232,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                             // 而旁支根本不是一条 thread。旁支的媒体已被剥离，所以
                             // 这个 id 不会被当成宿主去读图。
                             threadId={`side:${conversation.view.sideId}`}
-                            // 稳定的**拒绝**函数：绝不传父 `imageCall`。
+                            // 稳定的**拒绝**函数：绝不传父 `rpcCall`。
                             call={rejectImageRead}
                             structuralVersion={
                               sideStructuralVersion.current.get(composerConversationKey) ?? 0
@@ -1263,9 +1259,9 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                                 error={null}
                                 retrying={view?.session.retrying ?? null}
                                 threadId={sess.currentId}
-                                // 稳定的 `imageCall`（见上），别在这里内联箭头：它会进
+                                // 稳定的 `rpcCall`（见上），别在这里内联箭头：它会进
                                 // `useImageData` 的依赖数组，换身份即等于每次渲染重拉图片。
-                                call={imageCall}
+                                call={rpcCall}
                                 // 展开被 `compactToolCalls` 截断的工具卡时按 id 补全文。
                                 // 只给主视图：旁支是只读快照，不能调 `thread/readItem`。
                                 onLoadFullItem={loadFullToolItem}
@@ -1566,7 +1562,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
               workspaceTabs={workspaceTabs}
               threadId={sess.currentId}
               workspaceRoot={current?.info?.cwd ?? null}
-              call={hostCall as RpcCall}
+              call={rpcCall}
               onClose={() => closeSubagentPanel()}
               // 开关与快照都在这里一次性交给面板：面板本身不持有开关，
               // 也不决定何时可用——门控只有一个来源。
@@ -1659,7 +1655,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
         // 检测 superpowers 时问的是「这个项目下装了哪些 skill」：项目级与用户级
         // 根都要算，所以带上当前看板项目（没有看板时回落到当前会话的 cwd）。
         project={kanbanProject ?? current?.info?.cwd ?? null}
-        skillsCall={skillsCall}
+        rpcCall={rpcCall}
         onClose={closeKanbanGuide}
         onInstallSuperpowers={installSuperpowers}
       />

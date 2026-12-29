@@ -477,7 +477,7 @@ export function useSessionState({
     currentIdRef,
     groupsRef,
     pinnedRef,
-    // 最近一次全量 listAll 的 ETag。App 的握手恢复（`useHandshakeRecovery`）要读
+    // 最近一次全量 listAll 的 ETag。App 的握手恢复（`handshakeRecovery`）要读
     // 它做条件请求，故随 hook 一并返回。
     listEtagRef,
     // readers：App 的动作与生命周期 effect 都要调（切会话刷新、进详情、拉目录）。

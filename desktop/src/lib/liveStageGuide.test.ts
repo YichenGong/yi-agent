@@ -4,10 +4,10 @@ import {
   LIVE_STAGE_GUIDE_VERSION,
   hasSeenLiveStageGuide,
   markLiveStageGuideSeen,
-  type StorageLike,
 } from "./liveStageGuide";
+import type { ReadWriteStorage } from "./remoteConfig";
 
-function makeMemoryStorage(initial: Record<string, string> = {}): StorageLike {
+function makeMemoryStorage(initial: Record<string, string> = {}): ReadWriteStorage {
   const map = new Map(Object.entries(initial));
   return {
     getItem: (k) => map.get(k) ?? null,
@@ -35,7 +35,7 @@ describe("liveStageGuide storage", () => {
     expect(hasSeenLiveStageGuide(null)).toBe(false);
     expect(() => markLiveStageGuideSeen(null)).not.toThrow();
 
-    const broken: StorageLike = {
+    const broken: ReadWriteStorage = {
       getItem: () => {
         throw new Error("SecurityError");
       },

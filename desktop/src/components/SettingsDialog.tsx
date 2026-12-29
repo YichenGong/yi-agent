@@ -5,12 +5,8 @@ import type { Theme } from "../lib/theme";
 import type { FontScale } from "../lib/fontScale";
 import { SettingsGeneralTab } from "./SettingsGeneralTab";
 import { SettingsFeaturesTab } from "./SettingsFeaturesTab";
-import { SettingsRemoteTab, type RemoteCall } from "./SettingsRemoteTab";
-import {
-  RemoteSettings,
-  defaultHostInvoke,
-  type RemoteInvoke,
-} from "../RemoteSettings";
+import { SettingsRemoteTab } from "./SettingsRemoteTab";
+import { RemoteSettings } from "../RemoteSettings";
 import {
   SettingsModelsTab,
   type ModelsTargetServer,
@@ -20,15 +16,10 @@ import { SettingsMcpTab } from "./SettingsMcpTab";
 import { SettingsWebSearchTab } from "./SettingsWebSearchTab";
 import { SettingsRuntimeTab } from "./SettingsRuntimeTab";
 import { SettingsKanbanTab } from "./SettingsKanbanTab";
-import type { RuntimeSettingsCall } from "../lib/runtimeSettings";
-import type { McpCall } from "../lib/mcp";
-import type { WebSearchCall } from "../lib/websearch";
-import type { KanbanSettingsCall } from "../lib/kanbanSettings";
-import type { SkillsCall } from "../lib/skills";
 import { SettingsTagsTab } from "./SettingsTagsTab";
-import { SettingsFlagsTab, type FlagsCall } from "./SettingsFlagsTab";
+import { SettingsFlagsTab } from "./SettingsFlagsTab";
 import { getDefaultTagNames, type TagId } from "../lib/threadTags";
-import { useOptionalAppServices } from "../contexts/AppServicesContext";
+import { useAppServices } from "../contexts/AppServicesContext";
 import type { Language } from "../lib/language";
 import { useI18n, type MessageKey } from "../lib/i18n";
 import { isTauriRuntime } from "../lib/platform";
@@ -82,18 +73,10 @@ export function SettingsDialog({
   cesDemoEnabled,
   onToggleCesDemo,
   onClose,
-  remoteCall: remoteCallProp,
-  hostInvoke: hostInvokeProp,
   onSwitchSlot,
-  modelCall: modelCallProp,
   modelsTargetServer,
-  skillsCall: skillsCallProp,
   skillsProjects,
   skillsDefaultProject,
-  mcpCall: mcpCallProp,
-  websearchCall: websearchCallProp,
-  runtimeSettingsCall: runtimeSettingsCallProp,
-  runtimeSettingsSubscribe: runtimeSettingsSubscribeProp,
   mcpProjects,
   mcpDefaultProject,
   mcpThreadId,
@@ -104,9 +87,7 @@ export function SettingsDialog({
   saveTagName,
   appVersion,
   buildKind,
-  flagsCall: flagsCallProp,
   initialTab,
-  kanbanSettingsCall: kanbanSettingsCallProp,
 }: {
   open: boolean;
   /**
@@ -156,17 +137,6 @@ export function SettingsDialog({
   cesDemoEnabled?: boolean;
   onToggleCesDemo?: (next: boolean) => void;
   onClose: () => void;
-  /** 「远程访问」Tab 的 RPC 接缝，由宿主注入；缺省时该 Tab 只读。 */
-  remoteCall?: RemoteCall;
-  /**
-   * 宿主 IPC 接缝，给「远程项目」面板用（它走的是 Tauri 命令而非 RPC：
-   * 增删项目要改本机进程表，app-server 做不到）。
-   *
-   * 可选，缺省走真实 `invoke`。`SettingsDialog` 的既有测试大量只关心某一个
-   * Tab 的接线，强制它们都提供一个 IPC 替身只会让那批测试变噪；而真正的接线
-   * 错误在 `App.tsx`（唯一的产量调用点）会是编译错误，不会静默。
-   */
-  hostInvoke?: RemoteInvoke;
   /**
    * 「切到这台服务器」：由宿主把活动槽位换过去（并关掉设置对话框）。
    *
@@ -174,29 +144,12 @@ export function SettingsDialog({
    * 只有 `App.tsx` 的 `switchSlot` 一处能按正确顺序做完。
    */
   onSwitchSlot?: (slot: string) => void;
-  /** 「模型」Tab 的宿主 RPC 接缝（model/list、model/upsert、...）。 */
-  modelCall?: (method: string, params: unknown) => Promise<unknown>;
   /** 非空时「模型」Tab 显示远端横幅，标明当前读写的是该服务器的 models.json。 */
   modelsTargetServer?: ModelsTargetServer | null;
-  /** 「技能」Tab 的宿主 RPC 接缝（skill/list、skill/read）。 */
-  skillsCall?: SkillsCall;
   /** 「技能」Tab 可选的配置项目（绝对路径）。 */
   skillsProjects?: string[];
   /** 「技能」Tab 首选项目（当前对话的工作目录）。 */
   skillsDefaultProject?: string;
-  /** 「MCP」Tab 的宿主 RPC 接缝（mcp/list）。 */
-  mcpCall?: McpCall;
-  /** 「网页搜索」Tab 的宿主 RPC 接缝（websearch/get|set|test）。 */
-  websearchCall?: WebSearchCall;
-  /** 「运行参数」Tab 的宿主 RPC 接缝（settings/read、settings/write）。 */
-  runtimeSettingsCall?: RuntimeSettingsCall;
-  /**
-   * 「运行参数」Tab 的失效订阅接缝。
-   *
-   * 由 App 传入而不是组件自己去拿 client：它必须绑定到**当前那条连接**，重连后
-   * 旧连接的订阅收不到任何通知。
-   */
-  runtimeSettingsSubscribe?: (listener: () => void) => () => void;
   /** 「MCP」Tab 可选的配置项目（绝对路径）。 */
   mcpProjects?: string[];
   /** 「MCP」Tab 首选项目（当前对话的工作目录）。 */
@@ -226,40 +179,29 @@ export function SettingsDialog({
    * stable 上 `flags/*` 这些方法根本不存在（-32601），渲染出来的面板只会报错。
    */
   buildKind?: "dev" | "release" | "nogit";
-  /** 「实验功能」Tab 的 RPC 接缝（flags/list、flags/set）。 */
-  flagsCall?: FlagsCall;
   /**
    * 打开时直接落到哪个分类。由宿主传「本次打开要看的页」——看板顶栏的「并发设置」
    * 用它一步进到「看板」页，而不是让人再找一遍。不在可见表里时忽略（回落到通用）。
    */
   initialTab?: SettingsTabId;
-  /** 「看板」Tab 的宿主 RPC 接缝（kanban/settingsRead、kanban/settingsWrite）。 */
-  kanbanSettingsCall?: KanbanSettingsCall;
 }) {
   // 译函数叫 `tr` 而非 `t`：Tab 循环里的局部变量也叫 `t`（Tab 项），同名会遮蔽。
   const { t: tr } = useI18n();
   /**
-   * 宿主能力接缝：显式 prop 优先，缺省回落到 `AppServicesContext`。
+   * 宿主能力接缝全部取自 `AppServicesContext`——这里是它们唯一的来源。
    *
-   * 两条路都必须留着。prop 是「面板可脱离 App 单独渲染」的保证（既有单测、将来的
-   * 面板故事书都直传它）；Context 是生产路径的唯一来源（`App` 不再把这 10 个
-   * 手脚架 prop 逐个透传）。`prop ?? services?.xxx` 的次序不能反：Context 若盖过
-   * 显式注入，调用方就失去了覆盖能力，而这正是「prop 优先」要守的契约。
+   * 面板曾经还接受显式 prop 覆盖（`prop ?? services?.xxx` 双轨），但生产中
+   * `App` 早就不传那些 prop 了，两条路只剩一条被走到；留着的可选 prop 只会让
+   * 测试与生产走不同路径。子面板的 props 仍保留各自的窄类型（`ModelsCall` /
+   * `SkillsCall` 等），与这里的 `rpcCall` 兼容，子面板隔离不被破坏。
    */
-  const services = useOptionalAppServices();
-  const remoteCall = remoteCallProp ?? services?.remoteCall;
-  const hostInvoke = hostInvokeProp ?? services?.hostInvoke;
-  const modelCall = modelCallProp ?? services?.modelCall;
-  const skillsCall = skillsCallProp ?? services?.skillsCall;
-  const mcpCall = mcpCallProp ?? services?.mcpCall;
-  const websearchCall = websearchCallProp ?? services?.websearchCall;
-  const runtimeSettingsCall =
-    runtimeSettingsCallProp ?? services?.runtimeSettingsCall;
-  const runtimeSettingsSubscribe =
-    runtimeSettingsSubscribeProp ?? services?.runtimeSettingsSubscribe;
-  const flagsCall = flagsCallProp ?? services?.flagsCall;
-  const kanbanSettingsCall =
-    kanbanSettingsCallProp ?? services?.kanbanSettingsCall;
+  const {
+    rpcCall,
+    hostInvoke,
+    runtimeSettingsSubscribe,
+    kanbanSettingsCall,
+    flagsCall,
+  } = useAppServices();
   /**
    * 手机端的两级导航位置。桌面端恒为 `"panel"`（从不渲染分类列表）。
    *
@@ -272,9 +214,6 @@ export function SettingsDialog({
    */
   const visibleTabs = TABS.filter((tab) => {
     if (tab.id === "flags") return buildKind === "dev";
-    // 「看板」页要读写后端设置：没有接缝时藏起来，避免渲染一个点了只会报错的面板
-    // （与 runtime / websearch 同一模式）。
-    if (tab.id === "kanban") return kanbanSettingsCall !== undefined;
     // 「远程访问」是**Tauri 桌面主机侧**的配置：铸配对码、填侧车要连的中继端点。
     // 手机是已经被配对的那一端——它既铸不出码，也改不了另一台机器的侧车地址；
     // 纯浏览器客户端也没有 Tauri 宿主（铸码/写侧车配置都走不通），故整页不出现
@@ -321,7 +260,7 @@ export function SettingsDialog({
     // 关闭（open 转 false）或卸载时把焦点还给来处。
     return () => restoreRef.current?.focus();
     // `visibleTabs` 由 props 推导、无独立身份，故依赖表只列输入本身。
-  }, [open, isMobile, initialTab, kanbanSettingsCall]);
+  }, [open, isMobile, initialTab]);
   // 手机端进子页后落焦在「返回」：这是该页唯一的导航控件，键盘/读屏用户一进来就能
   // 退回去。桌面端没有返回按钮，该 effect 自然不生效。
   useEffect(() => {
@@ -516,45 +455,45 @@ export function SettingsDialog({
               // 哪个项目」可配。闸门关着时它自己 `return null`，不占位置。
               <div className="flex flex-col gap-6">
                 <RemoteSettings
-                  invoke={hostInvoke ?? defaultHostInvoke}
+                  invoke={hostInvoke}
                   onSwitchSlot={onSwitchSlot}
                   onClose={onClose}
                 />
                 <SettingsRemoteTab
-                  call={remoteCall}
+                  call={rpcCall}
                   initialRelayUrl={relayUrl}
                   saveRelayUrl={saveRelayUrl}
                 />
               </div>
             ) : active === "models" ? (
               <SettingsModelsTab
-                call={modelCall}
+                call={rpcCall}
                 isMobile={isMobile}
                 targetServer={modelsTargetServer}
               />
             ) : active === "skills" ? (
               <SettingsSkillsTab
-                call={skillsCall}
+                call={rpcCall}
                 projects={skillsProjects ?? []}
                 defaultProject={skillsDefaultProject}
               />
             ) : active === "mcp" ? (
               <SettingsMcpTab
-                call={mcpCall}
+                call={rpcCall}
                 projects={mcpProjects ?? []}
                 defaultProject={mcpDefaultProject}
                 threadId={mcpThreadId}
                 threadProject={mcpThreadProject}
               />
-            ) : active === "runtime" && runtimeSettingsCall ? (
+            ) : active === "runtime" ? (
               <SettingsRuntimeTab
-                call={runtimeSettingsCall}
+                call={rpcCall}
                 isMobile={isMobile}
                 subscribe={runtimeSettingsSubscribe}
               />
-            ) : active === "websearch" && websearchCall ? (
-              <SettingsWebSearchTab call={websearchCall} />
-            ) : active === "kanban" && kanbanSettingsCall ? (
+            ) : active === "websearch" ? (
+              <SettingsWebSearchTab call={rpcCall} />
+            ) : active === "kanban" ? (
               <SettingsKanbanTab call={kanbanSettingsCall} isMobile={isMobile} />
             ) : active === "tags" ? (
               <SettingsTagsTab
@@ -562,7 +501,7 @@ export function SettingsDialog({
                 tagNames={tagNames ?? getDefaultTagNames()}
                 onSave={saveTagName ?? (() => {})}
               />
-            ) : active === "flags" && flagsCall ? (
+            ) : active === "flags" ? (
               <SettingsFlagsTab call={flagsCall} />
             ) : null}
           </div>

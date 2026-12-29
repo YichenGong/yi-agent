@@ -88,36 +88,6 @@ export function redeemPairCode(
   });
 }
 
-/**
- * Redeem a one-time code over a **normal session**, as a JSON-RPC request
- * (`pair/redeem`) rather than the `?pair=` upgrade query.
- *
- * This is the path that works **through the relay**: the relay forwards ws
- * frames but does not rewrite the upgrade query string, so a phone's `?pair=`
- * never reaches the local app-server. Once the app has any session open (the
- * relay bridge holds one), the frame is forwarded verbatim and the server mints
- * the device there. `pair/redeem` is deliberately **not** admin-gated — the
- * one-time code is the credential.
- *
- * Resolves with the minted device; rejects with an error whose `code` is the
- * JSON-RPC error code (`-32001` for a bad/used/expired code) so callers can
- * distinguish it from a transport failure.
- */
-export function redeemPairCodeViaRpc(
-  send: (method: string, params: unknown) => Promise<unknown>,
-  code: string,
-  deviceName: string,
-): Promise<PairedDevice> {
-  return send("pair/redeem", { code, device_name: deviceName }).then((result) => {
-    const r = result as { device_id?: unknown; token?: unknown; scope?: unknown } | null;
-    if (!r || typeof r.token !== "string" || typeof r.device_id !== "string") {
-      throw new Error("pair/redeem returned an unexpected payload");
-    }
-    const scope = typeof r.scope === "string" ? r.scope : "control";
-    return { device_id: r.device_id, token: r.token, scope };
-  });
-}
-
 /** True when `url` points at the relay's app endpoint (`/ws?session=…`). */
 export function isRelayUrl(url: string): boolean {
   try {

@@ -68,7 +68,7 @@ function makeDeps(
     current: null,
     markKanbanGuideSeen: vi.fn(),
     setKanbanGuideOpen: vi.fn(),
-    imageCall: vi.fn() as never,
+    rpcCall: vi.fn() as never,
     maybePrewarmRuntime: vi.fn(),
     tr: (key) => String(key),
     persistentModeFlagEnabled: true,
@@ -1217,7 +1217,7 @@ describe("useComposerActions draft submit", () => {
     });
 
     expect(setDraftError).toHaveBeenCalledWith("home.draftRemoteImageUnsupported");
-    expect(deps.imageCall).not.toHaveBeenCalled();
+    expect(deps.rpcCall).not.toHaveBeenCalled();
   });
 });
 

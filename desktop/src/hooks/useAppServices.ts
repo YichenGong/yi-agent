@@ -7,9 +7,10 @@
  * 一换，面板就重跑读取、把用户没保存的编辑与展开状态冲掉。这条约束在 App 里
  * 只体现为一行 `[],`，搬到这里后可以写成一句注释讲清楚。
  *
- * 这里只放**只闭合 ref 的纯转发**。真正带副作用的接缝（`flagsCall` 要回灌
- * 开关值、`runtimeSettingsSubscribe` 要挂失效订阅）仍留在 `App.tsx`：它们读
- * App 的 state，塞进这里只会把依赖面搅乱。
+ * 这里只放**只闭合 ref 的纯转发**：一个 `rpcCall` 统一代表「转发到当前活动
+ * client」，外加两个形状/语义不同的接缝（`kanbanSettingsCall`、`loadFullToolItem`）。
+ * 真正带副作用的接缝（`flagsCall` 要回灌开关值、`runtimeSettingsSubscribe` 要挂
+ * 失效订阅）仍留在 `App.tsx`：它们读 App 的 state，塞进这里只会把依赖面搅乱。
  */
 import { useCallback } from "react";
 
@@ -45,16 +46,9 @@ export function useRpcProxy(
 }
 
 export interface AppRpcSeams {
-  hostCall: (method: string, params: unknown) => Promise<unknown>;
-  modelCall: (method: string, params: unknown) => Promise<unknown>;
-  skillsCall: (method: string, params: unknown) => Promise<unknown>;
-  mcpCall: (method: string, params: unknown) => Promise<unknown>;
-  websearchCall: (method: string, params: unknown) => Promise<unknown>;
-  runtimeSettingsCall: (method: string, params: unknown) => Promise<unknown>;
-  kanbanCall: RpcCall;
+  /** 转发到当前活动 client 的单一 RPC 接缝（原 `hostCall`/`modelCall`/... 别名已收敛）。 */
+  rpcCall: RpcCall;
   kanbanSettingsCall: KanbanSettingsCall;
-  imageCall: (method: string, params: unknown) => Promise<unknown>;
-  remoteCall: (method: string, params: unknown) => Promise<unknown>;
   /** 取回被截断的 toolCall 全文并原地替换；见 `App.tsx` 的调用注释。 */
   loadFullToolItem: (itemId: string) => Promise<void>;
 }
@@ -68,12 +62,14 @@ export interface AppRpcSeamsDeps {
 export function useAppRpcSeams(deps: AppRpcSeamsDeps): AppRpcSeams {
   const { clientRef, currentIdRef, store } = deps;
 
-  // 十来个形状相同的转发，共用同一个工厂：它们过去是逐份手抄的，任何一处
-  // 漏写 `[],` 都会让对应面板的读取 effect 反复重跑。
+  // 所有设置面板的读取调用共用这一个转发：它们过去是逐份手抄的同形别名
+  // （`hostCall`/`modelCall`/...），任何一处漏写 `[],` 都会让对应面板的读取
+  // effect 反复重跑。
   const proxy = useRpcProxy(clientRef);
-  // 看板两个接缝形状略不同：`kanbanCall` 是带名参数的 `RpcCall`（同一转发即可），
-  // 设置页那个允许省略 `params`，故补一个 `?? {}`。两者都必须是**稳定**身份。
-  const kanbanCall = proxy as RpcCall;
+  // `RpcCall` 是泛型签名，与 `proxy` 的非泛型形状等价（断言只为让调用方可自选
+  // 返回类型）。
+  const rpcCall = proxy as RpcCall;
+  // 设置页的看板接缝允许省略 `params`，故补一个 `?? {}`；同样必须是**稳定**身份。
   const kanbanSettingsCall: KanbanSettingsCall = (method, params) =>
     proxy(method, params ?? {});
 
@@ -113,16 +109,8 @@ export function useAppRpcSeams(deps: AppRpcSeamsDeps): AppRpcSeams {
   );
 
   return {
-    hostCall: proxy,
-    modelCall: proxy,
-    skillsCall: proxy,
-    mcpCall: proxy,
-    websearchCall: proxy,
-    runtimeSettingsCall: proxy,
-    kanbanCall,
+    rpcCall,
     kanbanSettingsCall,
-    imageCall: proxy,
-    remoteCall: proxy,
     loadFullToolItem,
   };
 }

@@ -1,15 +1,11 @@
 import type { SkillList } from "./skills";
 import { t } from "./i18n";
+import type { ReadWriteStorage } from "./remoteConfig";
 
 export const KANBAN_GUIDE_STORAGE_KEY = "yi-agent.kanban.guide.seen";
 export const KANBAN_GUIDE_VERSION = "v1";
 
-export interface StorageLike {
-  getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-}
-
-function defaultStorage(): StorageLike | null {
+function defaultStorage(): ReadWriteStorage | null {
   try {
     return typeof globalThis !== "undefined" && "localStorage" in globalThis
       ? globalThis.localStorage
@@ -19,7 +15,7 @@ function defaultStorage(): StorageLike | null {
   }
 }
 
-export function hasSeenKanbanGuide(storage?: StorageLike | null): boolean {
+export function hasSeenKanbanGuide(storage?: ReadWriteStorage | null): boolean {
   const s = storage === undefined ? defaultStorage() : storage;
   if (!s) return false;
   try {
@@ -29,7 +25,7 @@ export function hasSeenKanbanGuide(storage?: StorageLike | null): boolean {
   }
 }
 
-export function markKanbanGuideSeen(storage?: StorageLike | null): void {
+export function markKanbanGuideSeen(storage?: ReadWriteStorage | null): void {
   const s = storage === undefined ? defaultStorage() : storage;
   if (!s) return;
   try {

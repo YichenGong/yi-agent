@@ -33,22 +33,18 @@ function makeServices(): AppServices {
     registry: new ClientRegistry<RpcClient>(),
     rpc: () => null,
     localRpc: () => null,
-    remoteCall: async () => ({}),
+    // `rpcCall` 是泛型签名（`<T = unknown>(method, params) => Promise<T>`），
+    // 替身写成普通函数再断言即可，本文件的断言只关心身份传递。
+    rpcCall: (async () => ({})) as AppServices["rpcCall"],
     // 泛型接缝（`<T>(command, args) => Promise<T>`）没有任何能同时满足所有 `T` 的
     // 返回值，故替身直接抛错：真有消费方调到它，会得到一句明确的失败，而不是一个
     // 类型上正确、语义上骗人的 `undefined`。
     hostInvoke: async () => {
       throw new Error("hostInvoke stub: not exercised in this test");
     },
-    modelCall: async () => ({}),
-    skillsCall: async () => ({}),
-    mcpCall: async () => ({}),
-    websearchCall: async () => ({}),
-    runtimeSettingsCall: async () => ({}),
     runtimeSettingsSubscribe: () => () => {},
     kanbanSettingsCall: async () => ({}),
     flagsCall: async () => ({}),
-    imageCall: async () => ({}),
     loadFullToolItem: async () => {},
   };
 }

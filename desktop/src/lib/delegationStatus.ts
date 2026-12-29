@@ -4,11 +4,7 @@
  */
 
 import { t } from "./i18n";
-
-export interface DelegationFailurePayload {
-  code: string;
-  reason: string;
-}
+import type { DelegationFailurePayload } from "./protocol";
 
 export interface DelegationWarning {
   code: string;

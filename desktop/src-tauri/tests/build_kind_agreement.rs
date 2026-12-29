@@ -1,6 +1,6 @@
 //! 壳与 sidecar 的构建类型必须一致——这张判据表目前只由本测试消费。
 //!
-//! 复用 `build_kind_agreement.rs` 的**同一份**代码（`#[path]` 包含，不复制），
+//! 复用 `tests/support/build_kind_agreement.rs` 的**同一份**代码（`#[path]` 包含，不复制），
 //! 否则判据一改两边就会漂移。该模块目前没有生产调用方（打包期探针随托管
 //! 运行时控制面移除而删除），这里就是它唯一的消费者，见模块头注释。
 //!
@@ -10,7 +10,7 @@
 //! 前端据此上报模型，落进「没有窗口」那一支被丢弃——用户看到「开关开着、任务
 //! 在跑、岛有时候出现有时候不出现」。实测安装包就是这个组合。
 
-#[path = "../build_kind_agreement.rs"]
+#[path = "support/build_kind_agreement.rs"]
 mod build_kind_agreement;
 
 use build_kind_agreement::{mismatched_gates, BuildKind};

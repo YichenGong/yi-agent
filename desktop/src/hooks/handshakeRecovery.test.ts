@@ -1,8 +1,8 @@
 /** @vitest-environment jsdom */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { createHandshakeRecovery, planTailPrefetch } from "./useHandshakeRecovery";
-import type { PrefetchedTail } from "./useHandshakeRecovery";
+import { createHandshakeRecovery, planTailPrefetch } from "./handshakeRecovery";
+import type { PrefetchedTail } from "./handshakeRecovery";
 import { REMOTE_STORAGE_KEY } from "../lib/remoteConfig";
 import { SELECTED_THREAD_KEY } from "../lib/selectedThread";
 import { THREAD_LIST_CACHE_KEY } from "../lib/sessionCache";

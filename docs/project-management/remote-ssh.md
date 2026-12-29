@@ -62,7 +62,7 @@ v2 把「远端」从「每个项目一个进程 + 一条 relay session」收敛
       `targetServer` + 只 `model/list`，无 `restartSidecar()`）；
       `desktop/src/components/OnboardingWizard.tsx:139`
 - [x] **9 多环境并行**：每槽位独立客户端与帧路由，非活动槽位的通知不写当前视图
-      — `desktop/src/lib/clientRegistry.ts`；`desktop/src/hooks/useNotificationRouter.ts`
+      — `desktop/src/lib/clientRegistry.ts`；`desktop/src/hooks/notificationRouter.ts`
 - [x] **10 跨槽位审批与 Diff 隔离**：后台审批在切换器亮红点、不抢窗口，切过去
       批准后回发来源槽位；切槽位重置 Diff — `desktop/src/App.tsx`
       （`pendingApprovalsBySlot` 与 `switchSlot` 内的 `resetThreadDiff()`）

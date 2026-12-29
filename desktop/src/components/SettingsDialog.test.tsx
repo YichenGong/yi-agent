@@ -1,6 +1,7 @@
 /** @vitest-environment jsdom */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import type { ReactElement } from "react";
 import { SettingsDialog } from "./SettingsDialog";
 import { I18nProvider, setActiveLocale } from "../lib/i18n";
 import {
@@ -26,22 +27,37 @@ function makeServices(overrides: Partial<AppServices> = {}): AppServices {
     registry: new ClientRegistry<RpcClient>(),
     rpc: () => null,
     localRpc: () => null,
-    remoteCall: async () => ({}),
+    // `rpcCall` 是泛型签名，普通替身经 `asRpc` 断言即可；各用例按需覆盖。
+    rpcCall: asRpc(async () => ({})),
     hostInvoke: async () => {
       throw new Error("hostInvoke stub: not exercised in this test");
     },
-    modelCall: async () => ({}),
-    skillsCall: async () => ({}),
-    mcpCall: async () => ({}),
-    websearchCall: async () => ({}),
-    runtimeSettingsCall: async () => ({}),
     runtimeSettingsSubscribe: () => () => {},
     kanbanSettingsCall: async () => ({}),
     flagsCall: async () => ({}),
-    imageCall: async () => ({}),
     loadFullToolItem: async () => {},
     ...overrides,
   };
+}
+
+/**
+ * 把非泛型的 mock 断言成泛型 `RpcCall`。
+ *
+ * `RpcCall = <T>(method, params) => Promise<T>`：写死返回类型的替身无法直接赋值，
+ * 而这批用例关心的是「方法名与参数有没有传对」，故统一经此函数过一下。
+ */
+function asRpc(fn: (...args: never[]) => unknown): AppServices["rpcCall"] {
+  return fn as unknown as AppServices["rpcCall"];
+}
+
+/** 给元素套上 `AppServicesProvider`。`SettingsDialog` 的接缝只从 Context 取。 */
+function withServices(ui: ReactElement, services: Partial<AppServices> = {}) {
+  return <AppServicesProvider value={makeServices(services)}>{ui}</AppServicesProvider>;
+}
+
+/** `render` + 默认 `AppServicesProvider`。 */
+function renderS(ui: ReactElement, services: Partial<AppServices> = {}) {
+  return render(withServices(ui, services));
 }
 
 beforeEach(() => {
@@ -59,14 +75,14 @@ afterEach(() => {
 
 describe("SettingsDialog", () => {
   it("renders nothing while closed", () => {
-    render(
+    renderS(
       <SettingsDialog open={false} theme="dark" onThemeChange={() => {}} onClose={() => {}} />,
     );
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("shows the 通用 tab with all three theme choices", () => {
-    render(
+    renderS(
       <SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />,
     );
     expect(screen.getByRole("dialog")).toBeTruthy();
@@ -81,7 +97,7 @@ describe("SettingsDialog", () => {
   });
 
   it("shows follow-system as pressed when the preference is auto", () => {
-    render(
+    renderS(
       <SettingsDialog open theme="auto" onThemeChange={() => {}} onClose={() => {}} />,
     );
     expect(
@@ -91,7 +107,7 @@ describe("SettingsDialog", () => {
     expect(screen.getByRole("button", { name: "浅色" }).getAttribute("aria-pressed")).toBe("false");
   });
 
-  it("renders the 网页搜索 tab and reads config through the injected seam", async () => {
+  it("renders the 网页搜索 tab and reads config through the context rpcCall", async () => {
     const call = vi.fn(async (m: string) =>
       m === "websearch/get"
         ? {
@@ -110,14 +126,16 @@ describe("SettingsDialog", () => {
           }
         : { ok: true },
     );
-    render(
+    renderS(
       <SettingsDialog
         open
         theme="dark"
         onThemeChange={() => {}}
         onClose={() => {}}
-        websearchCall={call}
       />,
+      {
+        rpcCall: asRpc(call),
+      },
     );
     fireEvent.click(screen.getByRole("tab", { name: "网页搜索" }));
     expect(await screen.findByLabelText("API Key")).toBeTruthy();
@@ -126,7 +144,7 @@ describe("SettingsDialog", () => {
 
   it("reports the chosen theme", () => {
     const onThemeChange = vi.fn();
-    render(
+    renderS(
       <SettingsDialog open theme="dark" onThemeChange={onThemeChange} onClose={() => {}} />,
     );
     fireEvent.click(screen.getByRole("button", { name: "浅色" }));
@@ -135,7 +153,7 @@ describe("SettingsDialog", () => {
 
   it("closes on Escape and on the backdrop", () => {
     const onClose = vi.fn();
-    const { container } = render(
+    const { container } = renderS(
       <SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={onClose} />,
     );
     fireEvent.keyDown(document, { key: "Escape" });
@@ -148,19 +166,19 @@ describe("SettingsDialog", () => {
 
   it("closes from the explicit close button", () => {
     const onClose = vi.fn();
-    render(<SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={onClose} />);
+    renderS(<SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={onClose} />);
     fireEvent.click(screen.getByRole("button", { name: "关闭设置" }));
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   it("starts on the 通用 tab", () => {
-    render(<SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />);
+    renderS(<SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />);
     expect(screen.getByRole("tab", { name: "通用" }).getAttribute("aria-selected")).toBe("true");
     expect(screen.getByRole("tab", { name: "远程访问" }).getAttribute("aria-selected")).toBe("false");
   });
 
   it("switches to the 远程访问 tab and shows its panel", () => {
-    render(<SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />);
+    renderS(<SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />);
 
     const tab = screen.getByRole("tab", { name: "远程访问" });
     fireEvent.click(tab);
@@ -172,23 +190,25 @@ describe("SettingsDialog", () => {
     expect(screen.queryByRole("button", { name: "深色" })).toBeNull();
   });
 
-  it("shows a 模型 tab backed by the injected modelCall", async () => {
+  it("shows a 模型 tab backed by the context rpcCall", async () => {
     const modelCall = async (method: string) =>
       method === "model/list" ? { models: [], default_model: null, subagent_model: null } : { ok: true };
-    render(
+    renderS(
       <SettingsDialog
         open
         theme="dark"
         onThemeChange={() => {}}
         onClose={() => {}}
-        modelCall={modelCall}
       />,
+      {
+        rpcCall: asRpc(modelCall),
+      },
     );
     fireEvent.click(screen.getByRole("tab", { name: "模型" }));
     expect(await screen.findByText("还没有配置任何模型")).toBeTruthy();
   });
 
-  it("shows a 技能 tab backed by the injected skillsCall", async () => {
+  it("shows a 技能 tab backed by the context rpcCall", async () => {
     const skillsCall = async (method: string) =>
       method === "skill/list"
         ? {
@@ -196,34 +216,38 @@ describe("SettingsDialog", () => {
             roots: { project: "/p", user: "/u", system: "/s" },
           }
         : { body: "" };
-    render(
+    renderS(
       <SettingsDialog
         open
         theme="dark"
         onThemeChange={() => {}}
         onClose={() => {}}
-        skillsCall={skillsCall}
       />,
+      {
+        rpcCall: asRpc(skillsCall),
+      },
     );
     fireEvent.click(screen.getByRole("tab", { name: "技能" }));
     expect(await screen.findByText("user-skill")).toBeTruthy();
   });
 
-  it("shows a MCP tab backed by the injected mcpCall", async () => {
+  it("shows a MCP tab backed by the context rpcCall", async () => {
     const mcpCall = async () => ({
       configured: true,
       path: "/p/.yi-agent/mcp.json",
       enabled: true,
       servers: [{ name: "horizon-websearch", kind: "http", url: "https://x/mcp", tools: null }],
     });
-    render(
+    renderS(
       <SettingsDialog
         open
         theme="dark"
         onThemeChange={() => {}}
         onClose={() => {}}
-        mcpCall={mcpCall}
       />,
+      {
+        rpcCall: asRpc(mcpCall),
+      },
     );
     fireEvent.click(screen.getByRole("tab", { name: "MCP" }));
     expect(await screen.findByText("horizon-websearch")).toBeTruthy();
@@ -231,7 +255,7 @@ describe("SettingsDialog", () => {
 
   it("shows the 标签 tab and forwards a name edit", async () => {
     const saveTagName = vi.fn();
-    render(
+    renderS(
       <SettingsDialog
         open
         theme="dark"
@@ -247,10 +271,11 @@ describe("SettingsDialog", () => {
     expect(saveTagName).toHaveBeenCalledWith("red", "紧急");
   });
 
-  it("lists all nine categories on the desktop", () => {
-    render(<SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />);
+  it("lists all ten categories on the desktop", () => {
+    renderS(<SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />);
     const names = screen.getAllByRole("tab").map((t) => t.textContent);
-    // 「特色功能」紧跟在「通用」之后、「运行参数」之前。
+    // 「特色功能」紧跟在「通用」之后、「运行参数」之前；「看板」现在恒可见
+    // （Context 必提供 `kanbanSettingsCall`，不再有「没接缝就隐藏」的分支）。
     expect(names).toEqual([
       "通用",
       "特色功能",
@@ -260,6 +285,7 @@ describe("SettingsDialog", () => {
       "技能",
       "MCP",
       "网页搜索",
+      "看板",
       "标签",
     ]);
   });
@@ -267,15 +293,17 @@ describe("SettingsDialog", () => {
   it("keeps 特色功能 visible and right after 通用 in a release build", () => {
     // 灵动岛已从 dev-only 实验开关毕业为正式功能：release 版同样要能进这一页。
     const call = vi.fn().mockResolvedValue({ flags: [] });
-    render(
+    renderS(
       <SettingsDialog
         open
         theme="dark"
         onThemeChange={() => {}}
         onClose={() => {}}
         buildKind="release"
-        flagsCall={call}
       />,
+      {
+        flagsCall: call,
+      },
     );
     const names = screen.getAllByRole("tab").map((t) => t.textContent);
     const features = names.indexOf("特色功能");
@@ -288,15 +316,17 @@ describe("SettingsDialog", () => {
 
   it("hides the flags tab in a stable build", () => {
     const call = vi.fn().mockResolvedValue({ flags: [] });
-    render(
+    renderS(
       <SettingsDialog
         open
         theme="dark"
         onThemeChange={() => {}}
         onClose={() => {}}
         buildKind="release"
-        flagsCall={call}
       />,
+      {
+        flagsCall: call,
+      },
     );
     expect(screen.queryByRole("tab", { name: "实验功能" })).toBeNull();
     // 稳定版里连请求都不该发：面板根本没挂载。
@@ -315,15 +345,17 @@ describe("SettingsDialog", () => {
         },
       ],
     });
-    render(
+    renderS(
       <SettingsDialog
         open
         theme="dark"
         onThemeChange={() => {}}
         onClose={() => {}}
         buildKind="dev"
-        flagsCall={call}
       />,
+      {
+        flagsCall: call,
+      },
     );
     fireEvent.click(screen.getByRole("tab", { name: "实验功能" }));
     expect(await screen.findByText("a_flag")).toBeTruthy();
@@ -331,7 +363,7 @@ describe("SettingsDialog", () => {
   });
 
   it("passes appVersion and buildKind down to the general tab", () => {
-    render(
+    renderS(
       <SettingsDialog
         open
         theme="dark"
@@ -350,7 +382,7 @@ describe("SettingsDialog", () => {
 
 describe("SettingsDialog focus management & tab wiring", () => {
   it("moves focus into the dialog on open", () => {
-    render(<SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />);
+    renderS(<SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />);
     const dialog = screen.getByRole("dialog");
     expect(dialog.contains(document.activeElement)).toBe(true);
   });
@@ -363,14 +395,14 @@ describe("SettingsDialog focus management & tab wiring", () => {
     trigger.focus();
     expect(document.activeElement).toBe(trigger);
 
-    const { rerender } = render(
+    const { rerender } = renderS(
       <SettingsDialog open={false} theme="dark" onThemeChange={() => {}} onClose={() => {}} />,
     );
-    rerender(<SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />);
+    rerender(withServices(<SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />));
     expect(screen.getByRole("dialog").contains(document.activeElement)).toBe(true);
 
     rerender(
-      <SettingsDialog open={false} theme="dark" onThemeChange={() => {}} onClose={() => {}} />,
+      withServices(<SettingsDialog open={false} theme="dark" onThemeChange={() => {}} onClose={() => {}} />),
     );
     expect(document.activeElement).toBe(trigger);
 
@@ -378,7 +410,7 @@ describe("SettingsDialog focus management & tab wiring", () => {
   });
 
   it("wires each tab to its panel with aria-controls / role=tabpanel / aria-labelledby", () => {
-    render(<SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />);
+    renderS(<SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />);
 
     const generalTab = screen.getByRole("tab", { name: "通用" });
     const panel = screen.getByRole("tabpanel");
@@ -397,7 +429,7 @@ describe("SettingsDialog focus management & tab wiring", () => {
   });
 
   it("moves selection with ArrowRight and keeps roving tabIndex", () => {
-    render(<SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />);
+    renderS(<SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />);
     const generalTab = screen.getByRole("tab", { name: "通用" });
     // 「特色功能」紧跟在「通用」之后，故 ArrowRight 落在这里。
     const remoteTab = screen.getByRole("tab", { name: "特色功能" });
@@ -430,15 +462,17 @@ describe("SettingsDialog wires phone layout down to the models tab", () => {
             effective: null,
           }
         : { ok: true };
-    const { container } = render(
+    const { container } = renderS(
       <SettingsDialog
         open
         isMobile
         theme="dark"
         onThemeChange={() => {}}
         onClose={() => {}}
-        modelCall={modelCall}
       />,
+      {
+        rpcCall: asRpc(modelCall),
+      },
     );
     // 手机端没有 tablist，改从分类列表进入「模型」。
     fireEvent.click(
@@ -463,7 +497,7 @@ describe("SettingsDialog phone layout hooks", () => {
     // 手机上分类很多，等宽横条放不下（5 格时 320pt 每格仅 64px，「远程访问」四字
     // 会溢出）。改成「分类列表 → 点进内容」的两级结构，横向宽度不再是约束。
     // 同时必须真的没有 tablist：留着一个隐藏的 tablist 会与可见列表争可访问名。
-    render(
+    renderS(
       <SettingsDialog open isMobile theme="dark" onThemeChange={() => {}} onClose={() => {}} />,
     );
     expect(screen.queryByRole("tablist")).toBeNull();
@@ -481,12 +515,13 @@ describe("SettingsDialog phone layout hooks", () => {
       "skills",
       "mcp",
       "websearch",
+      "kanban",
       "tags",
     ]);
   });
 
   it("drills into a category and comes back", () => {
-    render(
+    renderS(
       <SettingsDialog open isMobile theme="dark" onThemeChange={() => {}} onClose={() => {}} />,
     );
     fireEvent.click(categoryRow("general"));
@@ -501,7 +536,7 @@ describe("SettingsDialog phone layout hooks", () => {
   });
 
   it("returns focus to the category row it came from", () => {
-    render(
+    renderS(
       <SettingsDialog open isMobile theme="dark" onThemeChange={() => {}} onClose={() => {}} />,
     );
     fireEvent.click(categoryRow("models"));
@@ -512,22 +547,22 @@ describe("SettingsDialog phone layout hooks", () => {
 
   it("starts on the category list every time settings opens", () => {
     // 上次停在哪个子页与本次打开无关；留着会让人以为设置只有那一页。
-    const { rerender } = render(
+    const { rerender } = renderS(
       <SettingsDialog open isMobile theme="dark" onThemeChange={() => {}} onClose={() => {}} />,
     );
     fireEvent.click(categoryRow("models"));
     expect(document.querySelector(".settings-categories")).toBeNull();
     rerender(
-      <SettingsDialog open={false} isMobile theme="dark" onThemeChange={() => {}} onClose={() => {}} />,
+      withServices(<SettingsDialog open={false} isMobile theme="dark" onThemeChange={() => {}} onClose={() => {}} />),
     );
     rerender(
-      <SettingsDialog open isMobile theme="dark" onThemeChange={() => {}} onClose={() => {}} />,
+      withServices(<SettingsDialog open isMobile theme="dark" onThemeChange={() => {}} onClose={() => {}} />),
     );
     expect(document.querySelector(".settings-categories")).toBeTruthy();
   });
 
   it("renders the class hooks the phone CSS targets, on both platforms", () => {
-    const { container, rerender } = render(
+    const { container, rerender } = renderS(
       <SettingsDialog open isMobile theme="dark" onThemeChange={() => {}} onClose={() => {}} />,
     );
     // 手机端首页是分类列表：shell 与 header 齐备，导航条与面板都不渲染
@@ -539,7 +574,7 @@ describe("SettingsDialog phone layout hooks", () => {
     expect(container.querySelector(".settings-categories")).toBeTruthy();
 
     // 桌面端四类挂点齐备（`.settings-categories` 是手机专属，桌面不渲染）。
-    rerender(<SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />);
+    rerender(withServices(<SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />));
     expect(container.querySelector(".settings-shell")).toBeTruthy();
     expect(container.querySelector(".settings-header")).toBeTruthy();
     expect(container.querySelector(".settings-nav")).toBeTruthy();
@@ -548,20 +583,22 @@ describe("SettingsDialog phone layout hooks", () => {
   });
 
   it("keeps the vertical orientation on the desktop", () => {
-    render(<SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />);
+    renderS(<SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />);
     expect(screen.getByRole("tablist").getAttribute("aria-orientation")).toBe("vertical");
   });
 
   it("renders the runtime tab and reads settings on open", async () => {
     const call = vi.fn(async () => ({ fields: [], path: "" }));
-    render(
+    renderS(
       <SettingsDialog
         open
         theme="dark"
         onThemeChange={() => {}}
         onClose={() => {}}
-        runtimeSettingsCall={call}
       />,
+      {
+        rpcCall: asRpc(call),
+      },
     );
     fireEvent.click(screen.getByRole("tab", { name: "运行参数" }));
     await screen.findByText("读取中…");
@@ -579,7 +616,7 @@ describe("SettingsDialog phone layout hooks", () => {
 describe("SettingsDialog general tab per platform", () => {
   it("passes the font scale down and reports the choice", () => {
     const onFontScaleChange = vi.fn();
-    render(
+    renderS(
       <SettingsDialog
         open
         theme="dark"
@@ -629,7 +666,7 @@ describe("SettingsDialog general tab per platform", () => {
     for (const { name, label, props, key } of cases) {
       cleanup();
       const onToggle = vi.fn();
-      render(
+      renderS(
         <SettingsDialog
           open
           theme="dark"
@@ -650,7 +687,7 @@ describe("SettingsDialog general tab per platform", () => {
   it("keeps 特色功能 on the phone but hides the island toggle inside it", () => {
     // 手机端的分类列表里必须有「特色功能」（与桌面同一份 Tab 表），进子页后
     // 灵动岛整项消失、只剩一句空状态——浮窗是桌面上的东西。
-    render(
+    renderS(
       <SettingsDialog open isMobile theme="dark" onThemeChange={() => {}} onClose={() => {}} />,
     );
     const row = document.querySelector(
@@ -697,29 +734,33 @@ describe("SettingsDialog hides desktop-only runtime groups on the phone", () => 
 
   it("drops the tui group on the phone but keeps it on the desktop", async () => {
     // 桌面上先确认基线：同一份数据要能渲染出「终端通知」。
-    const desktop = render(
+    const desktop = renderS(
       <SettingsDialog
         open
         theme="dark"
         onThemeChange={() => {}}
         onClose={() => {}}
-        runtimeSettingsCall={runtimeCall}
       />,
+      {
+        rpcCall: asRpc(runtimeCall),
+      },
     );
     fireEvent.click(screen.getByRole("tab", { name: "运行参数" }));
     expect(await screen.findByRole("heading", { name: "终端通知" })).toBeTruthy();
     desktop.unmount();
 
     // 手机端：进入「运行参数」子页后，桌面专属组消失，但普通组还在。
-    render(
+    renderS(
       <SettingsDialog
         open
         isMobile
         theme="dark"
         onThemeChange={() => {}}
         onClose={() => {}}
-        runtimeSettingsCall={runtimeCall}
       />,
+      {
+        rpcCall: asRpc(runtimeCall),
+      },
     );
     fireEvent.click(
       document.querySelector('[data-settings-category="runtime"]') as HTMLElement,
@@ -734,15 +775,18 @@ describe("SettingsDialog hides desktop-only runtime groups on the phone", () => 
         ? { models: [], default_model: null, path: "/remote/.yi-agent/models.json" }
         : { ok: true },
     );
-    render(
+    renderS(
       <SettingsDialog
         open
         theme="dark"
         onThemeChange={() => {}}
         onClose={() => {}}
-        modelCall={modelCall}
+
         modelsTargetServer={{ label: "构建机", host: "dev@build-box" }}
       />,
+      {
+        rpcCall: asRpc(modelCall),
+      },
     );
     fireEvent.click(screen.getByRole("tab", { name: "模型" }));
     expect(
@@ -758,7 +802,7 @@ describe("SettingsDialog hides desktop-only runtime groups on the phone", () => 
 describe("SettingsDialog language", () => {
   it("forwards the language preference to the General tab", () => {
     const onLanguageChange = vi.fn();
-    render(
+    renderS(
       <SettingsDialog
         open
         theme="dark"
@@ -782,7 +826,7 @@ describe("SettingsDialog language", () => {
 
   it("does not render the language section when the host does not offer it", () => {
     // 只传主题的既有调用方（测试、只读宿主）不该突然多出一节拨不动的控件。
-    render(
+    renderS(
       <SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />,
     );
     expect(
@@ -791,7 +835,7 @@ describe("SettingsDialog language", () => {
   });
 
   it("translates the shell and tab labels under an English provider", () => {
-    render(
+    renderS(
       <I18nProvider language="en">
         <SettingsDialog
           open
@@ -818,7 +862,7 @@ describe("SettingsDialog language", () => {
 
   it("keeps tab ids and aria wiring intact after translation", () => {
     // id 是 `aria-controls`/`aria-labelledby` 的配对依据，翻译只该换文案。
-    render(
+    renderS(
       <I18nProvider language="en">
         <SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />
       </I18nProvider>,
@@ -832,7 +876,7 @@ describe("SettingsDialog language", () => {
   });
 
   it("still hides the flags tab outside dev builds", () => {
-    render(
+    renderS(
       <I18nProvider language="en">
         <SettingsDialog
           open
@@ -856,30 +900,32 @@ describe("SettingsDialog kanban settings tab", () => {
     running_sessions: 0,
   };
 
-  it("selects the 看板 tab on open when initialTab is kanban and a seam is provided", async () => {
+  it("selects the 看板 tab on open when initialTab is kanban", async () => {
     const kanbanSettingsCall = vi.fn(async () => kanbanSettings);
-    render(
+    renderS(
       <SettingsDialog
         open
         theme="dark"
         onThemeChange={() => {}}
         onClose={() => {}}
         initialTab="kanban"
-        kanbanSettingsCall={kanbanSettingsCall}
       />,
+      {
+        kanbanSettingsCall,
+      },
     );
 
     expect(
       screen.getByRole("tab", { name: "看板" }).getAttribute("aria-selected"),
     ).toBe("true");
-    // 面板真正挂载并走注入接缝读到设置，而不是只把 Tab 选中。
+    // 面板真正挂载并走 Context 里的接缝读到设置，而不是只把 Tab 选中。
     expect(await screen.findByTestId("kanban-effective-limit")).toBeTruthy();
     expect(kanbanSettingsCall).toHaveBeenCalledWith("kanban/settingsRead", {});
   });
 
   it("opens straight into the kanban panel on mobile when initialTab is kanban", async () => {
     const kanbanSettingsCall = vi.fn(async () => kanbanSettings);
-    render(
+    renderS(
       <SettingsDialog
         open
         isMobile
@@ -887,8 +933,10 @@ describe("SettingsDialog kanban settings tab", () => {
         onThemeChange={() => {}}
         onClose={() => {}}
         initialTab="kanban"
-        kanbanSettingsCall={kanbanSettingsCall}
       />,
+      {
+        kanbanSettingsCall,
+      },
     );
 
     // 手机端要越过分类列表直接落到该分类页。
@@ -898,23 +946,15 @@ describe("SettingsDialog kanban settings tab", () => {
     expect(await screen.findByTestId("kanban-effective-limit")).toBeTruthy();
   });
 
-  it("hides the 看板 tab when no kanbanSettingsCall is provided", () => {
-    render(
-      <SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />,
-    );
-    expect(screen.queryByRole("tab", { name: "看板" })).toBeNull();
-  });
-
   it("hides the remote tab in a plain browser but keeps models, mcp, runtime and kanban", () => {
     restoreTauriHost();
-    render(
+    renderS(
       <SettingsDialog
         open
         isMobile={false}
         theme="dark"
         onThemeChange={() => {}}
         onClose={() => {}}
-        kanbanSettingsCall={async () => ({})}
       />,
     );
     expect(screen.queryByRole("tab", { name: "远程访问" })).toBeNull();
@@ -924,15 +964,17 @@ describe("SettingsDialog kanban settings tab", () => {
     expect(screen.getByRole("tab", { name: "看板" })).toBeTruthy();
   });
 
-  it("falls back to 通用 when initialTab is requested but the tab is hidden", () => {
-    // 没有接缝 → 看板 Tab 不在可见表里，不能留下一个选中却没有面板的死状态。
-    render(
+  it("falls back to 通用 when initialTab requests a hidden tab", () => {
+    // dev-only 的「实验功能」在 release 构建里不在可见表里：不能留下一个选中却
+    // 没有面板的死状态。
+    renderS(
       <SettingsDialog
         open
         theme="dark"
         onThemeChange={() => {}}
         onClose={() => {}}
-        initialTab="kanban"
+        buildKind="release"
+        initialTab="flags"
       />,
     );
     expect(
@@ -942,64 +984,27 @@ describe("SettingsDialog kanban settings tab", () => {
 });
 
 describe("SettingsDialog AppServicesContext wiring", () => {
-  it("reads a capability seam from the context when no prop is passed", async () => {
-    // 没有 `kanbanSettingsCall` prop：若 Context 回退生效，「看板」Tab 应当出现，
-    // 并走 Context 里的接缝读到设置。反之该 Tab 会整块缺席——这正是要防的回归。
-    const kanbanSettingsCall = vi.fn(async () => ({
-      default_max_tasks: 3,
-      windows: [],
-      effective_limit: 3,
-      running_sessions: 0,
-    }));
-    render(
-      <AppServicesProvider value={makeServices({ kanbanSettingsCall })}>
-        <SettingsDialog
-          open
-          theme="dark"
-          onThemeChange={() => {}}
-          onClose={() => {}}
-          initialTab="kanban"
-        />
-      </AppServicesProvider>,
+  it("reads rpcCall from the context and forwards it to the models tab", async () => {
+    // 面板不再接受 `modelCall` prop：所有设置 Tab 的 RPC 都经 Context 的
+    // `rpcCall` 走。若接线断了，模型 Tab 读不到数据、也发不出 `model/list`。
+    const rpcCall = vi.fn(async (method: string) =>
+      method === "model/list"
+        ? { models: [], default_model: null, subagent_model: null }
+        : { ok: true },
     );
-
-    expect(
-      screen.queryByRole("tab", { name: "看板" }),
-    ).not.toBeNull();
-    expect(await screen.findByTestId("kanban-effective-limit")).toBeTruthy();
-    expect(kanbanSettingsCall).toHaveBeenCalledWith("kanban/settingsRead", {});
-  });
-
-  it("lets an explicit prop win over the context seam", async () => {
-    // props 优先是既有单测与「面板脱离 App 单独渲染」的前提：Context 里那份只在
-    // 宿主没显式给的时候兜底，绝不该悄悄覆盖调用方的显式注入。
-    const fromContext = vi.fn(async () => ({
-      default_max_tasks: 3,
-      windows: [],
-      effective_limit: 3,
-      running_sessions: 0,
-    }));
-    const fromProp = vi.fn(async () => ({
-      default_max_tasks: 3,
-      windows: [],
-      effective_limit: 7,
-      running_sessions: 0,
-    }));
-    render(
-      <AppServicesProvider value={makeServices({ kanbanSettingsCall: fromContext })}>
-        <SettingsDialog
-          open
-          theme="dark"
-          onThemeChange={() => {}}
-          onClose={() => {}}
-          initialTab="kanban"
-          kanbanSettingsCall={fromProp}
-        />
-      </AppServicesProvider>,
+    renderS(
+      <SettingsDialog
+        open
+        theme="dark"
+        onThemeChange={() => {}}
+        onClose={() => {}}
+      />,
+      {
+        rpcCall: asRpc(rpcCall),
+      },
     );
-
-    expect(await screen.findByTestId("kanban-effective-limit")).toBeTruthy();
-    expect(fromProp).toHaveBeenCalledWith("kanban/settingsRead", {});
-    expect(fromContext).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("tab", { name: "模型" }));
+    expect(await screen.findByText("还没有配置任何模型")).toBeTruthy();
+    expect(rpcCall).toHaveBeenCalledWith("model/list", {});
   });
 });
