@@ -36,6 +36,7 @@ export type { Item } from "./generated/Item";
 export type { TurnStatus } from "./generated/TurnStatus";
 export type { ThreadStatus } from "./generated/ThreadStatus";
 export type { Notification } from "./generated/Notification";
+export type { DelegationFailurePayload } from "./generated/DelegationFailurePayload";
 // 旁支会话（4 RPC + 3 定向通知，spec §5.2）。请求是 camelCase +
 // `deny_unknown_fields`，响应是 snake_case——本协议既有的两套约定，照旧各走各的。
 export type { SideOpenParams } from "./generated/SideOpenParams";

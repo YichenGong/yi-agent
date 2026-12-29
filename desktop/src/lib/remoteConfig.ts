@@ -63,10 +63,14 @@ export interface RemoteConfig {
   lanUrls?: string[];
 }
 
-/** The slice of `localStorage` this module needs (injectable for tests). */
-export interface StorageLike {
+/** The minimal read/write slice of `localStorage` (shared by guides that only get/set). */
+export interface ReadWriteStorage {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+}
+
+/** The slice of `localStorage` this module needs (injectable for tests). */
+export interface StorageLike extends ReadWriteStorage {
   removeItem(key: string): void;
 }
 

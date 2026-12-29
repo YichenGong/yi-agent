@@ -9,11 +9,11 @@ import {
   detectSuperpowersInstall,
   hasSeenKanbanGuide,
   markKanbanGuideSeen,
-  type StorageLike,
 } from "./kanbanGuide";
+import type { ReadWriteStorage } from "./remoteConfig";
 import type { SkillList } from "./skills";
 
-function makeMemoryStorage(initial: Record<string, string> = {}): StorageLike {
+function makeMemoryStorage(initial: Record<string, string> = {}): ReadWriteStorage {
   const map = new Map(Object.entries(initial));
   return {
     getItem: (k) => map.get(k) ?? null,
@@ -45,7 +45,7 @@ describe("kanbanGuide storage", () => {
   });
 
   it("存储抛错时安全降级不崩溃", () => {
-    const broken: StorageLike = {
+    const broken: ReadWriteStorage = {
       getItem: () => {
         throw new Error("SecurityError");
       },
