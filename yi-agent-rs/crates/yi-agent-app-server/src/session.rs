@@ -394,6 +394,20 @@ pub(crate) async fn close_managers(
     process_managers: Vec<Arc<yi_agent_tools::ProcessManager>>,
     mcp_managers: Vec<Arc<yi_agent_mcp::McpManager>>,
 ) {
+    close_managers_within(process_managers, mcp_managers, TEARDOWN_TIMEOUT).await;
+}
+
+/// [`close_managers`] 的可调预算版本，让调用方能把它并进一个共享的总预算
+/// （例如 app-server 退出时「等 active turn 收尾 + 关闭 manager」共用
+/// [`TEARDOWN_TIMEOUT`]，而不是两段各 5 秒）。
+///
+/// ProcessManager 与 McpManager 的关闭**并发**执行（`tokio::join!`）：两者
+/// 各自可能耗满预算，串行 await 会让前者饿死后者，留下未关闭的 MCP 子进程。
+pub(crate) async fn close_managers_within(
+    process_managers: Vec<Arc<yi_agent_tools::ProcessManager>>,
+    mcp_managers: Vec<Arc<yi_agent_mcp::McpManager>>,
+    limit: std::time::Duration,
+) {
     if process_managers.is_empty() && mcp_managers.is_empty() {
         return;
     }
@@ -421,40 +435,17 @@ pub(crate) async fn close_managers(
         let mcp_jobs = unique_mcp.into_iter().map(|mcp| async move {
             mcp.shutdown().await;
         });
-        futures::future::join_all(pm_jobs).await;
-        futures::future::join_all(mcp_jobs).await;
+        tokio::join!(
+            futures::future::join_all(pm_jobs),
+            futures::future::join_all(mcp_jobs)
+        );
     };
-    if tokio::time::timeout(TEARDOWN_TIMEOUT, work).await.is_err() {
+    if tokio::time::timeout(limit, work).await.is_err() {
         tracing::warn!(
             "timed out after {:?} closing session process/MCP managers",
-            TEARDOWN_TIMEOUT
+            limit
         );
     }
-}
-
-/// app-server 退出时拆除活会话表。
-///
-/// drain `threads`,请求每个会话的 driver 取消在途 turn（使在途 `bash` future
-/// 被 drop、其进程组随 `ProcessGroupGuard::drop` 收掉），再对会话持有的每个
-/// 去重后的 `ProcessManager` / `McpManager` 显式 close。`OnExitPolicy::Keep`
-/// 进程与 detached daemon 按设计保留。
-pub(crate) async fn teardown_threads(
-    threads: &mut std::collections::HashMap<String, ThreadSession>,
-) {
-    let drained: Vec<(String, ThreadSession)> = threads.drain().collect();
-    let mut process_managers = Vec::new();
-    let mut mcp_managers = Vec::new();
-    for (_, session) in &drained {
-        session.request_cancel_active_turn();
-        process_managers.push(Arc::clone(&session.process_manager));
-        if let Some(mcp) = &session.mcp {
-            mcp_managers.push(Arc::clone(mcp));
-        }
-    }
-    close_managers(process_managers, mcp_managers).await;
-    // 让 `drained` 活到 close 完成:中断发送端保持打开,driver 才看得到取消
-    // 信号,而不是与关闭的通道赛跑。
-    drop(drained);
 }
 
 /// 释放一个刚从活 `threads` 表移除的会话持有的 manager（若没有其它活会话共享）。

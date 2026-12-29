@@ -1053,10 +1053,9 @@ async fn app_server_exit_preserves_keep_processes() {
         .expect("start keep probe");
     let pid = started.pid.expect("probe pid");
 
+    // `h.shutdown().await` only returns after `serve()`'s teardown ran, so any
+    // (wrong) teardown action would already have happened.
     h.shutdown().await;
-
-    // Give teardown a moment to (wrongly) act, then assert it is still alive.
-    tokio::time::sleep(Duration::from_millis(150)).await;
     let alive = unix_pid_alive(pid);
     force_kill_pid(pid);
     let _ = held.shutdown().await;
