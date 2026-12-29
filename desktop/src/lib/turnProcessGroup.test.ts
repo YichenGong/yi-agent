@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { Item, ToolStatus } from "./protocol";
 import type { NoticeItem, ReasoningItem } from "./session";
-import { groupTranscriptByTurn, type TranscriptBlock } from "./turnProcessGroup";
+import {
+  groupTranscriptByTurn,
+  projectVisibleTranscript,
+  type TranscriptBlock,
+} from "./turnProcessGroup";
 
 type TranscriptItem = Item | NoticeItem | ReasoningItem;
 
@@ -298,5 +302,67 @@ describe("groupTranscriptByTurn", () => {
     const blocks = groupTranscriptByTurn(frozen, idle);
     expect(blocks).toHaveLength(1);
     expect(items.map((item) => item.id)).toEqual(snapshot);
+  });
+});
+
+describe("projectVisibleTranscript", () => {
+  it("returns empty projection for empty transcript", () => {
+    const proj = projectVisibleTranscript([], new Map(), 0);
+    expect(proj.visibleRawIndices).toEqual([]);
+    expect(proj.rawToVisible.length).toBe(0);
+  });
+
+  it("includes standalone items and excludes collapsed settled process items", () => {
+    const items = [
+      { type: "notice" as const, id: "n0", text: "banner" },
+      { type: "userMessage" as const, id: "user-t1", text: "q1" },
+      { type: "thinking" as const, id: "th1", text: "hmm", redacted: false },
+      { type: "toolCall" as const, id: "tc1", call_id: "c1", name: "bash", input: {}, status: "completed" as const },
+      { type: "agentMessage" as const, id: "a1", text: "done" },
+      { type: "notice" as const, id: "n1", text: "after" },
+    ];
+    const blocks = groupTranscriptByTurn(items, { turnActive: false, activeTurnId: null });
+    const proj = projectVisibleTranscript(blocks, new Map(), items.length);
+
+    expect(proj.visibleRawIndices).toEqual([0, 1, 4, 5]);
+    expect(Array.from(proj.rawToVisible)).toEqual([0, 1, -1, -1, 2, 3]);
+  });
+
+  it("includes active turn process items by default and hides them when manually collapsed", () => {
+    const items = [
+      { type: "userMessage" as const, id: "user-t1", text: "run kanban" },
+      { type: "thinking" as const, id: "th1", text: "step 1", redacted: false },
+      { type: "toolCall" as const, id: "tc1", call_id: "c1", name: "read", input: {}, status: "completed" as const },
+      { type: "agentMessage" as const, id: "a1", text: "working..." },
+    ];
+    const blocks = groupTranscriptByTurn(items, { turnActive: true, activeTurnId: "t1" });
+
+    const expandedProj = projectVisibleTranscript(blocks, new Map(), items.length);
+    expect(expandedProj.visibleRawIndices).toEqual([0, 1, 2, 3]);
+    expect(Array.from(expandedProj.rawToVisible)).toEqual([0, 1, 2, 3]);
+
+    const collapsedProj = projectVisibleTranscript(
+      blocks,
+      new Map([["user-t1", false]]),
+      items.length,
+    );
+    expect(collapsedProj.visibleRawIndices).toEqual([0]);
+    expect(Array.from(collapsedProj.rawToVisible)).toEqual([0, -1, -1, -1]);
+  });
+
+  it("includes manually expanded settled turn process items in ascending order", () => {
+    const items = [
+      { type: "userMessage" as const, id: "user-t1", text: "q1" },
+      { type: "thinking" as const, id: "th1", text: "t1", redacted: false },
+      { type: "agentMessage" as const, id: "a1", text: "r1" },
+      { type: "userMessage" as const, id: "user-t2", text: "q2" },
+      { type: "thinking" as const, id: "th2", text: "t2", redacted: false },
+      { type: "agentMessage" as const, id: "a2", text: "r2" },
+    ];
+    const blocks = groupTranscriptByTurn(items, { turnActive: false, activeTurnId: null });
+    const proj = projectVisibleTranscript(blocks, new Map([["user-t1", true]]), items.length);
+
+    expect(proj.visibleRawIndices).toEqual([0, 1, 2, 3, 5]);
+    expect(Array.from(proj.rawToVisible)).toEqual([0, 1, 2, 3, -1, 4]);
   });
 });

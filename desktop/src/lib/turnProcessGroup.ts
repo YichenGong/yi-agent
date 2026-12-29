@@ -219,3 +219,57 @@ export function groupTranscriptByTurn(
 
   return blocks;
 }
+
+/**
+ * 折叠模式下「当前实际可见（未被折叠隐藏）的条目」投影。
+ *
+ * 窗口化、spacer 高度估算、几何测量与位置索引都工作在这套可见坐标系上：
+ * - 被折叠的 `processIndices` 不进入 `visibleRawIndices`（对应 `rawToVisible[i] === -1`），
+ *   因此不占 spacer 高度，也不消耗 `maxMounted` DOM 预算；
+ * - 所有外部入口（搜索跳转 / 里程碑跳转 / 锚点恢复 / 底部收起）传入的原始 `items`
+ *   下标通过 `rawToVisible` O(1) 映射到可见下标。
+ */
+export interface VisibleTranscriptProjection {
+  /** 当前可见条目的原始 `items` 下标，严格升序、无重复。 */
+  visibleRawIndices: number[];
+  /** 长度等于 `itemCount`；原始下标对应的可见位置，被折叠隐藏则为 `-1`。 */
+  rawToVisible: Int32Array;
+}
+
+export function projectVisibleTranscript(
+  blocks: readonly TranscriptBlock[],
+  manualOverrides: ReadonlyMap<string, boolean>,
+  itemCount: number,
+): VisibleTranscriptProjection {
+  const safeCount = Math.max(0, itemCount);
+  const visibleRawIndices: number[] = [];
+  const rawToVisible = new Int32Array(safeCount).fill(-1);
+
+  const pushVisible = (rawIndex: number) => {
+    if (rawIndex < 0 || rawIndex >= safeCount) return;
+    rawToVisible[rawIndex] = visibleRawIndices.length;
+    visibleRawIndices.push(rawIndex);
+  };
+
+  for (const block of blocks) {
+    if (block.kind === "standalone") {
+      pushVisible(block.index);
+      continue;
+    }
+    pushVisible(block.userIndex);
+    const expanded = manualOverrides.get(block.groupKey) ?? block.isActive;
+    if (expanded) {
+      for (const index of block.processIndices) {
+        pushVisible(index);
+      }
+    }
+    if (block.finalReportIndex !== null) {
+      pushVisible(block.finalReportIndex);
+    }
+    for (const index of block.trailingIndices) {
+      pushVisible(index);
+    }
+  }
+
+  return { visibleRawIndices, rawToVisible };
+}
