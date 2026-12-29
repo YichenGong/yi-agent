@@ -342,14 +342,18 @@ export async function waitForPendingActivation(input: {
   }, noticeDelayMs);
 
   let waitTimer: TimerHandle | undefined;
-  const activated = await Promise.race([
-    input.activation,
-    new Promise<"timeout">((resolve) => {
-      waitTimer = setTimer(() => resolve("timeout"), timeoutMs);
-    }),
-  ]);
-  clearTimer(noticeTimer);
-  if (waitTimer !== undefined) clearTimer(waitTimer);
+  let activated: boolean | "timeout";
+  try {
+    activated = await Promise.race([
+      input.activation,
+      new Promise<"timeout">((resolve) => {
+        waitTimer = setTimer(() => resolve("timeout"), timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimer(noticeTimer);
+    if (waitTimer !== undefined) clearTimer(waitTimer);
+  }
 
   if (activated === "timeout") return { kind: "timeout", noticeShown };
   if (noticeShown) input.onClearNotice();

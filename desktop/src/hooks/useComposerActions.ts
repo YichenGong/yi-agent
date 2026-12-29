@@ -683,9 +683,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
       listSynced: listSyncedRef.current,
     });
     if (gate) {
-      setDraftError(
-        gate === "connecting" ? tr("app.connectingWait") : tr("app.syncingWait"),
-      );
+      setDraftError(sendGateMessage(gate));
       return false;
     }
     const files = attachmentsOverride ?? pending[DRAFT_ATTACHMENT_KEY] ?? [];

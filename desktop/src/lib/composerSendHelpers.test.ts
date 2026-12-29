@@ -4,6 +4,7 @@ import {
   buildSendInputParams,
   createOptimisticSendState,
   PREPARING_NOTICE_DELAY_MS,
+  PREPARING_WAIT_TIMEOUT_MS,
   pendingQuotesToWire,
   reconcileDraftModelAndEffort,
   rollbackOptimisticSend,
@@ -428,6 +429,32 @@ describe("rollbackOptimisticSend", () => {
     expect(view.draft).toBe("typed later");
   });
 
+  it("does not overwrite a non-empty draftLinks list when restoring", () => {
+    const newerLink: DraftInlineLink = {
+      id: "l2",
+      start: 0,
+      end: 1,
+      label: "n",
+      url: "https://example.com/newer",
+    };
+    const { store, view } = makeStore("", [newerLink]);
+    rollbackOptimisticSend({
+      store,
+      id: "t1",
+      text: "hello",
+      links: [{ id: "l1", start: 0, end: 1, label: "o", url: "https://example.com/old" }],
+      files: [],
+      quotes: [],
+      shouldRestoreDraft: true,
+      shouldRestorePending: false,
+      optimisticClearQuotes: false,
+      setPending: vi.fn(),
+      setPendingQuotes: vi.fn(),
+    });
+    expect(view.draftLinks).toEqual([newerLink]);
+    expect(view.draft).toBe("");
+  });
+
   it("restores files and quotes only when those lists are still empty", () => {
     const { store } = makeStore("");
     const files = [
@@ -458,10 +485,19 @@ describe("rollbackOptimisticSend", () => {
     expect(setPending).toHaveBeenCalled();
     expect(setPendingQuotes).toHaveBeenCalled();
 
-    // non-empty: keep the user's newer additions
+    // non-empty: keep the user's newer additions (identity preserved)
+    const newerFiles: PendingAttachment[] = [
+      { path: "/tmp/newer.txt", name: "newer.txt", size: 1, kind: "document" },
+    ];
+    const prevPending = { t1: newerFiles };
     const setPending2 = vi.fn(
       (updater: (p: Record<string, PendingAttachment[]>) => Record<string, PendingAttachment[]>) =>
-        updater({ t1: files }),
+        updater(prevPending),
+    );
+    const prevQuotes = { t1: quotes };
+    const setPendingQuotes2 = vi.fn(
+      (updater: (p: Record<string, PendingQuote[]>) => Record<string, PendingQuote[]>) =>
+        updater(prevQuotes),
     );
     rollbackOptimisticSend({
       store,
@@ -472,11 +508,12 @@ describe("rollbackOptimisticSend", () => {
       quotes,
       shouldRestoreDraft: false,
       shouldRestorePending: true,
-      optimisticClearQuotes: false,
+      optimisticClearQuotes: true,
       setPending: setPending2,
-      setPendingQuotes: vi.fn(),
+      setPendingQuotes: setPendingQuotes2,
     });
-    expect(setPending2.mock.results[0]?.value).toEqual({ t1: files });
+    expect(setPending2.mock.results[0]?.value).toBe(prevPending);
+    expect(setPendingQuotes2.mock.results[0]?.value).toBe(prevQuotes);
   });
 });
 
@@ -568,9 +605,30 @@ describe("waitForPendingActivation", () => {
       clearTimer: t.clearTimer as (h: unknown) => void,
     });
     await Promise.resolve();
-    const waitHandle = [...t.timers.keys()][1]!;
-    t.fire(waitHandle);
+    const timers = [...t.timers.entries()];
+    expect(timers[0]?.[1].ms).toBe(PREPARING_NOTICE_DELAY_MS);
+    expect(timers[1]?.[1].ms).toBe(PREPARING_WAIT_TIMEOUT_MS);
+    t.fire(timers[1]![0]);
     await expect(p).resolves.toEqual({ kind: "timeout", noticeShown: false });
+  });
+
+  it("reports noticeShown=true when the timeout fires after the notice", async () => {
+    const t = fakeTimers();
+    const activation = new Promise<boolean>(() => {});
+    const p = waitForPendingActivation({
+      activation,
+      isStillWaiting: () => true,
+      hasPending: () => true,
+      onNotice: () => true,
+      onClearNotice: vi.fn(),
+      setTimer: t.setTimer,
+      clearTimer: t.clearTimer as (h: unknown) => void,
+    });
+    await Promise.resolve();
+    const handles = [...t.timers.keys()];
+    t.fire(handles[0]!);
+    t.fire(handles[1]!);
+    await expect(p).resolves.toEqual({ kind: "timeout", noticeShown: true });
   });
 
   it("reports rejection and abandonment distinctly", async () => {
