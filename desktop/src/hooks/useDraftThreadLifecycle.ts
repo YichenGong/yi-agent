@@ -80,6 +80,12 @@ export interface UseDraftThreadLifecycleDeps {
   ) => void;
   /** 旁支会话句柄（草稿进入要退出旁支）。 */
   sideSessionRef: { current: { closeSide: (reason?: string) => void } };
+  /**
+   * 导航代数递增（切会话 / 切项目 / 切槽位都会递增；进入草稿也是一次导航）。
+   * 让旧会话桶里残留的 `side_chat` 标签收敛（spec §4.2.4），并作废在途
+   * `side/open` 回包。
+   */
+  bumpNavRev?: () => void;
   /** 会话存储（草稿进入要清选中）。 */
   store: ThreadStore;
   /** 子代理轨迹（草稿进入要收起轨迹视图）。 */
@@ -103,6 +109,7 @@ export function useDraftThreadLifecycle({
   setPending,
   setPendingQuotes,
   sideSessionRef,
+  bumpNavRev,
   store,
   trace,
   draftAttachments = [],
@@ -131,6 +138,10 @@ export function useDraftThreadLifecycle({
     // 与切会话同款：新建草稿也是导航，活动旁问要退出并销毁（迟到的 `side/open`
     // 回包不得把用户拽回旁支，且草稿首页要求 `conversation.kind === "main"`）。
     sideSessionRef.current.closeSide("new-draft");
+    // 与切会话同款：草稿也是导航。`navRev` 递增让旧会话桶里残留的 `side_chat`
+    // 标签收敛（`opening` 阶段进入草稿 / 打开失败后标签仍在时，`prevSideIdRef`
+    // 的「非空 → 空」判据捕不到）。
+    bumpNavRev?.();
     sess.setPanelOpen(false);
     trace.controller.close();
     setKanbanProject(null);

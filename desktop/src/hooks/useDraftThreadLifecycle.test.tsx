@@ -41,6 +41,7 @@ interface Harness {
   setCurrentId: ReturnType<typeof vi.fn>;
   setPanelOpen: ReturnType<typeof vi.fn>;
   closeSide: ReturnType<typeof vi.fn>;
+  bumpNavRev: ReturnType<typeof vi.fn>;
   closeTrace: ReturnType<typeof vi.fn>;
   ensureDraftCwd: ReturnType<typeof vi.fn>;
   request: ReturnType<typeof vi.fn>;
@@ -85,6 +86,7 @@ function makeHarness(
   const setCurrentId = vi.fn();
   const setPanelOpen = vi.fn();
   const closeSide = vi.fn();
+  const bumpNavRev = vi.fn();
   const closeTrace = vi.fn();
   const request = vi.fn();
   const client = overrides.client === undefined
@@ -109,6 +111,7 @@ function makeHarness(
     setPending,
     setPendingQuotes,
     sideSessionRef: { current: { closeSide } },
+    bumpNavRev,
     store,
     trace: { controller: { close: closeTrace } },
     get draftAttachments() {
@@ -132,6 +135,7 @@ function makeHarness(
     setCurrentId,
     setPanelOpen,
     closeSide,
+    bumpNavRev,
     closeTrace,
     ensureDraftCwd,
     request,
@@ -273,6 +277,9 @@ describe("useDraftThreadLifecycle", () => {
       expect(h.store.currentId).toBeNull();
       expect(h.setCurrentId).toHaveBeenCalledWith(null);
       expect(h.closeSide).toHaveBeenCalledWith("new-draft");
+      // 进入草稿也是一次导航：`navRev` 递增让旧会话桶里的 `side_chat` 标签收敛
+      // （spec §4.2.4；`opening` 阶段或打开失败后 `prevSideIdRef` 捕不到）。
+      expect(h.bumpNavRev).toHaveBeenCalledTimes(1);
       expect(h.setPanelOpen).toHaveBeenCalledWith(false);
       expect(h.closeTrace).toHaveBeenCalledTimes(1);
       expect(h.setKanbanProject).toHaveBeenLastCalledWith(null);

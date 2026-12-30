@@ -1631,6 +1631,7 @@ export default function App() {
     draftAttachments: pending[DRAFT_ATTACHMENT_KEY],
     draftQuotes: pendingQuotes[DRAFT_ATTACHMENT_KEY],
     sideSessionRef,
+    bumpNavRev,
     store,
     trace,
   });
@@ -3134,6 +3135,17 @@ export default function App() {
   const handshakeRef = useRef<(client: RpcClient) => Promise<void>>(async () => {});
 
   /**
+   * 切槽位前的会话收尾（spec §4.2.4「切槽位」）：先销毁当前旁问（`side/close`
+   * 必须发给**旧槽位**的连接，`useSlotSwitching` 会在切换活动客户端之前调用），
+   * 再递增 `navRev` 让所有会话桶里的 `side_chat` 标签收敛（覆盖 `opening` 阶段
+   * 切走时 `active` 仍为 null、`prevSideIdRef` 捕不到的情况）。
+   */
+  const leaveSlotForSide = useCallback(() => {
+    sideSessionRef.current.closeSide("slot-switch");
+    bumpNavRev();
+  }, [bumpNavRev]);
+
+  /**
    * 切到另一个环境（本机 ↔ 某台 SSH 服务器）的**唯一**入口。
    *
    * 整段「按依赖顺序切换外部资源」的逻辑搬进 `hooks/useSlotSwitching.ts`：
@@ -3157,6 +3169,7 @@ export default function App() {
     setRemoteNeedsModels,
     setCurrentError,
     onClearDraft: clearDraftState,
+    onLeaveSlot: leaveSlotForSide,
   });
 
   const switchSlotRef = useRef<(slot: Slot) => Promise<void>>(async () => {});

@@ -9313,6 +9313,55 @@ describe("App 旁支视图", () => {
     );
   });
 
+  /**
+   * 切槽位（本机 ↔ 远端，spec §4.2.4「切槽位」）：旁问属于旧槽位，必须先在
+   * **旧连接**上 `side/close` 销毁，并把所有会话桶里的 `side_chat` 标签收敛掉。
+   * 漏掉这一步的话切过去后旧旁问仍活着，之后再关会把 `side/close` 发给新槽位。
+   */
+  it("closes the side session on the old slot and removes the side_chat tab when switching slots", async () => {
+    const GPU = { id: "gpu-1", label: "构建机", host: "dev@build-box" };
+    state.remote.enabled = true;
+    state.remote.servers = [GPU];
+    await readyWithSide();
+    const switcher = () => screen.getByRole("button", { name: "切换环境" });
+
+    // 先把两个槽位都连上（本机已有连接，远端建一次），再切回本机。这样下面那次
+    // 本机 → 远端走的是「目标槽位客户端已存在、不握手」的直达收尾路径——切向一个
+    // 尚未建连的槽位会触发握手恢复 `selectThread → closeSide("session-switch")`，
+    // 那是另一条路径，会掩盖本用例要测的「切槽位收尾」。
+    fireEvent.click(switcher());
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /构建机/ }));
+    await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
+    const local = clients[0];
+    const remote = clients[clients.length - 1];
+    expect(remote).not.toBe(local);
+    fireEvent.click(switcher());
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /本机/ }));
+    await waitFor(() => expect(switcher().textContent).toContain("本机"));
+
+    // 在本机槽位开一条旁问。
+    await waitFor(() => expect(screen.queryByTestId("side-chat-panel")).toBeNull());
+    await command("/side");
+    await waitSidePanel();
+    expect(document.querySelector('[data-tab-kind="side_chat"]')).toBeTruthy();
+
+    // 切到远端槽位：`side/close` 必须落在旧槽位（本机）的连接上，不能发给切过去后
+    // 的远端连接；所有会话桶里的 `side_chat` 标签一并移除，旁问面板随之消失。
+    local.requests.length = 0;
+    remote.requests.length = 0;
+    fireEvent.click(switcher());
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /构建机/ }));
+    await waitFor(() => expect(switcher().textContent).toContain("构建机"));
+    await waitFor(() =>
+      expect(local.requests.some((r) => r.method === "side/close")).toBe(true),
+    );
+    expect(remote.requests.some((r) => r.method === "side/close")).toBe(false);
+    await waitFor(() =>
+      expect(document.querySelector('[data-tab-kind="side_chat"]')).toBeNull(),
+    );
+    await waitFor(() => expect(screen.queryByTestId("side-chat-panel")).toBeNull());
+  });
+
   it("lets a read-only device open nothing and refuses a question", async () => {
     // Observe：单活模型已删除旁观入口。只读设备连 `/side` 都不能开，
     // 带问题更必须当场拒绝并保留原文（spec §7「去掉 Observe 旁观入口」）。

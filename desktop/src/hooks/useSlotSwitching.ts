@@ -53,6 +53,14 @@ export interface UseSlotSwitchingDeps {
   setCurrentError: (message: string) => void;
   /** 切槽位时退出新建草稿态（可选，省略时等同无草稿）。 */
   onClearDraft?: () => void;
+  /**
+   * 切槽位前的会话收尾（可选）。在改写 `activeSlotRef` / 切换活动客户端**之前**
+   * 调用，这样收尾里的 `side/close` 仍发给**旧槽位**的连接；并应递增 `navRev`
+   * 让旧会话桶里的 `side_chat` 标签收敛（spec §4.2.4）。
+   *
+   * 必须保持引用稳定（refs / `useCallback([])`），否则 `switchSlot` 身份会抖动。
+   */
+  onLeaveSlot?: () => void;
 }
 
 export function useSlotSwitching({
@@ -73,10 +81,15 @@ export function useSlotSwitching({
   setRemoteNeedsModels,
   setCurrentError,
   onClearDraft,
+  onLeaveSlot,
 }: UseSlotSwitchingDeps): (target: Slot) => Promise<void> {
   return useCallback(
     async (target: Slot): Promise<void> => {
       if (target === activeSlotRef.current) return;
+      // 离开旧槽位：销毁旁问并发起导航清理。必须早于下面改写 `activeSlotRef` 与
+      // `syncActiveClientRef`——旁问属于旧槽位，`side/close` 必须发给旧连接
+      // （spec §4.2.4「切槽位」）。幂等：target 等于当前槽位时已早退。
+      onLeaveSlot?.();
       onClearDraft?.();
       const previous = activeSlotRef.current;
       // 本次切换的序号。建连/握手都要 `await`（远端可能等安装），期间用户完全
