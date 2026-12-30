@@ -107,15 +107,9 @@ impl BoardService {
             return Ok(false);
         }
 
-        let candidate: Option<(CardId, PathBuf, PathBuf)> =
-            persist::with_board(&self.state_dir, |board| {
-                Ok(board.next_startable().and_then(|card_id| {
-                    board
-                        .get(&card_id)
-                        .map(|card| (card_id, card.spec_path.clone(), card.plan_path.clone()))
-                }))
-            })?;
-        let Some((card_id, spec_path, plan_path)) = candidate else {
+        let candidate: Option<CardId> =
+            persist::with_board(&self.state_dir, |board| Ok(board.next_startable()))?;
+        let Some(card_id) = candidate else {
             return Ok(true);
         };
 
@@ -153,17 +147,7 @@ impl BoardService {
                     inner,
                     card_id: worker_card_id.clone(),
                 };
-                let built =
-                    ensure_worktree(&project_root, &worker_card_id, &branch).and_then(|path| {
-                        crate::worktree::sync_card_docs_into_worktree(
-                            &project_root,
-                            &path,
-                            &spec_path,
-                            &plan_path,
-                        )?;
-                        Ok(path)
-                    });
-                if let Err(error) = built {
+                if let Err(error) = ensure_worktree(&project_root, &worker_card_id, &branch) {
                     let reason = format!("worktree for {} failed: {error}", worker_card_id);
                     let _ = persist::with_board(&state_dir, |board| {
                         // 仅当卡片仍处于 Queued 时标 Failed，避免覆盖期间人工操作。
@@ -244,8 +228,6 @@ impl BoardService {
         struct ClaimedCard {
             card_id: CardId,
             title: String,
-            spec_path: PathBuf,
-            plan_path: PathBuf,
         }
 
         // 阶段 1：短 `board.lock` 认领并落盘 `Running`（无 Inner、无 git 子进程）。
@@ -261,16 +243,7 @@ impl BoardService {
                 return Ok(None);
             };
             let title = title_for(board, &card_id);
-            let (spec_path, plan_path) = board
-                .get(&card_id)
-                .map(|card| (card.spec_path.clone(), card.plan_path.clone()))
-                .unwrap_or_default();
-            Ok(Some(ClaimedCard {
-                card_id,
-                title,
-                spec_path,
-                plan_path,
-            }))
+            Ok(Some(ClaimedCard { card_id, title }))
         })?;
         let Some(claimed) = claimed else {
             drop(lease);
@@ -284,15 +257,6 @@ impl BoardService {
         // 整个 daemon 这一拍都被一次 git 调用拖住。
         let branch = format!("kanban/{}", slugify(&claimed.card_id));
         let workdir_result = ensure_worktree(&self.project_root, &claimed.card_id, &branch)
-            .and_then(|path| {
-                crate::worktree::sync_card_docs_into_worktree(
-                    &self.project_root,
-                    &path,
-                    &claimed.spec_path,
-                    &claimed.plan_path,
-                )?;
-                Ok(path)
-            })
             .map_err(|error| error.to_string());
 
         // 阶段 3：短 `board.lock` 落账（写 workdir 或标 Failed），再短锁 Inner
