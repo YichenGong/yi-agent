@@ -14,6 +14,12 @@ struct FakeBoard {
 impl FakeBoard {
     /// 在一个临时项目里写下看板清单，并在清单声明的 socket 上起假看板。
     fn serve(project: &Path, reply: &'static [u8]) -> Self {
+        Self::serve_with_reply(project, reply.to_vec())
+    }
+
+    /// 同上，但应答在运行期才拼好（`kanban/cancelCard` 的 `thread_id` 必须先
+    /// 由 `thread/start` 得到，再嵌进看板应答）。
+    fn serve_with_reply(project: &Path, reply: Vec<u8>) -> Self {
         let socket = write_manifest_with_socket(project);
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let request = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
@@ -26,7 +32,7 @@ impl FakeBoard {
                 .read_line(&mut line)
                 .unwrap();
             *seen.lock().unwrap_or_else(|p| p.into_inner()) = line;
-            stream.write_all(reply).unwrap();
+            stream.write_all(&reply).unwrap();
             stream.write_all(b"\n").unwrap();
         });
         Self {
@@ -948,5 +954,243 @@ async fn set_deps_forwards_an_empty_list_as_clear() {
         "an empty list means `clear`, not `missing`: {frame}"
     );
     assert!(v.get("error").is_none(), "{v}");
+    h.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// `kanban/cancelCard`：取消卡片并尽力中止关联执行会话。
+//
+// 宿主做两件事：把 `cancel_card` 转发给看板（拿回 `{status, thread_id}`），
+// 若卡片已 `cancelled` 且带 `thread_id`，再尽力中断该会话的活跃 turn。
+// 中断侧的任何失败都不得把已落盘的取消变成 RPC 错误。
+// ---------------------------------------------------------------------------
+
+/// `Observe` 不能取消卡片：`insufficient_scope`（-32014），且不传参数——
+/// 拒绝理由必须是权限而不是参数。
+#[tokio::test(flavor = "multi_thread")]
+async fn observe_scope_cannot_cancel_a_card() {
+    let mut h = Harness::with_scope(Scope::Observe).await;
+    initialize(&mut h).await;
+
+    h.send(
+        &serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "kanban/cancelCard", "params": {} })
+            .to_string(),
+    )
+    .await;
+    let v = read_response(&mut h, 2).await;
+    assert_eq!(
+        v["error"]["code"], -32014,
+        "`kanban/cancelCard` must be refused for scope Observe: {v}"
+    );
+    assert!(
+        v.get("result").is_none(),
+        "a refused write must not carry a result: {v}"
+    );
+    h.shutdown().await;
+}
+
+/// 未登记项目与坏参数都在连 socket 之前被拒（-32602）。
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_card_refuses_bad_params_and_unknown_projects_before_connecting() {
+    let project = tempfile::tempdir().unwrap();
+    let project_dir = project.path().canonicalize().unwrap();
+    let socket = write_manifest_with_socket(&project_dir);
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let mut h = control_harness_with_project(&project_dir, true).await;
+    for (id, params, expected) in [
+        (
+            10u64,
+            serde_json::json!({ "cardId": "c1" }),
+            "`project` is required",
+        ),
+        (
+            11,
+            serde_json::json!({ "project": project_dir }),
+            "`cardId` is required",
+        ),
+    ] {
+        h.send(
+            &serde_json::json!({
+                "jsonrpc": "2.0", "id": id, "method": "kanban/cancelCard", "params": params,
+            })
+            .to_string(),
+        )
+        .await;
+        let v = read_response(&mut h, id).await;
+        assert_eq!(v["error"]["code"], -32602, "id {id}: {v}");
+        let message = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(expected), "id {id}: {v}");
+    }
+
+    let unknown_dir = tempfile::tempdir().unwrap();
+    let unknown = unknown_dir.path().canonicalize().unwrap();
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": 21, "method": "kanban/cancelCard",
+            "params": { "project": unknown, "cardId": "c1" },
+        })
+        .to_string(),
+    )
+    .await;
+    let v = read_response(&mut h, 21).await;
+    assert_eq!(v["error"]["code"], -32602, "{v}");
+    let message = v["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("未知项目"), "{v}");
+
+    assert!(
+        listener.accept().is_err(),
+        "a rejected request must never touch the board socket"
+    );
+    h.shutdown().await;
+}
+
+/// 看板回 `cancelled` + `thread_id: null`：原样转成
+/// `{status: "cancelled", sessionInterrupted: false}`，并证明转发的方法名与
+/// 参数键是看板侧的 `cancel_card` / `card_id`。
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_card_forwards_and_reports_no_session_when_thread_id_is_null() {
+    let project = tempfile::tempdir().unwrap();
+    let project_dir = project.path().canonicalize().unwrap();
+    let board = FakeBoard::serve(
+        &project_dir,
+        br#"{"type":"plugin.result","value":{"status":"cancelled","thread_id":null}}"#,
+    );
+
+    let mut h = control_harness_with_project(&project_dir, true).await;
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "kanban/cancelCard",
+            "params": { "project": project_dir, "cardId": "card-7" },
+        })
+        .to_string(),
+    )
+    .await;
+    let v = read_response(&mut h, 3).await;
+
+    let frame = board.received();
+    assert_eq!(
+        frame["method"], "cancel_card",
+        "the RPC name must be translated to the board's method: {frame}"
+    );
+    assert_eq!(
+        frame["params"],
+        serde_json::json!({ "card_id": "card-7" }),
+        "the board must receive exactly the card id under its own key: {frame}"
+    );
+    assert!(v.get("error").is_none(), "cancel must succeed: {v}");
+    assert_eq!(
+        v["result"],
+        serde_json::json!({ "status": "cancelled", "sessionInterrupted": false }),
+        "no thread means nothing was interrupted: {v}"
+    );
+    h.shutdown().await;
+}
+
+/// 看板回 `denied`：原样透传（含 `reason`），绝不改写、也不动任何会话。
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_card_relays_denied_verbatim() {
+    let project = tempfile::tempdir().unwrap();
+    let project_dir = project.path().canonicalize().unwrap();
+    let reply = serde_json::json!({
+        "type": "plugin.result",
+        "value": { "status": "denied", "reason": "卡片正在合并，不能取消" },
+    })
+    .to_string();
+    let board = FakeBoard::serve_with_reply(&project_dir, reply.into_bytes());
+
+    let mut h = control_harness_with_project(&project_dir, true).await;
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "kanban/cancelCard",
+            "params": { "project": project_dir, "cardId": "card-7" },
+        })
+        .to_string(),
+    )
+    .await;
+    let v = read_response(&mut h, 3).await;
+    let _ = board.received();
+
+    assert!(v.get("error").is_none(), "{v}");
+    assert_eq!(
+        v["result"],
+        serde_json::json!({ "status": "denied", "reason": "卡片正在合并，不能取消" }),
+        "a denied answer must be relayed verbatim: {v}"
+    );
+    h.shutdown().await;
+}
+
+/// 有活跃会话时：看板回 `cancelled` + 该会话的 thread_id，RPC 在**返回之前**
+/// 已把中断送进 driver 通道，应答带 `sessionInterrupted: true`。
+///
+/// 端到端压住三点：`thread_id` 真的被拿来查内存会话表、`active_turn_id` 真的
+/// 被投进 `interrupt_tx`、以及「中断发生在应答之前」（不是 fire-and-forget）。
+/// provider 永远挂起，所以活跃 turn 在被中断前不会自己结束。
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_card_interrupts_the_active_session_attached_to_the_card() {
+    let project = tempfile::tempdir().unwrap();
+    let project_dir = project.path().canonicalize().unwrap();
+
+    // 先起 harness、建好项目里的 thread，拿到真实 thread_id；再看板才能回它。
+    let mut h = control_harness_with_project(&project_dir, true).await;
+    let tid = rpc(&mut h, 20, "thread/start", serde_json::json!({})).await["result"]["thread_id"]
+        .as_str()
+        .expect("thread/start must return a thread_id")
+        .to_string();
+
+    h.send(
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":21,"method":"turn/start","params":{{"threadId":"{tid}","input":[{{"type":"text","text":"hi"}}]}}}}"#
+        ),
+    )
+    .await;
+    // 等 `turn/started`：它只在 `active_turn_id` 占位之后才发。
+    let started = h
+        .read_matching(256, |v| {
+            v.get("method").and_then(|m| m.as_str()) == Some("turn/started")
+        })
+        .await;
+    assert_eq!(started["params"]["thread_id"], tid);
+
+    let reply = serde_json::json!({
+        "type": "plugin.result",
+        "value": { "status": "cancelled", "thread_id": tid },
+    });
+    let board = FakeBoard::serve_with_reply(&project_dir, reply.to_string().into_bytes());
+
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "kanban/cancelCard",
+            "params": { "project": project_dir, "cardId": "card-7" },
+        })
+        .to_string(),
+    )
+    .await;
+    let v = read_response(&mut h, 22).await;
+    let _ = board.received();
+
+    assert!(v.get("error").is_none(), "{v}");
+    assert_eq!(
+        v["result"],
+        serde_json::json!({ "status": "cancelled", "sessionInterrupted": true }),
+        "an active turn must be reported as interrupted: {v}"
+    );
+
+    // 中断确实送到 driver：该轮以 `interrupted` 收尾。
+    let completed = read_notification(&mut h, "turn/completed").await;
+    assert_eq!(
+        completed["params"]["status"], "interrupted",
+        "the active turn must have been interrupted by the cancel RPC: {completed}"
+    );
+
+    // 消掉挂起的 turn/start 应答（id 21），让 harness 干净收尾。
+    let _ = read_response(&mut h, 21).await;
     h.shutdown().await;
 }

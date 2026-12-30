@@ -228,6 +228,94 @@ pub(crate) async fn handle(
                 .respond(id, outcome.map_err(crate::protocol::RpcError::internal))
                 .await?;
         }
+        // 取消一张卡（spec §4）：把 `cancel_card` 转发给项目看板，成功后若返回
+        // 关联的执行会话 `thread_id`，再尽力中断那个会话的活跃 turn。
+        //
+        // 写操作（看板会改卡状态、停掉执行中的会话），要求 `Control`。能不能取消
+        // （卡是否在跑、是否在合并等）由看板判断，宿主只做搬运与「卡已取消 → 顺手
+        // 停掉还在跑的会话」这两件事；中断侧是尽力而为，任何失败都不回滚已落盘的
+        // `cancelled`，更不会把这次调用变成错误。
+        "kanban/cancelCard" => {
+            if !state
+                .require_scope(&id, crate::protocol::Scope::Control)
+                .await?
+            {
+                return Ok(Flow::Continue);
+            }
+            let (project, card_id) = match parse_card_command_params(&req.params) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    state
+                        .err(id, crate::protocol::RpcError::invalid_params(error))
+                        .await?;
+                    return Ok(Flow::Continue);
+                }
+            };
+            if !state
+                .workspaces
+                .list()
+                .iter()
+                .any(|known| known == &project)
+            {
+                state
+                    .err(
+                        id,
+                        crate::protocol::RpcError::invalid_params(format!("未知项目：{project}")),
+                    )
+                    .await?;
+                return Ok(Flow::Continue);
+            }
+            let forwarded = serde_json::json!({ "card_id": card_id });
+            let switch_on = (state.kanban_gate)();
+            let outcome = tokio::task::spawn_blocking(move || {
+                ops::query_project_command(
+                    Path::new(&project),
+                    switch_on,
+                    "cancel_card",
+                    &forwarded,
+                    BOARD_TIMEOUT,
+                )
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("看板操作任务失败：{error}")));
+
+            match outcome {
+                Ok(value) => {
+                    if value.get("status").and_then(serde_json::Value::as_str) == Some("cancelled")
+                    {
+                        let thread_id = value
+                            .get("thread_id")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|tid| !tid.is_empty());
+                        let session_interrupted = match thread_id {
+                            Some(tid) => {
+                                best_effort_interrupt_thread(state.runtimes, state.threads, tid)
+                                    .await
+                            }
+                            None => false,
+                        };
+                        state
+                            .ok(
+                                id,
+                                serde_json::json!({
+                                    "status": "cancelled",
+                                    "sessionInterrupted": session_interrupted,
+                                }),
+                            )
+                            .await?;
+                    } else {
+                        // `denied` 等看板结论原样透传（含 `reason`）。
+                        state.ok(id, value).await?;
+                    }
+                }
+                Err(error) => {
+                    state
+                        .err(id, crate::protocol::RpcError::internal(error))
+                        .await?;
+                }
+            }
+        }
         // 在线恢复一条不确定的合并（spec §3.3 B）。与 `mergeRequest` 同一套
         // Control 权限、已登记项目校验与转发模式；真正的四条拒绝理由（必须是
         // uncertain、卡号/动作号对上、主仓库 git 干净、Running 卡必须给结论）
@@ -784,6 +872,50 @@ fn parse_merge_recover_params(params: &serde_json::Value) -> Result<MergeRecover
         action_id: required("actionId")?,
         target_state,
     })
+}
+
+/// 卡片被取消后，尽力中止关联执行会话的子 agent 与活跃 turn。
+///
+/// 任何失败（会话未加载、已空闲、通道已关闭）都不应回滚已落盘的 `cancelled` 状态，
+/// 仅记录日志并返回 `false`（表示没有需要/成功打断的活跃执行）。
+async fn best_effort_interrupt_thread(
+    runtimes: &crate::server::ProjectRuntimes,
+    threads: &std::collections::HashMap<String, crate::session::ThreadSession>,
+    thread_id: &str,
+) -> bool {
+    let mut interrupted = false;
+    match crate::server::cancel_thread_children(runtimes, threads, thread_id, true).await {
+        Ok(crate::server::ThreadCancelOutcome::Cancelled(count)) if count > 0 => {
+            interrupted = true;
+        }
+        Ok(_) => {}
+        Err(cause) => {
+            tracing::warn!(
+                thread_id = %thread_id,
+                error = %cause,
+                "kanban/cancelCard: failed to cancel subagents; continuing"
+            );
+        }
+    }
+    if let Some(session) = threads.get(thread_id)
+        && let Some(turn_id) = session.active_turn_id.clone()
+    {
+        match session.interrupt_tx.try_send(turn_id) {
+            Ok(()) => {
+                interrupted = true;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    thread_id = %thread_id,
+                    error = %error,
+                    "kanban/cancelCard: interrupt_tx send failed; falling back to cancel token"
+                );
+                session.request_cancel_active_turn();
+                interrupted = true;
+            }
+        }
+    }
+    interrupted
 }
 
 /// `kanban/mergeRecover` 解析后的入参。字段名用 snake_case，与看板的
@@ -1718,5 +1850,79 @@ mod tests {
         assert_eq!(err.code, -32602);
         let path = yi_agent_kanban_core::layout::global_settings_path_in(dir.path()).unwrap();
         assert!(!path.exists(), "invalid write must not touch disk");
+    }
+
+    /// 仅供 `best_effort_interrupt_thread` 用的最小 `ThreadSession`：其余字段
+    /// 只为把 struct 填满（与 `server/evict_idle_tests.rs` 的 `test_session` 同款）。
+    fn test_session_with_interrupt(
+        thread_id: &str,
+        turn: Option<&str>,
+        interrupt_tx: tokio::sync::mpsc::Sender<String>,
+    ) -> crate::session::ThreadSession {
+        let (prompt_tx, _prompt_rx) = tokio::sync::mpsc::channel(1);
+        let (interject_tx, _interject_rx) = tokio::sync::mpsc::channel(1);
+        let (session_tx, _session_rx) = tokio::sync::mpsc::channel(1);
+        crate::session::ThreadSession {
+            thread_id: thread_id.to_string(),
+            cwd: std::env::temp_dir().display().to_string(),
+            model: "test".to_string(),
+            active_turn_id: turn.map(str::to_string),
+            persistent_mode: crate::session::empty_persistent_mode_controller(),
+            side_source: None,
+            yolo: yi_agent_core::autonomy::YoloSwitch::new(false),
+            detected_urls: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            process_manager: yi_agent_tools::ProcessManager::new(std::env::temp_dir()),
+            mcp: None,
+            prompt_tx,
+            interrupt_tx,
+            interject_tx,
+            in_flight_interjections: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            session_tx,
+            store: std::sync::Arc::new(
+                crate::thread_store::ThreadStore::new(&std::env::temp_dir()),
+            ),
+            status: std::sync::Arc::new(std::sync::Mutex::new(crate::protocol::ThreadStatus::Idle)),
+            subagent_tx: tokio::sync::watch::channel(crate::protocol::SubagentTotals::default()).0,
+            writer_lock: None,
+            live_session: None,
+            context_inspector: crate::session::empty_context_inspector(),
+        }
+    }
+
+    /// 尽力中止的三个象限：未加载 → `false` 且不报错；活跃 → 把 `active_turn_id`
+    /// 送进 `interrupt_tx` 并回 `true`；空闲 → `false` 且不投递。
+    ///
+    /// 这里的关键语义是「尽力」：未加载的线程在项目 runtime 表里找不到绑定，
+    /// `cancel_thread_children` 必然报错——这条用例钉住该错误只被日志吞掉，
+    /// 绝不向上冒泡（否则会回滚已经落盘的 `cancelled` 状态）。
+    #[tokio::test]
+    async fn best_effort_interrupt_thread_sends_active_turn_id_and_handles_missing_thread() {
+        let mut threads: std::collections::HashMap<String, crate::session::ThreadSession> =
+            std::collections::HashMap::new();
+        let runtimes: crate::server::ProjectRuntimes =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+
+        // 1) 未加载的线程：返回 false，不报错。
+        assert!(!best_effort_interrupt_thread(&runtimes, &threads, "missing-thread").await);
+
+        // 2) 已加载且有活跃 turn：发送 turn_id 并返回 true。
+        let (interrupt_tx, mut interrupt_rx) = tokio::sync::mpsc::channel::<String>(4);
+        threads.insert(
+            "thr-active".to_string(),
+            test_session_with_interrupt("thr-active", Some("turn-42"), interrupt_tx),
+        );
+        assert!(best_effort_interrupt_thread(&runtimes, &threads, "thr-active").await);
+        assert_eq!(interrupt_rx.try_recv().ok().as_deref(), Some("turn-42"));
+
+        // 3) 已加载但空闲（active_turn_id == None）：返回 false，不投递。
+        let (idle_tx, mut idle_rx) = tokio::sync::mpsc::channel::<String>(4);
+        threads.insert(
+            "thr-idle".to_string(),
+            test_session_with_interrupt("thr-idle", None, idle_tx),
+        );
+        assert!(!best_effort_interrupt_thread(&runtimes, &threads, "thr-idle").await);
+        assert!(idle_rx.try_recv().is_err());
     }
 }
