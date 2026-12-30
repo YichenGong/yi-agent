@@ -71,7 +71,7 @@ function Diagnostics({ detail }: { detail: string }) {
 }
 
 /** 某张卡正在进行的动作，用于挡住重复点击并切换按钮文案。 */
-type PendingAction = "request" | "cancel" | "resume";
+type PendingAction = "request" | "cancel" | "resume" | "cancelCard";
 
 /** 合并动作的应答形状：被拒时后端给 `reason`，用来解释为什么不能合并。 */
 type MergeActionResult = { status?: string; reason?: string } | null | undefined;
@@ -293,7 +293,11 @@ export function ProjectKanban({
     async (
       cardId: string,
       kind: PendingAction,
-      method: "kanban/mergeRequest" | "kanban/mergeCancel" | "kanban/resumeStale",
+      method:
+        | "kanban/mergeRequest"
+        | "kanban/mergeCancel"
+        | "kanban/resumeStale"
+        | "kanban/cancelCard",
       deniedFallback: string,
     ) => {
       if (pendingCards[cardId]) return;
@@ -352,6 +356,13 @@ export function ProjectKanban({
   const handleResumeStale = useCallback(
     (cardId: string) => {
       void runAction(cardId, "resume", "kanban/resumeStale", t("kanban.resume.failed"));
+    },
+    [runAction, t],
+  );
+
+  const handleCancelCard = useCallback(
+    (cardId: string) => {
+      void runAction(cardId, "cancelCard", "kanban/cancelCard", t("kanban.card.cancelFailed"));
     },
     [runAction, t],
   );
@@ -759,6 +770,7 @@ export function ProjectKanban({
         onMergeRequest={handleMergeRequest}
         onMergeCancel={handleMergeCancel}
         onResumeStale={handleResumeStale}
+        onCancelCard={handleCancelCard}
       />
       <KanbanActivityModal
         open={activityOpen && isReadyBoard}
