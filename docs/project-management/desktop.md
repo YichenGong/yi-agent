@@ -1050,6 +1050,13 @@
 
 - [x] **主输入框与旁支输入框的停止方块图标放大到 12px** — `desktop/src/components/MessageInput.tsx` 的 `stopIcon`（静止态 `viewBox 0 0 16 16` + `h-4 w-4` + `rect 12×12 rx=2`；`stopping` 转圈图标 `h-4 w-4`）与 `desktop/src/components/SideChatPanel.tsx` 停止按钮内方块 SVG 同步放大；外圈按钮保持 `h-8 w-8`（32×32）不变。判据：`cd desktop && npx vitest run src/components/MessageInput.test.tsx src/components/SideChatPanel.test.tsx`（含 `renders the Stop button as a larger square icon on desktop` / `... on mobile` / `renders the side Stop button with the shared 12px square icon inside a 32px circle`）、`npx tsc --noEmit`、`npm run test:browser:composer-alignment`。 — [spec](../superpowers/specs/2026-12-30-stop-button-square-icon-size-design.md) · [plan](../superpowers/plans/2026-12-30-stop-button-square-icon-size.md) Task 1–2
 
+## 看板设置页即时生效（spec 2026-12-30-kanban-settings-immediate-save-design）
+
+设计见[看板设置页即时生效设计](../superpowers/specs/2026-12-30-kanban-settings-immediate-save-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-30-kanban-settings-immediate-save.md)。「设置 → 看板」页的「自动合并」点击即落盘、「默认并发数」失焦/回车即落盘（后端 `kanban/settingsWrite` 支持三字段可选局部 patch），仅「时段并发规则」保留底部显式「保存」按钮；三个区块状态隔离并经串行队列写入，顶部负载由回执同步。
+
+- [x] **前端数据层局部 patch 与拆分校验（Task 2）** — `desktop/src/lib/kanbanSettings.ts` 新增 `KanbanSettingsPatch`、`validateDefaultMaxTasks`、`validateKanbanWindows` 与 `writeKanbanSettingsPatch`（仅构造已定义键发往 `kanban/settingsWrite`），`validateKanbanSettings` 按原顺序组合二者，`writeKanbanSettings` 转发给 `writeKanbanSettingsPatch`。判据：`cd desktop && npx vitest run src/lib/kanbanSettings.test.ts`（16 passed）。
+- [x] **`SettingsKanbanTab` 即时生效与区块隔离（Task 3）** — `desktop/src/components/SettingsKanbanTab.tsx` 拆分 `live` / 默认并发数 / 自动合并 / 时段规则四组状态，`writeQueueRef` + `enqueueWrite` 串行化所有写入（单任务失败不阻塞后续，`mountedRef` 防卸载后写状态）；`toggleAutoMerge` 点击即写入 `{ auto_merge }`、失败回滚并就地 `role="alert"`；`commitDefaultMaxTasks` 绑定 `onBlur` 与 `Enter` 写入 `{ default_max_tasks }`、与已请求值相同时跳过；`saveWindows` 仅校验 `validateKanbanWindows` 并写入 `{ windows }`，底部「保存」`disabled={windowsSaving || !windowsDirty}`。判据：`cd desktop && npx vitest run src/lib/kanbanSettings.test.ts src/components/SettingsKanbanTab.test.tsx src/components/SettingsDialog.test.tsx`（82 passed）+ `npx tsc --noEmit` 零错误 — [spec](../superpowers/specs/2026-12-30-kanban-settings-immediate-save-design.md) · [plan](../superpowers/plans/2026-12-30-kanban-settings-immediate-save.md)
+
 ## 看板自动合并（AutoMerge）开关（spec 2026-12-30-kanban-auto-merge-design）
 
 设计见[看板自动合并（AutoMerge）开关设计](../superpowers/specs/2026-12-30-kanban-auto-merge-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-30-kanban-auto-merge.md)（Task 4）。桌面/移动「看板」设置页新增「自动合并」开关，随并发设置载荷读写；Rust 侧核心配置、runner 自动入队与 app-server 载荷见 [superpowers-kanban](./superpowers-kanban.md) 与 [yi-agent-app-server](./yi-agent-app-server.md)。
