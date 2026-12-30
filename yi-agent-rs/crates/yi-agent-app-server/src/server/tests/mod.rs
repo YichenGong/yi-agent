@@ -2925,6 +2925,7 @@ fn seed_capabilities(models_path: &std::path::Path, name: &str, supported: &[&st
             ..Default::default()
         }),
         context_length: None,
+        max_tokens: None,
         limits: None,
     });
     catalog.default_model = Some(name.to_string());
@@ -2962,6 +2963,7 @@ fn model_catalog_entries(default_model: Option<&str>) -> yi_agent_runtime::model
                 reasoning_effort: None,
                 reasoning_capabilities: None,
                 context_length: None,
+                max_tokens: None,
                 limits: None,
             },
             ModelEntry {
@@ -2974,6 +2976,7 @@ fn model_catalog_entries(default_model: Option<&str>) -> yi_agent_runtime::model
                 reasoning_effort: None,
                 reasoning_capabilities: None,
                 context_length: None,
+                max_tokens: None,
                 limits: None,
             },
         ],

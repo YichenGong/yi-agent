@@ -358,6 +358,10 @@ fn upsert(path: &Path, params: &Value) -> Result<Value, RpcError> {
             ContextLengthInput::Set(value) => Some(value),
         };
 
+        // `max_tokens` 不在 upsert 入参里：不加这一行的话，任何一次无关编辑都会
+        // 把用户手写在 `models.json` 里的值抹掉。保持既有值。
+        let max_tokens = existing.and_then(|i| catalog.models[i].max_tokens);
+
         let entry = ModelEntry {
             name: name.clone(),
             provider,
@@ -368,6 +372,7 @@ fn upsert(path: &Path, params: &Value) -> Result<Value, RpcError> {
             reasoning_effort,
             reasoning_capabilities,
             context_length,
+            max_tokens,
             limits,
         };
         match existing {
@@ -592,6 +597,7 @@ fn import_env(path: &Path, cfg: &RuntimeConfig) -> Result<Value, RpcError> {
             context_length: cfg
                 .model_context_length
                 .filter(|&v| (CONTEXT_LENGTH_MIN..=CONTEXT_LENGTH_MAX).contains(&v)),
+            max_tokens: None,
             limits: None,
         });
         catalog.default_model = Some(name.clone());
@@ -744,6 +750,7 @@ mod tests {
             model: "env-model".to_string(),
             api_style: yi_agent_core::ApiStyle::Auto,
             reasoning_effort: None,
+            max_tokens: None,
             max_turns: 20,
             max_resident_subagents: 8,
             max_direct_children: yi_agent_runtime::config::DIRECT_CHILDREN_DEFAULT,
@@ -1637,6 +1644,7 @@ mod tests {
             reasoning_effort: None,
             reasoning_capabilities: None,
             context_length: None,
+            max_tokens: None,
             limits: None,
         });
         catalog.default_model = Some("gone".to_string());

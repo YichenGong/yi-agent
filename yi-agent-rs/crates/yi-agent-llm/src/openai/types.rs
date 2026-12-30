@@ -577,6 +577,39 @@ mod tests {
         assert_eq!(json["stream_options"]["include_usage"], true);
     }
 
+    /// `max_tokens` 未配置（`None`）⇒ 请求体不含 `"max_tokens"` 键；配置了正整数
+    /// ⇒ 精确输出 `"max_tokens": 8192`。绝不写死默认数字。
+    #[test]
+    fn openai_request_max_tokens_omitted_when_none_and_serialized_when_some() {
+        let req_without = ProviderRequest {
+            model: "gpt-4o".to_string(),
+            system: None,
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            params: GenParams::default(),
+            request_id: None,
+        };
+        let json = serde_json::to_value(OpenaiRequest::from(req_without)).unwrap();
+        assert!(
+            json.get("max_tokens").is_none(),
+            "max_tokens must be omitted entirely when None: {json}"
+        );
+
+        let req_with = ProviderRequest {
+            model: "gpt-4o".to_string(),
+            system: None,
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            params: GenParams {
+                max_tokens: Some(8192),
+                ..Default::default()
+            },
+            request_id: None,
+        };
+        let json = serde_json::to_value(OpenaiRequest::from(req_with)).unwrap();
+        assert_eq!(json["max_tokens"], 8192);
+    }
+
     /// `disable_thinking` 在 chat 通道翻译成 `reasoning_effort: "none"`（OpenAI
     /// 兼容网关没有「不思考」的布尔字段，`"none"` 是既有档位，实测 DeepSeek 系
     /// 模型传它后 `reasoning_tokens` 归零）；缺省（`None`）不得凭空多出

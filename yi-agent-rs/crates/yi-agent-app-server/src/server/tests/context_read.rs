@@ -926,6 +926,7 @@ async fn cold_context_combines_live_max_context_length_with_model_context_length
             reasoning_effort: None,
             reasoning_capabilities: None,
             context_length: Some(120_000),
+            max_tokens: None,
             limits: None,
         }],
         default_model: Some("ctx-model".to_string()),

@@ -464,6 +464,7 @@ pub fn build_agent_config(
         // 或 app-server 注入的会话覆盖写进 `cfg.reasoning_effort`）。`None`
         // 表示不发该字段 ⇒ 零回归；precedence 由 `cfg` 单一权威。
         gen_params: yi_agent_core::GenParams {
+            max_tokens: cfg.max_tokens,
             reasoning_effort: cfg.reasoning_effort.clone(),
             ..Default::default()
         },
@@ -1333,6 +1334,23 @@ mod tests {
         cfg.model_max_images = None;
         let ac = build_agent_config(&cfg, None);
         assert_eq!(ac.request_max_images, None);
+    }
+
+    /// `cfg.max_tokens` 必须原样进 `gen_params.max_tokens`：`None` 保持 `None`
+    /// （绝不变成某个「合理默认值」），`Some` 精确透传。
+    #[test]
+    fn build_agent_config_forwards_optional_max_tokens() {
+        let mut cfg = sample_config();
+        cfg.max_tokens = None;
+        let ac = build_agent_config(&cfg, None);
+        assert_eq!(
+            ac.gen_params.max_tokens, None,
+            "unset max_tokens must stay None (no hardcoded default)"
+        );
+
+        cfg.max_tokens = Some(4096);
+        let ac = build_agent_config(&cfg, None);
+        assert_eq!(ac.gen_params.max_tokens, Some(4096));
     }
 
     /// 未设置 effort ⇒ `None` ⇒ provider 不发该字段（零回归）。这条钉住的是

@@ -111,6 +111,7 @@ fn side_cold_config_resolves_the_catalog_instead_of_the_display_model() {
         reasoning_effort: None,
         reasoning_capabilities: None,
         context_length: None,
+        max_tokens: None,
         limits: None,
     });
     // The catalog must name its default: otherwise the base config wins and the
