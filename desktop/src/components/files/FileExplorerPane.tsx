@@ -67,6 +67,21 @@ export interface FileExplorerPaneProps {
    * 上层的「文件」标签据此重映射已打开的文件标签路径。
    */
   onEntryMoved?: (fromPath: string, toPath: string) => void;
+  /**
+   * 当前正在查看的文件路径（相对线程 cwd）。匹配的文件行会带上
+   * `data-fs-active="true"` / `aria-current="true"` 与高亮样式；目录行永不匹配。
+   */
+  activeFilePath?: string | null;
+  /**
+   * 双击文件行时触发（用于把预览标签固定为常驻标签）。经过与单击相同的拖拽
+   * 点击抑制判断；目录行不触发。
+   */
+  onPinFile?: (path: string) => void;
+  /**
+   * 紧凑模式（右侧分栏里作为目录树面板时）：隐藏顶栏的根目录名 span，把宽度
+   * 留给筛选框与目录项。
+   */
+  compact?: boolean;
 }
 
 /** 起手判定阈值：手抖一两像素仍是点击，不算拖拽。 */
@@ -200,6 +215,9 @@ export function FileExplorerPane({
   active = true,
   onOpenFile,
   onEntryMoved,
+  activeFilePath = null,
+  onPinFile,
+  compact = false,
 }: FileExplorerPaneProps) {
   const { t } = useI18n();
 
@@ -684,6 +702,20 @@ export function FileExplorerPane({
     [toggleDir, onOpenFile, clearSuppress],
   );
 
+  const handleRowDoubleClick = useCallback(
+    (entry: ThreadFsEntry) => {
+      // 与单击同一口径：拖拽收尾后的那次双击是手势的尾巴，不是「固定」。
+      if (suppressClickPathRef.current === entry.path) {
+        clearSuppress();
+        return;
+      }
+      if (!entry.isDir) {
+        onPinFile?.(entry.path);
+      }
+    },
+    [onPinFile, clearSuppress],
+  );
+
   const confirmOverwrite = useCallback(() => {
     const pending = pendingConflict;
     if (pending === null || overwriteInFlightRef.current) return;
@@ -738,12 +770,14 @@ export function FileExplorerPane({
   return (
     <section aria-label={t("app.detail.tab.files")} className="flex min-h-0 flex-1 flex-col bg-surface">
       <div className="flex items-center gap-1.5 border-b border-line px-2.5 py-1.5">
-        <span
-          title={rootPath ?? undefined}
-          className="min-w-0 max-w-[40%] truncate text-xs font-medium text-fg-muted"
-        >
-          {rootPath ? basenameOf(rootPath) : ""}
-        </span>
+        {!compact && (
+          <span
+            title={rootPath ?? undefined}
+            className="min-w-0 max-w-[40%] truncate text-xs font-medium text-fg-muted"
+          >
+            {rootPath ? basenameOf(rootPath) : ""}
+          </span>
+        )}
         <input
           type="search"
           value={filter}
@@ -840,20 +874,28 @@ export function FileExplorerPane({
               const displayExpanded = expanded || (filtering && entriesByDir[entry.path] !== undefined);
               const isDropTarget = entry.isDir && dropTargetDir === entry.path;
               const isDragged = draggingEntry?.path === entry.path;
+              const isActiveFile = !entry.isDir && activeFilePath === entry.path;
               return (
                 <button
                   key={entry.path}
                   type="button"
                   aria-expanded={entry.isDir ? displayExpanded : undefined}
+                  aria-current={isActiveFile ? "true" : undefined}
                   data-fs-path={entry.path}
                   data-fs-is-dir={entry.isDir ? "true" : undefined}
+                  data-fs-active={isActiveFile ? "true" : undefined}
                   data-fs-drop-target={isDropTarget ? "true" : undefined}
                   data-fs-dragging={isDragged ? "true" : undefined}
                   onPointerDown={(event) => handleRowPointerDown(entry, event)}
                   onClick={() => handleRowClick(entry)}
+                  onDoubleClick={() => handleRowDoubleClick(entry)}
                   style={{ paddingLeft: depth * 14 + 8 }}
                   className={`flex h-6 w-full items-center gap-1.5 pr-2 text-left text-xs text-fg-muted transition-colors duration-150 hover:bg-raised hover:text-fg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-fg-subtle motion-reduce:transition-none ${
-                    isDropTarget ? "bg-accent-soft text-accent-fg" : ""
+                    isDropTarget
+                      ? "bg-accent-soft text-accent-fg"
+                      : isActiveFile
+                        ? "bg-accent-soft font-medium text-accent-fg"
+                        : ""
                   } ${isDragged ? "opacity-50" : ""}`}
                 >
                   {entry.isDir ? (
