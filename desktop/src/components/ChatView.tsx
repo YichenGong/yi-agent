@@ -1383,7 +1383,7 @@ export function ChatView({
         const inWindow = visIndex >= curWin.start && visIndex < curWin.end;
         if (inWindow && target?.id && findMountedItem(elRef.current, target.id) !== null) {
           pendingJumpRef.current = null;
-          requestRestore({ itemId: target.id, offset: FOCUS_JUMP_OFFSET_PX });
+          requestRestore({ itemId: target.id, offset: FOCUS_JUMP_OFFSET_PX }, { clamp: true });
           planLayout();
           return;
         }
@@ -1417,7 +1417,7 @@ export function ChatView({
     // 还查不到节点说明这一帧节点尚未提交，等下一次。
     if (findMountedItem(elRef.current, target.id) === null) return;
     pendingJumpRef.current = null;
-    requestRestore({ itemId: target.id, offset: FOCUS_JUMP_OFFSET_PX });
+    requestRestore({ itemId: target.id, offset: FOCUS_JUMP_OFFSET_PX }, { clamp: true });
     planLayout();
     // `manualOverrides`：搜索跳转目标若落在折叠回合的过程项内，会被自动展开，
     // 节点在那次提交才挂载，需要再推进一次对位。
@@ -1441,7 +1441,7 @@ export function ChatView({
     }
 
     if (findMountedItem(elRef.current, pending.itemId) !== null) {
-      requestRestore({ itemId: pending.itemId, offset: BOTTOM_COLLAPSE_OFFSET_PX });
+      requestRestore({ itemId: pending.itemId, offset: BOTTOM_COLLAPSE_OFFSET_PX }, { clamp: true });
       planLayout();
       return;
     }
