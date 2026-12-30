@@ -162,12 +162,16 @@ export function CodeFileView({
   useEffect(() => {
     if (jumpNonce === undefined || jumpTarget === undefined) return;
     if (handledJumpNonceRef.current === jumpNonce) return;
-    handledJumpNonceRef.current = jumpNonce;
     if (editing || lines.length === 0) {
       setHighlightedLine(null);
       return;
     }
     const clamped = Math.min(lines.length, Math.max(1, Math.trunc(jumpTarget)));
+    // 只有内容足够长、目标落在真实行范围内时才锁定 nonce；否则（内容未加载或
+    // 旧内容过短）保留 nonce，待 `lines.length` 增长后重新运行并跳到真实行。
+    if (jumpTarget >= 1 && jumpTarget <= lines.length) {
+      handledJumpNonceRef.current = jumpNonce;
+    }
     setHighlightedLine(clamped);
     setHighlightSeq((n) => n + 1);
     const target = scrollRef.current?.querySelector<HTMLElement>(

@@ -184,6 +184,84 @@ describe("CodeFileView", () => {
       expect(container.querySelector("[data-highlighted-line='true']")).toBeNull();
     });
 
+    it("does not latch the jump before content loads, then jumps when lines grow", () => {
+      const scrollIntoView = vi.fn();
+      Element.prototype.scrollIntoView = scrollIntoView;
+      const { container, rerender } = renderView({
+        content: "",
+        draft: "",
+        jumpLine: { line: 3, nonce: 1 },
+      });
+      expect(
+        container.querySelector("[data-line-num='1']")?.getAttribute("data-highlighted-line"),
+      ).toBe("true");
+
+      const lines = "line1\nline2\nline3\nline4";
+      rerender(
+        <I18nProvider language="en">
+          <CodeFileView
+            {...baseProps}
+            content={lines}
+            draft={lines}
+            jumpLine={{ line: 3, nonce: 1 }}
+          />
+        </I18nProvider>,
+      );
+      expect(
+        container.querySelector("[data-line-num='3']")?.getAttribute("data-highlighted-line"),
+      ).toBe("true");
+      expect(container.querySelectorAll("[data-highlighted-line='true']")).toHaveLength(1);
+      expect(scrollIntoView).toHaveBeenCalledTimes(2);
+    });
+
+    it("re-jumps to the true line once stale short content grows past the target", () => {
+      const scrollIntoView = vi.fn();
+      Element.prototype.scrollIntoView = scrollIntoView;
+      const short = "line1\nline2";
+      const { container, rerender } = renderView({
+        content: short,
+        draft: short,
+        jumpLine: { line: 5, nonce: 1 },
+      });
+      expect(
+        container.querySelector("[data-line-num='2']")?.getAttribute("data-highlighted-line"),
+      ).toBe("true");
+
+      const grown = "line1\nline2\nline3\nline4\nline5\nline6";
+      rerender(
+        <I18nProvider language="en">
+          <CodeFileView
+            {...baseProps}
+            content={grown}
+            draft={grown}
+            jumpLine={{ line: 5, nonce: 1 }}
+          />
+        </I18nProvider>,
+      );
+      expect(
+        container.querySelector("[data-line-num='5']")?.getAttribute("data-highlighted-line"),
+      ).toBe("true");
+      expect(container.querySelectorAll("[data-highlighted-line='true']")).toHaveLength(1);
+      expect(scrollIntoView).toHaveBeenCalledTimes(2);
+
+      // 已精确落点后，后续无关的行数增长不得重复触发跳转。
+      const more = `${grown}\nline7`;
+      rerender(
+        <I18nProvider language="en">
+          <CodeFileView
+            {...baseProps}
+            content={more}
+            draft={more}
+            jumpLine={{ line: 5, nonce: 1 }}
+          />
+        </I18nProvider>,
+      );
+      expect(scrollIntoView).toHaveBeenCalledTimes(2);
+      expect(
+        container.querySelector("[data-line-num='5']")?.getAttribute("data-highlighted-line"),
+      ).toBe("true");
+    });
+
     it("clamps an out-of-range jumpLine target to the last line", () => {
       Element.prototype.scrollIntoView = vi.fn();
       const { container } = renderView({ jumpLine: { line: 99, nonce: 1 } });

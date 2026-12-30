@@ -16,11 +16,17 @@ describe("markdownUrlTransform", () => {
     expect(markdownUrlTransform("src/App.tsx:10:5")).toBe("src/App.tsx:10:5");
   });
 
+  it("preserves root-level and subdirectory filenames with line and anchor", () => {
+    expect(markdownUrlTransform("CLAUDE.md:42#heading")).toBe("CLAUDE.md:42#heading");
+    expect(markdownUrlTransform("docs/spec.md:42#heading")).toBe("docs/spec.md:42#heading");
+  });
+
   it("blocks dangerous schemes", () => {
     expect(markdownUrlTransform("javascript:alert(1)")).toBe("");
     expect(markdownUrlTransform("data:text/html,hi")).toBe("");
     expect(markdownUrlTransform("vbscript:msgbox(1)")).toBe("");
     expect(markdownUrlTransform("java\tscript:alert(1)")).toBe("");
+    expect(markdownUrlTransform("javascript:alert(1)#heading")).toBe("");
   });
 });
 
@@ -37,6 +43,9 @@ describe("parseMarkdownFileHref", () => {
         baseDir: "docs/superpowers",
       }),
     ).toEqual({ relPath: "docs/superpowers/plan.md" });
+    expect(
+      parseMarkdownFileHref("CLAUDE.md:42#heading", { workspaceRoot: root }),
+    ).toEqual({ relPath: "CLAUDE.md", line: 42 });
     expect(
       parseMarkdownFileHref("../App.tsx:42:3", {
         workspaceRoot: root,

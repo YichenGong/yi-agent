@@ -34,8 +34,8 @@ const ANY_SCHEME = /^([a-zA-Z][a-zA-Z0-9+.-]*):/;
 const ANY_URL_SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i;
 const FILE_URL = /^file:\/\//i;
 const REJECTED_HREF_SCHEME = /^(?:https?|mailto|javascript|data|vbscript):/i;
-/** 形如 `CLAUDE.md:42` / `src/App.tsx:10:5`，需在 urlTransform 中保留。 */
-const FILENAME_LINE = /^[^\s:]+:\d+(?::\d+)?$/;
+/** 形如 `CLAUDE.md:42` / `src/App.tsx:10:5`（可带 `#anchor`），需在 urlTransform 中保留。 */
+const FILENAME_LINE = /^[^\s:]+:\d+(?::\d+)?(?:#[^\s]*)?$/;
 const LINE_SUFFIX = /:(\d+)(?::(\d+))?$/;
 
 const MAX_INLINE_LENGTH = 260;
