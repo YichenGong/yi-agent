@@ -13,7 +13,14 @@
  * 类型一律从既有 hook 推导，不手抄接口：手抄的副本不会随源改，漏一个字段只会
  * 在运行期变成 `undefined`，而推导版本漏掉就是编译错误。
  */
-import { type ReactNode, type RefObject, useCallback } from "react";
+import {
+  type ReactNode,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+} from "react";
 
 import type { Item } from "../lib/generated/Item";
 import type { NoticeItem, ReasoningItem } from "../lib/session";
@@ -71,6 +78,16 @@ import { ProjectKanban } from "./ProjectKanban";
 import { HomeHero } from "./HomeHero";
 import { CacheNotice } from "./CacheNotice";
 import { WorkspaceActionsProvider } from "../contexts/WorkspaceActionsContext";
+import {
+  WorkspaceFileOpenerProvider,
+  type OpenWorkspaceFileOptions,
+  type WorkspaceFileOpener,
+} from "../contexts/WorkspaceFileOpenerContext";
+import {
+  createWorkspaceFileStatStore,
+  type WorkspaceFileStatStore,
+} from "../lib/workspaceFileStat";
+import { derivePreferredWorktreeFromItems } from "../lib/workspaceFileLink";
 import { useAppServices } from "../contexts/AppServicesContext";
 import { SideBackBar } from "./SideBackBar";
 import { ErrorBoundary } from "../ui/ErrorBoundary";
@@ -919,6 +936,117 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     </>
   );
 
+  /*
+   * 工作区文件链接（spec 2026-12-30-workspace-doc-links-sidebar-design）：
+   * 右栏文件标签、存在性批量探测与「当前会话当前视图」在这里汇合。全部为
+   * 无条件顶层 hook，位于 `const body` 之前；`SettingsDialog` 在 app-shell 之外，
+   * 因此设置页（例如 SettingsSkillsTab）依然拿不到 opener。
+   */
+  const workspaceRoot = current?.info?.cwd ?? null;
+  const activeTurnRunning =
+    conversation.kind === "side"
+      ? conversation.view.running
+      : (current?.session.turnActive ?? false);
+  // `Session.items` 原地变异，不能拷贝；空态用稳定 EMPTY_ITEMS，避免 memo 失效。
+  const transcriptItems =
+    conversation.kind === "side"
+      ? conversation.view.items
+      : (current?.session.items ?? EMPTY_ITEMS);
+  const mainStructuralVersion = current?.session.structuralVersion ?? 0;
+
+  const statStore = useMemo(() => createWorkspaceFileStatStore(rpcCall), [rpcCall]);
+  /*
+   * React.StrictMode 会模拟卸载再重挂；`dispose()` 不可逆（`disposed = true`）。
+   * 因此清理时延迟一拍再 dispose：同一 store 重挂时 clearTimeout 取消；真正卸载
+   * 或 rpcCall 换了（新 store）时让旧 timer 落下。
+   */
+  const pendingStatDisposeRef = useRef<{
+    store: WorkspaceFileStatStore;
+    timer: ReturnType<typeof setTimeout>;
+  } | null>(null);
+  useEffect(() => {
+    const pending = pendingStatDisposeRef.current;
+    if (pending && pending.store === statStore) {
+      clearTimeout(pending.timer);
+      pendingStatDisposeRef.current = null;
+    }
+    return () => {
+      const timer = setTimeout(() => {
+        statStore.dispose();
+        if (pendingStatDisposeRef.current?.timer === timer) {
+          pendingStatDisposeRef.current = null;
+        }
+      }, 0);
+      pendingStatDisposeRef.current = { store: statStore, timer };
+    };
+  }, [statStore]);
+
+  const preferredWorktree = useMemo(
+    () => derivePreferredWorktreeFromItems(transcriptItems, workspaceRoot),
+    // 依赖 structuralVersion 而非 textVersion：items 原地变异后需重扫，但流式
+    // 每个 text delta 不该全量倒扫工具调用列表。
+    [
+      transcriptItems,
+      workspaceRoot,
+      mainStructuralVersion,
+      sideStructuralVersionValue,
+      conversation.kind,
+    ],
+  );
+
+  // 同一会话 running -> idle 视为回合结束：清 missing 缓存并静默刷新活动文件标签。
+  // 切换会话只重置基准，绝不误触发。
+  const prevTurnRef = useRef<{ threadId: string | null; running: boolean }>({
+    threadId: null,
+    running: false,
+  });
+  const refreshActiveFileTab = workspaceTabs.refreshActiveFileTab;
+  useEffect(() => {
+    const prev = prevTurnRef.current;
+    const threadId = sess.currentId;
+    if (
+      prev.threadId === threadId &&
+      threadId !== null &&
+      prev.running &&
+      !activeTurnRunning
+    ) {
+      statStore.invalidateMissing(threadId);
+      refreshActiveFileTab();
+    }
+    prevTurnRef.current = { threadId, running: activeTurnRunning };
+  }, [sess.currentId, activeTurnRunning, statStore, refreshActiveFileTab]);
+
+  const setPanelOpen = sess.setPanelOpen;
+  const openFileTab = workspaceTabs.openFileTab;
+  const openWorkspaceFile = useCallback(
+    (relPath: string, options?: OpenWorkspaceFileOptions) => {
+      setPanelOpen(true);
+      openFileTab(relPath, {
+        preview: false,
+        line: options?.line,
+        refreshIfOpen: true,
+      });
+    },
+    [setPanelOpen, openFileTab],
+  );
+  const fileOpener = useMemo<WorkspaceFileOpener | null>(() => {
+    if (!sess.currentId || isMobile) return null;
+    return {
+      threadId: sess.currentId,
+      workspaceRoot,
+      preferredWorktree,
+      statStore,
+      openFile: openWorkspaceFile,
+    };
+  }, [
+    sess.currentId,
+    isMobile,
+    workspaceRoot,
+    preferredWorktree,
+    statStore,
+    openWorkspaceFile,
+  ]);
+
   const body = (
     <>
       {/*
@@ -963,8 +1091,9 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
           }}
         />
       )}
-      <div className="app-shell flex h-screen flex-col bg-surface text-fg">
-        <div className="flex min-h-0 flex-1 flex-row">
+      <WorkspaceFileOpenerProvider value={fileOpener}>
+        <div className="app-shell flex h-screen flex-col bg-surface text-fg">
+          <div className="flex min-h-0 flex-1 flex-row">
           {isMobile && sess.sidebarOpen && (
             <div
               className="app-sidebar-backdrop"
@@ -1664,6 +1793,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
           ) : null}
         </div>
       </div>
+      </WorkspaceFileOpenerProvider>
       {/*
         新手引导弹窗与设置页同级挂在顶层：它是全屏遮罩，必须盖住主区域的看板
         与会话，挂在看板内部会被布局裁掉。`open` 控制显隐，关闭时组件不渲染。

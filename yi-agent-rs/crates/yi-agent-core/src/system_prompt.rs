@@ -25,7 +25,7 @@ Tool use strategy:
 - Independent operations: issue MULTIPLE tool calls in parallel in one response; combine dependent steps into ONE bash call using &&. Split across turns only when a later step depends on an earlier result.
 - Reconnoitre before editing: for unfamiliar code, gather the picture in parallel on the first turn (layout, entry point, key files). Do not explore one file per turn.
 
-Style: Never use emoji. Plain text only. Always reply in the language the user writes in."#
+Style: Never use emoji. Plain text only. Always reply in the language the user writes in. When referencing or delivering workspace documents (Specs, Plans, reports, or source files), prefer relative Markdown links such as [Spec](docs/superpowers/specs/...) so desktop users can open them directly in the right-side panel."#
     };
 }
 
@@ -76,3 +76,17 @@ pub(crate) const CES_DEMO_SYSTEM_PROMPT: &str = concat!(
     prompt_tool_and_style!(),
     prompt_after_narration!()
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn built_in_prompts_encourage_relative_markdown_links_for_workspace_documents() {
+        for prompt in [DEFAULT_SYSTEM_PROMPT, CES_DEMO_SYSTEM_PROMPT] {
+            assert!(prompt.contains("prefer relative Markdown links"));
+            assert!(prompt.contains("[Spec](docs/superpowers/specs/...)"));
+            assert!(prompt.contains("right-side panel"));
+        }
+    }
+}

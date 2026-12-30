@@ -1446,14 +1446,12 @@ pub(crate) fn stat_batch_inner(
             let is_worktree_path = normalized.starts_with(".worktrees/");
 
             // 1. preferredWorktree 优先（仅对非 `.worktrees/` 路径）。
-            if !is_worktree_path {
-                if let Some(pw) = preferred.as_deref() {
-                    if let Some((ThreadFsStatKind::File, resolved)) =
-                        probe_confined(root, &format!("{pw}/{normalized}"))
-                    {
-                        return entry(ThreadFsStatKind::File, Some(resolved));
-                    }
-                }
+            if !is_worktree_path
+                && let Some(pw) = preferred.as_deref()
+                && let Some((ThreadFsStatKind::File, resolved)) =
+                    probe_confined(root, &format!("{pw}/{normalized}"))
+            {
+                return entry(ThreadFsStatKind::File, Some(resolved));
             }
 
             // 2. 直接在主树探测。

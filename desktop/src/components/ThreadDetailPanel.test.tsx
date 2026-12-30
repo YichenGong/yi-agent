@@ -533,7 +533,7 @@ describe("ThreadDetailPanel workspace", () => {
     expect(callsOf(backend.calls, "thread/fs/list")[0].params).toMatchObject({
       threadId: "t1",
       path: "",
-      includeHidden: false,
+      includeHidden: true,
     });
     expect(screen.getByRole("searchbox", { name: "过滤文件名…" })).toBeTruthy();
     // 启动器被原地替换成 Files 标签。
