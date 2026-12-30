@@ -380,4 +380,34 @@ describe("TurnProcessFold", () => {
     expect(bottomChevron.getAttribute("aria-hidden")).toBe("true");
     expect(bottomBtn.lastElementChild).toBe(bottomChevron);
   });
+
+  it("adds a blank line of top spacing above the fold shell while preserving bottom margin", () => {
+    const { container, rerender, props } = renderFold({
+      isActive: true,
+      expanded: true,
+      timing: { turnId: "t1", startedAt: 1_700_000_000_000 },
+      stepCount: 3,
+      toolCallCount: 2,
+    });
+
+    const activeClasses = shell(container).className.split(/\s+/);
+    expect(activeClasses).toContain("mt-6");
+    expect(activeClasses).toContain("mb-1");
+    expect(activeClasses).toContain("self-start");
+    expect(activeClasses).not.toContain("my-1");
+
+    rerender(
+      <TurnProcessFold
+        {...props}
+        isActive={false}
+        expanded={false}
+        timing={{ turnId: "t1", startedAt: 1_000, durationMs: 66_000 }}
+      />,
+    );
+
+    const collapsedClasses = shell(container).className.split(/\s+/);
+    expect(collapsedClasses).toContain("mt-6");
+    expect(collapsedClasses).toContain("mb-1");
+    expect(collapsedClasses).not.toContain("my-1");
+  });
 });
