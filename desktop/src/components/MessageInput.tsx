@@ -1054,7 +1054,7 @@ export function MessageInput({
     </svg>
   ) : (
     <svg viewBox="0 0 16 16" aria-hidden="true" className="h-4 w-4 shrink-0">
-      <rect x="2" y="2" width="12" height="12" rx="2" fill="currentColor" />
+      <rect x="3" y="3" width="10" height="10" rx="2" fill="currentColor" />
     </svg>
   );
   const isHome = variant === "home";
@@ -1104,7 +1104,7 @@ export function MessageInput({
   );
 
   // 停止按钮与发送按钮共享同一 32×32 圆形槽位；槽位内是居中的圆角实心方块（浅色
-  // 黑底白块、深色自动反色为白底黑块），方块 12px（`viewBox 16` 内 12×12、圆角 2），
+  // 黑底白块、深色自动反色为白底黑块），方块 10px（`viewBox 16` 内 10×10、居中偏移 3、圆角 2），
   // 与发送按钮图标同尺度。通过 `aria-label` / `title` 保留 `"Stop"` 可访问名称。
   // `stopping`（停止请求在途）时图标换成环形加载动画、文案换成 `input.stopping`
   // 并加 `aria-busy`，仍留在原槽位，避免 Stop 消失或重复点击。

@@ -416,13 +416,13 @@ describe("MessageInput", () => {
       expect(onSend).toHaveBeenCalledWith("");
     });
 
-    it("renders the Stop button as a larger square icon on desktop", () => {
+    it("renders the Stop button as a 10px square icon on desktop", () => {
       renderInput({ turnActive: true, value: "" });
       const stop = screen.getByRole("button", { name: /^stop$/i });
       expect(stop.textContent).toBe("");
       expect(stop.getAttribute("aria-label")).toBe("Stop");
       expect(stop.getAttribute("title")).toBe("Stop");
-      // 外圈仍是 32×32 圆形容器，只有内部图标变大。
+      // 外圈仍是 32×32 圆形容器，内部方块为 10×10 居中。
       expect(stop.className).toContain("h-8");
       expect(stop.className).toContain("w-8");
       const svg = stop.querySelector("svg");
@@ -432,13 +432,15 @@ describe("MessageInput", () => {
       expect(svg?.getAttribute("class")).toContain("w-4");
       const rect = stop.querySelector("svg rect");
       expect(rect).not.toBeNull();
-      expect(rect?.getAttribute("width")).toBe("12");
-      expect(rect?.getAttribute("height")).toBe("12");
+      expect(rect?.getAttribute("x")).toBe("3");
+      expect(rect?.getAttribute("y")).toBe("3");
+      expect(rect?.getAttribute("width")).toBe("10");
+      expect(rect?.getAttribute("height")).toBe("10");
       expect(rect?.getAttribute("rx")).toBe("2");
       expect(rect?.getAttribute("fill")).toBe("currentColor");
     });
 
-    it("renders the same larger square icon on mobile", () => {
+    it("renders the same 10px square icon on mobile", () => {
       renderInput({ isMobile: true, turnActive: true, value: "" });
       const stop = screen.getByRole("button", { name: /^stop$/i });
       expect(stop.textContent).toBe("");
@@ -447,8 +449,10 @@ describe("MessageInput", () => {
       expect(svg?.getAttribute("class")).toContain("h-4");
       expect(svg?.getAttribute("class")).toContain("w-4");
       const rect = stop.querySelector("svg rect");
-      expect(rect?.getAttribute("width")).toBe("12");
-      expect(rect?.getAttribute("height")).toBe("12");
+      expect(rect?.getAttribute("x")).toBe("3");
+      expect(rect?.getAttribute("y")).toBe("3");
+      expect(rect?.getAttribute("width")).toBe("10");
+      expect(rect?.getAttribute("height")).toBe("10");
       expect(rect?.getAttribute("rx")).toBe("2");
     });
 
