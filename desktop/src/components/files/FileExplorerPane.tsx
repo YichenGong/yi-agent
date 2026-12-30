@@ -308,7 +308,15 @@ export function FileExplorerPane({
   const [deleting, setDeleting] = useState(false);
   /** 删除请求在途：挡住同一 tick 里的重复确认。 */
   const deleteInFlightRef = useRef(false);
+  /**
+   * 删除生命周期令牌：`runDelete` 起手自增一次，`refresh` / 会话重置再自增一次。
+   * 只有令牌仍相等的那一次删除才有资格清 `deleteInFlightRef` / `deleting`——
+   * 用代数守卫做不到这一点：`refresh()` 自增代数却不让重置 effect 跑，
+   * 旧删除的 `finally` 看到代数变了就永远不收尾，旗标会卡死。
+   */
+  const deleteRequestRef = useRef(0);
   const deleteTitleId = useId();
+  const cancelDeleteRef = useRef<HTMLButtonElement | null>(null);
   /** 内部拖拽是否悬停在主会话投放区（同步 ref 供窗口事件回调读取）。 */
   const [mainDropHover, setMainDropHover] = useState(false);
   const mainDropHoverRef = useRef(false);
@@ -469,6 +477,7 @@ export function FileExplorerPane({
     overwriteInFlightRef.current = false;
     setContextMenu(null);
     setPendingDelete(null);
+    deleteRequestRef.current += 1;
     deleteInFlightRef.current = false;
     setDeleting(false);
     clearDrag();
@@ -486,6 +495,13 @@ export function FileExplorerPane({
    */
   const refresh = useCallback(() => {
     setContextMenu(null);
+    // 刷新会作废整棵树（`beginReset` 自增代数），在途的删除结果一律丢弃；
+    // 同时作废它的令牌并清掉删除旗标/弹窗，否则旧删除的 `finally` 见代数
+    // 变了就不收尾，确认按钮会永远禁用、本会话后续删除静默失效。
+    deleteRequestRef.current += 1;
+    deleteInFlightRef.current = false;
+    setDeleting(false);
+    setPendingDelete(null);
     const generation = beginReset();
     if (!threadId) {
       setNoWorkspace(true);
@@ -633,6 +649,7 @@ export function FileExplorerPane({
       deleteInFlightRef.current = true;
       setDeleting(true);
       setActionError(null);
+      const request = ++deleteRequestRef.current;
       const generation = generationRef.current;
       try {
         const result = await deleteThreadFsEntry(callRef.current, threadId, entry.path);
@@ -648,8 +665,9 @@ export function FileExplorerPane({
         setActionError(formatError(thrown));
         setPendingDelete(null);
       } finally {
-        // 只有同一代数才收尾：旧线程的删除回来时不得清掉新线程的「删除中」旗标。
-        if (generationRef.current === generation) {
+        // 只有令牌仍属于这一次删除才收尾：刷新 / 换会话 / 新一次删除都会让
+        // 令牌前移，旧请求回来时不得清掉后来的「删除中」旗标。
+        if (deleteRequestRef.current === request) {
           deleteInFlightRef.current = false;
           setDeleting(false);
         }
@@ -657,6 +675,12 @@ export function FileExplorerPane({
     },
     [threadId, loadDir],
   );
+
+  // 破坏性确认：默认焦点落在「取消」（同 ModeChip 的先例），键盘上连按 Enter
+  // 不会误触永久删除。
+  useEffect(() => {
+    if (pendingDelete !== null) cancelDeleteRef.current?.focus();
+  }, [pendingDelete]);
 
   /** 内部拖拽的松手回调只在起手时装一次监听，故最新 `runMove` 经 ref 取。 */
   const runMoveRef = useRef(runMove);
@@ -1150,6 +1174,7 @@ export function FileExplorerPane({
         </p>
         <div className="mt-4 flex justify-end gap-2">
           <button
+            ref={cancelDeleteRef}
             type="button"
             onClick={() => setPendingDelete(null)}
             className="rounded border border-line bg-panel px-2.5 py-1 text-xs text-fg-muted hover:bg-raised hover:text-fg focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fg-subtle"

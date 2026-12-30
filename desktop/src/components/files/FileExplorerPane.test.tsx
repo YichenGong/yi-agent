@@ -1268,6 +1268,10 @@ describe("FileExplorerPane", () => {
       within(dialog).getByText('Permanently delete file "a.txt"? This cannot be undone.'),
     ).toBeTruthy();
     expect(backend.callsOf("thread/fs/delete")).toHaveLength(0);
+    // 破坏性确认默认焦点在「取消」：连按 Enter 不会误触永久删除。
+    await waitFor(() =>
+      expect(document.activeElement).toBe(within(dialog).getByRole("button", { name: "Cancel" })),
+    );
 
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete Permanently" }));
 
@@ -1343,6 +1347,50 @@ describe("FileExplorerPane", () => {
     );
     // 删除失败不应把行从树上抹掉。
     expect(container.querySelector('[data-fs-path="a.txt"]')).not.toBeNull();
+  });
+
+  it("clears stale delete state when Refresh runs while a delete is still in flight", async () => {
+    const gates: Array<() => void> = [];
+    let deferred = false;
+    const backend = makeDndBackend(
+      { "": [entry("a.txt", false), entry("b.txt", false)] },
+      {
+        deferDelete: () => {
+          if (deferred) return null;
+          deferred = true;
+          return new Promise<void>((resolve) => gates.push(resolve));
+        },
+      },
+    );
+    const onEntryDeleted = vi.fn();
+    const { container } = renderPane(backend.call, { onEntryDeleted });
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(2));
+
+    // 发一轮在途删除（挂起），随即按「刷新」作废这一轮的界面状态。
+    fireEvent.contextMenu(rowByPath(container, "a.txt"), { clientX: 40, clientY: 100 });
+    fireEvent.click(within(await screen.findByRole("menu")).getByRole("menuitem", { name: "Delete" }));
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete Permanently" }),
+    );
+    await waitFor(() => expect(backend.callsOf("thread/fs/delete")).toHaveLength(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // 旧请求随后才回来：结果被丢弃，且不得把「删除中」旗标 / 弹窗留在前台。
+    gates.shift()?.();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(onEntryDeleted).not.toHaveBeenCalled();
+
+    // 后续删除必须还能发起：确认按钮不能被 `disabled={deleting}` 永久锁死。
+    fireEvent.contextMenu(rowByPath(container, "b.txt"), { clientX: 40, clientY: 100 });
+    fireEvent.click(within(await screen.findByRole("menu")).getByRole("menuitem", { name: "Delete" }));
+    const dialog = await screen.findByRole("dialog");
+    const confirm = within(dialog).getByRole("button", { name: "Delete Permanently" });
+    expect(confirm.hasAttribute("disabled")).toBe(false);
+    fireEvent.click(confirm);
+    await waitFor(() => expect(onEntryDeleted).toHaveBeenCalledWith("b.txt", false));
   });
 
   it("drags a file onto the main-session drop target and hands it to onDropToMainSession", async () => {
@@ -1463,6 +1511,8 @@ function makeDndBackend(
     moveError?: (params: MoveParams) => unknown | null;
     importError?: (params: Record<string, unknown>) => unknown | null;
     deleteError?: (params: Record<string, unknown>) => unknown | null;
+    /** 返回非 null 时，`thread/fs/delete` 先挂起，直到调用该 resolve 回调才返回。 */
+    deferDelete?: (params: Record<string, unknown>) => Promise<void> | null;
   } = {},
 ) {
   const root = options.root ?? "/Users/me/project";
@@ -1504,6 +1554,8 @@ function makeDndBackend(
     if (method === "thread/fs/delete") {
       const rejection = options.deleteError?.(record) ?? null;
       if (rejection !== null) throw rejection;
+      const gate = options.deferDelete?.(record) ?? null;
+      if (gate !== null) await gate;
       const path = String(record.path ?? "");
       const parent = parentDir(path);
       const victim = (dirs[parent] ?? []).find((e) => e.path === path);
