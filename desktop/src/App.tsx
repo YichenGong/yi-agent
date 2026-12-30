@@ -1158,9 +1158,15 @@ export default function App() {
    *
    * 标签即会话：打开标签不销毁任何旁问，已存在就只激活它；`side/open` 由调用方
    * 按 `sideSession` 的当前状态决定是否发起（`openSideFromTab` / `askInSideChat`）。
+   *
+   * 草稿态（`sess.currentId === null`）没有可挂载 `side_chat` 面板的宿主：
+   * `MainLayout` 只在 `sess.currentId` 非空时渲染 `ThreadDetailPanel`，而
+   * `side/open` 会以 `noParent` 拒绝。此时不插标签——否则它会落进无会话桶，
+   * 反过来让下面 `composerFeedback` 的 `side_chat` 抑制条件把 `noParent` 错误吞掉。
    */
   const openSideChatTab = useCallback(() => {
     if (isMobile) return;
+    if (sess.currentIdRef.current === null) return;
     sess.setPanelOpen(true);
     workspaceTabsRef.current.openSingletonTab("side_chat");
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2826,7 +2832,11 @@ export default function App() {
       !isMobile &&
       (activeSide !== null ||
         sideSession.phase === "opening" ||
-        workspaceTabs.tabs.some((tab) => tab.kind === "side_chat"))
+        // 只有确实存在宿主面板（有当前会话）时，`side_chat` 标签才能替面板承接
+        // 反馈。草稿态（`sess.currentId === null`）不渲染 `ThreadDetailPanel`，
+        // 无会话桶里的标签什么都展示不出来，绝不能拿它压掉 `noParent` 之类的错误。
+        (sess.currentId !== null &&
+          workspaceTabs.tabs.some((tab) => tab.kind === "side_chat")))
     ) {
       // 桌面端侧边聊天是右侧工作区的 `side_chat` 标签：旁支的提示/错误由标签内
       // 的 `SideChatPanel` 自己展示，不串到左边主输入区（两边的反馈各归各）。

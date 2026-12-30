@@ -247,7 +247,8 @@ export function ThreadDetailPanel({
   /**
    * 「侧边聊天」标签的面板 props（`active` 由本组件按当前标签决定，故省略）。
    *
-   * `threadId` 只用作 key：换会话必须卸载旧旁支面板；同会话内切标签只隐藏保活。
+   * 换会话时必须卸载旧旁支面板（`ThreadDetailPanel` 自身 `threadId` prop 作为
+   * 保活宿主的 `key`）；同会话内切标签只隐藏保活。
    */
   sideChatProps?: Omit<SideChatPanelProps, "active">;
   /** 从启动器打开 `side_chat` 标签时回调（宿主据此发起 side/open）。 */

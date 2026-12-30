@@ -146,9 +146,12 @@ export function useSideCommands({
         return true;
       case "open":
         // 旁问已存在时再次 `/side`（无首问）：`open` 本身是幂等空操作，但右栏
-        // 可能被收着或停在别的标签上——把用户带回 `side_chat` 标签。
-        if (sideSessionRef.current.active !== null) {
+        // 可能被收着或停在别的标签上——把用户带回 `side_chat` 标签。此时直接
+        // 返回 `true`（命令已受理）：`open("")` 只会返回 `false`（已有 `active`），
+        // 留着的话输入框里的 `/side` 文本不会被清掉，还会重复调用 `openSideTab`。
+        if (sideSessionRef.current.active !== null && command.question === "") {
           depsRef.current.openSideTab?.();
+          return true;
         }
         return await openSide(command.question);
     }

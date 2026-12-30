@@ -8761,6 +8761,76 @@ describe("App 旁支视图", () => {
     expect(screen.queryByText(/^\/side · /)).toBeNull();
   });
 
+  /**
+   * 草稿态（`sess.currentId === null`）没有可挂载 `side_chat` 面板的宿主：
+   * `MainLayout` 不渲染 `ThreadDetailPanel`，`side/open` 会以 `noParent` 拒绝。
+   * 桌面端必须把这条错误显示在输入区上方（`composerFeedback`），且不能留下一个
+   * 无会话桶里的空 `side_chat` 标签把它压掉。
+   */
+  it("surfaces the blocked noParent error for /side in a draft thread", async () => {
+    await readyWithSide();
+    reset();
+    await command("/side");
+    await waitSidePanel();
+    expect(document.querySelector('[data-tab-kind="side_chat"]')).toBeTruthy();
+
+    // 进草稿：导航收尾销毁旁问并收敛旧桶标签；`sess.currentId` 变成 null。
+    fireEvent.click(await screen.findByRole("button", { name: /新建会话/ }));
+    await screen.findByTestId("workspace-bubble");
+    await waitFor(() =>
+      expect(screen.queryByTestId("side-chat-panel")).toBeNull(),
+    );
+    reset();
+
+    // 草稿里 `/side`：`side/open` 以 noParent 拒绝，错误必须当场可见。
+    const box = screen
+      .getByTestId("composer-card")
+      .querySelector("textarea") as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "/side" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(await screen.findByText("先打开一条会话，再发起旁问")).toBeTruthy();
+    // 没有留下无会话桶里的空 `side_chat` 标签，也不发 `side/open`。
+    expect(document.querySelector('[data-tab-kind="side_chat"]')).toBeNull();
+    expect(methods()).not.toContain("side/open");
+  });
+
+  /**
+   * 旁问已存在时再次敲裸 `/side`（无首问）：输入框里的 `/side` 必须被清掉，并把
+   * 用户带回 `side_chat` 标签；不能再发一次 `side/open`（`open("")` 会返回 false，
+   * 旧写法因此留着文本）。
+   */
+  it("re-activates the side_chat tab and clears the composer on a bare /side while a side is active", async () => {
+    await readyWithSide();
+    await command("/side");
+    await waitSidePanel();
+    await waitFor(() => expect(methods()).toContain("side/open"));
+    reset();
+
+    // 右栏新开一个启动器标签：`side_chat` 标签还在，但不再是激活的。
+    fireEvent.click(screen.getByLabelText("新建标签页"));
+    await waitFor(() =>
+      expect(
+        document
+          .querySelector('[data-tab-kind="side_chat"]')!
+          .querySelector('[role="tab"]')!
+          .getAttribute("aria-selected"),
+      ).toBe("false"),
+    );
+
+    await command("/side");
+    await waitFor(() =>
+      expect(
+        document
+          .querySelector('[data-tab-kind="side_chat"]')!
+          .querySelector('[role="tab"]')!
+          .getAttribute("aria-selected"),
+      ).toBe("true"),
+    );
+    // 输入框被清空，且不重复 `side/open`。
+    await waitFor(() => expect(mainBox().value).toBe(""));
+    expect(methods()).not.toContain("side/open");
+  });
+
   it("opens with the question typed after /btw, and only once", async () => {
     await readyWithSide();
     await command("/btw why is it slow");
