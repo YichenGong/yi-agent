@@ -1008,4 +1008,70 @@ describe("FileTabView", () => {
       ).toBe("true"),
     );
   });
+
+  it("drops a stale silent refresh that resolves after a save completes", async () => {
+    let readAttempts = 0;
+    let resolveStale: ((value: ThreadFsReadTextResult) => void) | null = null;
+    const onDirtyChange = vi.fn();
+    const { call, calls } = makeBackend({
+      readText: () => {
+        readAttempts += 1;
+        if (readAttempts === 1) return readResult("docs/guide.md", "# Original", 1000);
+        return new Promise<ThreadFsReadTextResult>((resolve) => {
+          resolveStale = resolve;
+        });
+      },
+      writeText: (params) => ({
+        path: String(params.path),
+        size: 12,
+        modifiedMs: 2500,
+      }),
+    });
+    const view = render(
+      <I18nProvider language="en">
+        <FileTabView
+          threadId="thread-1"
+          path="docs/guide.md"
+          call={call}
+          reloadNonce={0}
+          onDirtyChange={onDirtyChange}
+          registerSaveHandler={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { level: 1, name: "Original" })).toBeTruthy(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Source" }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "# Saved edit" } });
+    await waitFor(() => expect(onDirtyChange).toHaveBeenCalledWith(true));
+
+    view.rerender(
+      <I18nProvider language="en">
+        <FileTabView
+          threadId="thread-1"
+          path="docs/guide.md"
+          call={call}
+          reloadNonce={1}
+          onDirtyChange={onDirtyChange}
+          registerSaveHandler={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+    await waitFor(() => expect(resolveStale).not.toBeNull());
+
+    // Save completes while the silent refresh is still in flight.
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(callsOf(calls, "thread/fs/writeText")).toHaveLength(1));
+    await waitFor(() => expect(onDirtyChange).toHaveBeenCalledWith(false));
+
+    // The stale pre-save read resolves afterwards and must be ignored.
+    resolveStale!(readResult("docs/guide.md", "# Stale pre-save disk", 1200));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("# Saved edit");
+    expect(document.querySelector("[data-conflict-banner]")).toBeNull();
+  });
 });

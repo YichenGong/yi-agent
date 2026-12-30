@@ -299,6 +299,12 @@ export function FileTabView({
   useEffect(() => {
     modifiedMsRef.current = modifiedMs;
   }, [modifiedMs]);
+  /**
+   * 本地数据版本号：保存成功或手动 Reload 时自增。静默刷新发起时记录版本号，
+   * 结果返回后若版本已变（期间用户保存/重载过），丢弃这次过期读盘，避免旧内容
+   * 覆盖刚保存的状态。
+   */
+  const dataVersionRef = useRef(0);
 
   /**
    * 上一次渲染的 (threadId, path)。同一会话内 `path` 变化（文件移动后
@@ -398,9 +404,11 @@ export function FileTabView({
     if (!needsText || fallback !== null || textLoad.status !== "ready") return;
 
     let active = true;
+    const generation = dataVersionRef.current;
     void readThreadTextFile(callRef.current, threadId, path)
       .then((result) => {
         if (!active || !mountedRef.current) return;
+        if (dataVersionRef.current !== generation) return;
         if (dirtyRef.current) {
           if (result.modifiedMs !== modifiedMsRef.current) setConflict(true);
           return;
@@ -437,6 +445,7 @@ export function FileTabView({
 
   /** 强制重新读取磁盘内容（冲突横幅的 Reload latest、错误态重试直接走这里）。 */
   const reload = useCallback(() => {
+    dataVersionRef.current += 1;
     setConflict(false);
     setSaveError(null);
     setConfirmReload(false);
@@ -463,6 +472,7 @@ export function FileTabView({
         value,
         overwrite ? undefined : modifiedMs,
       );
+      dataVersionRef.current += 1;
       if (mountedRef.current) {
         setContent(value);
         // 保存期间用户又敲的字不能被这一次保存的旧值覆盖：只有缓冲仍等于

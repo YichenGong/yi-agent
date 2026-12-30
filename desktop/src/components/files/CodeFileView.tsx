@@ -151,9 +151,10 @@ export function CodeFileView({
   );
 
   const [highlightedLine, setHighlightedLine] = useState<number | null>(null);
+  /** 每次发起跳转高亮自增，作为计时器 effect 的 key，使同行的再次跳转也重新计时。 */
+  const [highlightSeq, setHighlightSeq] = useState(0);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const handledJumpNonceRef = useRef<number | null>(null);
-  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const jumpNonce = jumpLine?.nonce;
   const jumpTarget = jumpLine?.line;
@@ -168,35 +169,25 @@ export function CodeFileView({
     }
     const clamped = Math.min(lines.length, Math.max(1, Math.trunc(jumpTarget)));
     setHighlightedLine(clamped);
+    setHighlightSeq((n) => n + 1);
     const target = scrollRef.current?.querySelector<HTMLElement>(
       `[data-line-num="${clamped}"]`,
     );
     target?.scrollIntoView?.({ block: "center" });
-    if (highlightTimerRef.current !== null) clearTimeout(highlightTimerRef.current);
-    highlightTimerRef.current = setTimeout(() => {
-      highlightTimerRef.current = null;
-      setHighlightedLine(null);
-    }, JUMP_HIGHLIGHT_MS);
   }, [jumpNonce, jumpTarget, editing, lines.length]);
+
+  // 高亮计时器独立成 effect：StrictMode 下首挂载的 cleanup 会清掉定时器，重新
+  // 挂载后本 effect 会再次运行重新计时，避免高亮永久残留。
+  useEffect(() => {
+    if (highlightedLine === null || editing) return;
+    const timer = setTimeout(() => setHighlightedLine(null), JUMP_HIGHLIGHT_MS);
+    return () => clearTimeout(timer);
+  }, [highlightedLine, highlightSeq, editing]);
 
   useEffect(() => {
     if (!editing) return;
     setHighlightedLine(null);
-    if (highlightTimerRef.current !== null) {
-      clearTimeout(highlightTimerRef.current);
-      highlightTimerRef.current = null;
-    }
   }, [editing]);
-
-  useEffect(
-    () => () => {
-      if (highlightTimerRef.current !== null) {
-        clearTimeout(highlightTimerRef.current);
-        highlightTimerRef.current = null;
-      }
-    },
-    [],
-  );
 
   const rootProps = {
     "data-file-view": "code",

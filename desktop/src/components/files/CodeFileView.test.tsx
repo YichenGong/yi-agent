@@ -1,4 +1,5 @@
 /** @vitest-environment jsdom */
+import { StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { I18nProvider, setActiveLocale } from "../../lib/i18n";
@@ -152,68 +153,122 @@ describe("CodeFileView", () => {
     expect(onSave).toHaveBeenCalledTimes(2);
   });
 
-describe("CodeFileView jumpLine", () => {
-  const originalScrollIntoView = Element.prototype.scrollIntoView;
+  describe("CodeFileView jumpLine", () => {
+    const originalScrollIntoView = Element.prototype.scrollIntoView;
 
-  afterEach(() => {
-    Element.prototype.scrollIntoView = originalScrollIntoView;
-    vi.useRealTimers();
-  });
-
-  it("highlights the target line, scrolls it into view, and clears after 2 seconds", () => {
-    vi.useFakeTimers();
-    const scrollIntoView = vi.fn();
-    Element.prototype.scrollIntoView = scrollIntoView;
-    const lines = "line1\nline2\nline3\nline4\nline5";
-    const { container } = renderView({
-      content: lines,
-      draft: lines,
-      jumpLine: { line: 3, nonce: 1 },
+    afterEach(() => {
+      Element.prototype.scrollIntoView = originalScrollIntoView;
+      vi.useRealTimers();
     });
 
-    const target = container.querySelector<HTMLElement>("[data-line-num='3']");
-    expect(target).not.toBeNull();
-    expect(target!.getAttribute("data-highlighted-line")).toBe("true");
-    expect(container.querySelectorAll("[data-highlighted-line='true']")).toHaveLength(1);
-    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+    it("highlights the target line, scrolls it into view, and clears after 2 seconds", () => {
+      vi.useFakeTimers();
+      const scrollIntoView = vi.fn();
+      Element.prototype.scrollIntoView = scrollIntoView;
+      const lines = "line1\nline2\nline3\nline4\nline5";
+      const { container } = renderView({
+        content: lines,
+        draft: lines,
+        jumpLine: { line: 3, nonce: 1 },
+      });
 
-    act(() => {
-      vi.advanceTimersByTime(2000);
+      const target = container.querySelector<HTMLElement>("[data-line-num='3']");
+      expect(target).not.toBeNull();
+      expect(target!.getAttribute("data-highlighted-line")).toBe("true");
+      expect(container.querySelectorAll("[data-highlighted-line='true']")).toHaveLength(1);
+      expect(scrollIntoView).toHaveBeenCalledTimes(1);
+
+      act(() => {
+        vi.advanceTimersByTime(2000);
+      });
+      expect(container.querySelector("[data-highlighted-line='true']")).toBeNull();
     });
-    expect(container.querySelector("[data-highlighted-line='true']")).toBeNull();
-  });
 
-  it("clamps an out-of-range jumpLine target to the last line", () => {
-    Element.prototype.scrollIntoView = vi.fn();
-    const { container } = renderView({ jumpLine: { line: 99, nonce: 1 } });
-    const rows = container.querySelectorAll<HTMLElement>("[data-code-line]");
-    expect(rows).toHaveLength(2);
-    expect(rows[1].getAttribute("data-line-num")).toBe("2");
-    expect(rows[1].getAttribute("data-highlighted-line")).toBe("true");
-  });
-
-  it("re-highlights the new target when jumpLine nonce changes", () => {
-    Element.prototype.scrollIntoView = vi.fn();
-    const lines = "line1\nline2\nline3";
-    const { container, rerender } = renderView({
-      content: lines,
-      draft: lines,
-      jumpLine: { line: 2, nonce: 1 },
+    it("clamps an out-of-range jumpLine target to the last line", () => {
+      Element.prototype.scrollIntoView = vi.fn();
+      const { container } = renderView({ jumpLine: { line: 99, nonce: 1 } });
+      const rows = container.querySelectorAll<HTMLElement>("[data-code-line]");
+      expect(rows).toHaveLength(2);
+      expect(rows[1].getAttribute("data-line-num")).toBe("2");
+      expect(rows[1].getAttribute("data-highlighted-line")).toBe("true");
     });
-    expect(container.querySelector("[data-line-num='2']")?.getAttribute("data-highlighted-line")).toBe("true");
 
-    rerender(
-      <I18nProvider language="en">
-        <CodeFileView
-          {...baseProps}
-          content={lines}
-          draft={lines}
-          jumpLine={{ line: 3, nonce: 2 }}
-        />
-      </I18nProvider>,
-    );
-    expect(container.querySelector("[data-line-num='2']")?.getAttribute("data-highlighted-line")).toBeNull();
-    expect(container.querySelector("[data-line-num='3']")?.getAttribute("data-highlighted-line")).toBe("true");
+    it("clamps a non-positive jumpLine target to the first line", () => {
+      Element.prototype.scrollIntoView = vi.fn();
+      const { container } = renderView({ jumpLine: { line: 0, nonce: 1 } });
+      const rows = container.querySelectorAll<HTMLElement>("[data-code-line]");
+      expect(rows[0].getAttribute("data-line-num")).toBe("1");
+      expect(rows[0].getAttribute("data-highlighted-line")).toBe("true");
+    });
+
+    it("re-highlights the new target when jumpLine nonce changes", () => {
+      Element.prototype.scrollIntoView = vi.fn();
+      const lines = "line1\nline2\nline3";
+      const { container, rerender } = renderView({
+        content: lines,
+        draft: lines,
+        jumpLine: { line: 2, nonce: 1 },
+      });
+      expect(
+        container.querySelector("[data-line-num='2']")?.getAttribute("data-highlighted-line"),
+      ).toBe("true");
+
+      rerender(
+        <I18nProvider language="en">
+          <CodeFileView
+            {...baseProps}
+            content={lines}
+            draft={lines}
+            jumpLine={{ line: 3, nonce: 2 }}
+          />
+        </I18nProvider>,
+      );
+      expect(
+        container.querySelector("[data-line-num='2']")?.getAttribute("data-highlighted-line"),
+      ).toBeNull();
+      expect(
+        container.querySelector("[data-line-num='3']")?.getAttribute("data-highlighted-line"),
+      ).toBe("true");
+    });
+
+    it("does not scroll or highlight while editing", () => {
+      const scrollIntoView = vi.fn();
+      Element.prototype.scrollIntoView = scrollIntoView;
+      const lines = "line1\nline2\nline3";
+      const { container } = renderView({
+        content: lines,
+        draft: lines,
+        editing: true,
+        jumpLine: { line: 2, nonce: 1 },
+      });
+      expect(container.querySelector("textarea")).not.toBeNull();
+      expect(container.querySelector("[data-highlighted-line]")).toBeNull();
+      expect(scrollIntoView).not.toHaveBeenCalled();
+    });
+
+    it("clears the jump highlight after 2 seconds under StrictMode", () => {
+      vi.useFakeTimers();
+      Element.prototype.scrollIntoView = vi.fn();
+      const lines = "line1\nline2\nline3";
+      const { container } = render(
+        <StrictMode>
+          <I18nProvider language="en">
+            <CodeFileView
+              {...baseProps}
+              content={lines}
+              draft={lines}
+              jumpLine={{ line: 2, nonce: 1 }}
+            />
+          </I18nProvider>
+        </StrictMode>,
+      );
+      expect(
+        container.querySelector("[data-line-num='2']")?.getAttribute("data-highlighted-line"),
+      ).toBe("true");
+      act(() => {
+        vi.advanceTimersByTime(2000);
+      });
+      expect(container.querySelector("[data-highlighted-line='true']")).toBeNull();
+    });
   });
-});
 });
