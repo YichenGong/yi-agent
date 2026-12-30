@@ -29,6 +29,11 @@ function sameDraftLinks(a: DraftInlineLink[], b: DraftInlineLink[]): boolean {
   );
 }
 
+/** 活跃态判定：running / awaiting_approval 都意味着这一轮还活着（未被中断）。 */
+function isActiveStatus(status: ThreadStatus): boolean {
+  return status === "running" || status === "awaiting_approval";
+}
+
 /** 单个 thread 的客户端视图：会话 + 服务端权威状态 + 未读 + 待处理审批。 */
 export interface ThreadView {
   session: Session;
@@ -606,9 +611,19 @@ export class ThreadStore {
     this.batch(() => {
       for (const t of threads) {
         const v = this.view(t.thread_id);
-        if (this.statusSource.get(t.thread_id) !== "live") {
+        const fromSnapshot = this.statusSource.get(t.thread_id) !== "live";
+        if (fromSnapshot) {
           v.status = t.status ?? "idle";
           this.statusSource.set(t.thread_id, "snapshot");
+        }
+        // 权威状态为活跃态（例如重启后自动续跑成功）：快照本身就证明这一轮还活着，
+        // 不等 `turn/started`，立刻清掉客户端侧红点与陈旧中断横幅。判定看生效后的
+        // `v.status` 且不设 `statusSource` 守卫：live 的 `idle` 不会被旧快照翻成
+        // `running`（赋值已守卫），而活跃快照总能清标记。
+        if (isActiveStatus(v.status)) {
+          this.clientInterruptedIds.delete(t.thread_id);
+        }
+        if (fromSnapshot || isActiveStatus(v.status)) {
           v.session.syncTurnActiveFromStatus(v.status);
         }
         v.info = { cwd: t.cwd, model: t.model, model_ref: t.model_ref ?? null };
@@ -686,6 +701,11 @@ export class ThreadStore {
       v.status = n.params.status;
       v.session.syncTurnActiveFromStatus(v.status);
       this.statusSource.set(n.params.thread_id, "live");
+      // 与 `seed()` 同一口径：权威状态为活跃态即清掉客户端侧中断红点
+      // （`syncTurnActiveFromStatus` 已同时清掉陈旧的重启中断横幅）。
+      if (isActiveStatus(n.params.status)) {
+        this.clientInterruptedIds.delete(n.params.thread_id);
+      }
       // 状态推送是比「某条 turn/completed 有没有到」更强的证据：服务端说这条
       // thread 已经不在跑了，那本地的 Stop 就是过期的。
       if (n.params.status === "idle") {

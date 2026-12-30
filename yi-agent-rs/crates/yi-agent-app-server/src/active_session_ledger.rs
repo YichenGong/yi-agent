@@ -4,9 +4,9 @@
 //! 同步落到 `<resident_dir>/active-sessions.json`；进程崩溃或强杀时条目留在磁盘，
 //! 重启后由启动自动续跑调度器读取并按 [`select_resumable_entries`] 过滤。
 //!
-//! 写盘受 [`AutoResumeGate`] 门控：开关关闭时 `record_running` / `update_status` /
-//! `update_persistent_mode` 完全 no-op，不创建、不修改文件；`remove` / `remove_many`
-//! 不受门控限制，确保运行中关掉开关后收尾仍能清理过期条目。
+//! 写盘不受 [`crate::auto_resume_gate::AutoResumeGate`] 门控：`active-sessions.json`
+//! 是常开的轻量运行态索引，运行中开关是否开启都会记录；该门控只决定进程启动时
+//! 是否真正执行自动续跑（由 `run_boot_auto_resume` 检查）。
 //!
 //! 所有操作在进程内 `Mutex` 下串行化，写盘采用「同目录临时文件 + 原子替换」保证
 //! 原子性（经共享的 `yi_agent_paths::fs_atomic::replace_file_atomic`，Windows 上
@@ -18,8 +18,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
-
-use crate::auto_resume_gate::AutoResumeGate;
 
 /// 账本站盘文件名（位于 `resident_dir` 下）。
 pub const LEDGER_FILE_NAME: &str = "active-sessions.json";
@@ -96,15 +94,14 @@ pub struct ActiveSessionLedger {
     /// 内存镜像：无盘模式（`path == None`）下是唯一数据源；有盘模式下每次操作
     /// 以磁盘内容为准并同步回该镜像。
     sessions: Mutex<Vec<ActiveSessionEntry>>,
-    gate: AutoResumeGate,
 }
 
 impl ActiveSessionLedger {
-    /// 基于实例主目录与实时门控创建账本。
+    /// 基于实例主目录创建账本。
     ///
     /// `resident_dir` 为空时进入无盘模式（`path()` 返回 `None`），只在内存工作，
     /// 不触碰宿主文件系统。
-    pub fn new(resident_dir: &Path, gate: AutoResumeGate) -> Self {
+    pub fn new(resident_dir: &Path) -> Self {
         let path = if resident_dir.as_os_str().is_empty() {
             None
         } else {
@@ -113,7 +110,6 @@ impl ActiveSessionLedger {
         Self {
             path,
             sessions: Mutex::new(Vec::new()),
-            gate,
         }
     }
 
@@ -137,11 +133,8 @@ impl ActiveSessionLedger {
         }
     }
 
-    /// 记录一条处于 `Running` 状态的会话（同 `thread_id` 覆盖）。门控关闭时 no-op。
+    /// 记录一条处于 `Running` 状态的会话（同 `thread_id` 覆盖）。
     pub fn record_running(&self, entry: ActiveSessionEntry) {
-        if !(self.gate)() {
-            return;
-        }
         let mut guard = self.lock();
         let mut entries = self.current(&guard);
         match entries
@@ -154,11 +147,8 @@ impl ActiveSessionLedger {
         self.persist(&mut guard, entries);
     }
 
-    /// 更新已存在条目的状态与 `updated_at`。门控关闭或条目不存在时 no-op。
+    /// 更新已存在条目的状态与 `updated_at`。条目不存在时 no-op。
     pub fn update_status(&self, thread_id: &str, status: LedgerSessionStatus, now_epoch_secs: i64) {
-        if !(self.gate)() {
-            return;
-        }
         self.mutate_existing(|entries| {
             let Some(entry) = entries.iter_mut().find(|e| e.thread_id == thread_id) else {
                 return false;
@@ -169,11 +159,8 @@ impl ActiveSessionLedger {
         });
     }
 
-    /// 更新已存在条目的 `persistent_mode` 与 `updated_at`。门控关闭或条目不存在时 no-op。
+    /// 更新已存在条目的 `persistent_mode` 与 `updated_at`。条目不存在时 no-op。
     pub fn update_persistent_mode(&self, thread_id: &str, enabled: bool, now_epoch_secs: i64) {
-        if !(self.gate)() {
-            return;
-        }
         self.mutate_existing(|entries| {
             let Some(entry) = entries.iter_mut().find(|e| e.thread_id == thread_id) else {
                 return false;
@@ -184,7 +171,7 @@ impl ActiveSessionLedger {
         });
     }
 
-    /// 移除一条会话记录。**不受门控限制**；条目不存在时不写盘（不创建文件）。
+    /// 移除一条会话记录；条目不存在时不写盘（不创建文件）。
     pub fn remove(&self, thread_id: &str) {
         let mut guard = self.lock();
         let mut entries = self.current(&guard);
@@ -196,7 +183,7 @@ impl ActiveSessionLedger {
         self.persist(&mut guard, entries);
     }
 
-    /// 批量移除会话记录，单次原子写盘。**不受门控限制**；无匹配条目不写盘。
+    /// 批量移除会话记录，单次原子写盘；无匹配条目不写盘。
     pub fn remove_many(&self, thread_ids: &[String]) {
         if thread_ids.is_empty() {
             return;
@@ -357,7 +344,6 @@ pub fn select_resumable_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auto_resume_gate;
 
     fn sample_entry(thread_id: &str, cwd: &str) -> ActiveSessionEntry {
         ActiveSessionEntry {
@@ -377,13 +363,13 @@ mod tests {
     }
 
     fn disk_entries(dir: &Path) -> Vec<ActiveSessionEntry> {
-        ActiveSessionLedger::new(dir, auto_resume_gate::constant(true)).load_from_disk()
+        ActiveSessionLedger::new(dir).load_from_disk()
     }
 
     #[test]
     fn record_running_and_reload_round_trip() {
         let dir = tempfile::tempdir().unwrap();
-        let ledger = ActiveSessionLedger::new(dir.path(), auto_resume_gate::constant(true));
+        let ledger = ActiveSessionLedger::new(dir.path());
         let expected_path = dir.path().join(LEDGER_FILE_NAME);
         assert_eq!(ledger.path(), Some(expected_path.as_path()));
 
@@ -427,23 +413,40 @@ mod tests {
     }
 
     #[test]
-    fn gate_disabled_performs_zero_disk_writes() {
+    fn writes_are_unconditional_and_remove_cleans_up() {
         let dir = tempfile::tempdir().unwrap();
-        let ledger = ActiveSessionLedger::new(dir.path(), auto_resume_gate::constant(false));
+        let ledger = ActiveSessionLedger::new(dir.path());
 
+        // 账本写盘不再受任何门控：三种写方法都直接落盘。
         ledger.record_running(sample_entry("thread-1", "/tmp/work"));
-        ledger.update_status("thread-1", LedgerSessionStatus::AwaitingApproval, 2_000);
-        ledger.update_persistent_mode("thread-1", true, 2_000);
+        assert!(dir.path().join(LEDGER_FILE_NAME).exists());
+        assert_eq!(
+            disk_entries(dir.path())[0].status,
+            LedgerSessionStatus::Running
+        );
 
-        assert!(!dir.path().join(LEDGER_FILE_NAME).exists());
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
-        assert!(ledger.load_from_disk().is_empty());
+        ledger.update_status("thread-1", LedgerSessionStatus::AwaitingApproval, 2_000);
+        let entry = &disk_entries(dir.path())[0];
+        assert_eq!(entry.status, LedgerSessionStatus::AwaitingApproval);
+        assert_eq!(entry.updated_at, 2_000);
+
+        ledger.update_persistent_mode("thread-1", true, 2_000);
+        let entry = &disk_entries(dir.path())[0];
+        assert!(entry.persistent_mode);
+        assert_eq!(entry.updated_at, 2_000);
+
+        ledger.remove("thread-1");
+        assert!(disk_entries(dir.path()).is_empty());
+        assert!(
+            dir.path().join(LEDGER_FILE_NAME).exists(),
+            "remove must clear the entry but keep the ledger file"
+        );
     }
 
     #[test]
     fn status_transitions_and_remove_update_disk() {
         let dir = tempfile::tempdir().unwrap();
-        let ledger = ActiveSessionLedger::new(dir.path(), auto_resume_gate::constant(true));
+        let ledger = ActiveSessionLedger::new(dir.path());
         ledger.record_running(sample_entry("thread-1", "/tmp/work"));
         assert_eq!(
             disk_entries(dir.path())[0].status,
@@ -469,15 +472,15 @@ mod tests {
         assert!(disk_entries(dir.path()).is_empty());
         assert!(dir.path().join(LEDGER_FILE_NAME).exists());
 
-        // 门控关闭后 `remove` 仍然生效（清理残留条目）。
+        // 另一实例按 thread_id 清理同一条目同样生效。
         ledger.record_running(sample_entry("thread-2", "/tmp/work"));
-        let closed = ActiveSessionLedger::new(dir.path(), auto_resume_gate::constant(false));
-        closed.remove("thread-2");
+        let other = ActiveSessionLedger::new(dir.path());
+        other.remove("thread-2");
         assert!(disk_entries(dir.path()).is_empty());
 
         // 不存在条目的 remove / update 不创建文件。
         let fresh = tempfile::tempdir().unwrap();
-        let fresh_ledger = ActiveSessionLedger::new(fresh.path(), auto_resume_gate::constant(true));
+        let fresh_ledger = ActiveSessionLedger::new(fresh.path());
         fresh_ledger.remove("ghost");
         fresh_ledger.update_status("ghost", LedgerSessionStatus::Running, 3_000);
         fresh_ledger.update_persistent_mode("ghost", true, 3_000);
@@ -489,7 +492,7 @@ mod tests {
     fn corrupted_json_or_unknown_version_falls_back_to_empty() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(LEDGER_FILE_NAME);
-        let ledger = ActiveSessionLedger::new(dir.path(), auto_resume_gate::constant(true));
+        let ledger = ActiveSessionLedger::new(dir.path());
 
         std::fs::write(&path, "{ not valid json").unwrap();
         assert!(ledger.load_from_disk().is_empty());
@@ -510,7 +513,7 @@ mod tests {
 
     #[test]
     fn empty_resident_dir_never_writes_to_disk() {
-        let ledger = ActiveSessionLedger::new(Path::new(""), auto_resume_gate::constant(true));
+        let ledger = ActiveSessionLedger::new(Path::new(""));
         assert!(ledger.path().is_none());
 
         ledger.record_running(sample_entry("thread-1", "/tmp/work"));

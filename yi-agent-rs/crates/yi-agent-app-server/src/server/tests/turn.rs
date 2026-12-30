@@ -7163,11 +7163,9 @@ async fn turn_interrupt_rpc_result(
     let peer_inbox = crate::peer_messaging::PeerInbox::new();
     let peer_gate: crate::feature_gates::FeatureGate = crate::feature_gates::constant(false);
     let persistent_gate: crate::feature_gates::FeatureGate = crate::feature_gates::constant(false);
-    let active_ledger =
-        std::sync::Arc::new(crate::active_session_ledger::ActiveSessionLedger::new(
-            std::path::Path::new(""),
-            crate::auto_resume_gate::constant(false),
-        ));
+    let active_ledger = std::sync::Arc::new(
+        crate::active_session_ledger::ActiveSessionLedger::new(std::path::Path::new("")),
+    );
     let onboarding_preferences_path = dir.join("preferences.json");
     let req = RequestEnvelope {
         jsonrpc: Some("2.0".to_string()),

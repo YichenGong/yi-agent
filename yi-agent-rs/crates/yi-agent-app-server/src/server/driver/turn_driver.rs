@@ -699,7 +699,14 @@ impl ThreadDriver {
         translator.set_turn(turn_id.clone(), turn_started_at, turn_started_instant);
 
         // turn 开始就把提问落进 checkpoint：即使这一轮随后立刻崩溃，
-        // 至少提问不会丢。
+        // 至少提问不会丢。本轮用户消息也要进 `messages`：首轮（或 /clear 后首轮）
+        // 在首个 ItemCompleted 之前崩溃时，只带 items 的空 messages 会被
+        // `restore_for_driver` 判为 InvalidData（items 非空而 messages 为空）。
+        let mut initial_messages = agent.session().messages().to_vec();
+        initial_messages.push(yi_agent_core::Message {
+            role: yi_agent_core::Role::User,
+            content: blocks.clone(),
+        });
         checkpoint(
             store,
             thread_id,
@@ -714,7 +721,7 @@ impl ThreadDriver {
                     started_at: turn_started_at,
                 },
                 &[],
-                agent.session().messages().to_vec(),
+                initial_messages,
                 None,
                 None,
             ),

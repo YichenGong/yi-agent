@@ -36,6 +36,17 @@ const NORMAL_RECOVERY_PROMPT: &str = "[系统自动恢复] 上一轮执行因进
 /// 看板实现卡的续跑提示词（Spec §3.3.3 逐字一致）。
 const KANBAN_RECOVERY_PROMPT: &str = "[系统自动恢复] 上一轮看板卡片执行因进程意外重启而中断。请先查看对话历史、当前 git/工作区状态以及原任务要求，核对中断前已完成的步骤，继续完成实现与验证，并按原看板契约汇报最终结果。";
 
+/// 启动续跑遇到跨进程 `thread.lock` 瞬时竞争（例如旧 sidecar 尚未完全退出）时的
+/// 有界退避重试序列：最多重试 4 次、总等待上限 1.5s，避免正常启动被长时间阻塞。
+const BOOT_LOCK_RETRY_DELAYS_MS: &[u64] = &[100, 200, 400, 800];
+
+/// 该错误是不是「会话正被另一个 writer 占着」这类可重试的瞬时竞争？
+fn is_busy_driver_error(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<crate::session_driver::DriverActionFailure>()
+        .is_some_and(|failure| failure.code == crate::session_driver::DriverErrorCode::Busy)
+}
+
 /// 依账本条目构造续跑提示词：看板实现卡与普通/组长会话分别使用各自的契约文本。
 pub(crate) fn build_recovery_prompt(entry: &ActiveSessionEntry) -> String {
     if entry.driver_project.is_some() || entry.driver_ref.is_some() {
@@ -193,14 +204,31 @@ where
         // 整个收敛在一个作用域里，出作用域后再访问 ctx（下一条目 / remove_many）。
         let outcome: anyhow::Result<()> = {
             let mut launcher = ctx.launcher();
-            match launcher
-                .restore_driver_thread(
-                    &entry.thread_id,
-                    &entry.cwd,
-                    entry.extra_session_env.clone(),
-                )
-                .await
-            {
+            // 旧 sidecar 可能还没完全退出：对 `Busy` 做有界退避重试，其余错误
+            // 立刻放弃（该条目会被清出账本，`.partial.json` 保持原样）。
+            let mut attempt_idx = 0usize;
+            let restore_res = loop {
+                match launcher
+                    .restore_driver_thread(
+                        &entry.thread_id,
+                        &entry.cwd,
+                        entry.extra_session_env.clone(),
+                    )
+                    .await
+                {
+                    Ok(()) => break Ok(()),
+                    Err(error)
+                        if is_busy_driver_error(&error)
+                            && attempt_idx < BOOT_LOCK_RETRY_DELAYS_MS.len() =>
+                    {
+                        let delay_ms = BOOT_LOCK_RETRY_DELAYS_MS[attempt_idx];
+                        attempt_idx += 1;
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    Err(error) => break Err(error),
+                }
+            };
+            match restore_res {
                 Ok(()) => {
                     if entry.persistent_mode
                         && (persistent_gate)()
@@ -263,6 +291,37 @@ mod tests {
             extra_session_env: Vec::new(),
             persistent_mode: false,
         }
+    }
+
+    fn driver_failure(code: crate::session_driver::DriverErrorCode) -> anyhow::Error {
+        anyhow::Error::new(crate::session_driver::DriverActionFailure {
+            code,
+            message: "boom".to_string(),
+        })
+    }
+
+    #[test]
+    fn busy_retry_delays_are_bounded_backoff() {
+        assert_eq!(BOOT_LOCK_RETRY_DELAYS_MS, &[100, 200, 400, 800]);
+    }
+
+    #[test]
+    fn is_busy_driver_error_matches_only_busy() {
+        use crate::session_driver::DriverErrorCode;
+        assert!(is_busy_driver_error(&driver_failure(DriverErrorCode::Busy)));
+        assert!(!is_busy_driver_error(&driver_failure(
+            DriverErrorCode::RestoreFailed
+        )));
+        assert!(!is_busy_driver_error(&driver_failure(
+            DriverErrorCode::ThreadNotFound
+        )));
+        assert!(!is_busy_driver_error(&driver_failure(
+            DriverErrorCode::DeliveryFailed
+        )));
+        assert!(!is_busy_driver_error(&driver_failure(
+            DriverErrorCode::WorkdirMissing
+        )));
+        assert!(!is_busy_driver_error(&anyhow::anyhow!("plain error")));
     }
 
     #[test]

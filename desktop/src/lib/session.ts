@@ -490,6 +490,10 @@ export class Session {
    * snapshot after reconnect can say the thread is still running while the
    * local session never saw `turn/started`. `idle` drops the stale Stop;
    * `running` / `awaiting_approval` keep it available.
+   *
+   * 活跃态也意味着「重启中断」已不成立（服务端自动续跑成功）：清掉此前因
+   * sidecar 退出或崩溃残留的横幅状态，否则不重放 `turn/started` 时横幅常驻。
+   * `idle` 不动中断状态：没续跑的会话必须让用户明确看到中断。
    */
   syncTurnActiveFromStatus(status: ThreadStatus): void {
     if (status === "idle") {
@@ -500,6 +504,21 @@ export class Session {
     }
     if (!this.turnActive) {
       this.turnActive = true;
+    }
+    if (
+      this.lastInterruptedReason === "sidecar_exited" ||
+      this.lastInterruptedReason === "crashed"
+    ) {
+      this.lastInterruptedReason = null;
+      // 横幅的 warning 色调由 lastStatus === "interrupted" 决定；原因码没了，
+      // 这个标记也必须一起退役，否则残留的 interrupted 会把色调与状态带歪。
+      if (this.lastStatus === "interrupted") {
+        this.lastStatus = null;
+      }
+      // crashed 路径同时写了原始英文 error（`turn/completed` turn_id === "crashed"）。
+      // 只清原因码的话 `MainLayout` 会退回 `lastError` 展示裸串且色调变回 error，
+      // 与 `turn/started` 的处理保持一致，一并清掉。
+      this.lastError = null;
     }
   }
 

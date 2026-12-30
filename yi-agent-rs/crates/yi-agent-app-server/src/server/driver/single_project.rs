@@ -178,10 +178,8 @@ pub async fn serve_single_project_driver(
         crate::feature_gates::flag_gate(crate::feature_gates::PERSISTENT_MODE_FLAG);
     // 实时运行态账本：单项目宿主（看板无头驱动）起/续的卡片会话同样记录。
     // 不在此做启动自动续跑（那是 `serve()` 的职责）。
-    let auto_resume_gate = crate::auto_resume_gate::from_process_environment();
     let active_ledger = Arc::new(crate::active_session_ledger::ActiveSessionLedger::new(
         &config.instance_home,
-        auto_resume_gate,
     ));
 
     // 两个 `Arc` 必须绑到本地再借用:循环里要以 `Some(&arc)` 的形式反复传下去,
