@@ -196,7 +196,7 @@ describe("SideChatPanel", () => {
     expect(onStop).toHaveBeenCalledTimes(1);
   });
 
-  it("renders the side Stop button with the shared 12px square icon inside a 32px circle", () => {
+  it("renders the side Stop button with the shared 10px square icon inside a 32px circle", () => {
     renderPanel({ side: makeSide({ running: true, status: "running" }) });
     const stop = screen.getByRole("button", { name: /^stop$/i });
     // 外圈槽位不变。
@@ -209,8 +209,10 @@ describe("SideChatPanel", () => {
     expect(svg?.getAttribute("class")).toContain("w-4");
     const rect = stop.querySelector("svg rect");
     expect(rect).not.toBeNull();
-    expect(rect?.getAttribute("width")).toBe("12");
-    expect(rect?.getAttribute("height")).toBe("12");
+    expect(rect?.getAttribute("x")).toBe("3");
+    expect(rect?.getAttribute("y")).toBe("3");
+    expect(rect?.getAttribute("width")).toBe("10");
+    expect(rect?.getAttribute("height")).toBe("10");
     expect(rect?.getAttribute("rx")).toBe("2");
     expect(rect?.getAttribute("fill")).toBe("currentColor");
   });

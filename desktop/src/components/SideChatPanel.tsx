@@ -322,7 +322,7 @@ export function SideChatPanel({
                 className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-stop-bg text-stop-fg transition-colors hover:bg-stop-hover disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <svg viewBox="0 0 16 16" aria-hidden="true" className="h-4 w-4 shrink-0">
-                  <rect x="2" y="2" width="12" height="12" rx="2" fill="currentColor" />
+                  <rect x="3" y="3" width="10" height="10" rx="2" fill="currentColor" />
                 </svg>
               </button>
             ) : (
