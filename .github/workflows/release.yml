@@ -881,7 +881,9 @@ jobs:
           #   "Your package is being processed and may take a few minutes to
           #    become available."
           # 实测 v0.1.16 的四个包在 06:00:33 / 06:00:47 / 06:01:29 / 06:03:27
-          # 陆续可见，跨度约 3 分钟；现在最多等 15 分钟（30 次 x 30 秒）。
+          # 陆续可见，跨度约 3 分钟；v0.1.28 的 darwin-arm64 元数据实测约 23 分钟
+          # 才出现，当时 15 分钟（30 次 x 30 秒）窗口把成功发布误判成失败，现在
+          # 放宽到 30 分钟（60 次 x 30 秒），高于实测最慢值且仍远小于 job 的 60 分钟上限。
           REG="https://registry.npmjs.org"
           V="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           PKGS=""
@@ -890,7 +892,7 @@ jobs:
           done
           PKGS="$PKGS @yi-agent/yi-agent@$V"
           attempt=1
-          max_attempts=30
+          max_attempts=60
           while :; do
             missing=""
             for n in $PKGS; do
