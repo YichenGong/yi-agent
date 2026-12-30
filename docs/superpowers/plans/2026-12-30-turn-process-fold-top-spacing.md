@@ -29,7 +29,7 @@
 - Consumes: `TurnProcessFoldProps`（无变更）。
 - Produces: `[data-turn-process-fold]` 根节点类名改为 `mt-6 mb-1 self-start`（保持其余 props、DOM 属性与子结构完全不变）。
 
-- [ ] **Step 1: 写失败测试——断言外壳保留一行上方留白且下边距不变**
+- [x] **Step 1: 写失败测试——断言外壳保留一行上方留白且下边距不变**
 
 在 `desktop/src/components/TurnProcessFold.test.tsx` 的 `describe("TurnProcessFold", ...)` 末尾（最后一个 `it(...)` 之后、`});` 之前）追加：
 
@@ -65,7 +65,7 @@
   });
 ```
 
-- [ ] **Step 2: 运行单测确认失败**
+- [x] **Step 2: 运行单测确认失败**
 
 Run:
 ```bash
@@ -73,7 +73,7 @@ cd desktop && npx vitest run src/components/TurnProcessFold.test.tsx -t "adds a 
 ```
 Expected: FAIL——`activeClasses` 含 `"my-1"`、不含 `"mt-6"` 与 `"mb-1"`。
 
-- [ ] **Step 3: 修改 `TurnProcessFold` 外壳类名**
+- [x] **Step 3: 修改 `TurnProcessFold` 外壳类名**
 
 在 `desktop/src/components/TurnProcessFold.tsx` 第 140-145 行，将：
 
@@ -95,7 +95,7 @@ Expected: FAIL——`activeClasses` 含 `"my-1"`、不含 `"mt-6"` 与 `"mb-1"`�
     >
 ```
 
-- [ ] **Step 4: 运行单测与类型检查确认通过**
+- [x] **Step 4: 运行单测与类型检查确认通过**
 
 Run:
 ```bash
@@ -103,7 +103,7 @@ cd desktop && npx vitest run src/components/TurnProcessFold.test.tsx src/compone
 ```
 Expected: 全部测试 PASS，`tsc --noEmit` 退出码 0。
 
-- [ ] **Step 5: 提交 Task 1**
+- [x] **Step 5: 提交 Task 1**
 
 ```bash
 git add desktop/src/components/TurnProcessFold.tsx desktop/src/components/TurnProcessFold.test.tsx
@@ -123,7 +123,7 @@ git commit -m "fix(desktop): add blank line spacing above TurnProcessFold"
 - Consumes: `TurnProcessFold`、`AgentMessage` 与 `shot.mjs` 中已注册的 `"turn-process-fold"` 夹具入口。
 - Produces: 带用户消息气泡上下文的 `turn-process-fold` 浏览器截图夹具，以及浅色/深色主题截图验收证据。
 
-- [ ] **Step 1: 在 `turn-process-fold.tsx` 三个演示回合上方补入用户消息气泡**
+- [x] **Step 1: 在 `turn-process-fold.tsx` 三个演示回合上方补入用户消息气泡**
 
 将 `desktop/scripts/browser/turn-process-fold.tsx` 的三个 `<section>` 更新为如下结构（保留原有状态与文案，在每个 `<TurnProcessFold>` 前加入与 `ChatView.tsx` 一致的用户气泡）：
 
@@ -183,7 +183,7 @@ git commit -m "fix(desktop): add blank line spacing above TurnProcessFold"
           </section>
 ```
 
-- [ ] **Step 2: 运行构建与浅色/深色截图验收**
+- [x] **Step 2: 运行构建与浅色/深色截图验收**
 
 Run:
 ```bash
@@ -194,11 +194,11 @@ Expected: `npm run build` 退出码 0；两张 PNG 截图生成于 `.artifacts/s
 2. `TurnProcessFold` 与下方 `AgentMessage` 间距无异常；
 3. 浅色与深色主题均可读、无裁切。
 
-- [ ] **Step 3: 同步更新项目进度文档**
+- [x] **Step 3: 同步更新项目进度文档**
 
 在 `docs/project-management/desktop.md` 对应分组新增一条 `[x]` 记录（附判据 `desktop/src/components/TurnProcessFold.tsx`、`desktop/src/components/TurnProcessFold.test.tsx`），并在 `docs/project-management/README.md` 同步更新 `desktop` 模块的已完成/总计计数。
 
-- [ ] **Step 4: 提交 Task 2**
+- [x] **Step 4: 提交 Task 2**
 
 ```bash
 git add desktop/scripts/browser/turn-process-fold.tsx docs/project-management/desktop.md docs/project-management/README.md
