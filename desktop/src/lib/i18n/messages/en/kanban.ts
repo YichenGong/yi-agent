@@ -22,6 +22,9 @@ export const enKanban: Record<keyof typeof zhKanban, string> = {
   "kanban.merge.enqueue": "Add to merge queue",
   "kanban.merge.cancel": "Cancel queue",
   "kanban.merge.cancelling": "Cancelling…",
+  "kanban.card.cancel": "Cancel task",
+  "kanban.card.cancelling": "Cancelling…",
+  "kanban.card.cancelFailed": "Could not cancel this card",
   "kanban.resume.failed": "Could not resume this stale session",
   "kanban.filter.empty": "No matching cards",
   "kanban.filter.noMatch": "No matches",
@@ -111,6 +114,17 @@ export const enKanban: Record<keyof typeof zhKanban, string> = {
   "kanban.drawer.openOrigin": "Open origin discussion",
   "kanban.drawer.resumeStale": "Resume and continue",
   "kanban.drawer.resumingStale": "Resuming…",
+  "kanban.drawer.cancelConfirm.title": "Cancel this task?",
+  "kanban.drawer.cancelConfirm.irreversible":
+    "This cannot be undone. The card will move to cancelled.",
+  "kanban.drawer.cancelConfirm.warnMerging":
+    "This task is currently merging. Cancelling will try to interrupt the merge session and release the merge lock once the main repo is safe.",
+  "kanban.drawer.cancelConfirm.warnRunning":
+    "This will try to interrupt the active session (worktree and branch are preserved).",
+  "kanban.drawer.cancelConfirm.warnDependents":
+    "This will block {count} downstream card(s) depending on this task.",
+  "kanban.drawer.cancelConfirm.confirm": "Confirm cancel",
+  "kanban.drawer.cancelConfirm.keep": "Keep task",
   "kanban.drawer.section.branches": "Branches and links",
   "kanban.drawer.section.timeline": "Timeline",
   "kanban.drawer.section.deps": "Dependencies",

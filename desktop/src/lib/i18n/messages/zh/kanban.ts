@@ -27,6 +27,9 @@ export const zhKanban = {
   "kanban.merge.enqueue": "加入合并队列",
   "kanban.merge.cancel": "取消排队",
   "kanban.merge.cancelling": "取消中…",
+  "kanban.card.cancel": "取消任务",
+  "kanban.card.cancelling": "取消中…",
+  "kanban.card.cancelFailed": "无法取消该任务",
   "kanban.resume.failed": "无法恢复该失联会话",
   "kanban.filter.empty": "没有匹配的卡片",
   "kanban.filter.noMatch": "无匹配卡片",
@@ -119,6 +122,16 @@ export const zhKanban = {
   "kanban.drawer.openOrigin": "打开来源讨论",
   "kanban.drawer.resumeStale": "恢复并继续",
   "kanban.drawer.resumingStale": "恢复中…",
+  "kanban.drawer.cancelConfirm.title": "确认取消此任务？",
+  "kanban.drawer.cancelConfirm.irreversible": "取消后不可恢复，卡片将进入已取消状态。",
+  "kanban.drawer.cancelConfirm.warnMerging":
+    "该任务正在合并，取消将尝试中止合并会话，并在主仓库安全后释放合并锁。",
+  "kanban.drawer.cancelConfirm.warnRunning":
+    "将尝试中止当前执行中的会话（worktree 与分支会保留）。",
+  "kanban.drawer.cancelConfirm.warnDependents":
+    "将阻塞 {count} 张依赖此任务的下游卡片。",
+  "kanban.drawer.cancelConfirm.confirm": "确认取消",
+  "kanban.drawer.cancelConfirm.keep": "暂不取消",
   "kanban.drawer.section.branches": "分支与关联",
   "kanban.drawer.section.timeline": "时间线",
   "kanban.drawer.section.deps": "依赖关系",

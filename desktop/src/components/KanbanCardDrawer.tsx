@@ -27,8 +27,8 @@ import { KanbanCardDependencySection } from "./KanbanCardDependencySection";
 export interface KanbanCardDrawerProps {
   /** 当前选中的卡；`null` 表示抽屉关闭。 */
   card: KanbanCard | null;
-  /** 这张卡正在进行的动作（合并 / 取消 / 恢复），用于切换按钮文案并挡住重复点击。 */
-  pendingAction?: "request" | "cancel" | "resume";
+  /** 这张卡正在进行的动作（合并 / 取消 / 恢复 / 取消任务），用于切换按钮文案并挡住重复点击。 */
+  pendingAction?: "request" | "cancel" | "resume" | "cancelCard";
   /** 整块板是否已有卡在合并 / 排队：决定按钮说「合并」还是「加入合并队列」。 */
   mergeBusy: boolean;
   isMobile?: boolean;
@@ -58,6 +58,18 @@ export interface KanbanCardDrawerProps {
    * 不传时抽屉不渲染该按钮：恢复是显式人工动作，调用方必须自己接上才出现。
    */
   onResumeStale?: (cardId: string) => void;
+  /**
+   * 取消整张卡（非终态卡片的主操作）。
+   *
+   * 不可逆，所以抽屉内走内联二次确认，确认后才回调；不传时不渲染「取消任务」，
+   * 既有调用方（只看合并 / 恢复的宿主）行为不变。
+   */
+  onCancelCard?: (cardId: string) => void;
+}
+
+/** 终态：卡片已经结束，取消不再有意义（也不能取消）。 */
+function isTerminalState(state: string): boolean {
+  return state === "done" || state === "failed" || state === "cancelled";
 }
 
 /** 「已复制」停留时长：够看清，又不会一直挂着让人以为还能再点。 */
@@ -118,10 +130,12 @@ export function KanbanCardDrawer({
   onMergeRequest,
   onMergeCancel,
   onResumeStale,
+  onCancelCard,
 }: KanbanCardDrawerProps) {
   const { t, locale } = useI18n();
   /** 正在显示「已复制」的那一行；同一时刻只会有一行。 */
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [confirmingCancel, setConfirmingCancel] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   /**
    * 复制请求的序号。`writeText` 可能很慢，而抽屉可以在它 resolve 之前被关掉
@@ -148,6 +162,12 @@ export function KanbanCardDrawer({
       copyTimerRef.current = null;
     }
   }, [card?.id]);
+
+  // 切卡或卡片变为终态时自动收起二次确认面板：确认是针对「这张卡的这一刻」的，
+  // 状态一变（尤其用户/后台把它取消了）就不该继续挂着。
+  useEffect(() => {
+    setConfirmingCancel(false);
+  }, [card?.id, card?.state]);
 
   useEffect(() => {
     return () => {
@@ -198,6 +218,12 @@ export function KanbanCardDrawer({
   const meta = cardStatusMeta(card);
   const pendingRequest = pendingAction === "request";
   const pendingCancel = pendingAction === "cancel";
+  const pendingCancelCard = pendingAction === "cancelCard";
+  const anyPendingAction = pendingAction !== undefined;
+  const canCancelCard = Boolean(onCancelCard && !isTerminalState(card.state));
+  const activeDependentCount = (card.dependents ?? []).filter(
+    (dep) => !isTerminalState(dep.state),
+  ).length;
   // 恢复只对「实现卡 + 仍 running + 未合并 + 已失联 + 有原会话」开放——与看板
   // 侧 `resume_stale` 的准入判据同构，先在这里挡住必然被拒的按钮。
   const canResumeStale = Boolean(
@@ -259,6 +285,10 @@ export function KanbanCardDrawer({
     "min-h-9 rounded-md border border-line-strong bg-raised px-3 py-1.5 text-xs font-medium text-fg hover:bg-panel disabled:cursor-default disabled:opacity-60";
   const secondaryButton =
     "min-h-9 rounded-md px-3 py-1.5 text-xs text-fg-muted hover:bg-raised hover:text-fg";
+  const dangerButton =
+    "min-h-9 rounded-md border border-trace-danger/40 px-3 py-1.5 text-xs font-medium text-trace-danger hover:bg-trace-danger/10 disabled:cursor-default disabled:opacity-60";
+  const dangerConfirmButton =
+    "min-h-8 rounded-md border border-trace-danger/60 bg-trace-danger/15 px-2.5 py-1 text-xs font-medium text-trace-danger hover:bg-trace-danger/25 disabled:cursor-default disabled:opacity-60";
 
   return (
     <div
@@ -326,7 +356,8 @@ export function KanbanCardDrawer({
           canOpenOrigin ||
           canMergeRequest ||
           canMergeCancel ||
-          canResumeStale) && (
+          canResumeStale ||
+          canCancelCard) && (
           // 主操作条吸顶在正文之上：滚到时间线底部时，「合并」「打开会话」仍
           // 在拇指够得着的地方，不必先滚回顶部。
           <div className="shrink-0 border-b border-line px-4 py-2">
@@ -387,7 +418,71 @@ export function KanbanCardDrawer({
                   {pendingCancel ? t("kanban.merge.cancelling") : t("kanban.merge.cancel")}
                 </button>
               )}
+              {canCancelCard && (
+                <button
+                  type="button"
+                  disabled={anyPendingAction}
+                  onClick={() => setConfirmingCancel((prev) => !prev)}
+                  className={dangerButton}
+                >
+                  {pendingCancelCard
+                    ? t("kanban.card.cancelling")
+                    : t("kanban.card.cancel")}
+                </button>
+              )}
             </div>
+            {confirmingCancel && canCancelCard && (
+              <div
+                role="region"
+                aria-label={t("kanban.drawer.cancelConfirm.title")}
+                className="mt-2 space-y-2 rounded-md border border-trace-danger/40 bg-trace-danger/5 p-3 text-xs"
+              >
+                <p className="font-medium text-fg">
+                  {t("kanban.drawer.cancelConfirm.title")}
+                </p>
+                <p className="text-fg-muted">
+                  {t("kanban.drawer.cancelConfirm.irreversible")}
+                </p>
+                {(card.merging ||
+                  card.state === "running" ||
+                  activeDependentCount > 0) && (
+                  <ul className="list-disc space-y-1 pl-4 text-[11px] text-trace-danger">
+                    {card.merging ? (
+                      <li>{t("kanban.drawer.cancelConfirm.warnMerging")}</li>
+                    ) : card.state === "running" ? (
+                      <li>{t("kanban.drawer.cancelConfirm.warnRunning")}</li>
+                    ) : null}
+                    {activeDependentCount > 0 && (
+                      <li>
+                        {t("kanban.drawer.cancelConfirm.warnDependents", {
+                          count: activeDependentCount,
+                        })}
+                      </li>
+                    )}
+                  </ul>
+                )}
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={pendingCancelCard}
+                    onClick={() => setConfirmingCancel(false)}
+                    className={secondaryButton}
+                  >
+                    {t("kanban.drawer.cancelConfirm.keep")}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={anyPendingAction}
+                    onClick={() => onCancelCard?.(card.id)}
+                    className={dangerConfirmButton}
+                  >
+                    {pendingCancelCard
+                      ? t("kanban.card.cancelling")
+                      : t("kanban.drawer.cancelConfirm.confirm")}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
 

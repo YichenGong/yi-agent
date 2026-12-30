@@ -9,7 +9,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { toCards } from "../lib/kanbanColumns";
+import { type KanbanCard, toCards } from "../lib/kanbanColumns";
 import { KanbanCardDrawer } from "./KanbanCardDrawer";
 
 /** jsdom 里 navigator.clipboard 的原始形态，供 afterEach 还原。 */
@@ -839,5 +839,221 @@ describe("KanbanCardDrawer resume stale", () => {
     );
     const button = screen.getByRole("button", { name: "恢复中…" });
     expect((button as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+describe("cancel card action", () => {
+  /** 用 `toCards` 造卡，保证断言读的是真实转换后的 `KanbanCard` 快照。 */
+  function makeCard(
+    over: Partial<KanbanCard> & { id: string; state: string },
+  ): KanbanCard {
+    const { id, state, title, merging, dependents, ...rest } = over;
+    const [card] = toCards({
+      cards: [
+        {
+          id,
+          state,
+          title: title ?? id,
+          merging: merging ?? false,
+          dependents,
+          ...rest,
+        },
+      ],
+    });
+    return card;
+  }
+
+  it("shows cancel button for all non-terminal states and hides for terminal states", () => {
+    const onCancelCard = vi.fn();
+    for (const state of [
+      "pre_queued",
+      "queued",
+      "running",
+      "needs_you",
+      "awaiting_merge",
+      "merge_queued",
+      "merging",
+    ]) {
+      const { unmount } = render(
+        <KanbanCardDrawer
+          card={makeCard({ id: `c-${state}`, state })}
+          mergeBusy={false}
+          onClose={vi.fn()}
+          onMergeRequest={vi.fn()}
+          onMergeCancel={vi.fn()}
+          onCancelCard={onCancelCard}
+        />,
+      );
+      expect(screen.getByRole("button", { name: "取消任务" })).toBeTruthy();
+      unmount();
+    }
+
+    for (const state of ["done", "failed", "cancelled"]) {
+      const { unmount } = render(
+        <KanbanCardDrawer
+          card={makeCard({ id: `c-${state}`, state })}
+          mergeBusy={false}
+          onClose={vi.fn()}
+          onMergeRequest={vi.fn()}
+          onMergeCancel={vi.fn()}
+          onCancelCard={onCancelCard}
+        />,
+      );
+      expect(screen.queryByRole("button", { name: "取消任务" })).toBeNull();
+      unmount();
+    }
+  });
+
+  it("requires inline confirmation before calling onCancelCard and resets on card switch", () => {
+    const onCancelCard = vi.fn();
+    const { rerender } = render(
+      <KanbanCardDrawer
+        card={makeCard({ id: "c-1", state: "queued" })}
+        mergeBusy={false}
+        onClose={vi.fn()}
+        onMergeRequest={vi.fn()}
+        onMergeCancel={vi.fn()}
+        onCancelCard={onCancelCard}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "取消任务" }));
+    expect(screen.getByText("取消后不可恢复，卡片将进入已取消状态。")).toBeTruthy();
+    expect(onCancelCard).not.toHaveBeenCalled();
+
+    // 暂不取消
+    fireEvent.click(screen.getByRole("button", { name: "暂不取消" }));
+    expect(screen.queryByText("取消后不可恢复，卡片将进入已取消状态。")).toBeNull();
+
+    // 再次展开并切换卡片应自动收起
+    fireEvent.click(screen.getByRole("button", { name: "取消任务" }));
+    rerender(
+      <KanbanCardDrawer
+        card={makeCard({ id: "c-2", state: "queued" })}
+        mergeBusy={false}
+        onClose={vi.fn()}
+        onMergeRequest={vi.fn()}
+        onMergeCancel={vi.fn()}
+        onCancelCard={onCancelCard}
+      />,
+    );
+    expect(screen.queryByText("取消后不可恢复，卡片将进入已取消状态。")).toBeNull();
+
+    // 展开并确认取消
+    fireEvent.click(screen.getByRole("button", { name: "取消任务" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认取消" }));
+    expect(onCancelCard).toHaveBeenCalledWith("c-2");
+  });
+
+  it("renders dynamic warnings for running, merging, and active dependents", () => {
+    const { rerender } = render(
+      <KanbanCardDrawer
+        card={makeCard({
+          id: "c-run",
+          state: "running",
+          merging: false,
+          dependents: [
+            { id: "d1", title: "Dep 1", state: "queued" },
+            { id: "d2", title: "Dep 2", state: "running" },
+            { id: "d3", title: "Dep 3", state: "done" },
+          ],
+        })}
+        mergeBusy={false}
+        onClose={vi.fn()}
+        onMergeRequest={vi.fn()}
+        onMergeCancel={vi.fn()}
+        onCancelCard={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "取消任务" }));
+    expect(
+      screen.getByText("将尝试中止当前执行中的会话（worktree 与分支会保留）。"),
+    ).toBeTruthy();
+    expect(screen.getByText("将阻塞 2 张依赖此任务的下游卡片。")).toBeTruthy();
+
+    rerender(
+      <KanbanCardDrawer
+        card={makeCard({ id: "c-merge", state: "running", merging: true })}
+        mergeBusy={true}
+        onClose={vi.fn()}
+        onMergeRequest={vi.fn()}
+        onMergeCancel={vi.fn()}
+        onCancelCard={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "取消任务" }));
+    expect(
+      screen.getByText(
+        "该任务正在合并，取消将尝试中止合并会话，并在主仓库安全后释放合并锁。",
+      ),
+    ).toBeTruthy();
+    expect(
+      screen.queryByText("将尝试中止当前执行中的会话（worktree 与分支会保留）。"),
+    ).toBeNull();
+  });
+
+  it("collapses the confirmation panel when the card becomes terminal", () => {
+    const onCancelCard = vi.fn();
+    const { rerender } = render(
+      <KanbanCardDrawer
+        card={makeCard({ id: "c-done", state: "queued" })}
+        mergeBusy={false}
+        onClose={vi.fn()}
+        onMergeRequest={vi.fn()}
+        onMergeCancel={vi.fn()}
+        onCancelCard={onCancelCard}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "取消任务" }));
+    expect(screen.getByText("取消后不可恢复，卡片将进入已取消状态。")).toBeTruthy();
+
+    rerender(
+      <KanbanCardDrawer
+        card={makeCard({ id: "c-done", state: "cancelled" })}
+        mergeBusy={false}
+        onClose={vi.fn()}
+        onMergeRequest={vi.fn()}
+        onMergeCancel={vi.fn()}
+        onCancelCard={onCancelCard}
+      />,
+    );
+    expect(screen.queryByText("取消后不可恢复，卡片将进入已取消状态。")).toBeNull();
+  });
+
+  it("disables cancel while a cancel request is in flight and labels it cancelling", () => {
+    render(
+      <KanbanCardDrawer
+        card={makeCard({ id: "c-inflight", state: "queued" })}
+        pendingAction="cancelCard"
+        mergeBusy={false}
+        onClose={vi.fn()}
+        onMergeRequest={vi.fn()}
+        onMergeCancel={vi.fn()}
+        onCancelCard={vi.fn()}
+      />,
+    );
+    const button = screen.getByRole("button", { name: "取消中…" });
+    expect((button as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("keeps merge queue cancel separate from task cancel on merge_queued cards", () => {
+    const onMergeCancel = vi.fn();
+    const onCancelCard = vi.fn();
+    render(
+      <KanbanCardDrawer
+        card={makeCard({ id: "c-mq", state: "merge_queued" })}
+        mergeBusy={true}
+        onClose={vi.fn()}
+        onMergeRequest={vi.fn()}
+        onMergeCancel={onMergeCancel}
+        onCancelCard={onCancelCard}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "取消排队" }));
+    expect(onMergeCancel).toHaveBeenCalledWith("c-mq");
+    expect(onCancelCard).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "取消任务" })).toBeTruthy();
   });
 });
