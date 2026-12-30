@@ -45,6 +45,7 @@
 - 避免直接跑 `cargo test --workspace`（易 OOM/级联）；优先按 crate 或用上表 `just` 入口。
 - `just test` 并发预检报 WARN 且遇到超时失败时，先独占复跑再判断。
 - 回收 `target/` 首选 `just reclaim --apply`（连 worktree 加 `--include-worktrees`），避免盲目 `cargo clean`。
+- 回收已合入 main 的 worktree（删目录、删分支、prune）时，先加载项目级 skill `reclaim-worktree`（只删磁盘，不 archive 看板卡片）。
 - 打包独立 `.app`、排查 cargo 锁/死锁、测试分级设计细节见 `docs/dev-ops.md`。
 
 ## 桌面 UI 调试
