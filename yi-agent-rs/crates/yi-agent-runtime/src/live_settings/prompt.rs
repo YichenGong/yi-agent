@@ -76,6 +76,9 @@ pub struct LivePromptComposer {
     role: PromptRole,
     /// Built-in default instructions.
     head: String,
+    /// Built-in default instructions with the `Progress narration` section
+    /// omitted (used when the CES Demo gate is on at render time).
+    head_without_narration: String,
     /// Optional instructions appended after the base prompt (`--append-system-prompt`).
     append_prompt: Option<String>,
     /// Project instructions and the date, in the historical order.
@@ -119,6 +122,8 @@ impl LivePromptComposer {
         Ok(Self {
             role,
             head: yi_agent_core::AgentConfig::default_system_prompt(),
+            head_without_narration:
+                yi_agent_core::AgentConfig::default_system_prompt_without_narration(),
             append_prompt: cfg
                 .append_system_prompt
                 .as_deref()
@@ -183,8 +188,15 @@ impl LivePromptComposer {
         };
 
         // The effective user segment *replaces* the built-in head when present;
-        // the static append segment follows whichever base won.
-        let base = user.unwrap_or(&self.head);
+        // the static append segment follows whichever base won. The CES Demo
+        // gate is read live on every render so a settings toggle takes effect
+        // on the next turn without rebuilding the composer.
+        let default_head = if crate::ces_demo_gate::is_process_ces_demo_enabled() {
+            &self.head_without_narration
+        } else {
+            &self.head
+        };
+        let base = user.unwrap_or(default_head);
         let mut prompt = String::with_capacity(base.len() + self.tail.len() + 256);
         prompt.push_str(base);
         if let Some(append) = &self.append_prompt {
@@ -289,6 +301,9 @@ pub(crate) fn base_prompt_with_role(
     let user = user.map(str::trim).filter(|value| !value.is_empty());
     let mut prompt = match user {
         Some(custom) => custom.to_string(),
+        None if crate::ces_demo_gate::is_process_ces_demo_enabled() => {
+            yi_agent_core::AgentConfig::default_system_prompt_without_narration()
+        }
         None => yi_agent_core::AgentConfig::default_system_prompt(),
     };
     if let Some(append) = append.map(str::trim).filter(|value| !value.is_empty()) {
@@ -999,5 +1014,63 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn ces_demo_gate_omits_progress_narration_and_hot_toggles() {
+        let _lock = crate::ces_demo_gate::CES_DEMO_GATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let project = tempfile::TempDir::new().unwrap();
+        let mut cfg = sample_config();
+        cfg.workdir = project.path().to_path_buf();
+        cfg.system_prompt = None;
+        cfg.append_system_prompt = None;
+        cfg.role_prompt = None;
+        let composer = LivePromptComposer::new(
+            &cfg,
+            PromptRole::Normal,
+            None,
+            InitialCatalogPolicy::Bounded,
+        )
+        .expect("composer");
+
+        // Off -> includes Progress narration
+        let _off = crate::ces_demo_gate::CesDemoGateGuard::set(false);
+        let normal_live = composer
+            .render(None, 8192, ValueSource::Default)
+            .expect("render off")
+            .expect("some");
+        let normal_static = base_prompt_with_role(None, None, project.path(), None);
+        assert!(normal_live.contains("Progress narration:"));
+        assert_eq!(normal_live, normal_static);
+
+        // Hot-toggle On -> omits Progress narration on the same composer instance
+        let _on = crate::ces_demo_gate::CesDemoGateGuard::set(true);
+        let ces_live = composer
+            .render(None, 8192, ValueSource::Default)
+            .expect("render on")
+            .expect("some");
+        let ces_static = base_prompt_with_role(None, None, project.path(), None);
+        assert!(!ces_live.contains("Progress narration:"));
+        assert!(ces_live.contains("Task execution:"));
+        assert_eq!(ces_live, ces_static);
+
+        // Custom user system prompt still overrides head even when CES Demo is on
+        let custom_live = composer
+            .render(Some("CUSTOM-HEAD"), 8192, ValueSource::Settings)
+            .expect("render custom")
+            .expect("some");
+        let custom_static = base_prompt_with_role(Some("CUSTOM-HEAD"), None, project.path(), None);
+        assert!(custom_live.starts_with("CUSTOM-HEAD"));
+        assert_eq!(custom_live, custom_static);
+
+        // Hot-toggle Off again -> restores Progress narration
+        drop(_on);
+        let restored = composer
+            .render(None, 8192, ValueSource::Default)
+            .expect("render restored")
+            .expect("some");
+        assert!(restored.contains("Progress narration:"));
     }
 }
