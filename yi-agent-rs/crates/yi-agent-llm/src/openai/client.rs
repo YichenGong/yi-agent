@@ -15,7 +15,8 @@ use yi_agent_core::{
 
 use crate::openai::channel::{Channel, ChannelCache, looks_like_missing_route};
 use crate::openai::error::{
-    is_effort_rejection, is_transient_gateway_rejection, map_status_error_from,
+    is_effort_rejection, is_transient_gateway_rejection, map_status_error_with_retry_after,
+    parse_retry_after_secs,
 };
 use crate::openai::responses::stream::ResponsesStream;
 use crate::openai::responses::types::responses_request_from;
@@ -89,8 +90,10 @@ impl std::fmt::Debug for OpenaiProvider {
 enum PostError {
     /// Transport-level failure (DNS, connection, timeout) — always terminal.
     Transport(ProviderError),
-    /// Non-2xx HTTP status with the body already read for classification.
-    Status(u16, String),
+    /// Non-2xx HTTP status with the body already read for classification and
+    /// the `Retry-After` hint read before the body was consumed (`None` when
+    /// the header was absent/invalid).
+    Status(u16, String, Option<u64>),
 }
 
 impl OpenaiProvider {
@@ -239,8 +242,10 @@ impl OpenaiProvider {
             // 守卫在此 drop：摘除本次登记的在飞映射，避免退避重试或
             // 后续重试走 `attach_id == None` 分支时留下陈旧条目。
             let status_u16 = status.as_u16();
+            // The header must be read before `text()` consumes the response.
+            let retry_after_secs = parse_retry_after_secs(resp.headers());
             let body_text = resp.text().await.unwrap_or_default();
-            return Err(PostError::Status(status_u16, body_text));
+            return Err(PostError::Status(status_u16, body_text, retry_after_secs));
         }
 
         let byte_stream = resp.bytes_stream();
@@ -275,14 +280,14 @@ impl OpenaiProvider {
 
         let body = channel_body(channel, req).map_err(PostError::Transport)?;
         let mut attempt: u32 = 0;
-        let (status, body_text) = loop {
+        let (status, body_text, retry_after_secs) = loop {
             match self
                 .post_channel(channel, &body, req.request_id.as_deref())
                 .await
             {
                 Ok(stream) => return Ok(stream),
                 Err(PostError::Transport(e)) => return Err(PostError::Transport(e)),
-                Err(PostError::Status(status, body_text)) => {
+                Err(PostError::Status(status, body_text, retry_after_secs)) => {
                     // 网关内部组件瞬间拒绝了这次请求（无可指认字段）：body 本身没有
                     // 可修之处，原样重投才是正解；退避后重试是有界的，耗尽即按原样上抛。
                     if attempt < TRANSIENT_RETRY_ATTEMPTS
@@ -301,7 +306,7 @@ impl OpenaiProvider {
                         tokio::time::sleep(delay).await;
                         continue;
                     }
-                    break (status, body_text);
+                    break (status, body_text, retry_after_secs);
                 }
             }
         };
@@ -310,7 +315,7 @@ impl OpenaiProvider {
             && self.api_style == ApiStyle::Auto
             && looks_like_missing_route(status, &body_text);
         if !missing_route {
-            return Err(PostError::Status(status, body_text));
+            return Err(PostError::Status(status, body_text, retry_after_secs));
         }
 
         // 网关无 /responses 路由：缓存 chat，并用同一逻辑请求重投一次。
@@ -404,7 +409,7 @@ impl Provider for OpenaiProvider {
         match self.dispatch(&req).await {
             // 网关拒绝所配 effort:剥离该字段重投一次,并低声告知。
             // 重投走 `dispatch`(而非本函数),因此不会再次补入 effort。
-            Err(PostError::Status(status, body))
+            Err(PostError::Status(status, body, _))
                 if had_effort && is_effort_rejection(status, &body) =>
             {
                 self.cache_effort_reject(eff_key);
@@ -418,8 +423,12 @@ impl Provider for OpenaiProvider {
                 let stream = match self.dispatch(&retry).await {
                     Ok(s) => s,
                     Err(PostError::Transport(e)) => return Err(e),
-                    Err(PostError::Status(status, body)) => {
-                        return Err(map_status_error_from(status, &body));
+                    Err(PostError::Status(status, body, retry_after)) => {
+                        return Err(map_status_error_with_retry_after(
+                            status,
+                            &body,
+                            retry_after,
+                        ));
                     }
                 };
                 let notice = ProviderEvent::Notice {
@@ -432,7 +441,9 @@ impl Provider for OpenaiProvider {
             }
             Ok(stream) => Ok(stream),
             Err(PostError::Transport(e)) => Err(e),
-            Err(PostError::Status(status, body)) => Err(map_status_error_from(status, &body)),
+            Err(PostError::Status(status, body, retry_after)) => Err(
+                map_status_error_with_retry_after(status, &body, retry_after),
+            ),
         }
     }
 
@@ -460,5 +471,60 @@ mod tests {
     #[test]
     fn default_stream_timeout_is_five_minutes() {
         assert_eq!(DEFAULT_TIMEOUT_SECS, 300);
+    }
+
+    /// 生产 HTTP 路径必须把 `Retry-After` 头带到错误映射：1.0 版 `PostError`
+    /// 只保留 status+body，头信息在读取 body 前就丢了，导致线上 503
+    /// `worker_recovering` 永远拿到 `retry_after_secs: None`。
+    #[tokio::test]
+    async fn worker_recovering_503_with_retry_after_header_surfaces_hint() {
+        use super::{OpenaiProvider, OpenaiProviderOpts};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use yi_agent_core::{Provider, ProviderError, ProviderRequest};
+
+        let body = r#"{"error":{"code":"worker_recovering","message":"up"}}"#;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(503)
+                    .insert_header("Retry-After", "7")
+                    .set_body_string(body),
+            )
+            .mount(&server)
+            .await;
+
+        let provider = OpenaiProvider::new(OpenaiProviderOpts {
+            base_url: Some(format!("{}/v1", server.uri())),
+            api_key: Some("test-key".into()),
+            // 显式 chat：避免 auto 探测先打一次 /responses。
+            api_style: Some("chat".into()),
+            ..Default::default()
+        })
+        .expect("provider builds");
+
+        let request = ProviderRequest {
+            model: "test-model".into(),
+            system: None,
+            messages: vec![yi_agent_core::Message::user("hi")],
+            tools: vec![],
+            params: yi_agent_core::GenParams::default(),
+            request_id: None,
+        };
+        let error = provider
+            .call_stream(request)
+            .await
+            .err()
+            .expect("a 503 must not yield a stream");
+
+        assert_eq!(
+            error,
+            ProviderError::WorkerRecovering {
+                retry_after_secs: Some(7),
+                message: format!("503: {body}"),
+            },
+            "the Retry-After header must survive post_channel into the mapping"
+        );
     }
 }

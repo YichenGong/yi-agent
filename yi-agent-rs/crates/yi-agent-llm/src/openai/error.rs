@@ -29,7 +29,11 @@ pub fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u6
     headers
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(str::trim)
+        // HTTP `delta-seconds` is a run of ASCII digits only: a leading `+`
+        // (which `str::parse::<u64>` would accept) or a fraction is invalid.
+        .filter(|trimmed| !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|trimmed| trimmed.parse::<u64>().ok())
         .filter(|secs| *secs > 0)
 }
 
@@ -190,7 +194,9 @@ mod tests {
         headers.insert(reqwest::header::RETRY_AFTER, "15".parse().unwrap());
         assert_eq!(parse_retry_after_secs(&headers), Some(15));
 
-        for raw in ["0", "-1", "abc", "1.5", ""] {
+        // HTTP delta-seconds is digits only: a leading `+` is rejected too
+        // (`"+15".parse::<u64>()` would otherwise accept it).
+        for raw in ["0", "-1", "abc", "1.5", "", "+15"] {
             headers.insert(reqwest::header::RETRY_AFTER, raw.parse().unwrap());
             assert_eq!(
                 parse_retry_after_secs(&headers),
