@@ -164,9 +164,10 @@ pub(crate) fn attached_runtimes(runtimes: &ProjectRuntimes) -> Vec<Arc<RuntimeBi
 }
 /// 委派就绪的工具集。
 ///
-/// 只有内置工具与权限根搬到 checkout;skills 与 MCP 的项目根仍取 `cfg.workdir`
-/// (用户选的项目)。`yolo` 必须是该 thread 自己的开关,否则运行期切 YOLO 时沙箱层
-/// 与权限层会脱钩。
+/// 内置工具、权限根、skills 与 MCP 的项目根统一取 `cfg.workdir`（本会话的实际 cwd，
+/// 与降级路径 `ensure_fallback_tools_attached` 同口径）；即使会话位于 git 仓库子目录，
+/// 也不将 `roots[0]` 抬升到外层仓库根。`yolo` 必须是该 thread 自己的开关，否则运行期
+/// 切 YOLO 时沙箱层与权限层会脱钩。
 // 这些参数彼此独立(装配期各自注入),拆成结构体只会把同一批值再包一层。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_runtime_tooling(
@@ -209,22 +210,16 @@ pub(crate) fn build_runtime_tooling(
 ) -> Result<RuntimeTooling, String> {
     // The tools get the root handle itself, not its snapshot: they re-resolve
     // the live socket and this conversation's own root on every call.
-    let workspace_root = root.handle()?.workspace_root;
-    // FS 根集 = 主根（工作区）+ 关联根。shell 沙箱的额外可写根由
+    // Still validate that the root handle is available before assembling.
+    let _ = root.handle()?;
+    // FS 根集 = 主根（会话 cwd：`cfg.workdir`）+ 关联根。与降级路径
+    // `ensure_fallback_tools_attached` 保持完全一致，绝不因外层存在 git 仓库而
+    // 抬升主根或隐式扩大可写边界。shell 沙箱的额外可写根由
     // `build_tool_setup_with_controller` 内部按同一口径推导（`roots[1..]` +
     // `cfg.sandbox_writable_roots`），故此处不再单独拼一遍。
-    let mut roots = vec![workspace_root.clone()];
+    let mut roots = vec![cfg.workdir.clone()];
     roots.extend(ctx.extra_roots.iter().cloned());
-    // 本会话的 thread store。根取 `cfg.workdir`,它在**此处就是 thread cwd**:
-    // `attach_delegation` 在调用本函数之前先做了
-    // `thread_cfg.workdir = PathBuf::from(cwd)`(冷启动、resume 两条生产路径同形)。
-    //
-    // 刻意**不**用上面的 `workspace_root`:那是 daemon 回传的 git **toplevel**
-    // (`rev-parse --show-toplevel`),而组长的 meta 落在 `<cwd>/.yi-agent/threads`。
-    // 会话 cwd 是仓库子目录时两者分叉,按 toplevel 去找子目录里的组长只会 `load` 回
-    // `Ok(None)`,真组长静默丢掉两个工具。用 cwd 也让工具读的 store 与
-    // `thread/lead`、冷启动写 meta 的那一份**同源**。装配期用它读落盘的 `role`,
-    // 判定「本 thread 是不是组长」——这是唯一权威。
+    // 本会话的 thread store，根取 `cfg.workdir`（即本会话的 cwd）。
     let store = crate::thread_store::ThreadStore::new(&cfg.workdir);
     // One controller, one truth: it backs the root's builtin tools AND the
     // subagent spawn tools, and it reads the thread's live YOLO switch.
@@ -568,8 +563,7 @@ pub(crate) fn ensure_fallback_tools_attached(
         thread_cfg.sandbox = baseline.mode;
         thread_cfg.sandbox_promotable = baseline.promotable;
     }
-    // 根集 = cwd + 关联根，与 `build_runtime_tooling` 同一口径（那里主根是
-    // daemon 回传的 workspace_root；无 daemon 时用会话 cwd）。
+    // 根集 = cwd + 关联根，与 `build_runtime_tooling` 同一口径（两者主根都取会话 cwd）。
     let mut roots = vec![thread_cfg.workdir.clone()];
     roots.extend(input.extra_roots.iter().cloned());
     let BuiltAgent {

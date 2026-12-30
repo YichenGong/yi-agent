@@ -1061,7 +1061,7 @@ fn build_headless_root_tools(
     let mut setup = yi_agent_runtime::bootstrap::build_tool_setup_owned(
         config,
         false,
-        std::slice::from_ref(&attached_root.workspace.path),
+        std::slice::from_ref(&config.workdir),
         yi_agent_tools::SandboxController::new(
             yi_agent_core::autonomy::YoloSwitch::new(config.yolo),
             config.sandbox,
@@ -1232,7 +1232,7 @@ fn build_tui_root_tools(
     yi_agent_mcp::register_mcp_reload_tool(
         &mut registry,
         std::sync::Arc::clone(mcp),
-        &attached_root.workspace.path,
+        &config.workdir,
         Some(blocklist_fn),
     );
     // 单根会话：FS 根集与 shell 沙箱可写根分别照原值传入。
@@ -1248,7 +1248,7 @@ fn build_tui_root_tools(
     let image_max_dim = yi_agent_runtime::bootstrap::image_dim_resolver(config, settings_binding);
     yi_agent_tools::register_builtin_tools_with_controller_env_and_image_dim(
         &mut registry,
-        vec![attached_root.workspace.path.clone()],
+        vec![config.workdir.clone()],
         controller,
         config.sandbox_writable_roots.clone(),
         Vec::new(),
@@ -2703,12 +2703,8 @@ fn run_headless(
     } else {
         None
     };
-    let workdir = headless_runtime
-        .as_ref()
-        .map(|runtime| runtime.attached_root.workspace.path.clone())
-        .unwrap_or_else(|| config.workdir.clone());
     // Headless mode: auto-allow non-blacklisted tools (yolo behavior)
-    let checker = yi_agent_runtime::bootstrap::load_permission_checker(&workdir, true)?;
+    let checker = yi_agent_runtime::bootstrap::load_permission_checker(&config.workdir, true)?;
     let (decision_tx, decision_rx) =
         tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(16);
     // Headless mode has no confirmation UI. Closing the sender makes a
@@ -3706,7 +3702,7 @@ fn run_tui_agent(
                     crate::tui::subagents::set_current_attached_root(
                         attached_root.clone(),
                     );
-                    let runtime_workdir = attached_root.workspace.path.clone();
+                    let runtime_workdir = config.workdir.clone();
                     let mut next_registry = build_tui_root_tools(
                         &base_registry,
                         &config,
@@ -6088,6 +6084,67 @@ mod tests {
         assert!(names.contains(&"send_message".to_string()));
         assert!(names.contains(&"wait_agent".to_string()));
         assert!(!names.contains(&"accept_review".to_string()));
+    }
+
+    #[tokio::test]
+    async fn headless_and_tui_root_tools_anchor_to_config_workdir_not_attached_workspace_path() {
+        let outer = tempfile::TempDir::new().unwrap();
+        let subdir = outer.path().join("sub_project");
+        std::fs::create_dir_all(&subdir).unwrap();
+
+        let mut config = test_config();
+        config.workdir = subdir.clone();
+
+        // Simulate an attached root whose workspace.path points at an outer directory.
+        let mut root = attached_root_for_main_tests();
+        root.workspace.repository_root = outer.path().to_path_buf();
+        root.workspace.path = outer.path().to_path_buf();
+
+        // 1. Headless root tools must anchor to `config.workdir`.
+        let headless = build_headless_root_tools(
+            &config,
+            "/tmp/runtime.sock".into(),
+            &root,
+            crate::tui::subagents::CallerContext::unbound(),
+        )
+        .expect("headless root tools");
+        let write_tool = headless.tools.get("write").expect("headless write tool");
+        let res = write_tool
+            .call(serde_json::json!({
+                "path": "headless.txt",
+                "content": "ok\n"
+            }))
+            .await;
+        assert!(!res.is_error, "headless write failed: {:?}", res.content);
+        assert!(subdir.join("headless.txt").is_file());
+        assert!(!outer.path().join("headless.txt").exists());
+
+        // 2. TUI root tools must also anchor to `config.workdir`.
+        let base_registry = yi_agent_core::ToolRegistry::new();
+        let mcp = yi_agent_mcp::McpManager::empty();
+        let persistent = yi_agent_core::PersistentModeController::new(
+            yi_agent_core::PersistentBudgetConfig::from_env(),
+        );
+        let tui_registry = build_tui_root_tools(
+            &base_registry,
+            &config,
+            "/tmp/runtime.sock".into(),
+            &root,
+            crate::tui::subagents::CallerContext::unbound(),
+            &mcp,
+            None,
+            &persistent,
+        );
+        let tui_write = tui_registry.get("write").expect("tui write tool");
+        let tui_res = tui_write
+            .call(serde_json::json!({
+                "path": "tui.txt",
+                "content": "ok\n"
+            }))
+            .await;
+        assert!(!tui_res.is_error, "tui write failed: {:?}", tui_res.content);
+        assert!(subdir.join("tui.txt").is_file());
+        assert!(!outer.path().join("tui.txt").exists());
     }
 
     /// A bring-up failure must come back as a reportable session, never as an

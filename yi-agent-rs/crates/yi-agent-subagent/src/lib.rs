@@ -647,6 +647,10 @@ impl DaemonAgentWorkerFactory {
 
 pub struct DaemonWorkspaceService {
     repository_root: PathBuf,
+    /// The canonicalized workspace directory passed when this service was
+    /// created. Distinct from `repository_root` when the session starts in a
+    /// subdirectory of a git repository.
+    workspace_path: PathBuf,
     service: yi_agent_tools::worktree::WorktreeService,
     /// Workspaces resolved from a parent-chosen workdir.
     prepared: Mutex<HashMap<PathBuf, WorkerWorkspace>>,
@@ -654,10 +658,14 @@ pub struct DaemonWorkspaceService {
 
 impl DaemonWorkspaceService {
     pub fn new(workspace: PathBuf) -> Self {
-        let repository_root = git_output(&workspace, &["rev-parse", "--show-toplevel"])
-            .map_or(workspace, PathBuf::from);
+        let toplevel = git_output(&workspace, &["rev-parse", "--show-toplevel"]);
+        let workspace_path = canonical_or_self(&workspace);
+        let repository_root = toplevel
+            .map(PathBuf::from)
+            .unwrap_or_else(|| workspace_path.clone());
         Self {
             repository_root,
+            workspace_path,
             service: yi_agent_tools::worktree::WorktreeService::new(),
             prepared: Mutex::new(HashMap::new()),
         }
@@ -764,7 +772,7 @@ impl WorkerWorkspaceService for DaemonWorkspaceService {
     ) -> Result<WorkerWorkspace, WorkerError> {
         let path = parent
             .map(|workspace| workspace.path.clone())
-            .unwrap_or_else(|| self.repository_root.clone());
+            .unwrap_or_else(|| self.workspace_path.clone());
         Ok(WorkerWorkspace {
             lease_id: WorkspaceLeaseId::new(),
             repository_root: self.repository_root.clone(),
@@ -781,13 +789,14 @@ impl WorkerWorkspaceService for DaemonWorkspaceService {
         _task_id: &TaskId,
         _attempt_id: &AttemptId,
     ) -> Result<WorkerWorkspace, WorkerError> {
-        // A task without a parent-prepared workdir runs in the project directory.
+        // A task without a parent-prepared workdir runs in the session's
+        // workspace directory (which may be a subdirectory of `repository_root`).
         // No branch is recorded: an in-place position is not a worktree the
         // daemon owns.
         Ok(WorkerWorkspace {
             lease_id: WorkspaceLeaseId::new(),
             repository_root: self.repository_root.clone(),
-            path: self.repository_root.clone(),
+            path: self.workspace_path.clone(),
             branch: String::new(),
             parent_branch: String::new(),
             base_commit: String::new(),
@@ -3249,6 +3258,41 @@ mod tests {
     }
 
     #[test]
+    fn in_place_and_read_only_workspaces_preserve_git_subdirectory() {
+        let directory = TempDir::new().unwrap();
+        let repository = directory.path().join("repo");
+        std::fs::create_dir(&repository).unwrap();
+        initialize_git_repository(&repository);
+        let subdir = repository.join("packages").join("app");
+        std::fs::create_dir_all(&subdir).unwrap();
+
+        let service = DaemonWorkspaceService::new(subdir.clone());
+        let expected_repo = repository.canonicalize().unwrap();
+        let expected_subdir = subdir.canonicalize().unwrap();
+
+        let in_place = service
+            .in_place_workspace(&RootSessionId::new(), &TaskId::new(), &AttemptId::new())
+            .expect("in_place_workspace succeeds");
+        assert_eq!(in_place.repository_root, expected_repo);
+        assert_eq!(
+            in_place.path, expected_subdir,
+            "in_place_workspace.path must stay in the subdirectory, not lift to git toplevel"
+        );
+
+        let read_only_from_parent = service
+            .read_only_workspace(Some(&in_place), &TaskId::new())
+            .expect("read_only_workspace with parent succeeds");
+        assert_eq!(read_only_from_parent.repository_root, expected_repo);
+        assert_eq!(read_only_from_parent.path, expected_subdir);
+
+        let read_only_no_parent = service
+            .read_only_workspace(None, &TaskId::new())
+            .expect("read_only_workspace without parent succeeds");
+        assert_eq!(read_only_no_parent.repository_root, expected_repo);
+        assert_eq!(read_only_no_parent.path, expected_subdir);
+    }
+
+    #[test]
     fn inspect_delivery_reports_delivery_error_not_startup_error_when_dirty() {
         let directory = TempDir::new().unwrap();
         let repository = directory.path().join("repo");
@@ -3353,7 +3397,7 @@ mod tests {
             .read_only_workspace(None, &TaskId::new())
             .expect("a non-git workdir still gets an in-place position");
 
-        assert_eq!(workspace.path, directory.path());
+        assert_eq!(workspace.path, canonical_or_self(directory.path()));
     }
 
     #[test]
