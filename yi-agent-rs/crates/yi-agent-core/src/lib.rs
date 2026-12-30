@@ -49,8 +49,9 @@ pub use persistent_mode::{
     PersistentClock, PersistentInjection, PersistentModeController, SLEEP_TOOL_NAME,
 };
 pub use provider::{
-    ApiStyle, GenParams, NoticeLevel, Provider, ProviderError, ProviderEvent, ProviderNotice,
-    ProviderRequest, ProviderResponse, ReasoningKind, StopReason, StreamEnd, TokenUsage,
+    AccumulateOutcome, ApiStyle, GenParams, NoticeLevel, Provider, ProviderError, ProviderEvent,
+    ProviderNotice, ProviderRequest, ProviderResponse, ReasoningKind, StopReason, StreamEnd,
+    TokenUsage, accumulate_stream_with_guard,
 };
 pub use run_budget::{
     BudgetExceeded, BudgetLease, RunBudget, SideHistorySize, measure_message_size,

@@ -1426,6 +1426,11 @@ fn retryable_provider_error_cause(error: &ProviderError) -> Option<RetryCause> {
         ProviderError::RateLimited => Some(RetryCause::RateLimited),
         ProviderError::Server(_) => Some(RetryCause::ServerError),
         ProviderError::Network(_) | ProviderError::Connection(_) => Some(RetryCause::NetworkError),
+        // Placeholder until Task 4 wires the dedicated `worker_recovering`
+        // budget: it reuses the existing server-error cause so the
+        // `ProviderRetry` event stays inside the published `RetryCause` set.
+        ProviderError::WorkerRecovering { .. } => Some(RetryCause::ServerError),
+        ProviderError::InvalidModelToolOutput(_) => Some(RetryCause::ServerError),
         ProviderError::Auth(_) | ProviderError::InvalidRequest(_) | ProviderError::Stream(_) => {
             None
         }
@@ -2002,6 +2007,9 @@ impl ThinkFailure<'_> {
                     }
                 }),
                 StreamEnd::Stopped(_) => None,
+                // Placeholder until Task 4 wires the corrective-retry budget:
+                // a guard trip is terminal for this task.
+                StreamEnd::GuardTripped(_) => None,
             },
         }
     }
@@ -2696,6 +2704,19 @@ async fn commit_think_attempt(
         return ThinkOutcome::Stopped;
     }
 
+    // Placeholder until Task 4 wires the corrective-retry branch: a safe-valve
+    // trip is terminal in this task and, like any other failed stream, its
+    // partial must not be committed to the session.
+    if let StreamEnd::GuardTripped(trip) = &end {
+        let _ = ctx
+            .tx
+            .send(AgentEvent::Error(AgentError::Provider(
+                ProviderError::Stream(format!("stream guard tripped: {trip:?}")),
+            )))
+            .await;
+        return ThinkOutcome::Stopped;
+    }
+
     // An exhausted transient failure is terminal and its partial must NOT enter
     // the session. This covers a stalled stream and *any* `Failed` end (timeout,
     // connection break, server/rate-limit failure mid-stream).
@@ -2750,6 +2771,9 @@ async fn commit_think_attempt(
         }
         // Any other failure was already reported as a terminal Error above.
         StreamEnd::Failed(_) => return ThinkOutcome::Stopped,
+        // Placeholder until Task 4 wires the corrective-retry branch: a
+        // safe-valve trip was already reported as a terminal Error above.
+        StreamEnd::GuardTripped(_) => return ThinkOutcome::Stopped,
     };
 
     match stop_reason {

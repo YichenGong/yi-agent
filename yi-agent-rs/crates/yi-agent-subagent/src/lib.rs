@@ -866,7 +866,10 @@ fn provider_retry_failure(error: &AgentError) -> Option<RetryFailure> {
             Some(RetryFailure::ProviderStream)
         }
         AgentError::Provider(ProviderError::RateLimited) => Some(RetryFailure::ProviderRateLimited),
-        AgentError::Provider(ProviderError::Server(_)) => Some(RetryFailure::ProviderServer),
+        AgentError::Provider(ProviderError::Server(_))
+        | AgentError::Provider(
+            ProviderError::WorkerRecovering { .. } | ProviderError::InvalidModelToolOutput(_),
+        ) => Some(RetryFailure::ProviderServer),
         AgentError::Provider(ProviderError::Auth(_) | ProviderError::InvalidRequest(_))
         | AgentError::ProviderTurnAdmission(_)
         // A failed settings snapshot is a controlled stop, not a transport

@@ -331,7 +331,10 @@ fn failure(error: yi_agent_core::ProviderError) -> ConnectionOutcome {
                 "无法连接 API 地址".to_string()
             }
         }
-        ProviderError::Server(message) | ProviderError::Stream(message) => {
+        ProviderError::Server(message)
+        | ProviderError::Stream(message)
+        | ProviderError::WorkerRecovering { message, .. }
+        | ProviderError::InvalidModelToolOutput(message) => {
             format!("服务端错误：{}", truncate(&message, 120))
         }
     };
