@@ -49,6 +49,10 @@ struct ToolItem {
     input: Value,
     /// 入参仍在流式生成时的累积状态；`ToolCall`（完整入参到达）之后清空。
     streaming: Option<crate::streaming_tool::StreamingToolState>,
+    /// 已收到的提前终结状态（来自 `ToolExit` / `ToolTimeout`），等待后续
+    /// `ToolResult` 到达时一起合并发出 `item/completed`。
+    /// 一旦被置为 `ToolStatus::Failed`，后续 `ToolExit` 不得将其改回 `Completed`。
+    pending_status: Option<ToolStatus>,
 }
 
 /// 单个 turn 内的用量快照。
@@ -118,8 +122,9 @@ impl UsageSnapshot {
 /// 每个 `call_id` 对应的工具条目,以保证 `item/started` / `item/delta` /
 /// `item/completed` 生命周期配对。
 ///
-/// `tool_items` 是有界的:条目在收到 `ToolResult` / `ToolExit` /
-/// `ToolTimeout` 或 turn 终结事件时被移除,不会跨 turn 累积。收到终结事件
+/// `tool_items` 是有界的:条目在收到 `ToolResult` 或 turn 终结事件时被移除,
+/// 不会跨 turn 累积(`ToolExit` / `ToolTimeout` 仅暂存终结状态,等待 `ToolResult`
+/// 合并发出完整结果)。收到终结事件
 /// (`Done` / `Cancelled` / `Error`)后 `tool_items` 必为空;上层必须为下一个
 /// turn 调用 [`Translator::set_turn`] 再继续喂事件。
 ///
@@ -509,16 +514,42 @@ impl Translator {
         });
     }
 
-    /// Close every still-open tool item with `status`.
+    /// 记录 `ToolExit` / `ToolTimeout` 带来的提前终结状态，不立即关闭条目。
+    ///
+    /// 若 `call_id` 已被先到的 `ToolResult` 消费并移出 `tool_items`，此处自然为 no-op。
+    /// 状态单调性：已记录 `Failed` 时（例如先 `ToolTimeout` 后 `ToolExit`），不得被后到的
+    /// `Completed` 覆盖。
+    fn record_tool_end_status(&mut self, call_id: &str, status: ToolStatus) {
+        let Some(tool) = self.tool_items.get_mut(call_id) else {
+            return;
+        };
+        match (&tool.pending_status, &status) {
+            (Some(ToolStatus::Failed), ToolStatus::Completed) => {}
+            _ => tool.pending_status = Some(status),
+        }
+    }
+
+    /// Close every still-open tool item with its recorded `pending_status` or
+    /// `fallback_status`.
     ///
     /// Terminal events (`Done` / `Cancelled` / `Error`) can arrive while tool
     /// futures are still in flight (e.g. a cancelled turn drops them before a
     /// `ToolResult` is emitted). This sweep guarantees the UI never leaves a
     /// tool card stuck on `running`.
-    fn finalize_open_tools(&mut self, status: ToolStatus, out: &mut Vec<Notification>) {
-        let open: Vec<String> = self.tool_items.keys().cloned().collect();
-        for call_id in open {
-            self.complete_tool(&call_id, status.clone(), None, Vec::new(), out);
+    fn finalize_open_tools(&mut self, fallback_status: ToolStatus, out: &mut Vec<Notification>) {
+        let open: Vec<(String, ToolStatus)> = self
+            .tool_items
+            .iter()
+            .map(|(call_id, tool)| {
+                let status = tool
+                    .pending_status
+                    .clone()
+                    .unwrap_or_else(|| fallback_status.clone());
+                (call_id.clone(), status)
+            })
+            .collect();
+        for (call_id, status) in open {
+            self.complete_tool(&call_id, status, None, Vec::new(), out);
         }
     }
 
@@ -584,6 +615,7 @@ impl Translator {
                                 name: name.clone(),
                                 input: input.clone(),
                                 streaming: None,
+                                pending_status: None,
                             },
                         );
                         item_id
@@ -614,6 +646,7 @@ impl Translator {
                         name: name.clone(),
                         input: serde_json::json!({}),
                         streaming: Some(crate::streaming_tool::StreamingToolState::new(&name)),
+                        pending_status: None,
                     },
                 );
                 out.push(Notification::ItemStarted {
@@ -681,10 +714,14 @@ impl Translator {
                 }
             }
             AgentEvent::ToolResult { id, result } => {
-                let status = if result.is_error {
+                let pending = self
+                    .tool_items
+                    .get(&id)
+                    .and_then(|tool| tool.pending_status.clone());
+                let status = if result.is_error || matches!(pending, Some(ToolStatus::Failed)) {
                     ToolStatus::Failed
                 } else {
-                    ToolStatus::Completed
+                    pending.unwrap_or(ToolStatus::Completed)
                 };
                 let rendered = render_content(&result.content);
                 let images = image_refs_from(&result.content);
@@ -696,10 +733,10 @@ impl Translator {
                 } else {
                     ToolStatus::Failed
                 };
-                self.complete_tool(&id, status, None, Vec::new(), &mut out);
+                self.record_tool_end_status(&id, status);
             }
             AgentEvent::ToolTimeout { id } => {
-                self.complete_tool(&id, ToolStatus::Failed, None, Vec::new(), &mut out);
+                self.record_tool_end_status(&id, ToolStatus::Failed);
             }
             AgentEvent::ModelChanged { model } => {
                 // Design §5.3 step 4: the driver rebuilt the agent around a new
@@ -2129,47 +2166,6 @@ mod tests {
         assert!(out.is_empty());
     }
 
-    /// 工具结束事件的状态映射：exit 0 → Completed，exit 非 0 与超时 → Failed。
-    #[test]
-    fn tool_end_events_map_to_the_expected_item_status() {
-        let cases = [
-            (
-                AgentEvent::ToolExit {
-                    id: "c1".into(),
-                    code: Some(0),
-                },
-                ToolStatus::Completed,
-            ),
-            (
-                AgentEvent::ToolExit {
-                    id: "c1".into(),
-                    code: Some(2),
-                },
-                ToolStatus::Failed,
-            ),
-            (
-                AgentEvent::ToolTimeout { id: "c1".into() },
-                ToolStatus::Failed,
-            ),
-        ];
-        for (end_event, expected) in cases {
-            let mut t = translator();
-            t.on_event(AgentEvent::ToolCall {
-                id: "c1".into(),
-                name: "bash".into(),
-                input: json!({}),
-            });
-            let out = t.on_event(end_event);
-            match &out[0] {
-                Notification::ItemCompleted {
-                    item: Item::ToolCall { status, .. },
-                    ..
-                } => assert_eq!(status, &expected),
-                other => panic!("expected ItemCompleted ToolCall, got {other:?}"),
-            }
-        }
-    }
-
     #[test]
     fn tool_result_then_exit_does_not_double_complete() {
         let mut t = translator();
@@ -2188,6 +2184,155 @@ mod tests {
             code: Some(0),
         });
         assert!(second.is_empty(), "already-completed tool must be a no-op");
+    }
+
+    /// 工具结束事件与 ToolResult 合并的状态映射：
+    /// `ToolExit(0) → ToolResult` 为 Completed 且保留完整结果文本；
+    /// `ToolExit(非 0) → ToolResult(is_error=false)` 为 Failed 且保留完整结果文本；
+    /// `ToolTimeout → ToolResult` 为 Failed 且保留超时结果文本。
+    #[test]
+    fn tool_end_events_merge_status_with_following_tool_result() {
+        let cases = [
+            (
+                AgentEvent::ToolExit {
+                    id: "c1".into(),
+                    code: Some(0),
+                },
+                ToolResult::text("cwd: /tmp\nexit: 0\nstdout:\nok\nstderr:\n"),
+                ToolStatus::Completed,
+                "cwd: /tmp\nexit: 0\nstdout:\nok\nstderr:\n",
+            ),
+            (
+                AgentEvent::ToolExit {
+                    id: "c1".into(),
+                    code: Some(2),
+                },
+                ToolResult::text("cwd: /tmp\nexit: 2\nstdout:\n\nstderr:\nerr"),
+                ToolStatus::Failed,
+                "cwd: /tmp\nexit: 2\nstdout:\n\nstderr:\nerr",
+            ),
+            (
+                AgentEvent::ToolTimeout { id: "c1".into() },
+                ToolResult::error("cwd: /tmp\ncommand timeout after 120s"),
+                ToolStatus::Failed,
+                // `ToolResult::error` 预置 `error: ` 前缀，渲染结果与既有行为一致。
+                "error: cwd: /tmp\ncommand timeout after 120s",
+            ),
+        ];
+        for (end_event, tool_result, expected_status, expected_text) in cases {
+            let mut t = translator();
+            t.on_event(AgentEvent::ToolCall {
+                id: "c1".into(),
+                name: "bash".into(),
+                input: json!({}),
+            });
+            let after_end = t.on_event(end_event);
+            assert!(
+                after_end.is_empty(),
+                "ToolExit/ToolTimeout must wait for ToolResult before emitting ItemCompleted"
+            );
+            let out = t.on_event(AgentEvent::ToolResult {
+                id: "c1".into(),
+                result: tool_result,
+            });
+            assert_eq!(out.len(), 1);
+            match &out[0] {
+                Notification::ItemCompleted {
+                    item: Item::ToolCall { status, result, .. },
+                    ..
+                } => {
+                    assert_eq!(status, &expected_status);
+                    assert_eq!(result.as_deref(), Some(expected_text));
+                }
+                other => panic!("expected ItemCompleted ToolCall, got {other:?}"),
+            }
+        }
+    }
+
+    /// `ToolTimeout` 后再收到 `ToolExit(0)` 时，Failed 状态不得被降级为 Completed。
+    #[test]
+    fn tool_timeout_then_zero_exit_stays_failed_when_result_arrives() {
+        let mut t = translator();
+        t.on_event(AgentEvent::ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            input: json!({}),
+        });
+        assert!(
+            t.on_event(AgentEvent::ToolTimeout { id: "c1".into() })
+                .is_empty()
+        );
+        assert!(
+            t.on_event(AgentEvent::ToolExit {
+                id: "c1".into(),
+                code: Some(0),
+            })
+            .is_empty()
+        );
+        let out = t.on_event(AgentEvent::ToolResult {
+            id: "c1".into(),
+            result: ToolResult::text("late output"),
+        });
+        assert_eq!(out.len(), 1);
+        match &out[0] {
+            Notification::ItemCompleted {
+                item: Item::ToolCall { status, result, .. },
+                ..
+            } => {
+                assert_eq!(status, &ToolStatus::Failed);
+                assert_eq!(result.as_deref(), Some("late output"));
+            }
+            other => panic!("expected ItemCompleted ToolCall, got {other:?}"),
+        }
+    }
+
+    /// 若收到 `ToolExit` / `ToolTimeout` 后从未等到 `ToolResult` 就结束 turn，
+    /// `finalize_open_tools` 仍会关闭条目并优先保留已记录的终结状态。
+    #[test]
+    fn tool_end_without_result_finalizes_on_turn_done_with_recorded_status() {
+        let cases = [
+            (
+                AgentEvent::ToolExit {
+                    id: "c1".into(),
+                    code: Some(0),
+                },
+                ToolStatus::Completed,
+            ),
+            (
+                AgentEvent::ToolExit {
+                    id: "c1".into(),
+                    code: Some(1),
+                },
+                ToolStatus::Failed,
+            ),
+            (
+                AgentEvent::ToolTimeout { id: "c1".into() },
+                ToolStatus::Failed,
+            ),
+        ];
+        for (end_event, expected_status) in cases {
+            let mut t = translator();
+            t.on_event(AgentEvent::ToolCall {
+                id: "c1".into(),
+                name: "bash".into(),
+                input: json!({}),
+            });
+            assert!(t.on_event(end_event).is_empty());
+            let out = t.on_event(AgentEvent::Done {
+                reason: DoneReason::EndTurn,
+            });
+            assert_eq!(out.len(), 2, "expected ItemCompleted + TurnCompleted");
+            match &out[0] {
+                Notification::ItemCompleted {
+                    item: Item::ToolCall { status, result, .. },
+                    ..
+                } => {
+                    assert_eq!(status, &expected_status);
+                    assert!(result.is_none());
+                }
+                other => panic!("expected ItemCompleted ToolCall, got {other:?}"),
+            }
+        }
     }
 
     /// 正常结束与达到轮次上限都映射为 Completed（无 error）。
