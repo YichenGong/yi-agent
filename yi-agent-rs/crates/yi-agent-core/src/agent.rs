@@ -336,6 +336,12 @@ impl AgentConfig {
         crate::system_prompt::DEFAULT_SYSTEM_PROMPT.to_string()
     }
 
+    /// Built-in default system prompt with the `Progress narration` section omitted
+    /// (used when `ces_demo_enabled` is active).
+    pub fn default_system_prompt_without_narration() -> String {
+        crate::system_prompt::DEFAULT_SYSTEM_PROMPT_WITHOUT_NARRATION.to_string()
+    }
+
     /// 本次请求生效的图片张数上限：`min(用户配置, 模型探测上限)`。
     ///
     /// 只在两个上限都缺失时才为 `None`（不裁剪）。装配、热快照合并、切模型与
@@ -9244,6 +9250,46 @@ mod tests {
         assert!(
             prompt.contains("Do not explore one file per turn"),
             "prompt must forbid the one-file-per-turn pattern it is replacing"
+        );
+    }
+
+    #[test]
+    fn default_system_prompt_without_narration_omits_only_narration_section() {
+        let full = AgentConfig::default_system_prompt();
+        let trimmed = AgentConfig::default_system_prompt_without_narration();
+
+        assert!(
+            full.contains("Progress narration:"),
+            "normal default prompt must keep Progress narration"
+        );
+        assert!(
+            !trimmed.contains("Progress narration:"),
+            "CES variant must omit Progress narration header"
+        );
+        assert!(
+            !trimmed.contains("Open tool-calling responses"),
+            "CES variant must omit Progress narration bullets"
+        );
+        assert!(
+            !trimmed.contains("\n\n\n"),
+            "omitting Progress narration must not leave triple newlines"
+        );
+        for required in [
+            "You are yi-agent.",
+            "Tool use strategy:",
+            "Style: Never use emoji.",
+            "Task execution:",
+            "File discovery:",
+            "Subagent integration:",
+        ] {
+            assert!(
+                trimmed.contains(required),
+                "CES variant must retain `{required}`"
+            );
+        }
+        assert!(
+            trimmed.len() < full.len(),
+            "CES variant must be strictly shorter than full default prompt"
         );
     }
 
