@@ -23,9 +23,6 @@ pub const REMOTE_SSH_FLAG: &str = "remote_ssh";
 /// 长跑持久模式（`/persistent`）的总开关。dev-only，默认关闭。
 pub const PERSISTENT_MODE_FLAG: &str = "persistent_mode";
 
-/// 对话流中将每轮 Agent 执行过程收进可折叠区域并展示耗时的实验开关。dev-only，默认关闭。
-pub const COLLAPSIBLE_TURN_PROCESS_FLAG: &str = "collapsible_turn_process";
-
 /// app-server 意外关闭重启后自动续跑运行中会话的总开关。dev-only，默认关闭。
 pub const AUTO_RESUME_ON_RESTART_FLAG: &str = "auto_resume_on_restart";
 
@@ -47,13 +44,6 @@ pub const REGISTRY: &[FlagDef] = &[
     FlagDef {
         name: PERSISTENT_MODE_FLAG,
         summary: "长跑持久模式：允许在主会话中通过 /persistent 临时开启滚动时间预算与 sleep 工具",
-        owner: "yichen",
-        expires_on: "2027-06-30",
-        default: false,
-    },
-    FlagDef {
-        name: COLLAPSIBLE_TURN_PROCESS_FLAG,
-        summary: "折叠执行过程：执行中展开完整过程，完成后自动折叠并展示本轮开发耗时，仅保留用户输入与最终报告",
         owner: "yichen",
         expires_on: "2027-06-30",
         default: false,
@@ -98,7 +88,11 @@ mod tests {
     #[test]
     fn graduated_flags_are_not_re_registered() {
         // (毕业的 flag 名, 为什么不能再登记)
-        let graduated: [(&str, &str); 7] = [
+        let graduated: [(&str, &str); 8] = [
+            (
+                "collapsible_turn_process",
+                "graduated on 2026-12-30 to a default feature (always on in desktop main chat in release and dev)",
+            ),
             (
                 "session_messaging",
                 "graduated on 2026-12-29 to a default feature (always on in release and dev)",
@@ -145,7 +139,6 @@ mod tests {
             ("lead_agent", LEAD_AGENT_FLAG),
             ("remote_ssh", REMOTE_SSH_FLAG),
             ("persistent_mode", PERSISTENT_MODE_FLAG),
-            ("collapsible_turn_process", COLLAPSIBLE_TURN_PROCESS_FLAG),
             ("auto_resume_on_restart", AUTO_RESUME_ON_RESTART_FLAG),
         ];
         for (name, constant) in expected {
