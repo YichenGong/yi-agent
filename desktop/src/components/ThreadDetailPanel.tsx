@@ -39,6 +39,11 @@ import {
   loadPanelWidth,
   savePanelWidth,
 } from "../lib/panelWidth";
+import {
+  clampFileTreeWidth,
+  loadFileTreeWidth,
+  saveFileTreeWidth,
+} from "../lib/fileTreeWidth";
 import type { ComponentProps } from "react";
 import { useI18n, type MessageKey, type TranslateFn } from "../lib/i18n";
 import { InferencePanel } from "./InferencePanel";
@@ -63,6 +68,20 @@ import type {
  * 绝不写进 `savePanelWidth`，切走预览标签或退出演示即还原。
  */
 const DEMO_PREVIEW_WIDTH = 640;
+
+/**
+ * 分栏文件工作区（左文件内容 + 右常驻目录树）的自动加宽宽度（px）。
+ *
+ * 与预览演示同一口径：只放大**展示宽度**，绝不写进 `savePanelWidth`；收起目录树、
+ * 切走文件标签或用户主动拖拽面板左缘后即还原。
+ */
+const SPLIT_FILE_PANEL_WIDTH = 640;
+
+/** 低于这个面板宽度（或手机端）时，目录树改为抽屉覆盖，不硬挤左右双栏。 */
+const SPLIT_MIN_PANEL_WIDTH = 480;
+
+/** 分栏时左侧文件内容区至少保留的宽度（px），目录树宽度按它钳制。 */
+const MIN_FILE_CONTENT_WIDTH = 240;
 
 /** 视口安全上限：临时扩宽也不许把聊天区挤到不可用。 */
 const VIEWPORT_SAFETY_RATIO = 0.6;
@@ -129,6 +148,8 @@ function FileTabPane({
   call,
   registerSaveHandler,
   setDirty,
+  fileTreeOpen,
+  onToggleFileTree,
 }: {
   tab: FileWorkspaceTab;
   active: boolean;
@@ -137,6 +158,8 @@ function FileTabPane({
   call: RpcCall;
   registerSaveHandler: (tabId: string, handler: FileSaveHandler | null) => void;
   setDirty: (tabId: string, dirty: boolean) => void;
+  fileTreeOpen: boolean;
+  onToggleFileTree: () => void;
 }) {
   const register = useCallback(
     (handler: FileSaveHandler | null) => registerSaveHandler(tab.id, handler),
@@ -158,6 +181,8 @@ function FileTabPane({
         call={call}
         onDirtyChange={onDirtyChange}
         registerSaveHandler={register}
+        fileTreeOpen={fileTreeOpen}
+        onToggleFileTree={onToggleFileTree}
       />
     </div>
   );
@@ -257,8 +282,16 @@ export function ThreadDetailPanel({
   onCloseSideChat?: () => void;
 }) {
   const { t } = useI18n();
-  const { tabs, activeTab, openNewTab, openSingletonTab, openFileTab, activateTab, closeTab } =
-    workspaceTabs;
+  const {
+    tabs,
+    activeTab,
+    openNewTab,
+    openSingletonTab,
+    openFileTab,
+    pinFileTab,
+    activateTab,
+    closeTab,
+  } = workspaceTabs;
 
   const [width, setWidth] = useState(loadPanelWidth);
   const [dragging, setDragging] = useState(false);
@@ -267,6 +300,16 @@ export function ThreadDetailPanel({
   );
   const widthRef = useRef(width);
   const cleanupDrag = useRef<(() => void) | null>(null);
+
+  // 分栏文件工作区：右侧目录树开关与宽度（持久化在 lib/fileTreeWidth.ts）。
+  // 桌面端默认展开；手机端默认收起，避免一打开文件就被抽屉挡住内容。
+  const [treeOpen, setTreeOpen] = useState(() => !isMobile);
+  const [treeWidth, setTreeWidth] = useState(loadFileTreeWidth);
+  const treeWidthRef = useRef(treeWidth);
+  const cleanupTreeDrag = useRef<(() => void) | null>(null);
+  /** 用户是否在分栏状态下主动拖过面板左缘；离开分栏态即重置。 */
+  const [splitManualWidth, setSplitManualWidth] = useState(false);
+  const toggleFileTree = useCallback(() => setTreeOpen((v) => !v), []);
 
   // 未保存关闭确认：pendingClose 是等待用户决定的 dirty 文件标签 id。
   const [pendingClose, setPendingClose] = useState<string | null>(null);
@@ -305,11 +348,44 @@ export function ThreadDetailPanel({
   const previewDemoActive =
     !isMobile && activeTab.kind === "preview" && previewProps?.state.demoWide === true;
 
-  const demoWidth = previewDemoActive
+  const activeKind = activeTab.kind;
+
+  // 分栏文件工作区（桌面端 + 文件标签 + 目录树展开 + 用户未主动拖过面板）自动加宽。
+  const fileSplitWideActive =
+    !isMobile && activeKind === "file" && treeOpen && !splitManualWidth;
+
+  const autoWideWidth = previewDemoActive
     ? viewportSafeWidth(Math.max(width, DEMO_PREVIEW_WIDTH), viewportWidth)
-    : null;
+    : fileSplitWideActive
+      ? viewportSafeWidth(Math.max(width, SPLIT_FILE_PANEL_WIDTH), viewportWidth)
+      : null;
   // 普通拖拽宽度同样受视口安全上限约束（窄窗口下不挤没聊天区）。
-  const effectiveWidth = demoWidth ?? viewportSafeWidth(width, viewportWidth);
+  const effectiveWidth = autoWideWidth ?? viewportSafeWidth(width, viewportWidth);
+
+  // 不在分栏态（切走文件标签 / 收起目录树 / 手机端）时，重置手动宽度覆盖。
+  useEffect(() => {
+    if (!(activeKind === "file" && treeOpen)) {
+      setSplitManualWidth(false);
+    }
+  }, [activeKind, treeOpen]);
+
+  // 窄屏 / 手机端用抽屉覆盖，不硬挤左右双栏。
+  const isDrawerMode = isMobile || effectiveWidth < SPLIT_MIN_PANEL_WIDTH;
+  // 打开文件后是否落在抽屉模式：从 `files` 标签点开文件时，面板还没进入分栏
+  // （`effectiveWidth` 还是用户自己的 360px），但文件标签激活 + 目录树展开会立刻
+  // 自动加宽到 `SPLIT_FILE_PANEL_WIDTH`。这里按「打开后」的宽度判定，否则桌面端
+  // 默认 360px 下点文件永远会被当成抽屉而把目录树收掉。文件标签激活后它与
+  // `isDrawerMode` 等价。
+  const splitWidthIfTreeOpen = splitManualWidth
+    ? viewportSafeWidth(width, viewportWidth)
+    : viewportSafeWidth(Math.max(width, SPLIT_FILE_PANEL_WIDTH), viewportWidth);
+  const drawerModeWhenTreeOpen =
+    isMobile || splitWidthIfTreeOpen < SPLIT_MIN_PANEL_WIDTH;
+  // 目录树渲染宽度：保证左侧文件内容区至少 `MIN_FILE_CONTENT_WIDTH`。
+  const clampedTreeWidth = Math.min(
+    treeWidth,
+    Math.max(160, effectiveWidth - MIN_FILE_CONTENT_WIDTH),
+  );
 
   // 手柄在左缘，往左拖是变宽：故位移取反。其余（清理、body 样式、blur 兜底）
   // 与 `ThreadSidebar` 的右缘手柄逐条对齐，避免两处行为漂移。
@@ -319,6 +395,7 @@ export function ThreadDetailPanel({
     const startX = e.clientX;
     const startWidth = effectiveWidth;
     let exitedDemo = false;
+    let enteredManualSplit = false;
     const prevCursor = document.body.style.cursor;
     const prevUserSelect = document.body.style.userSelect;
 
@@ -328,6 +405,10 @@ export function ThreadDetailPanel({
       if (!exitedDemo && previewDemoActive) {
         exitedDemo = true;
         previewProps?.state.toggleDemoWide();
+      }
+      if (!enteredManualSplit && fileSplitWideActive) {
+        enteredManualSplit = true;
+        setSplitManualWidth(true);
       }
       const next = clampPanelWidth(startWidth - delta);
       widthRef.current = next;
@@ -364,6 +445,55 @@ export function ThreadDetailPanel({
   };
 
   useEffect(() => () => cleanupDrag.current?.(), []);
+
+  // 目录树垂直分隔条（内容区与右置目录树之间）：往左拖目录树变宽，位移取反。
+  // 复用面板拖拽的 `dragging` 遮罩，避免 iframe / PDF 抢走 mousemove。
+  const onTreeHandleDown = (e: React.MouseEvent) => {
+    e.preventDefault();
+    cleanupTreeDrag.current?.();
+    const startX = e.clientX;
+    const startWidth = clampedTreeWidth;
+    const prevCursor = document.body.style.cursor;
+    const prevUserSelect = document.body.style.userSelect;
+
+    const onMove = (ev: MouseEvent) => {
+      const delta = ev.clientX - startX;
+      if (delta === 0) return;
+      const next = clampFileTreeWidth(startWidth - delta);
+      treeWidthRef.current = next;
+      setTreeWidth(next);
+    };
+
+    const cleanup = () => {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      window.removeEventListener("blur", onBlur);
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevUserSelect;
+      setDragging(false);
+      cleanupTreeDrag.current = null;
+    };
+
+    const onUp = () => {
+      cleanup();
+      saveFileTreeWidth(treeWidthRef.current);
+    };
+
+    const onBlur = () => {
+      cleanup();
+      saveFileTreeWidth(treeWidthRef.current);
+    };
+
+    setDragging(true);
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+    window.addEventListener("blur", onBlur);
+    cleanupTreeDrag.current = cleanup;
+  };
+
+  useEffect(() => () => cleanupTreeDrag.current?.(), []);
 
   // 标签一律不换行（单行）。焦点环自带 `outline-offset-[-2px]`：`overflow-x-auto`
   // 让标签条成了滚动容器，会裁掉画在 border box 之外的默认焦点环；负偏移等于
@@ -431,7 +561,39 @@ export function ThreadDetailPanel({
   const sideChatTabOpen = tabs.some((tab) => tab.kind === "side_chat");
   const showSideChatHost =
     sideChatEnabled && sideChatProps !== undefined && sideChatTabOpen;
-  const activeKind = activeTab.kind;
+
+  // 统一文件工作区：只要有 `files` 或任一 `file` 标签，就挂载唯一一个目录树实例。
+  const hasFileWorkspace = filesTabOpen || fileTabs.length > 0;
+  const activeFileTab = activeTab.kind === "file" ? activeTab : null;
+  const fileWorkspaceActive = activeKind === "files" || activeKind === "file";
+  // 目录树可见（也是拖放路由门控）：`files` 标签全屏展示，`file` 标签看开关。
+  const treeVisible = activeKind === "files" || (activeKind === "file" && treeOpen);
+
+  // 单击 = 预览标签；双击（或编辑 dirty）= 固定标签。抽屉模式下选完自动收起。
+  const handleOpenFile = (path: string) => {
+    openFileTab(path, { preview: true });
+    if (drawerModeWhenTreeOpen) setTreeOpen(false);
+  };
+  const handlePinFile = (path: string) => {
+    openFileTab(path, { preview: false });
+    if (drawerModeWhenTreeOpen) setTreeOpen(false);
+  };
+
+  // 单一目录树容器：`files` 占满全宽、`file` 分栏右置、收起时 `hidden` 保活、
+  // 抽屉模式下绝对定位覆盖在内容区之上。
+  const treeHostClass = !fileWorkspaceActive
+    ? "hidden"
+    : activeKind === "files"
+      ? "flex min-h-0 flex-1 flex-col"
+      : !treeOpen
+        ? "hidden"
+        : !isDrawerMode
+          ? "flex min-h-0 shrink-0 flex-col border-l border-line"
+          : "absolute inset-y-0 right-0 z-20 flex w-[min(260px,85%)] flex-col border-l border-line bg-surface shadow-xl";
+  const treeHostStyle =
+    activeKind === "file" && treeOpen && !isDrawerMode
+      ? { width: clampedTreeWidth }
+      : undefined;
 
   return (
     <aside
@@ -461,6 +623,7 @@ export function ThreadDetailPanel({
         >
           {tabs.map((tab) => {
             const active = tab.id === activeTab.id;
+            const isPreview = tab.kind === "file" && Boolean(tab.preview);
             return (
               <div
                 key={tab.id}
@@ -472,16 +635,24 @@ export function ThreadDetailPanel({
                   type="button"
                   role="tab"
                   aria-selected={active}
+                  data-tab-preview={isPreview ? "true" : undefined}
                   title={tab.kind === "file" ? tab.path : undefined}
                   className={tabClass(active)}
                   onClick={() => activateTab(tab.id)}
+                  onDoubleClick={
+                    isPreview ? () => pinFileTab(tab.id) : undefined
+                  }
                 >
                   <TabIcon
                     kind={tab.kind}
                     path={tab.kind === "file" ? tab.path : undefined}
                     className="h-3.5 w-3.5 shrink-0"
                   />
-                  <span className="max-w-[160px] truncate">{tabLabel(tab, t)}</span>
+                  <span
+                    className={`max-w-[160px] truncate ${isPreview ? "italic" : ""}`}
+                  >
+                    {tabLabel(tab, t)}
+                  </span>
                   {tab.kind === "subagents" ? (
                     activeCount > 0 ? (
                       <>
@@ -630,42 +801,91 @@ export function ThreadDetailPanel({
         ) : null}
 
         {/*
-          文件标签全部保活：切走只加 `hidden`，草稿、冲突横幅与保存回调不丢。
+          统一文件工作区宿主：左侧是全部保活的文件标签（当前激活的显示，其余
+          `hidden`），右侧是唯一一个目录树实例 `FileExplorerPane`（`key=
+          "files-${threadId}"`）。`files` 标签在尚未打开文件时占满全宽；点开文件
+          后标签原地转为 `file`，目录树留在右侧分栏（桌面宽屏）或抽屉（窄屏/手机）。
+          切到非文件工作区标签时整块加 `hidden` 保活：展开目录、过滤词、隐藏开关、
+          目录缓存、滚动位置与文件草稿都不丢。换会话由 key 重建。
         */}
-        {fileTabs.map((tab) => (
-          <FileTabPane
-            key={tab.id}
-            tab={tab}
-            active={tab.id === activeTab.id}
-            threadId={threadId}
-            workspaceRoot={workspaceRoot ?? undefined}
-            call={call}
-            registerSaveHandler={registerSaveHandler}
-            setDirty={workspaceTabs.setFileTabDirty}
-          />
-        ))}
-
-        {/*
-          文件树保活宿主：只要「文件」标签还开着就保持挂载，切走只加 `hidden`，
-          保留展开目录、过滤词、隐藏开关、目录缓存与滚动位置；关闭标签时卸载，
-          换会话由 `files-${threadId}` 前缀的 key 重建（加 `files-` 前缀是因为相邻的
-          实时预览宿主已经用 `key={previewProps.threadId}`，同值会撞 key）。
-        */}
-        {filesTabOpen ? (
+        {hasFileWorkspace ? (
           <div
-            key={`files-${threadId}`}
-            data-files-pane-host
-            className={activeKind === "files" ? "flex min-h-0 flex-1 flex-col" : "hidden"}
+            data-file-workspace-host=""
+            className={
+              fileWorkspaceActive ? "relative flex min-h-0 flex-1 flex-row" : "hidden"
+            }
           >
-            <FileExplorerPane
-              threadId={threadId}
-              call={call}
-              active={activeKind === "files"}
-              onOpenFile={openFileTab}
-              onEntryMoved={(fromPath, toPath) =>
-                workspaceTabs.remapFileTabPaths(threadId, fromPath, toPath)
+            {/* 左侧文件内容区：`files` 标签激活时整列隐藏（目录树占满全宽）。 */}
+            <div
+              data-file-workspace-content=""
+              className={
+                activeKind === "file"
+                  ? "flex min-h-0 min-w-0 flex-1 flex-col"
+                  : "hidden"
               }
-            />
+            >
+              {fileTabs.map((tab) => (
+                <FileTabPane
+                  key={tab.id}
+                  tab={tab}
+                  active={tab.id === activeTab.id}
+                  threadId={threadId}
+                  workspaceRoot={workspaceRoot ?? undefined}
+                  call={call}
+                  registerSaveHandler={registerSaveHandler}
+                  setDirty={workspaceTabs.setFileTabDirty}
+                  fileTreeOpen={treeOpen}
+                  onToggleFileTree={toggleFileTree}
+                />
+              ))}
+            </div>
+
+            {/* 桌面宽屏分栏的垂直分隔条（拖动调整右侧目录树宽度）。 */}
+            {activeKind === "file" && treeOpen && !isDrawerMode ? (
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label={t("app.files.resizeTreeAria")}
+                onMouseDown={onTreeHandleDown}
+                className="w-1.5 shrink-0 cursor-col-resize bg-transparent hover:bg-raised/50"
+              />
+            ) : null}
+
+            {/* 抽屉模式的半透明遮罩：点击关闭目录树。 */}
+            {activeKind === "file" && treeOpen && isDrawerMode ? (
+              <div
+                data-file-tree-backdrop=""
+                className="absolute inset-0 z-10 bg-black/25"
+                onClick={() => setTreeOpen(false)}
+              />
+            ) : null}
+
+            {/*
+              唯一的目录树实例（`files` 与所有 `file` 标签共用）：切走/收起只加
+              `hidden` 保活，关闭最后一个文件工作区标签才卸载。
+            */}
+            <div
+              key={`files-${threadId}`}
+              data-files-pane-host=""
+              data-file-tree-drawer={
+                activeKind === "file" && treeOpen && isDrawerMode ? "true" : undefined
+              }
+              className={treeHostClass}
+              style={treeHostStyle}
+            >
+              <FileExplorerPane
+                threadId={threadId}
+                call={call}
+                active={treeVisible}
+                activeFilePath={activeFileTab?.path ?? null}
+                compact={activeKind === "file"}
+                onOpenFile={handleOpenFile}
+                onPinFile={handlePinFile}
+                onEntryMoved={(fromPath, toPath) =>
+                  workspaceTabs.remapFileTabPaths(threadId, fromPath, toPath)
+                }
+              />
+            </div>
           </div>
         ) : null}
 
@@ -673,6 +893,7 @@ export function ThreadDetailPanel({
           <WorkspaceNewTab
             onSelect={(kind) => {
               openSingletonTab(kind);
+              if (kind === "files") setTreeOpen(true);
               if (kind === "side_chat") onOpenSideChat?.();
             }}
             showSideChat={sideChatEnabled}

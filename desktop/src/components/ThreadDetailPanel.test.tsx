@@ -9,6 +9,7 @@ import {
   PANEL_WIDTH_STORAGE_KEY,
   DEFAULT_PANEL_WIDTH,
 } from "../lib/panelWidth";
+import { FILE_TREE_WIDTH_STORAGE_KEY } from "../lib/fileTreeWidth";
 import type { ComponentProps } from "react";
 import type { LivePreviewPanelProps } from "./LivePreviewPanel";
 import type { ThreadTelemetrySnapshot } from "../lib/inferenceTelemetry";
@@ -530,7 +531,7 @@ describe("ThreadDetailPanel workspace", () => {
 
   // ---- 3. 从文件树打开文件、关闭回退 ---------------------------------------
 
-  it("opens a file from the explorer as a file tab and returns to the launcher after closing all tabs", async () => {
+  it("opens a file from the explorer as a preview file tab and returns to the launcher after closing all tabs", async () => {
     const backend = guideBackend();
     renderPanel({ call: backend.call });
 
@@ -539,6 +540,9 @@ describe("ThreadDetailPanel workspace", () => {
     const guideTab = screen.getByRole("tab", { name: "guide.md" });
     expect(guideTab.getAttribute("title")).toBe("docs/guide.md");
     expect(guideTab.getAttribute("aria-selected")).toBe("true");
+    // 「文件」标签原地转成文件标签（单击预览），顶部不留冗余的「文件」标签。
+    expect(screen.queryByRole("tab", { name: "文件" })).toBeNull();
+    expect(guideTab.getAttribute("data-tab-preview")).toBe("true");
     // 标签图标按扩展名派生 markdown 字形。
     expect(guideTab.querySelector('[data-icon-kind="markdown"]')).not.toBeNull();
     expect(callsOf(backend.calls, "thread/fs/readText")).toHaveLength(1);
@@ -547,15 +551,9 @@ describe("ThreadDetailPanel workspace", () => {
       path: "docs/guide.md",
     });
 
-    // 文件标签不 dirty：直接关。
+    // 文件标签不 dirty：直接关。关掉最后一个标签 → 替换成新的新标签页启动器。
     fireEvent.click(closeButton(guideTab));
     expect(screen.queryByRole("tab", { name: "guide.md" })).toBeNull();
-    expect(screen.getByRole("tab", { name: "文件" }).getAttribute("aria-selected")).toBe(
-      "true",
-    );
-
-    // 再关掉最后一个 Files 标签 → 替换成新的新标签页启动器。
-    fireEvent.click(closeButton(screen.getByRole("tab", { name: "文件" })));
     expect(screen.getAllByRole("tab")).toHaveLength(1);
     expect(screen.getByRole("tab", { name: "新标签页" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "工作区" })).toBeTruthy();
@@ -564,7 +562,7 @@ describe("ThreadDetailPanel workspace", () => {
   // ---- 3b. Files 标签保活 ---------------------------------------------------
 
   describe("Files tab keep-alive", () => {
-    it("切到文件标签再切回「文件」标签时保留展开目录与过滤词，且不重复列举", async () => {
+    it("切到文件标签再切到别的标签时保留目录树状态，且不重复列举", async () => {
       const backend = makeBackend({
         dirs: {
           "": [
@@ -611,14 +609,22 @@ describe("ThreadDetailPanel workspace", () => {
         ).toBe("true"),
       );
 
+      // 打开文件后目录树在分栏右侧保持可见（保活宿主不 hidden）。
+      const hostWhileOnFile = document.querySelector<HTMLElement>("[data-files-pane-host]");
+      expect(hostWhileOnFile).not.toBeNull();
+      expect(hostWhileOnFile!.className).not.toContain("hidden");
+      expect((screen.getByRole("searchbox") as HTMLInputElement).value).toBe("guide");
+
+      // 切到新标签页：宿主加 hidden 保活（状态不丢）。
+      fireEvent.click(screen.getByRole("button", { name: "新建标签页" }));
       const hostWhileHidden = document.querySelector<HTMLElement>("[data-files-pane-host]");
       expect(hostWhileHidden).not.toBeNull();
       expect(hostWhileHidden!.className).toContain("hidden");
 
-      fireEvent.click(screen.getByRole("tab", { name: "文件" }));
+      fireEvent.click(screen.getByRole("tab", { name: "guide.md" }));
       await waitFor(() =>
         expect(
-          screen.getByRole("tab", { name: "文件" }).getAttribute("aria-selected"),
+          screen.getByRole("tab", { name: "guide.md" }).getAttribute("aria-selected"),
         ).toBe("true"),
       );
 
@@ -716,7 +722,7 @@ describe("ThreadDetailPanel workspace", () => {
       expect(screen.queryByRole("tab", { name: "guide.md" })).toBeNull(),
     );
     expect(document.querySelector("[data-unsaved-close]")).toBeNull();
-    expect(screen.getByRole("tab", { name: "文件" }).getAttribute("aria-selected")).toBe(
+    expect(screen.getByRole("tab", { name: "新标签页" }).getAttribute("aria-selected")).toBe(
       "true",
     );
   });
@@ -752,14 +758,16 @@ describe("ThreadDetailPanel workspace", () => {
     });
     renderPanel({ call: backend.call });
 
-    // guide.md dirty，随后切回「文件」标签再打开 README.md 把它挤到非当前标签。
+    // guide.md dirty（自动固定为常驻标签）后，目录树仍在分栏右侧：直接点 README.md
+    // 开一个预览标签，把 guide.md 挤到非当前标签。
     await openGuideFile();
     await makeGuideDirty();
-    fireEvent.click(screen.getByRole("tab", { name: "文件" }));
-    await waitFor(() =>
-      expect(document.querySelector('[data-fs-path="README.md"]')).not.toBeNull(),
-    );
-    fireEvent.click(document.querySelector('[data-fs-path="README.md"]')!);
+    const readmeRow = await waitFor(() => {
+      const node = document.querySelector<HTMLElement>('[data-fs-path="README.md"]');
+      if (node === null) throw new Error("README.md row not rendered");
+      return node;
+    });
+    fireEvent.click(readmeRow);
     await waitFor(() =>
       expect(screen.getByRole("heading", { level: 1, name: "Readme" })).toBeTruthy(),
     );
@@ -796,7 +804,6 @@ describe("ThreadDetailPanel workspace", () => {
 
     await openGuideFile();
     await makeGuideDirty();
-    fireEvent.click(screen.getByRole("tab", { name: "文件" }));
     await waitFor(() =>
       expect(document.querySelector('[data-fs-path="README.md"]')).not.toBeNull(),
     );
@@ -1299,8 +1306,7 @@ describe("ThreadDetailPanel workspace", () => {
     );
 
     // 铺合成矩形后把 README.md 拖到 docs 行上。
-    // 打开文件后活动标签变成文件标签、文件树隐藏保活；切回「文件」标签后继续拖拽。
-    fireEvent.click(screen.getByRole("tab", { name: "文件" }));
+    // 打开文件后活动标签变成文件标签，目录树仍在分栏右侧可见，直接拖拽。
     const readmeRowAgain = await waitFor(() => {
       const node = document.querySelector<HTMLElement>('[data-fs-path="README.md"]');
       if (node === null) throw new Error("README.md row not re-rendered");
@@ -1344,6 +1350,311 @@ describe("ThreadDetailPanel workspace", () => {
         "docs/README.md",
       ),
     );
+  });
+
+  // ---- 7. 左右分栏文件工作区 ------------------------------------------------
+
+  describe("split-pane file workspace", () => {
+    /** 保活的 FileExplorerPane 宿主（单实例，`files` 与所有 `file` 标签共用）。 */
+    function fileTreeHost(): HTMLElement | null {
+      return document.querySelector<HTMLElement>("[data-files-pane-host]");
+    }
+
+    /** 文件标签里的 `FileTabPane` 容器。 */
+    function filePaneOf(tab: HTMLElement): HTMLElement {
+      const pane = document.querySelector<HTMLElement>(
+        `[data-file-pane="${tabId(tab)}"]`,
+      );
+      if (!pane) throw new Error("file pane not rendered");
+      return pane;
+    }
+
+    it("turns the files tab into a preview file tab and shows content + compact tree side by side", async () => {
+      const backend = guideBackend();
+      renderPanel({ call: backend.call });
+      await openGuideFile();
+
+      // 「文件」标签原地转成预览文件标签：不留冗余的「文件」标签，标题斜体。
+      expect(screen.queryByRole("tab", { name: "文件" })).toBeNull();
+      const guideTab = screen.getByRole("tab", { name: "guide.md" });
+      expect(guideTab.getAttribute("aria-selected")).toBe("true");
+      expect(guideTab.getAttribute("data-tab-preview")).toBe("true");
+      expect(guideTab.querySelector("span")!.className).toContain("italic");
+
+      // 左侧内容区与右侧目录树同时可见。
+      expect(filePaneOf(guideTab).className).not.toContain("hidden");
+      const host = fileTreeHost();
+      expect(host).not.toBeNull();
+      expect(host!.className).not.toContain("hidden");
+      expect(host!.className).toContain("border-l");
+
+      // 目录树里被点击的文件高亮，且切到 compact 模式（隐藏根目录名）。
+      const activeRow = document.querySelector<HTMLElement>('[data-fs-path="docs/guide.md"]');
+      expect(activeRow).not.toBeNull();
+      expect(activeRow!.getAttribute("data-fs-active")).toBe("true");
+      expect(activeRow!.getAttribute("aria-current")).toBe("true");
+      expect(document.querySelector('[title="/Users/me/project"]')).toBeNull();
+    });
+
+    it("replaces the preview tab in place while keeping the same FileExplorerPane mounted (no root reload)", async () => {
+      const backend = twoFileBackend();
+      renderPanel({ call: backend.call });
+      await openGuideFile();
+
+      const hostBefore = fileTreeHost();
+      expect(hostBefore).not.toBeNull();
+      const listCountBefore = callsOf(backend.calls, "thread/fs/list").length;
+
+      fireEvent.click(document.querySelector('[data-fs-path="README.md"]')!);
+      await waitFor(() =>
+        expect(screen.getByRole("heading", { level: 1, name: "Readme" })).toBeTruthy(),
+      );
+
+      const readmeTab = screen.getByRole("tab", { name: "README.md" });
+      expect(readmeTab.getAttribute("data-tab-preview")).toBe("true");
+      expect(screen.queryByRole("tab", { name: "guide.md" })).toBeNull();
+      // 目录树仍是同一个 DOM 节点，且没有多出一次根目录列举。
+      expect(fileTreeHost()).toBe(hostBefore);
+      expect(callsOf(backend.calls, "thread/fs/list")).toHaveLength(listCountBefore);
+      const activeRow = document.querySelector<HTMLElement>('[data-fs-path="README.md"]');
+      expect(activeRow!.getAttribute("data-fs-active")).toBe("true");
+    });
+
+    it("pins a preview when double-clicking the tree row, and when double-clicking the preview tab", async () => {
+      const backend = twoFileBackend();
+      renderPanel({ call: backend.call });
+      await openGuideFile();
+
+      const guideTab = screen.getByRole("tab", { name: "guide.md" });
+      expect(guideTab.getAttribute("data-tab-preview")).toBe("true");
+
+      // 标签条双击预览标签 → 固定（不再带 data-tab-preview / italic）。
+      fireEvent.doubleClick(guideTab);
+      await waitFor(() =>
+        expect(
+          screen.getByRole("tab", { name: "guide.md" }).getAttribute("data-tab-preview"),
+        ).toBeNull(),
+      );
+      expect(
+        screen.getByRole("tab", { name: "guide.md" }).querySelector("span")!.className,
+      ).not.toContain("italic");
+
+      // 预览 README.md，再双击目录树里的行 → 固定。
+      fireEvent.click(document.querySelector('[data-fs-path="README.md"]')!);
+      await waitFor(() =>
+        expect(screen.getByRole("heading", { level: 1, name: "Readme" })).toBeTruthy(),
+      );
+      const readmeTab = screen.getByRole("tab", { name: "README.md" });
+      expect(readmeTab.getAttribute("data-tab-preview")).toBe("true");
+      fireEvent.doubleClick(document.querySelector('[data-fs-path="README.md"]')!);
+      await waitFor(() =>
+        expect(
+          screen.getByRole("tab", { name: "README.md" }).getAttribute("data-tab-preview"),
+        ).toBeNull(),
+      );
+      expect(
+        screen.getByRole("tab", { name: "README.md" }).querySelector("span")!.className,
+      ).not.toContain("italic");
+    });
+
+    it("toggles the right file tree from the toolbar and keeps it mounted while hidden", async () => {
+      const backend = guideBackend();
+      renderPanel({ call: backend.call });
+      await openGuideFile();
+
+      const hostBefore = fileTreeHost();
+      const toggle = document.querySelector<HTMLButtonElement>("[data-toggle-file-tree]")!;
+      expect(toggle).not.toBeNull();
+      expect(toggle.getAttribute("aria-pressed")).toBe("true");
+      expect(toggle.getAttribute("aria-label")).toBe("隐藏文件目录");
+
+      fireEvent.click(toggle);
+      expect(fileTreeHost()!.className).toContain("hidden");
+      expect(fileTreeHost()).toBe(hostBefore);
+      const toggleClosed = document.querySelector<HTMLButtonElement>("[data-toggle-file-tree]")!;
+      expect(toggleClosed.getAttribute("aria-pressed")).toBe("false");
+      expect(toggleClosed.getAttribute("aria-label")).toBe("显示文件目录");
+      // 收起目录树时分隔条消失，内容区占满全宽（不再有分栏右列）。
+      expect(screen.queryByRole("separator", { name: "调整文件目录宽度" })).toBeNull();
+
+      fireEvent.click(toggleClosed);
+      expect(fileTreeHost()!.className).not.toContain("hidden");
+      expect(fileTreeHost()).toBe(hostBefore);
+      expect(screen.getByRole("separator", { name: "调整文件目录宽度" })).toBeTruthy();
+    });
+
+    it("focuses the open file tab and re-opens the tree when choosing 文件 from the launcher", async () => {
+      const backend = guideBackend();
+      renderPanel({ call: backend.call });
+      await openGuideFile();
+
+      // 收起重开目录树，切到新启动器标签。
+      fireEvent.click(document.querySelector<HTMLButtonElement>("[data-toggle-file-tree]")!);
+      expect(fileTreeHost()!.className).toContain("hidden");
+      fireEvent.click(screen.getByRole("button", { name: "新建标签页" }));
+      expect(screen.getByRole("heading", { name: "工作区" })).toBeTruthy();
+
+      fireEvent.click(card("files"));
+      await waitFor(() =>
+        expect(screen.getByRole("tab", { name: "guide.md" }).getAttribute("aria-selected")).toBe(
+          "true",
+        ),
+      );
+      // 聚焦已有文件标签，不新开「文件」标签，冗余的 new_tab 启动器被移除。
+      expect(screen.queryByRole("tab", { name: "文件" })).toBeNull();
+      expect(screen.queryByRole("tab", { name: "新标签页" })).toBeNull();
+      expect(fileTreeHost()!.className).not.toContain("hidden");
+    });
+
+    it("auto-widens to 640px at a 1280px viewport without persisting, and restores when leaving split state", async () => {
+      const origWidth = window.innerWidth;
+      Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
+      try {
+        const backend = twoFileBackend();
+        renderPanel({ call: backend.call });
+        await openGuideFile();
+
+        expect(sectionWidth()).toBe("640px");
+        expect(localStorage.getItem(PANEL_WIDTH_STORAGE_KEY)).toBeNull();
+
+        // 收起目录树 → 回到用户自己的 360px。
+        fireEvent.click(document.querySelector<HTMLButtonElement>("[data-toggle-file-tree]")!);
+        expect(sectionWidth()).toBe(`${DEFAULT_PANEL_WIDTH}px`);
+        expect(localStorage.getItem(PANEL_WIDTH_STORAGE_KEY)).toBeNull();
+
+        // 再展开 → 重新自动加宽。
+        fireEvent.click(document.querySelector<HTMLButtonElement>("[data-toggle-file-tree]")!);
+        expect(sectionWidth()).toBe("640px");
+
+        // 切到其他标签 → 还原。
+        fireEvent.click(screen.getByRole("button", { name: "新建标签页" }));
+        fireEvent.click(card("subagents"));
+        expect(sectionWidth()).toBe(`${DEFAULT_PANEL_WIDTH}px`);
+        expect(localStorage.getItem(PANEL_WIDTH_STORAGE_KEY)).toBeNull();
+
+        // 切回文件标签 → 又自动加宽。
+        fireEvent.click(screen.getByRole("tab", { name: "guide.md" }));
+        expect(sectionWidth()).toBe("640px");
+      } finally {
+        Object.defineProperty(window, "innerWidth", { value: origWidth, configurable: true });
+      }
+    });
+
+    it("lets a manual panel drag override auto-widening and resets that override after leaving split state", async () => {
+      const origWidth = window.innerWidth;
+      Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
+      try {
+        const backend = guideBackend();
+        renderPanel({ call: backend.call });
+        await openGuideFile();
+        expect(sectionWidth()).toBe("640px");
+
+        // 右拖 300px：640 - 300 = 340，用户自己定的宽度即时生效并持久化。
+        const handle = screen.getByRole("separator", { name: "调整会话详情栏宽度" });
+        fireEvent.mouseDown(handle, { clientX: 500 });
+        fireEvent.mouseMove(document, { clientX: 800 });
+        fireEvent.mouseUp(document);
+        expect(sectionWidth()).toBe("340px");
+        expect(localStorage.getItem(PANEL_WIDTH_STORAGE_KEY)).toBe("340");
+
+        // 离开分栏态（收起目录树）再进入：手动覆盖已重置，恢复自动加宽。
+        fireEvent.click(document.querySelector<HTMLButtonElement>("[data-toggle-file-tree]")!);
+        expect(sectionWidth()).toBe("340px");
+        fireEvent.click(document.querySelector<HTMLButtonElement>("[data-toggle-file-tree]")!);
+        expect(sectionWidth()).toBe("640px");
+      } finally {
+        Object.defineProperty(window, "innerWidth", { value: origWidth, configurable: true });
+      }
+    });
+
+    it("resizes the right file tree by dragging its vertical divider and persists the width", async () => {
+      const backend = guideBackend();
+      renderPanel({ call: backend.call });
+      await openGuideFile();
+
+      expect(fileTreeHost()!.style.width).toBe("220px");
+      const handle = screen.getByRole("separator", { name: "调整文件目录宽度" });
+      fireEvent.mouseDown(handle, { clientX: 500 });
+      expect(screen.getByTestId("detail-panel-drag-shield")).toBeTruthy();
+      fireEvent.mouseMove(document, { clientX: 460 }); // 往左 40px → 目录树变宽 40px
+      fireEvent.mouseUp(document);
+
+      expect(screen.queryByTestId("detail-panel-drag-shield")).toBeNull();
+      expect(fileTreeHost()!.style.width).toBe("260px");
+      expect(localStorage.getItem(FILE_TREE_WIDTH_STORAGE_KEY)).toBe("260");
+    });
+
+    it("clamps the rendered tree width so the file content keeps at least 240px", async () => {
+      const origWidth = window.innerWidth;
+      Object.defineProperty(window, "innerWidth", { value: 800, configurable: true });
+      localStorage.setItem(FILE_TREE_WIDTH_STORAGE_KEY, "360");
+      try {
+        const backend = guideBackend();
+        renderPanel({ call: backend.call });
+        await openGuideFile();
+        // 800 * 0.6 = 480；480 - 240 = 240 < 360。
+        expect(sectionWidth()).toBe("480px");
+        expect(fileTreeHost()!.style.width).toBe("240px");
+      } finally {
+        Object.defineProperty(window, "innerWidth", { value: origWidth, configurable: true });
+      }
+    });
+
+    it("defaults to closed on mobile, opens a drawer overlay, and closes it after picking a file", async () => {
+      const backend = guideBackend();
+      renderPanel({ call: backend.call, isMobile: true });
+      await openGuideFile();
+
+      // 手机端默认收起目录树：没有分栏、没有抽屉。
+      expect(fileTreeHost()!.className).toContain("hidden");
+      expect(document.querySelector("[data-file-tree-drawer]")).toBeNull();
+      expect(document.querySelector("[data-file-tree-backdrop]")).toBeNull();
+      const toggle = document.querySelector<HTMLButtonElement>("[data-toggle-file-tree]")!;
+      expect(toggle.getAttribute("aria-pressed")).toBe("false");
+
+      // 打开目录树 → 抽屉 + 遮罩覆盖在内容区上。
+      fireEvent.click(toggle);
+      const drawer = document.querySelector<HTMLElement>("[data-file-tree-drawer]");
+      expect(drawer).not.toBeNull();
+      expect(drawer!.className).toContain("absolute");
+      expect(document.querySelector("[data-file-tree-backdrop]")).not.toBeNull();
+
+      // 点遮罩关闭抽屉。
+      fireEvent.click(document.querySelector("[data-file-tree-backdrop]")!);
+      expect(fileTreeHost()!.className).toContain("hidden");
+      expect(document.querySelector("[data-file-tree-drawer]")).toBeNull();
+
+      // 再次打开抽屉，点文件 → 打开文件并自动收起抽屉。
+      fireEvent.click(document.querySelector<HTMLButtonElement>("[data-toggle-file-tree]")!);
+      expect(document.querySelector("[data-file-tree-drawer]")).not.toBeNull();
+      fireEvent.click(document.querySelector('[data-fs-path="docs/guide.md"]')!);
+      await waitFor(() =>
+        expect(screen.getByRole("heading", { level: 1, name: "Hello" })).toBeTruthy(),
+      );
+      expect(document.querySelector("[data-file-tree-drawer]")).toBeNull();
+      expect(fileTreeHost()!.className).toContain("hidden");
+    });
+
+    it("falls back to the drawer layout on a narrow desktop viewport", async () => {
+      const origWidth = window.innerWidth;
+      Object.defineProperty(window, "innerWidth", { value: 500, configurable: true });
+      try {
+        const backend = guideBackend();
+        renderPanel({ call: backend.call });
+        await openGuideFile();
+        // 500 * 0.6 = 300（下限 320）< 480 → 抽屉模式：选完文件后抽屉自动收起。
+        expect(document.querySelector("[data-file-tree-drawer]")).toBeNull();
+        expect(screen.queryByRole("separator", { name: "调整文件目录宽度" })).toBeNull();
+
+        // 手动展开目录树 → 以抽屉覆盖，而不是硬挤左右双栏。
+        fireEvent.click(document.querySelector<HTMLButtonElement>("[data-toggle-file-tree]")!);
+        expect(document.querySelector("[data-file-tree-drawer]")).not.toBeNull();
+        expect(document.querySelector("[data-file-tree-backdrop]")).not.toBeNull();
+        expect(screen.queryByRole("separator", { name: "调整文件目录宽度" })).toBeNull();
+      } finally {
+        Object.defineProperty(window, "innerWidth", { value: origWidth, configurable: true });
+      }
+    });
   });
 });
 
