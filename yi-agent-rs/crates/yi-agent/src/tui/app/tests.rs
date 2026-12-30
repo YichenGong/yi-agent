@@ -13862,6 +13862,86 @@ fn persistent_slash_is_rejected_when_the_flag_is_off() {
     );
 }
 
+/// 真实主循环路径：实验开关关闭时逐字输入 `/persistent` 并同步弹窗（候选为空但弹窗仍打开），
+/// 按 Enter 不得误报「未知命令」，而应提示实验开关未启用；真正未知的 `/nonexistentcmd` 仍报未知命令。
+#[test]
+fn persistent_slash_via_keypress_with_popup_when_flag_is_off_shows_flag_notice() {
+    let (input_tx, _input_rx) = tokio::sync::mpsc::channel::<String>(1);
+    let (interrupt_tx, _interrupt_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let (kill_tx, mut _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
+    let (control_tx, _control_rx) = tokio::sync::mpsc::channel::<crate::DriverControl>(8);
+    let (decision_tx, _decision_rx) =
+        tokio::sync::mpsc::channel::<(u64, yi_agent_core::permission::Decision)>(8);
+    let mut app = test_app(
+        TuiChannels::from_senders(
+            &input_tx,
+            &interrupt_tx,
+            &kill_tx,
+            &control_tx,
+            &decision_tx,
+        ),
+        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        std::env::temp_dir(),
+        yi_agent_mcp::McpManager::empty(),
+        snapshot_for_tests(),
+        catalog_for_tests(),
+    );
+    app.env.persistent_flag_gate = std::sync::Arc::new(|| false);
+    let frame = test_frame(0, 80, 24, 80);
+
+    for ch in "/persistent".chars() {
+        app.handle_key(make_key(KeyCode::Char(ch), KeyModifiers::NONE), &frame);
+        let persistent_enabled = app.persistent_enabled();
+        sync_popup(
+            &mut app.popups.popup,
+            &app.main_input.buffer,
+            PopupScope::Main,
+            persistent_enabled,
+        );
+    }
+    assert!(
+        app.popups.popup.is_some(),
+        "输入 /persistent 后弹窗仍处于打开态（仅候选为空）"
+    );
+
+    let outcome = app.handle_key(make_key(KeyCode::Enter, KeyModifiers::NONE), &frame);
+    assert_eq!(outcome, KeyOutcome::None);
+    assert!(app.main_input.buffer.is_empty(), "执行后应清空输入框");
+    assert!(app.popups.popup.is_none(), "执行后应关闭补全弹窗");
+
+    let labels = separator_labels(&app.main_history);
+    assert!(
+        labels
+            .iter()
+            .any(|l| l.contains("实验开关") || l.contains("persistent_mode")),
+        "必须提示实验开关未启用: {labels:?}"
+    );
+    assert!(
+        !labels.iter().any(|l| l.contains("未知命令")),
+        "不得落入未知命令: {labels:?}"
+    );
+
+    // 真正未知的命令经同一条弹窗空候选路径仍应报未知命令。
+    for ch in "/nonexistentcmd".chars() {
+        app.handle_key(make_key(KeyCode::Char(ch), KeyModifiers::NONE), &frame);
+        let persistent_enabled = app.persistent_enabled();
+        sync_popup(
+            &mut app.popups.popup,
+            &app.main_input.buffer,
+            PopupScope::Main,
+            persistent_enabled,
+        );
+    }
+    app.handle_key(make_key(KeyCode::Enter, KeyModifiers::NONE), &frame);
+    let labels = separator_labels(&app.main_history);
+    assert!(
+        labels
+            .iter()
+            .any(|l| l.contains("未知命令: /nonexistentcmd")),
+        "真正未知命令仍须报未知命令: {labels:?}"
+    );
+}
+
 /// 开关打开：无参 toggle、`on` / `off` 显式设置、未知参数给用法提示。
 #[test]
 fn persistent_slash_toggles_sets_and_reports_state() {

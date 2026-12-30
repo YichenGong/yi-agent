@@ -2,6 +2,14 @@
 
 > 2026-12-13 起 `mcp_rpc` / `websearch_rpc` / `kanban_rpc` 等顶层域已收编进 `yi-agent-app-server` 的 `src/rpc/`（`src/rpc/<domain>.rs` 或 `src/rpc/<domain>/{mod,ops}.rs`），下文出现的 `*_rpc.rs` 路径均为收编前位置。
 
+## `/persistent` 斜杠命令缺陷修复：草稿态、旁支隔离与远端冷会话（spec 2026-12-30-persistent-slash-bugs-design）
+
+设计见 [`/persistent` 斜杠命令缺陷修复设计](../superpowers/specs/2026-12-30-persistent-slash-bugs-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-30-persistent-slash-bugs.md)（Task 1）。桌面端草稿态（尚未建会话）输入 `/persistent` 及任意斜杠命令不再无响应；右侧栏旁支面板不再误拦主输入框的 `/persistent`；远端冷会话先激活 runtime 再切换持久模式。
+
+- [x] **草稿态 `/persistent` 与斜杠提示、状态栏徽章及提交时 flush** — `desktop/src/lib/draftThread.ts:38` 新增 `DraftThread.persistentMode?: boolean`（仅客户端草稿内存态，`useDraftThreadLifecycle.ts:226` 新草稿恒初始化为 `false`，不写入 `newThreadDefaults`）；`useComposerActions.ts:441-474` 的 `onSlashCommand` 无 id 分支本地处理 `/persistent`（门控、`""`/`on`/`off`/非法参数、`updateDraft` 写 `persistentMode`），其余斜杠命令提示 `app.draftSlashNeedsMessage`；`useComposerActions.ts:733` 捕获 `wantPersistent`，在 `newThread` + `clearDraft` 之后、`turn/start` 之前以既有 `thread/setPersistentMode` RPC flush（失败仅提示 `app.persistentFailed` 不阻塞发送，`thread/start` schema 未改）；`MainLayout.tsx:1516-1532` `persistentBadge` 在 `draftActive` 时读 `draftThread?.persistentMode`；`i18n/messages/{zh,en}/shell.ts` 新增对齐键 `app.persistentNotReady`、`app.draftSlashNeedsMessage`。
+- [x] **旁支隔离收窄与远端冷会话激活门** — `useComposerActions.ts:619` 的 `case "persistent"` 侧会话拦截收窄为 `isMobile && sideSessionRef.current.active !== null`（桌面右侧栏旁支面板不再误拦主输入框）；`:641-648` 新增 `isRemoteClient() && !(await ensureRuntimeActiveRef.current(id))` 门，未激活则提示 `app.persistentNotReady` 并提前返回。
+- [x] **整体回归** — `cd desktop && npx tsc --noEmit` exit 0；`cd desktop && npx vitest run`（285 文件 / 4693 用例：4691 passed，`TraceTimeline.test.tsx` 2 例高负载下 5s 超时、独占复跑 27 passed）；`cd yi-agent-rs && just ci-fast` 输出 `CI fast passed`（含 `secret-check passed`）；新增用例见 `useComposerActions.test.tsx:1702-1931`。
+
 ## 折叠执行过程无框正文级内联 UI 重设计（spec 2026-12-30-collapsible-turn-process-inline-ui-design）
 
 设计见 [折叠执行过程无框正文级内联 UI 重设计](../superpowers/specs/2026-12-30-collapsible-turn-process-inline-ui-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-30-collapsible-turn-process-inline-ui.md)。将 `TurnProcessFold` 顶部切换按钮与底部收起按钮从带边框/底色的微型条改为无框、正文级（`text-base`）的 `text-fg-muted` 文本行，hover 过渡到 `text-fg`，并在文字与步数副标签右侧放置细线内联 SVG chevron；不改 i18n 文案、`ChatView.tsx`、`turnProcessGroup.ts`，保留全部 DOM / aria 契约与展开态左侧竖线。

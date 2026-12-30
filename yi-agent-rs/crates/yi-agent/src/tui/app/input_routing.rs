@@ -617,6 +617,22 @@ impl TuiApp {
                             input.clear();
                             return self.execute_slash_command(cmd, args_str, frame);
                         } else {
+                            // 弹窗候选为空（例如实验开关关闭隐藏了 `/persistent`）：先按原文本
+                            // 检查是否为已知命令，命中则交由 `execute_slash_command` 输出门控提示，
+                            // 避免误报「未知命令」。
+                            let trimmed = input.buffer.trim_start();
+                            if let Some(rest) = trimmed.strip_prefix('/') {
+                                let name = rest.split_whitespace().next().unwrap_or("");
+                                if let Some(cmd) = SlashCommand::from_name(name) {
+                                    let args_str = rest
+                                        .get(name.len()..)
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty());
+                                    *popup = None;
+                                    input.clear();
+                                    return self.execute_slash_command(cmd, args_str, frame);
+                                }
+                            }
                             // No command selected (empty filter) — show error
                             // Not routed through `DeliveredInterjections`: this text never
                             // reaches the agent, so queuing it would make it look
