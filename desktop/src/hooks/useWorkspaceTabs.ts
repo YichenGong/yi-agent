@@ -336,6 +336,45 @@ export function remapFileTabPathsInState(
 }
 
 /**
+ * 文件（或目录）被删除后关闭对应的文件标签：
+ * - 精确匹配 `tab.path === deletedPath`；目录删除时再按 `${deletedPath}/` 前缀
+ *   匹配其所有后代文件标签。脏标签同样强制关闭（磁盘文件已经不在了，未保存
+ *   提示没有意义）。
+ * - 没有任何标签变化时返回**同一个** `state` 引用。
+ * - 全被删空时退回全新的 `new_tab` 启动器。
+ * - 当前激活标签被删掉时，按原位置优先激活右邻居，没有右邻居再取左邻居。
+ */
+export function closeFileTabsByPathInState(
+  state: ThreadWorkspaceState,
+  deletedPath: string,
+  isDir: boolean,
+): ThreadWorkspaceState {
+  const prefix = `${deletedPath}/`;
+  const matches = (tab: WorkspaceTab): boolean =>
+    tab.kind === "file" &&
+    (tab.path === deletedPath || (isDir && tab.path.startsWith(prefix)));
+
+  const remaining = state.tabs.filter((tab) => !matches(tab));
+  if (remaining.length === state.tabs.length) return state;
+  if (remaining.length === 0) return createInitialWorkspaceState();
+
+  const remainingIds = new Set(remaining.map((tab) => tab.id));
+  if (remainingIds.has(state.activeTabId)) {
+    return { tabs: remaining, activeTabId: state.activeTabId };
+  }
+
+  const activeIndex = state.tabs.findIndex((tab) => tab.id === state.activeTabId);
+  let nextActive: WorkspaceTab | undefined;
+  for (let i = activeIndex + 1; i < state.tabs.length && !nextActive; i += 1) {
+    if (remainingIds.has(state.tabs[i].id)) nextActive = state.tabs[i];
+  }
+  for (let i = activeIndex - 1; i >= 0 && !nextActive; i -= 1) {
+    if (remainingIds.has(state.tabs[i].id)) nextActive = state.tabs[i];
+  }
+  return { tabs: remaining, activeTabId: (nextActive ?? remaining[0]).id };
+}
+
+/**
  * 在所有已存会话的桶里移除指定单例标签。
  *
  * 开关关掉时该单例在所有会话的 per-thread 记忆里都不可再用（props 被门控掉，
@@ -391,6 +430,11 @@ export interface UseWorkspaceTabsResult {
    * 目标桶由传入的 `threadId` 决定，不跟随 hook 当前激活的会话。
    */
   remapFileTabPaths: (threadId: string, fromPath: string, toPath: string) => void;
+  /**
+   * 文件（或目录）被删除后，关闭指定会话桶里对应的文件标签（目录按前缀匹配，
+   * 脏标签也强制关闭）。目标桶由传入的 `threadId` 决定，不跟随 hook 当前激活的会话。
+   */
+  closeFileTabsByPath: (threadId: string, deletedPath: string, isDir: boolean) => void;
 }
 
 /**
@@ -477,6 +521,20 @@ export function useWorkspaceTabs(
     [],
   );
 
+  const closeFileTabsForPath = useCallback(
+    (targetThreadId: string, deletedPath: string, isDir: boolean) =>
+      setStates((prev) => {
+        const targetKey = threadKey(targetThreadId);
+        const current = prev.get(targetKey) ?? createInitialWorkspaceState();
+        const next = closeFileTabsByPathInState(current, deletedPath, isDir);
+        if (next === current) return prev;
+        const copy = new Map(prev);
+        copy.set(targetKey, next);
+        return copy;
+      }),
+    [],
+  );
+
   const activeTab =
     state.tabs.find((tab) => tab.id === state.activeTabId) ?? state.tabs[0];
 
@@ -493,5 +551,6 @@ export function useWorkspaceTabs(
     removeSingletonTab: removeSingleton,
     removeSingletonTabEverywhere: removeSingletonEverywhere,
     remapFileTabPaths: remapFileTabs,
+    closeFileTabsByPath: closeFileTabsForPath,
   };
 }

@@ -70,3 +70,44 @@ export function remapEntriesCache(
   }
   return next;
 }
+
+/**
+ * 删除条目后同步已展开目录集合：删文件不变；删目录时连它自己与所有后代一起移除。
+ */
+export function pruneExpandedDirs(
+  expanded: ReadonlySet<string>,
+  deletedPath: string,
+  isDir: boolean,
+): Set<string> {
+  if (!isDir) return new Set(expanded);
+  const prefix = `${deletedPath}/`;
+  const next = new Set<string>();
+  for (const dir of expanded) {
+    if (dir === deletedPath || dir.startsWith(prefix)) continue;
+    next.add(dir);
+  }
+  return next;
+}
+
+/**
+ * 删除条目后同步按目录缓存的条目表：从父目录列表立即剔除被删项；删目录时同时
+ * 丢掉它自己与整棵子树的缓存键（列表里其它目录保持原数组引用）。
+ */
+export function pruneEntriesCache(
+  entries: Record<string, ThreadFsEntry[]>,
+  deletedPath: string,
+  isDir: boolean,
+): Record<string, ThreadFsEntry[]> {
+  const prefix = `${deletedPath}/`;
+  const parent = parentDir(deletedPath);
+  const next: Record<string, ThreadFsEntry[]> = {};
+  for (const [dir, list] of Object.entries(entries)) {
+    if (isDir && (dir === deletedPath || dir.startsWith(prefix))) continue;
+    if (dir === parent) {
+      next[dir] = list.filter((item) => item.path !== deletedPath);
+    } else {
+      next[dir] = list;
+    }
+  }
+  return next;
+}

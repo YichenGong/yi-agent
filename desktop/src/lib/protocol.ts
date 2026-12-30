@@ -81,6 +81,7 @@ export type { ThreadClearResult } from "./generated/ThreadClearResult";
 export type { ThreadCompactParams } from "./generated/ThreadCompactParams";
 export type { ThreadCompactResult } from "./generated/ThreadCompactResult";
 // `thread/fs/*`（项目文件浏览器：列目录 / 读文本 / 原子写文本 / 分片读二进制）。
+export type { ThreadFsDeleteResult } from "./generated/ThreadFsDeleteResult";
 export type { ThreadFsEntry } from "./generated/ThreadFsEntry";
 export type { ThreadFsListResult } from "./generated/ThreadFsListResult";
 export type { ThreadFsReadTextResult } from "./generated/ThreadFsReadTextResult";

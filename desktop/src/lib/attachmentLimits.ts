@@ -7,6 +7,7 @@
  */
 
 import { t } from "./i18n";
+import type { ThreadFsEntry } from "./generated/ThreadFsEntry";
 
 export const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 
@@ -47,8 +48,9 @@ export interface PendingAttachment {
    * 这份待发附件是文档还是图片。发送时二者的协议形态不同：文档走清单
    * （`{type:"attachment", path}`，agent 用 `read_document` 按需读），图片走
    * 内容块（`{type:"image", path}`，服务端摄取成模型直接可见的图片）。
+   * 目录是路径引用附件：服务端不复制内容，只把路径记进清单（`inode/directory`）。
    */
-  kind: "document" | "image";
+  kind: "document" | "image" | "directory";
   /**
    * 已上传完成、落在服务端工作区里的图片句柄（远端/iOS 路径）。
    *
@@ -121,6 +123,59 @@ export function pendingKindFromPath(path: string): "document" | "image" {
   return (IMAGE_EXTENSIONS as readonly string[]).includes(extensionOf(path))
     ? "image"
     : "document";
+}
+
+/**
+ * 把工作区根的绝对路径与 `thread/fs/*` 的相对路径拼成一个绝对路径。
+ *
+ * 分隔符跟随 `rootPath` 的风格（含 `\\` 且不含 `/` 时用 `\\`，否则 `/`）：Windows
+ * 根不会混进正斜杠。
+ */
+export function joinWorkspacePath(rootPath: string, relPath: string): string {
+  const sep = rootPath.includes("\\") && !rootPath.includes("/") ? "\\" : "/";
+  const rel = relPath.replace(/^[\\/]+/, "").replace(/[\\/]+/g, sep);
+  if (rel.length === 0) return rootPath.replace(/[\\/]+$/, "") || sep;
+  const root = rootPath.replace(/[\\/]+$/, "");
+  if (root.length === 0) {
+    return rootPath.length === 0 ? rel : `${sep}${rel}`;
+  }
+  return `${root}${sep}${rel}`;
+}
+
+export type PendingAttachmentFromEntry =
+  | { attachment: PendingAttachment }
+  | { error: string };
+
+/**
+ * 把文件树里的一个条目映射成待发附件。
+ *
+ * 与原生文件选择器不同，文件树里的路径没有任何扩展名白名单：拖动任意代码文件、
+ * 无扩展名文件、目录都应成为附件（agent 用 file 工具按路径读），只按类别做体积
+ * 预检。目录作为路径引用（不读字节），`name` 直接用相对路径，chip 上就能看出
+ * 是哪个目录。
+ */
+export function pendingAttachmentFromFsEntry(
+  rootPath: string,
+  entry: ThreadFsEntry,
+): PendingAttachmentFromEntry {
+  const absPath = joinWorkspacePath(rootPath, entry.path);
+  if (entry.isDir) {
+    return {
+      attachment: { path: absPath, name: entry.path, size: 0, kind: "directory" },
+    };
+  }
+  const size = entry.size ?? 0;
+  const isImage = (IMAGE_EXTENSIONS as readonly string[]).includes(extensionOf(entry.path));
+  if (isImage) {
+    if (entry.size !== null && entry.size > MAX_IMAGE_BYTES) {
+      return { error: t("common.attach.tooLargeImage") };
+    }
+    return { attachment: { path: absPath, name: entry.name, size, kind: "image" } };
+  }
+  if (entry.size !== null && entry.size > MAX_ATTACHMENT_BYTES) {
+    return { error: t("common.attach.tooLargeFile") };
+  }
+  return { attachment: { path: absPath, name: entry.name, size, kind: "document" } };
 }
 
 export interface ClassifiedDrop {

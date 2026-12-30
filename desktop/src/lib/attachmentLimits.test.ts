@@ -5,9 +5,13 @@ import {
   classifyDroppedPaths,
   fileNameOf,
   imageAttachmentProblem,
+  joinWorkspacePath,
   MAX_ATTACHMENT_BYTES,
+  MAX_IMAGE_BYTES,
+  pendingAttachmentFromFsEntry,
   pendingKindFromPath,
 } from "./attachmentLimits";
+import type { ThreadFsEntry } from "./generated/ThreadFsEntry";
 
 describe("fileNameOf", () => {
   it("takes the last path segment on posix and windows", () => {
@@ -125,5 +129,98 @@ describe("classifyDroppedPaths", () => {
 
   it("handles empty input", () => {
     expect(classifyDroppedPaths([])).toEqual({ attachments: [], textPaths: [] });
+  });
+});
+
+describe("joinWorkspacePath", () => {
+  it("joins posix root and relative paths with a single separator", () => {
+    expect(joinWorkspacePath("/repo", "src/a.ts")).toBe("/repo/src/a.ts");
+    expect(joinWorkspacePath("/repo/", "src/a.ts")).toBe("/repo/src/a.ts");
+    expect(joinWorkspacePath("/repo///", "src/a.ts")).toBe("/repo/src/a.ts");
+    expect(joinWorkspacePath("/", "src/a.ts")).toBe("/src/a.ts");
+  });
+
+  it("joins windows roots with backslashes and collapses trailing separators", () => {
+    expect(joinWorkspacePath("C:\\repo", "src/a.ts")).toBe("C:\\repo\\src\\a.ts");
+    expect(joinWorkspacePath("C:\\repo\\", "src/a.ts")).toBe("C:\\repo\\src\\a.ts");
+    expect(joinWorkspacePath("C:\\repo", "src\\a.ts")).toBe("C:\\repo\\src\\a.ts");
+  });
+});
+
+describe("pendingAttachmentFromFsEntry", () => {
+  const entry = (over: Partial<ThreadFsEntry>): ThreadFsEntry => ({
+    name: "a.ts",
+    path: "src/a.ts",
+    isDir: false,
+    size: 10,
+    modifiedMs: 1,
+    ...over,
+  });
+
+  it("maps an image entry to kind image with its absolute path", () => {
+    const res = pendingAttachmentFromFsEntry("/repo", entry({ name: "pic.png", path: "assets/pic.png", size: 2048 }));
+    expect(res).toEqual({
+      attachment: { path: "/repo/assets/pic.png", name: "pic.png", size: 2048, kind: "image" },
+    });
+  });
+
+  it("rejects an image over the image size limit", () => {
+    const res = pendingAttachmentFromFsEntry(
+      "/repo",
+      entry({ name: "big.png", path: "big.png", size: MAX_IMAGE_BYTES + 1 }),
+    );
+    expect(res).toEqual({ error: "图片超过 20 MB 上限" });
+  });
+
+  it("maps code files and extensionless files to kind document", () => {
+    for (const [name, path] of [
+      ["main.rs", "src/main.rs"],
+      ["app.tsx", "src/app.tsx"],
+      ["Makefile", "Makefile"],
+      ["data.json", "data.json"],
+    ] as const) {
+      expect(pendingAttachmentFromFsEntry("/repo", entry({ name, path, size: 100 }))).toEqual({
+        attachment: { path: `/repo/${path}`, name, size: 100, kind: "document" },
+      });
+    }
+  });
+
+  it("rejects a regular file over the attachment size limit", () => {
+    const res = pendingAttachmentFromFsEntry(
+      "/repo",
+      entry({ name: "huge.rs", path: "huge.rs", size: MAX_ATTACHMENT_BYTES + 1 }),
+    );
+    expect(res).toEqual({ error: "文件超过 50 MB 上限" });
+  });
+
+  it("maps a directory to kind directory using its relative path as name and size 0", () => {
+    const res = pendingAttachmentFromFsEntry(
+      "/repo",
+      entry({ name: "components", path: "src/components", isDir: true, size: null }),
+    );
+    expect(res).toEqual({
+      attachment: { path: "/repo/src/components", name: "src/components", size: 0, kind: "directory" },
+    });
+  });
+
+  it("treats an unknown (null) file size as 0 without tripping size limits", () => {
+    const res = pendingAttachmentFromFsEntry(
+      "/repo",
+      entry({ name: "unknown.bin", path: "unknown.bin", size: null }),
+    );
+    expect(res).toEqual({
+      attachment: { path: "/repo/unknown.bin", name: "unknown.bin", size: 0, kind: "document" },
+    });
+  });
+
+  it("joins a windows workspace root for directory and file entries", () => {
+    expect(
+      pendingAttachmentFromFsEntry(
+        "C:\\repo\\",
+        entry({ name: "src", path: "src", isDir: true, size: null }),
+      ),
+    ).toEqual({
+      attachment: { path: "C:\\repo\\src", name: "src", size: 0, kind: "directory" },
+    });
   });
 });
