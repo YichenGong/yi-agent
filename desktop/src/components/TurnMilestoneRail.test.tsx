@@ -880,4 +880,20 @@ describe("TurnMilestoneRail", () => {
     });
     expect(container.querySelector("[data-turn-milestone-nearest]")).toBeNull();
   });
+
+  it("renders the magnetic track without any hover background fill while keeping hit padding", () => {
+    const { container } = render(
+      <RailHarness milestones={makeMilestones(4)} leftSlackOverride={100} />,
+    );
+    const track = container.querySelector<HTMLElement>("[data-turn-milestone-track]")!;
+    const classes = track.className.split(/\s+/).filter(Boolean);
+
+    expect(classes).toContain("cursor-pointer");
+    expect(classes).toContain("px-1.5");
+    expect(classes).toContain("py-2");
+    expect(classes).not.toContain("transition-colors");
+    expect(classes.some((cls) => cls.startsWith("hover:bg-") || cls.startsWith("bg-"))).toBe(
+      false,
+    );
+  });
 });

@@ -458,7 +458,7 @@ export function TurnMilestoneRail({
           onMouseMove={handleTrackMouseMove}
           onMouseLeave={handleTrackMouseLeave}
           onClick={handleTrackClick}
-          className="cursor-pointer rounded-full px-1.5 py-2 transition-colors hover:bg-raised/60"
+          className="cursor-pointer rounded-full px-1.5 py-2"
         >
           <div ref={ticksRef} data-turn-milestone-ticks="" className="flex w-6 flex-col items-start">
             {sampledIndices.map((idx, tickPos) => {
