@@ -52,15 +52,175 @@ const REAP_TIMEOUT: Duration = Duration::from_secs(5);
 /// A live client connection to one MCP server.
 type Client = rmcp::service::RunningService<rmcp::RoleClient, ()>;
 
+/// A live connection together with the guard that owns its stdio child's
+/// process group (Unix) or Job Object (Windows).
+///
+/// The guard lives exactly as long as the last handle to the connection, so
+/// every teardown path — `shutdown()`, `reload()` dropping old entries, a
+/// dead transport being discarded, or a cancelled handshake future — reaps any
+/// grandchildren the child spawned.
+struct Connection {
+    client: Client,
+    guard: StdioProcessGuard,
+}
+
+/// Owns the process-group / Job Object isolation of a spawned stdio MCP child.
+///
+/// On Unix the child leads its own process group (`pgid == child pid`); on
+/// Windows it is assigned to a `KILL_ON_JOB_CLOSE` Job Object. Dropping the
+/// guard (or calling [`Self::reap`]) force-kills the whole tree so
+/// grandchildren spawned by `npx`/`uvx`/shell wrappers cannot outlive the
+/// connection.
+struct StdioProcessGuard {
+    #[cfg(unix)]
+    pgid: Option<u32>,
+    #[cfg(windows)]
+    job: Option<win_job::WinJob>,
+}
+
+impl StdioProcessGuard {
+    /// A guard for transports with no child process (HTTP, test duplex seam).
+    fn none() -> Self {
+        Self {
+            #[cfg(unix)]
+            pgid: None,
+            #[cfg(windows)]
+            job: None,
+        }
+    }
+
+    /// Records the just-spawned child's pid as its process group (Unix) or
+    /// adopts it into a Job Object (Windows).
+    fn from_pid(pid: Option<u32>) -> Self {
+        #[cfg(unix)]
+        {
+            Self { pgid: pid }
+        }
+        #[cfg(windows)]
+        {
+            Self::adopt_windows(pid)
+        }
+    }
+
+    /// Adopts a just-spawned suspended child into a Job Object and resumes it.
+    ///
+    /// Best effort, mirroring the supervisor's Job wrapper: if the job cannot
+    /// be created or assigned, the child is resumed anyway (with a warning) so
+    /// it runs without tree isolation. If that fallback resume also fails, the
+    /// still-suspended child is terminated directly — leaving it suspended
+    /// would wedge the subsequent `serve(transport)` handshake until
+    /// `CONNECT_TIMEOUT`.
+    #[cfg(windows)]
+    fn adopt_windows(pid: Option<u32>) -> Self {
+        let Some(pid) = pid else {
+            return Self { job: None };
+        };
+        let job = match win_job::WinJob::new(true) {
+            Ok(job) => job,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "could not create a Job Object for the MCP child; resuming it without one"
+                );
+                win_job::resume_or_terminate(pid, "job object creation failed");
+                return Self { job: None };
+            }
+        };
+        if let Err(error) = job.assign_pid(pid) {
+            tracing::warn!(
+                %error,
+                "could not assign the MCP child to its Job Object; resuming it without one"
+            );
+            win_job::resume_or_terminate(pid, "job assignment failed");
+            return Self { job: None };
+        }
+        if let Err(error) = win_job::resume_process_threads(pid) {
+            tracing::warn!(%error, "could not resume the MCP child; terminating it");
+            let _ = job.terminate(1);
+        }
+        Self { job: Some(job) }
+    }
+
+    /// Force-kills the whole process group / Job. Idempotent; also called from
+    /// `Drop` so every teardown path reaps stragglers.
+    fn reap(&self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            // `kill(0, ..)` would signal our own process group and `-pgid`
+            // must not overflow `pid_t`; neither is a valid child group leader.
+            if let Ok(pgid) = libc::pid_t::try_from(pgid)
+                && pgid > 0
+            {
+                // SAFETY: `-pgid` names the process group led by this session's
+                // own child, created with `setpgid(0, 0)`; kill only sends a
+                // signal.
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+        }
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            let _ = job.terminate(1);
+        }
+    }
+}
+
+impl Drop for StdioProcessGuard {
+    fn drop(&mut self) {
+        self.reap();
+    }
+}
+
+/// Put a stdio MCP child in its own process group (`setpgid(0, 0)`) and, on
+/// Linux, arm `PR_SET_PDEATHSIG(SIGKILL)` so it dies with yi-agent even if the
+/// parent crashes. The `getppid` check closes the fork→prctl race.
+#[cfg(unix)]
+fn configure_stdio_process_group(cmd: &mut tokio::process::Command) {
+    #[cfg(target_os = "linux")]
+    let parent_pid = unsafe { libc::getpid() };
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setpgid(0, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    // The parent died between fork and prctl: do not linger.
+                    libc::_exit(128 + libc::SIGKILL);
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
 /// One configured server: its config, switch state, advertised tools, and the
 /// lazily-established connection. The `Arc` lets a call clone the client and
 /// release the lock before awaiting the (long) network call; the lock is held
 /// only to (re)connect and to swap the cached handle.
+///
+/// The client slot itself is shared (`Arc<Mutex<..>>`) because `reload()`
+/// builds fresh `ServerEntry` values for every configured server: an unchanged
+/// server carries its old slot over, so its live connection (and the
+/// `StdioProcessGuard` owning the child's process group) survives the reload.
+/// A changed or removed server leaves its old slot exclusive to the stale
+/// entry, which `close_entry_client` then shuts down gracefully.
 struct ServerEntry {
     config: ServerConfig,
     enabled: AtomicBool,
     tools: Vec<CachedTool>,
-    client: Mutex<Option<Arc<Client>>>,
+    client: Arc<Mutex<Option<Arc<Connection>>>>,
+}
+
+impl ServerEntry {
+    fn new_client_slot() -> Arc<Mutex<Option<Arc<Connection>>>> {
+        Arc::new(Mutex::new(None))
+    }
 }
 
 /// 一次 reload 里单个 server 的结果。
@@ -197,7 +357,7 @@ impl McpManager {
                     config: sc.clone(),
                     enabled: AtomicBool::new(sc.enabled),
                     tools,
-                    client: Mutex::new(None),
+                    client: ServerEntry::new_client_slot(),
                 }),
             );
         }
@@ -257,6 +417,11 @@ impl McpManager {
         let mut cache_dirty = false;
         let mut next: HashMap<String, Arc<ServerEntry>> = HashMap::new();
         let mut out = Vec::new();
+        // Old entries replaced by a changed config or removed from `mcp.json`.
+        // Their live connections must be closed explicitly (bounded by
+        // `REAP_TIMEOUT`) so a replaced server's process tree does not outlive
+        // the reload.
+        let mut stale: Vec<(String, Arc<ServerEntry>)> = Vec::new();
 
         for (name, sc) in &cfg.mcp_servers {
             // 存量条目迁移:缺 probed_at 的填成 now(一次性,不探测)。
@@ -266,6 +431,11 @@ impl McpManager {
 
             let previous = old.get(name);
             let reusable = previous.filter(|e| e.config == *sc);
+            if let Some(prev) = previous
+                && prev.config != *sc
+            {
+                stale.push((name.clone(), Arc::clone(prev)));
+            }
             let probe_allowed = cfg.enabled && sc.enabled;
 
             // 开关关闭:不探测、不写 failed_at,工具按「内存快照 → 磁盘缓存 → 空」回落。
@@ -357,20 +527,30 @@ impl McpManager {
                     }
                 }
             };
+            // An unchanged server keeps its live connection across the reload:
+            // the same slot is carried into the new entry, so a running call
+            // (or the cached client) is not silently dropped — and a dropped
+            // `Connection` would bypass `close_entry_client`'s graceful
+            // `client.cancel()` and SIGKILL the stdio child immediately.
+            let client = match reusable {
+                Some(e) => Arc::clone(&e.client),
+                None => ServerEntry::new_client_slot(),
+            };
             next.insert(
                 name.clone(),
                 Arc::new(ServerEntry {
                     config: sc.clone(),
                     enabled: AtomicBool::new(enabled),
                     tools,
-                    client: Mutex::new(None),
+                    client,
                 }),
             );
         }
 
         // 被删掉的 server:只报 removed,不写缓存(它已经不在配置里)。
-        for name in old.keys() {
+        for (name, prev) in old.iter() {
             if !cfg.mcp_servers.contains_key(name) {
+                stale.push((name.clone(), Arc::clone(prev)));
                 out.push(ServerOutcome {
                     name: name.clone(),
                     added: false,
@@ -389,6 +569,12 @@ impl McpManager {
         }
         self.master_enabled.store(cfg.enabled, Ordering::Relaxed);
         *self.servers.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+        // Close the replaced/removed servers' connections only after the swap:
+        // a still-running call can keep a clone alive, and the swap guarantees
+        // no new call can acquire the old entry.
+        for (name, entry) in stale {
+            close_entry_client(&name, &entry).await;
+        }
         if let Some(fp) = self.config_fingerprint(workdir) {
             *self.last_seen.lock().unwrap_or_else(|e| e.into_inner()) = Some(fp);
         }
@@ -620,7 +806,7 @@ impl McpManager {
         let params = rmcp::model::CallToolRequestParams::new(remote_name.to_string())
             .with_arguments(args.as_object().cloned().unwrap_or_default());
 
-        match call_once(&client, params.clone()).await {
+        match call_once(&client.client, params.clone()).await {
             CallOutcome::Result(result) => map_result(result),
             CallOutcome::Timeout => {
                 ToolResult::error(format!("MCP call timed out after {CALL_TIMEOUT:?}"))
@@ -634,7 +820,7 @@ impl McpManager {
                     Ok(client) => client,
                     Err(e) => return ToolResult::error(e.to_string()),
                 };
-                match call_once(&retry, params).await {
+                match call_once(&retry.client, params).await {
                     CallOutcome::Result(result) => map_result(result),
                     CallOutcome::Timeout => {
                         ToolResult::error(format!("MCP call timed out after {CALL_TIMEOUT:?}"))
@@ -655,29 +841,7 @@ impl McpManager {
     pub async fn shutdown(&self) {
         let snapshot = self.snapshot();
         for (name, entry) in snapshot.iter() {
-            // Take the handle and release the lock before awaiting.
-            let client = entry.client.lock().await.take();
-            if let Some(client) = client {
-                // With no in-flight call holding a clone, close the service
-                // loop and reap the child explicitly. If a clone is still out,
-                // dropping our last-but-one handle lets `RunningService::drop`
-                // close the loop once that call finishes.
-                if let Ok(client) = Arc::try_unwrap(client) {
-                    // Bound the close so a wedged server cannot stall teardown;
-                    // on elapse, fall back to `RunningService`'s drop path, which
-                    // cancels the connection when the service loop is dropped.
-                    if tokio::time::timeout(REAP_TIMEOUT, client.cancel())
-                        .await
-                        .is_err()
-                    {
-                        tracing::debug!(
-                            server = name,
-                            "MCP shutdown timed out; falling back to drop"
-                        );
-                    }
-                }
-                info!(server = name, "MCP server connection closed");
-            }
+            close_entry_client(name, entry).await;
         }
     }
 
@@ -705,7 +869,7 @@ impl McpManager {
                 config: cfg,
                 enabled: AtomicBool::new(on),
                 tools: vec![],
-                client: Mutex::new(None),
+                client: ServerEntry::new_client_slot(),
             })
         });
         *self.servers.get_mut().unwrap_or_else(|e| e.into_inner()) = Arc::new(map);
@@ -726,7 +890,7 @@ impl McpManager {
                 config: cfg,
                 enabled: AtomicBool::new(on),
                 tools,
-                client: Mutex::new(None),
+                client: ServerEntry::new_client_slot(),
             }),
         );
         *self.servers.get_mut().unwrap_or_else(|e| e.into_inner()) = Arc::new(map);
@@ -750,7 +914,7 @@ impl McpManager {
                     config: entry.config.clone(),
                     enabled: AtomicBool::new(entry.enabled.load(Ordering::Relaxed)),
                     tools,
-                    client: Mutex::new(None),
+                    client: ServerEntry::new_client_slot(),
                 }),
             );
         }
@@ -785,11 +949,14 @@ fn test_connector() -> Option<TestConnector> {
 /// 按 `cfg.transport()` 分派到 stdio 子进程或 Streamable HTTP,完成 MCP 握手。
 ///
 /// 两条路径都产出同一个 `Client`,因此懒连接/重连/超时/shutdown 逻辑无需分支。
-async fn connect(cfg: &ServerConfig) -> Result<Client> {
+async fn connect(cfg: &ServerConfig) -> Result<Connection> {
     #[cfg(test)]
     {
         if let Some(factory) = test_connector() {
-            return factory().await;
+            return Ok(Connection {
+                client: factory().await?,
+                guard: StdioProcessGuard::none(),
+            });
         }
     }
 
@@ -844,11 +1011,25 @@ async fn connect(cfg: &ServerConfig) -> Result<Client> {
             for (k, v) in &env {
                 cmd.env(k, v);
             }
+            // Isolate the stdio child in its own process group (Unix) or Job
+            // Object (Windows) before spawning, so grandchildren spawned by
+            // `npx`/`uvx`/shell wrappers die with it.
+            #[cfg(unix)]
+            configure_stdio_process_group(&mut cmd);
             // GUI 子系统的进程不该弹控制台窗口；与其它 subprocess 站点同一标志位。
+            // Windows 上额外 `CREATE_SUSPENDED`：先挂进 Job 再恢复主线程，确保
+            // 它派生的任何子孙一出生就在 Job 内。
             #[cfg(windows)]
-            cmd.creation_flags(yi_agent_paths::process_util::CREATE_NO_WINDOW);
+            cmd.creation_flags(
+                yi_agent_paths::process_util::CREATE_NO_WINDOW | win_job::CREATE_SUSPENDED,
+            );
             let transport = TokioChildProcess::new(cmd)?;
-            Ok(().serve(transport).await?)
+            // Capture the child pid **before** awaiting the handshake: if the
+            // handshake hangs and the future is dropped (probe timeout), the
+            // guard is dropped with it and reaps the whole group.
+            let guard = StdioProcessGuard::from_pid(transport.id());
+            let client = ().serve(transport).await?;
+            Ok(Connection { client, guard })
         }
         Transport::Http { url, headers } => {
             use rmcp::transport::StreamableHttpClientTransport;
@@ -868,7 +1049,10 @@ async fn connect(cfg: &ServerConfig) -> Result<Client> {
                 http_cfg = http_cfg.custom_headers(map);
             }
             let transport = StreamableHttpClientTransport::from_config(http_cfg);
-            Ok(().serve(transport).await?)
+            Ok(Connection {
+                client: ().serve(transport).await?,
+                guard: StdioProcessGuard::none(),
+            })
         }
     }
 }
@@ -1238,6 +1422,35 @@ fn quote_cmd_arg(arg: &str) -> String {
     out
 }
 
+/// Close one entry's cached connection, bounded by `REAP_TIMEOUT`.
+///
+/// With no in-flight call holding a clone, the service loop is closed and the
+/// stdio child's process group / Job reaped explicitly (the `StdioProcessGuard`
+/// dropped on `Connection` drop). If a clone is still out, our handle is the
+/// last-but-one and dropping it lets `RunningService::drop` close the loop
+/// once that call finishes.
+async fn close_entry_client(name: &str, entry: &ServerEntry) {
+    let connection = entry.client.lock().await.take();
+    let Some(connection) = connection else {
+        return;
+    };
+    if let Ok(connection) = Arc::try_unwrap(connection) {
+        let Connection { client, guard } = connection;
+        // Bound the close so a wedged server cannot stall teardown; on elapse,
+        // fall back to `RunningService`'s drop path, which cancels the
+        // connection when the service loop is dropped.
+        if tokio::time::timeout(REAP_TIMEOUT, client.cancel())
+            .await
+            .is_err()
+        {
+            tracing::debug!(server = name, "MCP close timed out; falling back to drop");
+        }
+        // Reap any grandchildren the stdio child left behind.
+        drop(guard);
+    }
+    info!(server = name, "MCP server connection closed");
+}
+
 /// Connect once, list every tool, convert to cache entries, then disconnect.
 ///
 /// The connect is bounded by `CONNECT_TIMEOUT` and the `tools/list` by
@@ -1247,21 +1460,23 @@ fn quote_cmd_arg(arg: &str) -> String {
 /// drop path (which spawns a kill task that can be cancelled when a temporary
 /// probe runtime is torn down, orphaning the child).
 async fn probe_tools(cfg: &ServerConfig) -> Result<Vec<CachedTool>> {
-    let client = match tokio::time::timeout(CONNECT_TIMEOUT, connect(cfg)).await {
-        Ok(Ok(client)) => client,
+    let connection = match tokio::time::timeout(CONNECT_TIMEOUT, connect(cfg)).await {
+        Ok(Ok(connection)) => connection,
         Ok(Err(e)) => return Err(e),
-        // `connect` already spawned the child (`TokioChildProcess::new`) before
-        // the handshake, so on a handshake timeout there is no `RunningService`
-        // to `cancel()`; reaping falls back to rmcp's `Drop` (a spawned kill
-        // task), which may be aborted when the probe runtime is torn down.
+        // The `connect` future owns the `StdioProcessGuard`: on timeout it is
+        // dropped, which force-kills the child's whole process group.
         Err(_) => return Err(anyhow!("MCP connect timed out after {CONNECT_TIMEOUT:?}")),
     };
+    let Connection { client, guard } = connection;
 
     // Borrow the client for the listing, then release it so `cancel` can consume.
     let listed = tokio::time::timeout(PROBE_TIMEOUT, client.list_all_tools()).await;
 
     // Always attempt to reap the child, even if listing failed or timed out.
+    // The guard drops right after this (success, error, or timeout) and sends
+    // SIGKILL to the whole process group.
     let _ = tokio::time::timeout(REAP_TIMEOUT, client.cancel()).await;
+    drop(guard);
 
     let tools = match listed {
         Ok(Ok(tools)) => tools,
@@ -1289,17 +1504,18 @@ async fn probe_tools(cfg: &ServerConfig) -> Result<Vec<CachedTool>> {
 /// Return a live client for `server`, connecting (bounded by `CONNECT_TIMEOUT`)
 /// if none is cached. The lock is held only across the connect and the clone,
 /// never across a tool call.
-async fn acquire_client(server: &str, entry: &ServerEntry) -> Result<Arc<Client>> {
+async fn acquire_client(server: &str, entry: &ServerEntry) -> Result<Arc<Connection>> {
     let mut guard = entry.client.lock().await;
     if let Some(client) = guard.as_ref() {
         return Ok(Arc::clone(client));
     }
-    let client = match tokio::time::timeout(CONNECT_TIMEOUT, connect(&entry.config)).await {
-        Ok(Ok(client)) => client,
+    let connection = match tokio::time::timeout(CONNECT_TIMEOUT, connect(&entry.config)).await {
+        Ok(Ok(connection)) => connection,
         Ok(Err(e)) => return Err(anyhow!("connect to '{server}' failed: {e}")),
+        // The `connect` future owns the guard on timeout; dropping it reaps.
         Err(_) => return Err(anyhow!("connect to '{server}' timed out")),
     };
-    let client = Arc::new(client);
+    let client = Arc::new(connection);
     *guard = Some(Arc::clone(&client));
     info!(server, "connected to MCP server");
     Ok(client)
@@ -1307,7 +1523,7 @@ async fn acquire_client(server: &str, entry: &ServerEntry) -> Result<Arc<Client>
 
 /// Clear the cached client only if it is still the exact `Arc` that failed, so
 /// concurrent calls that fail together do not clobber a fresh connection.
-async fn drop_client_if_same(entry: &ServerEntry, failed: &Arc<Client>) {
+async fn drop_client_if_same(entry: &ServerEntry, failed: &Arc<Connection>) {
     let mut guard = entry.client.lock().await;
     if guard
         .as_ref()
@@ -2971,6 +3187,358 @@ mod tests {
         assert!(
             report.servers[0].probed,
             "内存快照过期后必须重探(否则永远拿不到新工具名)"
+        );
+    }
+
+    /// An unchanged server's live connection must survive a `reload()`: the
+    /// entry is rebuilt, but its client slot is carried over, so the next call
+    /// reuses the connection instead of reconnecting (and dropping the old
+    /// `Connection` would bypass `close_entry_client`'s graceful cancel).
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn reload_keeps_an_unchanged_servers_live_connection() {
+        use rmcp::ServiceExt;
+
+        let _serial = seam_guard();
+        let _seam = SeamGuard;
+        let connects = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory: TestConnector = Arc::new({
+            let connects = Arc::clone(&connects);
+            let calls = Arc::clone(&calls);
+            move || {
+                let connects = Arc::clone(&connects);
+                let calls = Arc::clone(&calls);
+                Box::pin(async move {
+                    connects.fetch_add(1, Ordering::SeqCst);
+                    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                    tokio::spawn(async move {
+                        if let Ok(running) = (EchoServer { calls }).serve(server_io).await {
+                            let _ = running.waiting().await;
+                        }
+                    });
+                    let client: Client = ().serve(client_io).await?;
+                    Ok(client)
+                })
+            }
+        });
+        *TEST_CONNECTOR.lock().unwrap() = Some(factory);
+
+        let dir = tempfile::TempDir::new().unwrap();
+        write_mcp(
+            dir.path(),
+            r#"{"mcpServers":{"fs":{"command":"npx","args":["-y","pkg"]}}}"#,
+        );
+        let mgr = manager_in_sync(dir.path()).await;
+        let after_load = connects.load(Ordering::SeqCst);
+        assert_eq!(after_load, 1, "load probes once");
+
+        let res = mgr.call_tool("fs", "echo", serde_json::json!({})).await;
+        assert!(!res.is_error, "first call must connect: {res:?}");
+        let after_call = connects.load(Ordering::SeqCst);
+        assert_eq!(after_call, 2, "first call establishes one connection");
+
+        let report = mgr.reload(dir.path(), now_unix()).await;
+        assert!(
+            report.servers.iter().all(|s| !s.probed),
+            "unchanged reload must not probe: {report:?}"
+        );
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            after_call,
+            "reload must not open a new connection for an unchanged server"
+        );
+
+        let res = mgr.call_tool("fs", "echo", serde_json::json!({})).await;
+        assert!(!res.is_error, "call after reload must succeed: {res:?}");
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            after_call,
+            "call after reload must reuse the carried-over live connection"
+        );
+
+        mgr.shutdown().await;
+    }
+
+    // ---- process-group / Job isolation for stdio children ----
+
+    #[cfg(unix)]
+    const FAKE_STDIO_MCP_SERVER: &str = r#"
+import json
+import subprocess
+import sys
+
+pidfile = sys.argv[1]
+grandchild = subprocess.Popen(
+    ["sleep", "30"],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+with open(pidfile, "w") as handle:
+    handle.write(str(grandchild.pid))
+    handle.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    message = json.loads(line)
+    method = message.get("method")
+    request_id = message.get("id")
+    if request_id is None:
+        continue
+    if method == "initialize":
+        result = {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "fake", "version": "0.1"},
+        }
+    elif method == "tools/list":
+        result = {"tools": []}
+    elif method == "tools/call":
+        result = {"content": [{"type": "text", "text": "ok"}], "isError": False}
+    else:
+        result = None
+    if result is None:
+        response = {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "error": {"code": -32601, "message": "method not found"},
+        }
+    else:
+        response = {"jsonrpc": "2.0", "id": request_id, "result": result}
+    sys.stdout.write(json.dumps(response) + "\n")
+    sys.stdout.flush()
+"#;
+
+    #[cfg(unix)]
+    async fn wait_for_pid_file(path: &std::path::Path, timeout: Duration) -> Option<u32> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                return Some(pid);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn wait_dead(pid: u32, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+            if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    fn kill_if_alive(pid: u32) {
+        let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    }
+
+    /// Grandchildren spawned by a stdio MCP child must be reaped when a
+    /// pending handshake is abandoned (the probe timeout path) and when the
+    /// connection is shut down.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn stdio_shutdown_and_probe_timeout_reap_grandchildren() {
+        let _serial = seam_guard();
+        *TEST_CONNECTOR.lock().unwrap() = None;
+        let _seam = SeamGuard;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // Phase 1: abandoning a pending handshake (what `probe_tools` does when
+        // CONNECT_TIMEOUT elapses) must reap the whole process group,
+        // including a background grandchild.
+        let probe_pidfile = dir.path().join("probe-grandchild.pid");
+        let script = format!(
+            "sleep 30 >/dev/null 2>&1 & echo $! > '{}'; exec sleep 30",
+            probe_pidfile.display()
+        );
+        let probe_cfg = ServerConfig {
+            kind: ServerKind::Stdio,
+            command: Some("sh".into()),
+            args: vec!["-c".into(), script],
+            env: std::collections::BTreeMap::new(),
+            cwd: None,
+            url: None,
+            headers: std::collections::BTreeMap::new(),
+            enabled: true,
+        };
+        let probe_task = {
+            let probe_cfg = probe_cfg.clone();
+            tokio::spawn(async move { probe_tools(&probe_cfg).await })
+        };
+        let probe_grandchild = wait_for_pid_file(&probe_pidfile, Duration::from_secs(5))
+            .await
+            .expect("the fake stdio server must start and write its grandchild pid");
+        probe_task.abort();
+        let _ = probe_task.await;
+        let probe_dead = wait_dead(probe_grandchild, Duration::from_millis(500)).await;
+        if !probe_dead {
+            kill_if_alive(probe_grandchild);
+        }
+        assert!(
+            probe_dead,
+            "handshake timeout/abort must reap grandchild {probe_grandchild}"
+        );
+
+        // Phase 2: shutdown() must reap a live stdio server's grandchild.
+        let server_script = dir.path().join("fake_mcp_server.py");
+        std::fs::write(&server_script, FAKE_STDIO_MCP_SERVER).unwrap();
+        let shutdown_pidfile = dir.path().join("shutdown-grandchild.pid");
+        let shutdown_cfg = ServerConfig {
+            kind: ServerKind::Stdio,
+            command: Some("python3".into()),
+            args: vec![
+                server_script.to_string_lossy().into_owned(),
+                shutdown_pidfile.to_string_lossy().into_owned(),
+            ],
+            env: std::collections::BTreeMap::new(),
+            cwd: None,
+            url: None,
+            headers: std::collections::BTreeMap::new(),
+            enabled: true,
+        };
+        let mut manager = McpManager::new_for_test(true);
+        manager.insert_server_for_test("fake", shutdown_cfg, true);
+        let manager = Arc::new(manager);
+        let result = manager
+            .call_tool("fake", "echo", serde_json::json!({}))
+            .await;
+        assert!(!result.is_error, "call_tool must succeed: {result:?}");
+        let shutdown_grandchild = wait_for_pid_file(&shutdown_pidfile, Duration::from_secs(5))
+            .await
+            .expect("the fake stdio server must write its grandchild pid");
+        manager.shutdown().await;
+        let shutdown_dead = wait_dead(shutdown_grandchild, Duration::from_millis(500)).await;
+        if !shutdown_dead {
+            kill_if_alive(shutdown_grandchild);
+        }
+        assert!(
+            shutdown_dead,
+            "shutdown() must reap grandchild {shutdown_grandchild}"
+        );
+    }
+
+    /// Reloading changed or removed servers must shut down their old live
+    /// clients and reap any grandchildren in their process groups.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn reload_reaps_changed_and_removed_server_grandchildren() {
+        let _serial = seam_guard();
+        *TEST_CONNECTOR.lock().unwrap() = None;
+        let _seam = SeamGuard;
+
+        let dir = tempfile::tempdir().unwrap();
+        let server_script = dir.path().join("fake_mcp_server.py");
+        std::fs::write(&server_script, FAKE_STDIO_MCP_SERVER).unwrap();
+        let a_pidfile = dir.path().join("a-grandchild.pid");
+        let b_pidfile = dir.path().join("b-grandchild.pid");
+        let server = |pidfile: &std::path::Path, enabled: bool| ServerConfig {
+            kind: ServerKind::Stdio,
+            command: Some("python3".into()),
+            args: vec![
+                server_script.to_string_lossy().into_owned(),
+                pidfile.to_string_lossy().into_owned(),
+            ],
+            env: std::collections::BTreeMap::new(),
+            cwd: None,
+            url: None,
+            headers: std::collections::BTreeMap::new(),
+            enabled,
+        };
+        let sc_a = server(&a_pidfile, true);
+        let sc_b = server(&b_pidfile, true);
+        let write_config = |dir: &std::path::Path, a_enabled: bool, include_b: bool| {
+            let script = server_script.to_string_lossy().into_owned();
+            let mut servers = serde_json::Map::new();
+            servers.insert(
+                "a".into(),
+                serde_json::json!({
+                    "command": "python3",
+                    "args": [script, a_pidfile.to_string_lossy()],
+                    "enabled": a_enabled,
+                }),
+            );
+            if include_b {
+                servers.insert(
+                    "b".into(),
+                    serde_json::json!({
+                        "command": "python3",
+                        "args": [script, b_pidfile.to_string_lossy()],
+                    }),
+                );
+            }
+            let agent_dir = dir.join(".yi-agent");
+            std::fs::create_dir_all(&agent_dir).unwrap();
+            std::fs::write(
+                agent_dir.join("mcp.json"),
+                serde_json::json!({"mcpServers": servers}).to_string(),
+            )
+            .unwrap();
+        };
+        write_config(dir.path(), true, true);
+
+        // Seed fresh cache entries so load_and_probe does not spawn anything.
+        let mut cache = McpCache::load(dir.path());
+        cache.put("a", &sc_a, vec![], now_unix());
+        cache.put("b", &sc_b, vec![], now_unix());
+        cache.save(dir.path()).unwrap();
+
+        let cfg = McpConfig::load(dir.path()).unwrap().unwrap();
+        let manager = McpManager::load_and_probe(cfg, dir.path()).await.unwrap();
+        for server in ["a", "b"] {
+            let result = manager
+                .call_tool(server, "echo", serde_json::json!({}))
+                .await;
+            assert!(
+                !result.is_error,
+                "call_tool({server}) must succeed: {result:?}"
+            );
+        }
+        let a_grandchild = wait_for_pid_file(&a_pidfile, Duration::from_secs(5))
+            .await
+            .expect("server a writes its grandchild pid");
+        let b_grandchild = wait_for_pid_file(&b_pidfile, Duration::from_secs(5))
+            .await
+            .expect("server b writes its grandchild pid");
+
+        // Change server a (enabled false => config differs, so no probe is
+        // attempted) and remove server b.
+        write_config(dir.path(), false, false);
+        manager.reload(dir.path(), now_unix()).await;
+
+        let a_dead = wait_dead(a_grandchild, Duration::from_millis(500)).await;
+        if !a_dead {
+            kill_if_alive(a_grandchild);
+        }
+        assert!(
+            a_dead,
+            "reload must reap changed server's grandchild {a_grandchild}"
+        );
+        let b_dead = wait_dead(b_grandchild, Duration::from_millis(500)).await;
+        if !b_dead {
+            kill_if_alive(b_grandchild);
+        }
+        assert!(
+            b_dead,
+            "reload must reap removed server's grandchild {b_grandchild}"
         );
     }
 }

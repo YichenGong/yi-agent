@@ -924,3 +924,183 @@ fn attach_lan_urls_only_for_non_local_clients_with_non_empty_urls() {
     });
     assert!(none_port_resp.get("lanUrls").is_none());
 }
+
+// ---------------------------------------------------------------------------
+// Task 3: process lifecycle reaping on app-server exit / thread teardown
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+fn unix_pid_alive(pid: u32) -> bool {
+    let rc = unsafe { libc::kill(pid as i32, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(unix)]
+fn force_kill_pid(pid: u32) {
+    unsafe {
+        libc::kill(pid as i32, libc::SIGKILL);
+    }
+}
+
+#[cfg(unix)]
+fn kill_opt(command: &str) -> yi_agent_tools::ProcessStartOptions {
+    yi_agent_tools::ProcessStartOptions {
+        command: command.into(),
+        name: Some("t3-probe".into()),
+        cwd: None,
+        env: Default::default(),
+        on_exit: yi_agent_tools::OnExitPolicy::Kill,
+        ready_pattern: None,
+        ready_timeout_sec: None,
+        prevent_idle_sleep: false,
+    }
+}
+
+#[cfg(unix)]
+fn keep_opt(command: &str) -> yi_agent_tools::ProcessStartOptions {
+    yi_agent_tools::ProcessStartOptions {
+        command: command.into(),
+        name: Some("t3-keep-probe".into()),
+        cwd: None,
+        env: Default::default(),
+        on_exit: yi_agent_tools::OnExitPolicy::Keep,
+        ready_pattern: None,
+        ready_timeout_sec: None,
+        prevent_idle_sleep: false,
+    }
+}
+
+/// Build a Harness whose sessions share `held` as their ProcessManager.
+#[cfg(unix)]
+fn harness_with_held_manager(held: &std::sync::Arc<yi_agent_tools::ProcessManager>) -> Harness {
+    use std::sync::Arc;
+    let for_factory = Arc::clone(held);
+    let mut cfg = test_config();
+    // Isolate the factory from delegation wrapping, so `for_factory` stays the
+    // thread's effective manager (same trick as
+    // `process_kill_terminates_a_held_manager_process`).
+    cfg.provider = "t5-isolated".to_string();
+    Harness::with_config(
+        cfg,
+        move |session, cwd, mode, ctx| {
+            let mut built = build_test_agent(session, cwd, mode, ctx)?;
+            built.process_manager = Arc::clone(&for_factory);
+            Ok(built)
+        },
+        PERMISSION_TIMEOUT,
+    )
+}
+
+/// Exiting the app-server must reap every managed `OnExitPolicy::Kill` process
+/// belonging to its sessions, even while another clone of the manager is held
+/// elsewhere (the session's tool registry and driver hold clones too, and
+/// `ProcessManager` has no Drop cleanup).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn app_server_exit_reaps_thread_managed_processes() {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    // Keep our own clone alive across `h.shutdown()` so the test can only pass
+    // when teardown explicitly calls `shutdown()` on the session's manager.
+    let held: Arc<yi_agent_tools::ProcessManager> =
+        yi_agent_tools::ProcessManager::new(std::env::temp_dir());
+    let mut h = harness_with_held_manager(&held);
+    let _thread_id = start_thread(&mut h).await;
+
+    let started = held
+        .start(kill_opt("sleep 30"))
+        .await
+        .expect("start sleeping probe");
+    let pid = started.pid.expect("probe pid");
+
+    assert!(
+        unix_pid_alive(pid),
+        "precondition: the probe sleep must be alive before exit"
+    );
+
+    h.shutdown().await;
+
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline && unix_pid_alive(pid) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if unix_pid_alive(pid) {
+        force_kill_pid(pid);
+        let _ = held.shutdown().await;
+        panic!("managed child {pid} survived app-server exit (not reaped by teardown)");
+    }
+    let _ = held.shutdown().await;
+}
+
+/// `OnExitPolicy::Keep` processes must survive app-server exit (constraint).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn app_server_exit_preserves_keep_processes() {
+    use std::sync::Arc;
+
+    let held: Arc<yi_agent_tools::ProcessManager> =
+        yi_agent_tools::ProcessManager::new(std::env::temp_dir());
+    let mut h = harness_with_held_manager(&held);
+    let _thread_id = start_thread(&mut h).await;
+
+    let started = held
+        .start(keep_opt("sleep 30"))
+        .await
+        .expect("start keep probe");
+    let pid = started.pid.expect("probe pid");
+
+    // `h.shutdown().await` only returns after `serve()`'s teardown ran, so any
+    // (wrong) teardown action would already have happened.
+    h.shutdown().await;
+    let alive = unix_pid_alive(pid);
+    force_kill_pid(pid);
+    let _ = held.shutdown().await;
+    assert!(
+        alive,
+        "Keep policy process {pid} must survive app-server exit"
+    );
+}
+
+/// Deleting a thread must shut down the session's `ProcessManager`, reaping its
+/// managed Kill processes.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn thread_delete_reaps_session_managed_processes() {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    let held: Arc<yi_agent_tools::ProcessManager> =
+        yi_agent_tools::ProcessManager::new(std::env::temp_dir());
+    let mut h = harness_with_held_manager(&held);
+    let thread_id = start_thread(&mut h).await;
+
+    let started = held
+        .start(kill_opt("sleep 30"))
+        .await
+        .expect("start sleeping probe");
+    let pid = started.pid.expect("probe pid");
+    assert!(unix_pid_alive(pid), "precondition: probe alive");
+
+    let deleted = rpc(&mut h, 50, "thread/delete", json!({"threadId": thread_id})).await;
+    assert!(
+        deleted["error"].is_null(),
+        "thread/delete failed: {deleted}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && unix_pid_alive(pid) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    if unix_pid_alive(pid) {
+        force_kill_pid(pid);
+        h.shutdown().await;
+        let _ = held.shutdown().await;
+        panic!("managed child {pid} survived thread/delete");
+    }
+    h.shutdown().await;
+    let _ = held.shutdown().await;
+}

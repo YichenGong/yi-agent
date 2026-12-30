@@ -13,14 +13,16 @@ use tokio::time;
 
 use crate::fs::path_util;
 use crate::process_group::WinJobHandle;
-#[cfg(windows)]
-use crate::process_group::configure_process_group;
 #[cfg(not(windows))]
 use crate::process_group::configure_tokio_no_window;
 #[cfg(windows)]
 use crate::process_group::configure_tokio_no_window_suspended;
 #[cfg(not(windows))]
-use crate::process_group::{self, configure_process_group, signal_process_group};
+use crate::process_group::{
+    self, configure_process_group, configure_process_group_die_with_parent, signal_process_group,
+};
+#[cfg(windows)]
+use crate::process_group::{configure_process_group, configure_process_group_die_with_parent};
 use crate::sandbox::{SandboxController, SandboxMode, SandboxPolicy};
 use crate::shell::blocklist;
 
@@ -308,6 +310,14 @@ impl SpawnedChild {
         self.child.id()
     }
 
+    /// Synchronous best-effort kill for `Drop`: asks the OS to kill the direct
+    /// child (`SIGKILL` on Unix, `TerminateProcess` on Windows) without waiting
+    /// for it, so a destructor never blocks on a wedged child. Whole-tree
+    /// reaping is the caller's job (process group / Job Object).
+    fn force_kill_sync(&mut self) {
+        let _ = self.child.start_kill();
+    }
+
     fn try_exit(&mut self) -> Option<Option<i32>> {
         match self.child.try_wait() {
             Ok(Some(status)) => Some(status.code()),
@@ -513,6 +523,29 @@ enum WaiterTick {
     Running,
 }
 
+impl ManagedProcess {
+    /// Process group the `ProcessManager::drop` safety net should still
+    /// signal, if any.
+    ///
+    /// `None` once an explicit `kill()` / `shutdown()` already drained the
+    /// group (`Killed`): re-signalling the historical pid would be a PID-reuse
+    /// hazard, because by the time the last owner drops, that number may
+    /// already name an unrelated process group.
+    #[cfg(unix)]
+    fn drop_signal_target(&self) -> Option<u32> {
+        if self.on_exit != OnExitPolicy::Kill || matches!(self.status, ProcessStatus::Killed) {
+            return None;
+        }
+        // Prefer the live handle's pid; fall back to the recorded pid so a
+        // Kill record whose direct child already exited still reaps the
+        // descendants that remain in its process group.
+        self.child
+            .as_ref()
+            .and_then(|child| child.local_pid())
+            .or(self.pid)
+    }
+}
+
 struct ManagedProcess {
     process_id: String,
     name: Option<String>,
@@ -682,7 +715,14 @@ impl ProcessManager {
             .stderr(Stdio::piped())
             .kill_on_drop(false);
         cmd.envs(opts.env.iter());
-        configure_process_group(&mut cmd);
+        // `OnExitPolicy::Kill` 的子进程在 Linux 上登记 PR_SET_PDEATHSIG：父进程
+        // 被强杀（收不到任何清理路径）时内核直接收掉它。`OnExitPolicy::Keep`
+        // 必须能在父进程退出后继续存活，绝不能设 pdeathsig（全局约束）。
+        if opts.on_exit == OnExitPolicy::Kill {
+            configure_process_group_die_with_parent(&mut cmd);
+        } else {
+            configure_process_group(&mut cmd);
+        }
         // Windows: create the child *suspended* so it cannot run a single
         // instruction before it is assigned to the Job Object; descendants it
         // spawns in that window would otherwise escape the job.
@@ -1110,13 +1150,23 @@ impl ProcessManager {
         let Some(mut reader) = reader else {
             return;
         };
-        let manager = self.clone();
+        // `Weak`: a reader task must never keep the manager alive past its last
+        // owner. With a strong handle the manager could not drop while a child
+        // still produced output, so the `Drop` fallback would never run. Once
+        // the manager is gone there is nothing to append to; breaking out drops
+        // the read end with the child.
+        let manager = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut buf = [0_u8; 8192];
             loop {
                 match reader.read(&mut buf).await {
                     Ok(0) => break,
-                    Ok(n) => manager.append_output(&process_id, stream, &buf[..n]),
+                    Ok(n) => {
+                        let Some(manager) = manager.upgrade() else {
+                            break;
+                        };
+                        manager.append_output(&process_id, stream, &buf[..n]);
+                    }
                     Err(_) => break,
                 }
             }
@@ -1142,12 +1192,23 @@ impl ProcessManager {
     }
 
     fn spawn_waiter(self: &Arc<Self>, process_id: String) {
-        let manager = self.clone();
+        // `Weak` for the same reason as `spawn_reader`: a live child's waiter
+        // loops forever, so a strong handle would pin the manager and make the
+        // `Drop` fallback unreachable exactly when it is needed.
+        let manager = Arc::downgrade(self);
         tokio::spawn(async move {
             loop {
+                let Some(manager) = manager.upgrade() else {
+                    return;
+                };
                 match manager.poll_waiter(&process_id) {
                     WaiterTick::Done => return,
-                    WaiterTick::Running => time::sleep(Duration::from_millis(50)).await,
+                    WaiterTick::Running => {
+                        // Release the strong handle before sleeping so the last
+                        // owner's drop is not delayed by a polling tick.
+                        drop(manager);
+                        time::sleep(Duration::from_millis(50)).await;
+                    }
                 }
             }
         });
@@ -1312,6 +1373,48 @@ impl ProcessManager {
 
     fn lock_processes(&self) -> std::sync::MutexGuard<'_, HashMap<String, ManagedProcess>> {
         self.processes.lock().unwrap_or_else(|err| err.into_inner())
+    }
+}
+
+/// Synchronous safety net for the last owner of a manager.
+///
+/// Explicit `shutdown().await` is the graceful path (SIGTERM, grace period,
+/// then SIGKILL); this destructor only runs when the last `Arc<ProcessManager>`
+/// is dropped without it — e.g. an early return, a panic, or a caller that
+/// never wired teardown. It must never block: no waiting, no grace period.
+///
+/// Only `OnExitPolicy::Kill` records are touched. A `Keep` process is, by
+/// contract, meant to outlive the manager, so its group/job is left alone and
+/// its handle is not signalled.
+impl Drop for ProcessManager {
+    fn drop(&mut self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let mut processes = self.lock_processes();
+        for process in processes.values_mut() {
+            if process.on_exit != OnExitPolicy::Kill {
+                continue;
+            }
+            // `Killed` means an explicit `kill()` / `shutdown()` already
+            // terminated and drained the group. Signalling the historical pid
+            // again would be a PID-reuse hazard (the number may already belong
+            // to an unrelated process group by the time the last owner drops).
+            if matches!(process.status, ProcessStatus::Killed) {
+                continue;
+            }
+            #[cfg(windows)]
+            if let Some(job) = process.job.take() {
+                if let Err(err) = job.terminate(1) {
+                    tracing::warn!(error = %err, "process: TerminateJobObject failed during drop");
+                }
+            }
+            #[cfg(unix)]
+            if let Some(pgid) = process.drop_signal_target() {
+                crate::process_group::signal_process_group(pgid, crate::process_group::SIGKILL);
+            }
+            if let Some(mut child) = process.child.take() {
+                child.force_kill_sync();
+            }
+        }
     }
 }
 
@@ -1498,6 +1601,118 @@ mod tests {
             .expect("ps");
         let stat = String::from_utf8_lossy(&output.stdout).trim().to_string();
         !stat.is_empty() && !stat.starts_with('Z')
+    }
+
+    /// Kills a process group from a `Drop` guard so a failed assertion in the
+    /// `Keep` test below never leaves a `sleep` behind.
+    #[cfg(unix)]
+    struct GroupKillGuard(u32);
+
+    #[cfg(unix)]
+    impl Drop for GroupKillGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::kill(-(self.0 as libc::pid_t), libc::SIGKILL);
+                libc::kill(self.0 as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+
+    /// 最后一个 `Arc<ProcessManager>` 被丢弃（未显式 `shutdown()`）时，`Kill`
+    /// 策略的进程组仍必须被同步收掉：整组连同后台子孙。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drop_reaps_kill_on_exit_process_group_without_explicit_shutdown() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = ProcessManager::new(temp.path().to_path_buf());
+        let started = manager
+            .start(start_options("(sleep 30) & wait", "kill-on-drop"))
+            .await
+            .unwrap();
+        let pid = started.pid.expect("pid while running");
+        // 先证明子孙真的起来了，否则「组为空」可能只是它还没 spawn。
+        let group_size_before = wait_until_group_size(pid, 2).await;
+
+        drop(manager);
+
+        let deadline = Instant::now() + Duration::from_millis(2500);
+        loop {
+            if !group_is_alive(pid) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "ProcessManager::drop must reap the whole Kill process group (had {group_size_before} members), survivors: {:?}",
+                group_members(pid)
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// 显式 `kill()` / `shutdown()` 之后记录仍是 `Killed` 且保留历史 pid；
+    /// `Drop` 不得再对它发信号（PID 复用会误杀无关进程组）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drop_does_not_resignal_already_killed_process() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = std::sync::Arc::new(ProcessManager::new(temp.path().to_path_buf()));
+        let started = manager
+            .start(start_options(&sleep_for(30), "killed"))
+            .await
+            .unwrap();
+        let pid = started.pid.expect("pid while running");
+        assert!(
+            manager
+                .lock_processes()
+                .get(&started.process_id)
+                .and_then(|process| process.drop_signal_target())
+                .is_some(),
+            "a live Kill record must still be a drop target"
+        );
+
+        manager.shutdown().await.unwrap();
+
+        let processes = manager.lock_processes();
+        let record = processes
+            .get(&started.process_id)
+            .expect("record stays registered");
+        assert!(
+            matches!(record.status, ProcessStatus::Killed),
+            "shutdown must mark the record Killed, got {:?}",
+            record.status
+        );
+        assert_eq!(
+            record.pid,
+            Some(pid),
+            "the historical pid stays recorded; that is why Drop must skip it"
+        );
+        assert_eq!(
+            record.drop_signal_target(),
+            None,
+            "Drop must not re-signal a group an explicit kill/shutdown already drained"
+        );
+    }
+
+    /// `Drop` 绝不能碰 `OnExitPolicy::Keep`：进程在 manager 消失后必须继续活着。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn drop_preserves_keep_on_exit_process() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = ProcessManager::new(temp.path().to_path_buf());
+        let mut keep_opts = start_options(&sleep_for(5), "keep-on-drop");
+        keep_opts.on_exit = OnExitPolicy::Keep;
+        let started = manager.start(keep_opts).await.unwrap();
+        let pid = started.pid.expect("pid while running");
+        let _cleanup = GroupKillGuard(pid);
+
+        drop(manager);
+
+        // 给 Drop 的实现充分时间跑完，确认它没有顺手杀掉 Keep 进程。
+        sleep(Duration::from_millis(200)).await;
+        assert!(
+            pid_exists(pid),
+            "Keep process {pid} must survive ProcessManager::drop"
+        );
     }
 
     /// `resolve_cwd` 交给 `Command::current_dir` 的路径绝不能带 Windows 的

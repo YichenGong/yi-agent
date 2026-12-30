@@ -1,12 +1,14 @@
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::process::{ChildStdin, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
-use tauri_plugin_shell::process::{CommandChild, CommandEvent};
-use tauri_plugin_shell::ShellExt;
+use tauri_plugin_shell::process::{CommandEvent, TerminatedPayload};
 
 use crate::remote::profile::{
     resolve_binary_version, validate_profile_id, ProfileKey, RemoteServer,
@@ -118,11 +120,11 @@ fn status_payload(
 /// Owns every spawned `app-server` child process, one per slot.
 ///
 /// **锁的粒度是刻意的**：外层锁只保护"查表"，每个槽位有自己的内层锁。写 pipe
-/// 是同步 IO（`CommandChild::write` → `write_all`），远端链路一旦积压就会阻塞；
+/// 是同步 IO（`SidecarChild::write_stdin` → `write_all`），远端链路一旦积压就会阻塞；
 /// 若共用一把锁，一个卡住的远端会让所有槽位（含本地）的 RPC 全部卡死，表现为
 /// 「整个 App 卡死」（spec §4.6 障碍三）。
 pub struct Sidecar {
-    slots: Mutex<HashMap<ProfileKey, Arc<Mutex<Option<CommandChild>>>>>,
+    slots: Mutex<HashMap<ProfileKey, Arc<Mutex<Option<SidecarChild>>>>>,
     /// 用户**希望**连着的槽位。
     ///
     /// 监督循环靠它区分「进程意外退出，应当重连」与「用户点了断开，应当安静
@@ -178,13 +180,13 @@ impl Sidecar {
     }
 
     /// 取某槽位的句柄，未登记时返回带槽位名的错误。
-    fn slot_cell(&self, slot: &ProfileKey) -> Result<Arc<Mutex<Option<CommandChild>>>, String> {
+    fn slot_cell(&self, slot: &ProfileKey) -> Result<Arc<Mutex<Option<SidecarChild>>>, String> {
         self.slot(slot)
             .ok_or_else(|| format!("sidecar not running for slot `{}`", slot.as_str()))
     }
 
     /// 取某槽位的锁，不创建。外层锁在这里**立刻释放**。
-    fn slot(&self, key: &ProfileKey) -> Option<Arc<Mutex<Option<CommandChild>>>> {
+    fn slot(&self, key: &ProfileKey) -> Option<Arc<Mutex<Option<SidecarChild>>>> {
         self.slots
             .lock()
             .ok()
@@ -192,7 +194,7 @@ impl Sidecar {
     }
 
     /// 登记一个槽位（覆盖旧句柄）。
-    fn set_slot(&self, key: ProfileKey, child: Arc<Mutex<Option<CommandChild>>>) {
+    fn set_slot(&self, key: ProfileKey, child: Arc<Mutex<Option<SidecarChild>>>) {
         if let Ok(mut guard) = self.slots.lock() {
             guard.insert(key, child);
         }
@@ -410,7 +412,7 @@ fn slot_key(raw: &str) -> ProfileKey {
 /// 与 [`write_line_async`] 共用同一把槽位锁与同一条"槽位必须有活进程"的判定：
 /// 取锁与 `child.write` 都在这里，调用方负责把它放进 `spawn_blocking`。
 fn write_child_locked(
-    cell: &Arc<Mutex<Option<CommandChild>>>,
+    cell: &Arc<Mutex<Option<SidecarChild>>>,
     slot: &ProfileKey,
     buf: &[u8],
 ) -> Result<(), String> {
@@ -418,7 +420,7 @@ fn write_child_locked(
     let child = guard
         .as_mut()
         .ok_or_else(|| format!("sidecar not running for slot `{}`", slot.as_str()))?;
-    child.write(buf).map_err(|e| e.to_string())
+    child.write_stdin(buf).map_err(|e| e.to_string())
 }
 
 /// 把一条 JSON-RPC 帧异步写入槽位 stdin。
@@ -1004,16 +1006,79 @@ pub fn restart_sidecar(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// 两阶段关停里阶段一的宽限期（spec §3.5）：先让 `app-server` 自己收尾，
+/// 超过这段时间还没退才整组强杀。
+const SIDECAR_GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// 宽限期内的轮询间隔（spec §3.5）。
+const SIDECAR_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// 强行整组终止后等待子进程被 reap 的上限。SIGKILL / TerminateJobObject
+/// 通常立刻返回，这里只是防呆上限，避免关停路径无限挂住。
+const SIDECAR_FORCE_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// 两阶段关停一组 sidecar 子进程（spec §3.5）。
+///
+/// 阶段一：对**所有**进程同时开始优雅关停（关 stdin + Unix 发 `SIGTERM` 给
+/// 直接子进程），然后共享同一个 `grace` 截止时间，每 25ms 轮询一次是否退出。
+/// 阶段二：到点仍在跑的进程整组强杀（Unix `kill(-pgid, SIGKILL)`；Windows
+/// `TerminateJobObject`）。
+///
+/// 共享一个截止时间是刻意的：多槽位退出时总耗时有上限，而不是每槽位各等一轮。
+fn shutdown_sidecar_children(mut children: Vec<SidecarChild>, grace: Duration) {
+    for child in &mut children {
+        child.begin_graceful_shutdown();
+    }
+    let deadline = Instant::now() + grace;
+    loop {
+        children.retain_mut(|child| match child.try_wait() {
+            Ok(Some(_)) => false,
+            Ok(None) | Err(_) => true,
+        });
+        if children.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        std::thread::sleep(SIDECAR_SHUTDOWN_POLL_INTERVAL.min(deadline - now));
+    }
+    // 先把强杀信号全部发出，再用一个共享的 reap 截止时间等全部退出：
+    // 多槽位顽固进程不会各自消耗一轮 2 秒上限。
+    for child in &mut children {
+        child.signal_force_kill();
+    }
+    let reap_deadline = Instant::now() + SIDECAR_FORCE_REAP_TIMEOUT;
+    loop {
+        children.retain_mut(|child| match child.try_wait() {
+            Ok(Some(_)) => false,
+            Ok(None) | Err(_) => true,
+        });
+        if children.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        if now >= reap_deadline {
+            break;
+        }
+        std::thread::sleep(SIDECAR_SHUTDOWN_POLL_INTERVAL.min(reap_deadline - now));
+    }
+}
+
 /// Kill the current sidecar child so the supervisor loop respawns it with the
 /// freshly persisted settings. An already-dead child is fine (its kill error is
 /// ignored): the supervisor is about to restart it either way.
+///
+/// 两阶段关停（spec §3.5）：先关 stdin + 发 SIGTERM 给 `app-server` 自己的
+/// 优雅收尾机会，宽限期到点还在才整组 SIGKILL。
 fn kill_sidecar<R: tauri::Runtime>(app: &AppHandle<R>, slot: &ProfileKey) {
     let taken = app
         .state::<Sidecar>()
         .slot(slot)
         .and_then(|cell| cell.lock().ok().and_then(|mut guard| guard.take()));
     if let Some(child) = taken {
-        let _ = child.kill();
+        shutdown_sidecar_children(vec![child], SIDECAR_GRACEFUL_SHUTDOWN_TIMEOUT);
     }
 }
 
@@ -1050,9 +1115,23 @@ pub fn begin_shutdown<R: tauri::Runtime>(app: &AppHandle<R>) {
 /// （spec §4.6 障碍一：改个中继配置就把所有远端项目一起断开是用户可见事故）。
 ///
 /// 退出路径上紧跟 [`begin_shutdown`]：先禁止重生，再把进程真正杀掉。
+///
+/// 先把所有槽位的句柄取出来，再对**全部**槽位同时进入两阶段关停：一个共享的
+/// 1500ms 宽限期，而不是每个槽位各等一轮（否则多槽位退出最坏 1.5s × N）。
 pub fn kill_all_slots<R: tauri::Runtime>(app: &AppHandle<R>) {
-    for key in app.state::<Sidecar>().keys() {
-        kill_sidecar(app, &key);
+    let state = app.state::<Sidecar>();
+    let mut children = Vec::new();
+    for key in state.keys() {
+        if let Some(cell) = state.slot(&key) {
+            if let Ok(mut guard) = cell.lock() {
+                if let Some(child) = guard.take() {
+                    children.push(child);
+                }
+            }
+        }
+    }
+    if !children.is_empty() {
+        shutdown_sidecar_children(children, SIDECAR_GRACEFUL_SHUTDOWN_TIMEOUT);
     }
 }
 
@@ -1675,6 +1754,454 @@ async fn trust_host(
     result
 }
 
+/// 本地 sidecar 二进制的解析方式：与 `tauri-plugin-shell` 的 `sidecar()` 一致，
+/// 取当前可执行文件所在目录（测试二进制在 `deps/` 时上移一级）下的同名文件，
+/// Windows 补 `.exe`、非 Windows 去掉 `.exe` 后缀。
+fn resolve_sidecar_path(name: &str) -> std::io::Result<PathBuf> {
+    let exe_path = tauri::utils::platform::current_exe()?;
+    let exe_dir = exe_path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("current executable has no parent directory"))?;
+    let base_dir = if exe_dir.ends_with("deps") {
+        exe_dir.parent().unwrap_or(exe_dir)
+    } else {
+        exe_dir
+    };
+    let mut path = base_dir.join(name);
+    #[cfg(windows)]
+    {
+        let already_exe = path.extension().is_some_and(|ext| ext == "exe");
+        if !already_exe {
+            path.as_mut_os_string().push(".exe");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if path.extension().is_some_and(|ext| ext == "exe") {
+            path.set_extension("");
+        }
+    }
+    Ok(path)
+}
+
+#[cfg(windows)]
+const SIDECAR_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const SIDECAR_CREATE_SUSPENDED: u32 = 0x0000_0004;
+
+/// Windows Job Object：`KILL_ON_JOB_CLOSE`，最后一个句柄关闭时整棵进程树随之终止。
+///
+/// 只给 sidecar 槽位用（`OnExitPolicy::Keep` 的分离守护进程不走这里）。
+#[cfg(windows)]
+struct SidecarJob {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+// 句柄只在本结构体内部通过 Win32 API 使用，句柄值本身可跨线程传递。
+#[cfg(windows)]
+unsafe impl Send for SidecarJob {}
+#[cfg(windows)]
+unsafe impl Sync for SidecarJob {}
+
+#[cfg(windows)]
+impl SidecarJob {
+    fn new() -> std::io::Result<Self> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        // SAFETY: 匿名 Job，无属性；返回 NULL 表示失败。
+        let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if raw.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: info 在调用期间有效，长度与结构体一致。
+        let ok = unsafe {
+            SetInformationJobObject(
+                raw,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            let error = std::io::Error::last_os_error();
+            // SAFETY: raw 是本函数刚创建的有效句柄。
+            unsafe { CloseHandle(raw) };
+            return Err(error);
+        }
+        Ok(Self { handle: raw })
+    }
+
+    /// 把还挂起的子进程分配给本 Job（它的后代会自动继承，无法逃出）。
+    fn assign_child(&self, child: &std::process::Child) -> std::io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        let process = child.as_raw_handle() as HANDLE;
+        // SAFETY: 两个句柄在调用期间都有效。
+        let ok = unsafe { AssignProcessToJobObject(self.handle, process) };
+        if ok == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// 阶段二：一次调用终止 Job 内全部进程（整棵树）。
+    fn terminate(&self) {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        // SAFETY: handle 在 Drop 之前一直有效。
+        unsafe {
+            TerminateJobObject(self.handle, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SidecarJob {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        if !self.handle.is_null() {
+            // SAFETY: handle 由本结构体独占，Drop 只执行一次。
+            unsafe { CloseHandle(self.handle) };
+        }
+    }
+}
+
+/// 恢复 `pid` 所有挂起的线程（`CREATE_SUSPENDED` 启动后、进 Job 之后调用）。
+#[cfg(windows)]
+fn resume_process_threads(pid: u32) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    // SAFETY: 只读的线程快照查询。
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+    let mut resumed = 0usize;
+    let mut first_error: Option<std::io::Error> = None;
+    // SAFETY: snapshot 有效，entry 长度已填。
+    let mut more = unsafe { Thread32First(snapshot, &mut entry) };
+    while more != 0 {
+        if entry.th32OwnerProcessID == pid {
+            // SAFETY: 只申请挂起/恢复权限。
+            let handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+            if handle.is_null() {
+                first_error.get_or_insert_with(std::io::Error::last_os_error);
+            } else {
+                // SAFETY: handle 是刚打开的有效线程句柄。
+                let previous = unsafe { ResumeThread(handle) };
+                if previous == u32::MAX {
+                    first_error.get_or_insert_with(std::io::Error::last_os_error);
+                } else {
+                    resumed += 1;
+                }
+                // SAFETY: handle 用完即关。
+                unsafe { CloseHandle(handle) };
+            }
+        }
+        // SAFETY: snapshot 有效，entry 长度已填。
+        more = unsafe { Thread32Next(snapshot, &mut entry) };
+    }
+    // SAFETY: snapshot 用完即关。
+    unsafe { CloseHandle(snapshot) };
+    if resumed == 0 {
+        return Err(first_error.unwrap_or_else(|| {
+            std::io::Error::other(format!("no resumable thread found for process {pid}"))
+        }));
+    }
+    Ok(())
+}
+
+/// 无 Job Object 时的兜底：只终止直接子进程。
+#[cfg(windows)]
+fn terminate_pid(pid: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    if pid == 0 {
+        return;
+    }
+    // SAFETY: 只申请 TERMINATE 权限，句柄用完即关。
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if !handle.is_null() {
+            TerminateProcess(handle, 1);
+            CloseHandle(handle);
+        }
+    }
+}
+
+/// 一个 sidecar 槽位的子进程句柄（取代 `tauri-plugin-shell` 的 `CommandChild`）。
+///
+/// 除了 stdin 写入与事件流之外，额外负责进程树隔离与两阶段关停（spec §3.5）：
+/// Unix 子进程自任进程组组长（`setpgid(0, 0)`，Linux 再加 `PR_SET_PDEATHSIG`），
+/// Windows 挂起启动后进 `KILL_ON_JOB_CLOSE` Job Object 再恢复；强杀时整组 /
+/// 整 Job 一起回收，不留孙进程孤儿。
+struct SidecarChild {
+    pid: u32,
+    /// 阶段一关停时 `take()` 掉它，触发子进程 stdin EOF。
+    stdin: Option<ChildStdin>,
+    /// waiter 线程 reap 后写入退出状态；[`SidecarChild::try_wait`] 从这里读。
+    status: Arc<Mutex<Option<ExitStatus>>>,
+    /// Windows 的 Job Object；Unix 上进程组已经覆盖整棵树。
+    #[cfg(windows)]
+    job: Option<SidecarJob>,
+}
+
+impl SidecarChild {
+    /// 以进程组 / Job Object 隔离方式启动 `cmd`，并启动 stdout / stderr 读取线程
+    /// 与 waiter 线程，返回事件流接收端与句柄。
+    ///
+    /// 事件语义与 `tauri-plugin-shell` 一致：stdout/stderr 逐行发出
+    /// `CommandEvent::Stdout/Stderr`，读取线程全部结束后才发
+    /// `CommandEvent::Terminated`，保证退出前的尾帧不丢。
+    fn spawn_with_process_group(
+        mut cmd: std::process::Command,
+    ) -> std::io::Result<(tauri::async_runtime::Receiver<CommandEvent>, SidecarChild)> {
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(SIDECAR_CREATE_NO_WINDOW | SIDECAR_CREATE_SUSPENDED);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            let parent_pid = unsafe { libc::getpid() };
+            // SAFETY: 闭包里只调用 async-signal-safe 的 setpgid / prctl / getppid。
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::setpgid(0, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) == -1
+                        {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        // fork 与 prctl 之间父进程若已消失，PDEATHSIG 不会补发；自查一次。
+                        if libc::getppid() != parent_pid {
+                            libc::_exit(1);
+                        }
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = parent_pid;
+                    Ok(())
+                });
+            }
+        }
+
+        let mut child = cmd.spawn()?;
+        let pid = child.id();
+        #[cfg(windows)]
+        let job = match SidecarJob::new() {
+            Ok(job) => {
+                if let Err(error) = job
+                    .assign_child(&child)
+                    .and_then(|()| resume_process_threads(pid))
+                {
+                    // 还挂起的子进程不能留下：收掉它并把错误交还调用方。
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error);
+                }
+                Some(job)
+            }
+            Err(error) => {
+                // Job 建不出来（例如宿主已在受限 Job 里）时降级：仍然恢复子进程，
+                // 强杀阶段退化为只杀直接子进程（与改造前的能力相比不倒退）。
+                eprintln!("[sidecar] CreateJobObject failed ({error}); using direct kill fallback");
+                if let Err(resume_error) = resume_process_threads(pid) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(resume_error);
+                }
+                None
+            }
+        };
+
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let (tx, rx) = tauri::async_runtime::channel::<CommandEvent>(1);
+        let guard = Arc::new(RwLock::new(()));
+
+        if let Some(stdout) = stdout {
+            spawn_pipe_reader(tx.clone(), Arc::clone(&guard), stdout, CommandEvent::Stdout);
+        }
+        if let Some(stderr) = stderr {
+            spawn_pipe_reader(tx.clone(), Arc::clone(&guard), stderr, CommandEvent::Stderr);
+        }
+
+        let status = Arc::new(Mutex::new(None));
+        let waiter_status = Arc::clone(&status);
+        thread::spawn(move || {
+            let outcome = child.wait();
+            // 子进程已被 reap 就立刻发布退出状态（在等 pipe reader 之前）：
+            // 若某个后代继承了 stdout/stderr 把读线程拖住，`try_wait()` 仍须
+            // 能看见真实退出，否则关停路径会误判它还在跑、白烧宽限期。
+            if let Ok(exit_status) = &outcome {
+                *waiter_status.lock().unwrap_or_else(|e| e.into_inner()) = Some(*exit_status);
+            }
+            // 取写锁 = 等两个读取线程都退出后再发 Terminated，保证尾帧在
+            // Terminated 之前送达（与插件的 RwLock 守卫同一手法）。
+            let _lock = guard.write().unwrap_or_else(|e| e.into_inner());
+            let (payload, error) = match outcome {
+                Ok(exit_status) => {
+                    #[cfg(unix)]
+                    let signal = {
+                        use std::os::unix::process::ExitStatusExt;
+                        exit_status.signal()
+                    };
+                    #[cfg(not(unix))]
+                    let signal = None;
+                    (
+                        Some(TerminatedPayload {
+                            code: exit_status.code(),
+                            signal,
+                        }),
+                        None,
+                    )
+                }
+                Err(error) => (None, Some(error.to_string())),
+            };
+            if let Some(error) = error {
+                let _ = tx.blocking_send(CommandEvent::Error(error));
+            }
+            if let Some(payload) = payload {
+                let _ = tx.blocking_send(CommandEvent::Terminated(payload));
+            }
+        });
+
+        Ok((
+            rx,
+            SidecarChild {
+                pid,
+                stdin,
+                status,
+                #[cfg(windows)]
+                job,
+            },
+        ))
+    }
+
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// 把整段字节写进子进程 stdin（同步 IO，调用方负责放到 blocking 线程）。
+    fn write_stdin(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let stdin = self.stdin.as_mut().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "sidecar stdin is closed")
+        })?;
+        stdin.write_all(bytes)
+    }
+
+    /// 阶段一（优雅）：关 stdin 触发 `app-server` 的 EOF 收尾，Unix 再给直接
+    /// 子进程发 `SIGTERM`，让它能跑自己的优雅收尾（排空 turn / MCP 等）。
+    /// Windows 没有 SIGTERM，靠 stdin EOF 走到正常退出。
+    ///
+    /// 已经被 waiter reap 的子进程直接跳过：历史 pid 可能已被系统回收，
+    /// 不能再向它发信号。
+    fn begin_graceful_shutdown(&mut self) {
+        self.stdin.take();
+        if self.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            if let Some(pid) = signalable_pid(self.pid) {
+                // SAFETY: 只向本句柄自己创建的进程发信号；已退出时返回 ESRCH，忽略。
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                }
+            }
+        }
+    }
+
+    /// 非阻塞查退出状态：waiter 线程 reap 之前返回 `None`。
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        let status = *self.status.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(status)
+    }
+
+    /// 阶段二（兜底）：把整棵进程树强杀信号发出去（不等待 reap）。
+    fn signal_force_kill(&mut self) {
+        if self.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            if let Some(pid) = signalable_pid(self.pid) {
+                // SAFETY: 负 pid = 以 pid 为组长的整个进程组（setpgid(0, 0) 保证
+                // pgid == pid）。组长已死时返回 ESRCH，忽略。
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+        }
+        #[cfg(windows)]
+        match &self.job {
+            Some(job) => job.terminate(),
+            None => terminate_pid(self.pid),
+        }
+    }
+}
+
+/// 把 `pid: u32` 转成可安全传给 `libc::kill` 的正数：0 或溢出都返回 `None`
+/// （`kill(0, …)` 会打到调用方自己的进程组）。
+#[cfg(unix)]
+fn signalable_pid(pid: u32) -> Option<libc::pid_t> {
+    if pid == 0 {
+        return None;
+    }
+    i32::try_from(pid).ok().filter(|&pid| pid > 0)
+}
+
+/// 单个 stdio 管道的逐行读取线程：把每行包装成 `CommandEvent` 送进事件流。
+///
+/// 读取期间持共享读锁；waiter 发 `Terminated` 前取写锁，因此 `Terminated`
+/// 一定排在全部 stdout/stderr 事件之后。
+fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(
+    tx: tauri::async_runtime::Sender<CommandEvent>,
+    guard: Arc<RwLock<()>>,
+    reader: R,
+    wrapper: fn(Vec<u8>) -> CommandEvent,
+) {
+    thread::spawn(move || {
+        let _lock = guard.read().unwrap_or_else(|e| e.into_inner());
+        let mut reader = BufReader::new(reader);
+        loop {
+            let mut buf = Vec::new();
+            match tauri::utils::io::read_line(&mut reader, &mut buf) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if tx.blocking_send(wrapper(buf)).is_err() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let _ = tx.blocking_send(CommandEvent::Error(error.to_string()));
+                    break;
+                }
+            }
+        }
+    });
+}
+
 /// Launch one `yi-agent app-server` and return its event stream.
 fn spawn_once(
     app: &AppHandle,
@@ -1716,11 +2243,9 @@ fn spawn_remote_once(
     let argv =
         crate::remote::argv::remote_argv(server, &version).map_err(|error| error.to_string())?;
 
-    let (rx, child) = app
-        .shell()
-        .command("ssh")
-        .args(argv)
-        .spawn()
+    let mut cmd = std::process::Command::new("ssh");
+    cmd.args(argv);
+    let (rx, child) = SidecarChild::spawn_with_process_group(cmd)
         .map_err(|error| format!("ssh spawn failed: {error}"))?;
 
     app.state::<Sidecar>()
@@ -1736,17 +2261,15 @@ fn spawn_local_once(
     app: &AppHandle,
     key: &ProfileKey,
 ) -> Result<tauri::async_runtime::Receiver<CommandEvent>, String> {
-    let mut cmd = app
-        .shell()
-        .sidecar("yi-agent")
-        .map_err(|e| format!("sidecar not found: {e}"))?
-        .args(sidecar_args(configured_relay().as_deref()));
+    let binary = resolve_sidecar_path("yi-agent").map_err(|e| format!("sidecar not found: {e}"))?;
+    let mut cmd = std::process::Command::new(binary);
+    cmd.args(sidecar_args(configured_relay().as_deref()));
 
     // 从 Finder 启动时 `PATH` 只有 `/usr/bin:/bin:/usr/sbin:/sbin`，代理跑
     // `npm` / `node` / `brew` 会 `command not found`。登录 shell 才知道用户
     // 真正的那份 `PATH`，所以启动时问它一次。失败就不注入，继承原值。
     for (name, value) in sidecar_env(crate::login_shell_path::resolve().as_deref()) {
-        cmd = cmd.env(name, value);
+        cmd.env(name, value);
     }
 
     // A bundled app launched from Finder inherits `/` as its cwd, which would
@@ -1756,12 +2279,13 @@ fn spawn_local_once(
     // runtime/threads instead of sharing the first app's.
     let override_value = std::env::var_os("YI_AGENT_HOME").filter(|value| !value.is_empty());
     match sidecar_cwd_from(override_value.as_deref(), home_dir().as_deref()) {
-        Some(dir) => cmd = cmd.current_dir(dir),
+        Some(dir) => {
+            cmd.current_dir(dir);
+        }
         None => eprintln!("[sidecar] home_dir unavailable, using inherited cwd"),
     }
 
-    let (rx, child) = cmd
-        .spawn()
+    let (rx, child) = SidecarChild::spawn_with_process_group(cmd)
         .map_err(|e| format!("sidecar spawn failed: {e}"))?;
 
     // Sidecar 以纯嵌入式 stdio 模式启动：壳既不给它设管理面环境变量，也不写
@@ -1795,7 +2319,7 @@ fn emit_with_log<R: tauri::Runtime, S: serde::Serialize + Clone>(
     static EMIT_ERR_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Err(err) = app.emit(event, payload) {
         let n = EMIT_ERR_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        if n == 1 || n % 100 == 0 {
+        if n == 1 || n.is_multiple_of(100) {
             eprintln!("[sidecar] failed to emit {event} (count={n}): {err}");
         }
     }
@@ -2380,10 +2904,10 @@ mod tests {
     /// `rpc` / `rpc_respond` 的异步命令路径：真实写入一整行 JSON + `\n`，
     /// 未知槽位返回带槽位名的错误。
     ///
-    /// 用 shell 插件在 mock app 上起一个 `cat` 子进程充当"sidecar 的 stdin"：
+    /// 在 mock app 上起一个 `cat` 子进程充当"sidecar 的 stdin"：
     /// `cat` 会把写进去的字节原样回显到 stdout，使测试验证的是真实的 pipe 写入
-    /// 路径（序列化、追加换行、取槽位锁、`child.write`），而不是 mock 出来的
-    /// `CommandChild`（它的字段私有，无法构造）。
+    /// 路径（序列化、追加换行、取槽位锁、`SidecarChild::write_stdin`），而不是
+    /// mock 出来的假句柄。
     #[cfg(unix)]
     #[tokio::test]
     async fn rpc_async_writes_complete_line_and_errors_on_unknown_slot() {
@@ -2393,11 +2917,9 @@ mod tests {
             .expect("mock app with the shell plugin");
         app.manage(Sidecar::new());
 
-        let (mut rx, child) = app
-            .shell()
-            .command("cat")
-            .spawn()
-            .expect("spawn cat as a stand-in sidecar");
+        let cat = std::process::Command::new("cat");
+        let (mut rx, child) =
+            SidecarChild::spawn_with_process_group(cat).expect("spawn cat as a stand-in sidecar");
         app.state::<Sidecar>()
             .set_slot(ProfileKey::Local, Arc::new(Mutex::new(Some(child))));
 
@@ -2471,12 +2993,149 @@ mod tests {
             );
         }
 
-        // 结束 cat：取走句柄并 kill，避免测试留下孤儿进程。
+        // 结束 cat：取走句柄并关停，避免测试留下孤儿进程。
         if let Ok(cell) = app.state::<Sidecar>().slot_cell(&ProfileKey::Local) {
             if let Some(child) = cell.lock().unwrap().take() {
-                let _ = child.kill();
+                shutdown_sidecar_children(vec![child], Duration::from_millis(200));
             }
         }
+    }
+
+    // ---- sidecar 两阶段关停与进程组回收（计划 04 · Task 5）----
+
+    /// 轮询等待文件出现非空内容（最多 `deadline`），返回读到的内容。
+    #[cfg(unix)]
+    fn wait_for_nonempty_file(path: &std::path::Path, deadline: Duration) -> Option<String> {
+        let started = std::time::Instant::now();
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if !text.trim().is_empty() {
+                    return Some(text);
+                }
+            }
+            if started.elapsed() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// 轮询等待 `pid` 消失（`ESRCH`），最多 `deadline`。
+    #[cfg(unix)]
+    fn wait_until_pid_dead(pid: u32, deadline: Duration) -> bool {
+        let started = std::time::Instant::now();
+        loop {
+            if !pid_alive(pid) {
+                return true;
+            }
+            if started.elapsed() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// 用 `sh -c <script>` 起一个测试子进程（走与生产相同的进程组隔离 spawn）。
+    #[cfg(unix)]
+    fn spawn_shell_sidecar(script: &str) -> SidecarChild {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", script]);
+        let (rx, child) = SidecarChild::spawn_with_process_group(cmd).expect("spawn test shell");
+        // 这些测试不读事件流：丢掉接收端，让 reader 线程的 send 立刻失败而不是阻塞。
+        drop(rx);
+        child
+    }
+
+    /// 阶段一（优雅）：SIGTERM 能送到直接子进程，让它自己的 trap 收尾，
+    /// 而不是一上来就 SIGKILL。
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_graceful_shutdown_allows_sigterm_handler_to_run() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let flag = dir.path().join("cleanup.log");
+        let ready = dir.path().join("ready.log");
+        let script = format!(
+            "trap 'echo clean > \"{}\"; exit 0' TERM; echo ready > \"{}\"; while :; do sleep 0.05; done",
+            flag.display(),
+            ready.display()
+        );
+        let child = spawn_shell_sidecar(&script);
+        let pid = child.pid();
+        wait_for_nonempty_file(&ready, Duration::from_secs(5))
+            .expect("the shell must arm its SIGTERM trap before the test shuts it down");
+
+        shutdown_sidecar_children(vec![child], Duration::from_secs(1));
+
+        let contents = std::fs::read_to_string(&flag).unwrap_or_default();
+        assert!(
+            contents.contains("clean"),
+            "the child's SIGTERM trap must have run (flag {flag:?} = {contents:?})"
+        );
+        assert!(
+            wait_until_pid_dead(pid, Duration::from_secs(2)),
+            "direct child {pid} must be gone after shutdown"
+        );
+    }
+
+    /// 组长已退出但后代仍持有 stdout/stderr 时，waiter 必须立刻发布退出状态：
+    /// 否则关停会误判组长还在跑，白等满整个宽限期。
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_publishes_exit_before_pipe_readers_finish() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pidfile = dir.path().join("holder.pid");
+        // 组长退出但派生一个继承 stdout/stderr 的 Sleep 30 宿住管道。
+        let script = format!("sleep 30 & echo $! > \"{}\"; exit 0", pidfile.display());
+        let child = spawn_shell_sidecar(&script);
+        let direct = child.pid();
+        let recorded = wait_for_nonempty_file(&pidfile, Duration::from_secs(5))
+            .expect("the shell must publish its pipe-holding descendant pid");
+        let holder: u32 = recorded.trim().parse().expect("numeric holder pid");
+
+        // 宽限期故意设得很大：只有 waiter 及时发布状态，关停才不会被拖满。
+        let started = Instant::now();
+        shutdown_sidecar_children(vec![child], Duration::from_secs(30));
+        let elapsed = started.elapsed();
+
+        // 收尾强杀进程组，别把 holder 留成孤儿。
+        unsafe { libc::kill(-(direct as i32), libc::SIGKILL) };
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "graceful phase must not wait the full grace when the leader already exited (took {elapsed:?})"
+        );
+        assert!(
+            wait_until_pid_dead(holder, Duration::from_secs(2)),
+            "the process group must be force-killed once the leader is gone"
+        );
+    }
+
+    /// 阶段二（兜底）：忽略 SIGTERM 的组长在宽限期后被整组 SIGKILL，
+    /// 连同它派生的孙进程（同一个进程组）一起回收。
+    #[cfg(unix)]
+    #[test]
+    fn sidecar_force_fallback_reaps_stubborn_process_group() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pidfile = dir.path().join("grandchild.pid");
+        let script = format!(
+            "trap '' TERM; sleep 30 >/dev/null 2>&1 & echo $! > \"{}\"; while :; do sleep 0.05; done",
+            pidfile.display()
+        );
+        let child = spawn_shell_sidecar(&script);
+        let direct = child.pid();
+        let recorded = wait_for_nonempty_file(&pidfile, Duration::from_secs(5))
+            .expect("the stubborn shell must publish its grandchild pid");
+        let grandchild: u32 = recorded.trim().parse().expect("numeric grandchild pid");
+
+        shutdown_sidecar_children(vec![child], Duration::from_millis(200));
+
+        assert!(
+            wait_until_pid_dead(direct, Duration::from_secs(2)),
+            "direct child {direct} must be force-killed after the grace window"
+        );
+        assert!(
+            wait_until_pid_dead(grandchild, Duration::from_secs(2)),
+            "grandchild {grandchild} must be reaped with the process group"
+        );
     }
 
     /// 异步命令不得占住异步执行器线程等待槽位锁。
@@ -2488,7 +3147,7 @@ mod tests {
     #[tokio::test]
     async fn write_line_async_yields_the_executor_while_the_slot_lock_is_busy() {
         let state = Sidecar::new();
-        let cell: Arc<Mutex<Option<CommandChild>>> = Arc::new(Mutex::new(None));
+        let cell: Arc<Mutex<Option<SidecarChild>>> = Arc::new(Mutex::new(None));
         state.set_slot(ProfileKey::Local, Arc::clone(&cell));
 
         let (acquired_tx, acquired_rx) = std::sync::mpsc::channel::<()>();

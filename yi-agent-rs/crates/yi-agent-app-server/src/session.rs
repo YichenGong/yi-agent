@@ -274,6 +274,13 @@ pub struct ThreadSession {
     pub persistent_mode: yi_agent_core::PersistentModeController,
     /// 该 thread 生效的进程管理器(与它的工具集同行),供 `process/*` 查询。
     pub process_manager: Arc<yi_agent_tools::ProcessManager>,
+    /// 该 thread 生效的 MCP 管理器（与 `BuiltAgent.mcp`、driver 共用同一份 `Arc`）。
+    ///
+    /// `None` = 该会话没有 MCP 管理器（degraded / naked 装配）。
+    /// 挂在会话上是为了让会话拆除（退出 / 删除 / 替换）能明确调用
+    /// `McpManager::shutdown()`：`McpManager` 没有 `Drop` 清理，单靠释放 `Arc`
+    /// 不会关闭已连上的 stdio MCP 子进程。
+    pub mcp: Option<Arc<yi_agent_mcp::McpManager>>,
     /// 每个后台进程已探测到的本机 dev server URL（`process_id` → URL 列表，最新在前）。
     ///
     /// 两处共享同一份 `Arc`：`watch_processes` 增量读输出、发现新地址时写入，
@@ -355,6 +362,119 @@ impl ThreadSession {
     pub fn new_status() -> Arc<Mutex<ThreadStatus>> {
         Arc::new(Mutex::new(ThreadStatus::Idle))
     }
+
+    /// 请求该 thread 的 driver 取消在途 turn（如有）。
+    ///
+    /// `ThreadSession` 不持有 `Agent` 句柄:agent 活在 driver task 里,服务端
+    /// 主循环可用的取消途径就是 `turn/interrupt` RPC 走的同一条 `interrupt_tx`
+    /// 通道。driver 把目标 id 与当前 turn 比对后取消 agent 的 cancel_token
+    /// （见 `turn_driver.rs`）。用它让在途 `bash` future 被 drop,其
+    /// `ProcessGroupGuard::drop` 才能收掉进程组。
+    pub(crate) fn request_cancel_active_turn(&self) {
+        if let Some(turn_id) = &self.active_turn_id {
+            let _ = self.interrupt_tx.try_send(turn_id.clone());
+        }
+    }
+}
+
+/// 单次 teardown 关闭 process / MCP manager 的总时间上限。
+///
+/// 卡死的子进程绝不能拖住 app-server 退出:各 manager 自带单次关闭上限
+/// （ProcessManager: kill grace + reap wait；MCP: `REAP_TIMEOUT`），这里是
+/// 包在所有 manager 之上的外层上限。
+pub(crate) const TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 关闭给定的 process / MCP manager（按指针去重），总耗时受
+/// [`TEARDOWN_TIMEOUT`] 约束。
+///
+/// `OnExitPolicy::Keep` 进程保留:`ProcessManager::shutdown()` 只杀 `Kill`。
+/// manager 没有 `Drop` 清理（工具注册表与 driver task 仍持有 `Arc` clone），
+/// 故必须在此显式调用,不能只依赖释放 `Arc`。
+pub(crate) async fn close_managers(
+    process_managers: Vec<Arc<yi_agent_tools::ProcessManager>>,
+    mcp_managers: Vec<Arc<yi_agent_mcp::McpManager>>,
+) {
+    close_managers_within(process_managers, mcp_managers, TEARDOWN_TIMEOUT).await;
+}
+
+/// [`close_managers`] 的可调预算版本，让调用方能把它并进一个共享的总预算
+/// （例如 app-server 退出时「等 active turn 收尾 + 关闭 manager」共用
+/// [`TEARDOWN_TIMEOUT`]，而不是两段各 5 秒）。
+///
+/// ProcessManager 与 McpManager 的关闭**并发**执行（`tokio::join!`）：两者
+/// 各自可能耗满预算，串行 await 会让前者饿死后者，留下未关闭的 MCP 子进程。
+pub(crate) async fn close_managers_within(
+    process_managers: Vec<Arc<yi_agent_tools::ProcessManager>>,
+    mcp_managers: Vec<Arc<yi_agent_mcp::McpManager>>,
+    limit: std::time::Duration,
+) {
+    if process_managers.is_empty() && mcp_managers.is_empty() {
+        return;
+    }
+    let mut seen_pm: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut unique_pm: Vec<Arc<yi_agent_tools::ProcessManager>> = Vec::new();
+    for pm in process_managers {
+        if seen_pm.insert(Arc::as_ptr(&pm) as usize) {
+            unique_pm.push(pm);
+        }
+    }
+    let mut seen_mcp: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut unique_mcp: Vec<Arc<yi_agent_mcp::McpManager>> = Vec::new();
+    for mcp in mcp_managers {
+        if seen_mcp.insert(Arc::as_ptr(&mcp) as usize) {
+            unique_mcp.push(mcp);
+        }
+    }
+
+    let work = async move {
+        let pm_jobs = unique_pm.into_iter().map(|pm| async move {
+            if let Err(error) = pm.shutdown().await {
+                tracing::warn!(error = %error, "ProcessManager shutdown failed during teardown");
+            }
+        });
+        let mcp_jobs = unique_mcp.into_iter().map(|mcp| async move {
+            mcp.shutdown().await;
+        });
+        tokio::join!(
+            futures::future::join_all(pm_jobs),
+            futures::future::join_all(mcp_jobs)
+        );
+    };
+    if tokio::time::timeout(limit, work).await.is_err() {
+        tracing::warn!(
+            "timed out after {:?} closing session process/MCP managers",
+            limit
+        );
+    }
+}
+
+/// 释放一个刚从活 `threads` 表移除的会话持有的 manager（若没有其它活会话共享）。
+///
+/// 服务于 `thread/delete`、`lead_close_thread` 与 `thread/resume` 覆盖。
+/// 通过 `Arc::as_ptr` 与剩余会话比对,共享的 manager 留给其它 thread 继续用。
+pub(crate) async fn close_removed_session(
+    removed: &ThreadSession,
+    remaining: &std::collections::HashMap<String, ThreadSession>,
+) {
+    let pm_shared = remaining
+        .values()
+        .any(|s| Arc::ptr_eq(&s.process_manager, &removed.process_manager));
+    let mcp_shared = removed.mcp.as_ref().is_some_and(|mcp| {
+        remaining
+            .values()
+            .any(|s| s.mcp.as_ref().is_some_and(|other| Arc::ptr_eq(other, mcp)))
+    });
+    let pms = if pm_shared {
+        Vec::new()
+    } else {
+        vec![Arc::clone(&removed.process_manager)]
+    };
+    let mcps = if mcp_shared {
+        Vec::new()
+    } else {
+        removed.mcp.iter().cloned().collect()
+    };
+    close_managers(pms, mcps).await;
 }
 
 /// 测试专用：初始关闭的 persistent mode 控制器。

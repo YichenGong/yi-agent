@@ -685,6 +685,7 @@ fn key_lines(raw: &str) -> String {
 /// 把扫描结果追加进 `known_hosts`，已存在的行不重复写。
 ///
 /// 纯文件操作（无网络、无 ssh），所以能直接单测。返回是否真的写了内容。
+#[cfg(test)]
 pub fn append_known_hosts(path: &Path, scanned: &str) -> Result<bool, String> {
     append_known_hosts_for_port(path, scanned, None)
 }

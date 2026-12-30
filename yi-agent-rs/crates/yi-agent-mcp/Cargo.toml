@@ -21,6 +21,21 @@ anyhow = { workspace = true }
 tracing = { workspace = true }
 sha2 = "0.10"
 
+# Process-group / Job Object isolation for stdio MCP children. Both crates are
+# already in the workspace lockfile; no new dependency tree.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    # Thread enumeration for resuming a CREATE_SUSPENDED child after job assignment.
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 tempfile = "3"
 wiremock = "0.6"

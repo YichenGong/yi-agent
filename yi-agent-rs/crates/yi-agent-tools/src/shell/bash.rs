@@ -89,9 +89,11 @@ fn incomplete_tail_start(bytes: &[u8]) -> usize {
     if len - start < expected { start } else { len }
 }
 
-/// 保证异常退出时回收整个进程组；正常结束时由调用方 `disarm()`。
+/// 保证 `bash` 调用结束时回收整个进程组（正常退出、取消、超时一视同仁）。
 ///
-/// 只在未被 disarm 时于 `Drop` 中对整组发 `SIGKILL`。
+/// 只在未被 disarm 时于 `Drop` 中对整组发 `SIGKILL`。超时分支自己已
+/// `stop_local` 收过整组，才 `disarm()` 避免重复发信号；正常退出不再
+/// disarm——后台子孙由 `process_start` 显式管理，`bash` 的整组一律收掉。
 struct ProcessGroupGuard {
     pgid: Option<u32>,
     /// Windows Job Object holding the child's process tree (None on Unix).
@@ -160,14 +162,9 @@ impl ProcessGroupGuard {
         }
     }
 
-    /// 标记为正常结束：不再回收整组（保留后台进程）。
+    /// 已由调用方就地收掉整组（超时分支的 `stop_local`），Drop 不再重复发信号。
     fn disarm(&mut self) {
         self.armed = false;
-        // Normal exit must keep background processes alive; clear the
-        // kill-on-close limit before the job handle is dropped.
-        if let Some(job) = &self.job {
-            let _ = job.set_kill_on_close(false);
-        }
     }
 }
 
@@ -182,6 +179,21 @@ impl Drop for ProcessGroupGuard {
         if let Some(job) = &self.job {
             let _ = job.terminate(1);
         }
+    }
+}
+
+/// 让 `stdout_reader` / `stderr_reader` 两个后台任务在 `call_stream` 返回
+/// （正常结束、超时、取消皆然）时一定被 `abort`，避免管道 FD 与 tokio 任务泄露。
+///
+/// 正常路径上 `reader_wait` 先等它们收尾（读到 EOF 自然退出）；只有被孤儿子孙
+/// 攥住写端、`reader_wait` 超时，或整个 future 被取消时，Drop 里的 `abort`
+/// 才是唯一的回收手段。
+struct ReaderAbortGuard(tokio::task::AbortHandle, tokio::task::AbortHandle);
+
+impl Drop for ReaderAbortGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+        self.1.abort();
     }
 }
 
@@ -321,10 +333,11 @@ impl Tool for BashTool {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // 自成进程组（pgid == 子进程 pid），与 yi-agent 隔离。仅 Unix：Windows
+        // 自成进程组（pgid == 子进程 pid），与 yi-agent 隔离；Linux 上再登记
+        // PR_SET_PDEATHSIG，父进程被强杀时内核直接收掉子进程。仅 Unix：Windows
         // 上 tokio 无此方法，进程树回收走 Job Object（设计 §3.5）。
         #[cfg(unix)]
-        cmd.process_group(0);
+        crate::process_group::configure_process_group_die_with_parent(&mut cmd);
         // Windows: spawn suspended so the child cannot run before it is in the
         // Job Object (otherwise a fast-starting tree can spawn descendants that
         // escape the job). Resumed right after `assign_child` below.
@@ -401,6 +414,10 @@ impl Tool for BashTool {
                 }
             }
         });
+        // 两个 reader 任务由本守卫兜底 abort：下面无论是正常返回、超时还是
+        // future 被取消，它们都不会带着管道 FD 泄露出去。
+        let _reader_guard =
+            ReaderAbortGuard(stdout_reader.abort_handle(), stderr_reader.abort_handle());
 
         // State for the main select loop.
         let mut stdout_buf: Vec<u8> = Vec::new();
@@ -539,10 +556,14 @@ impl Tool for BashTool {
             }
         }
 
-        // Normal exit (the timeout branches already disarmed above and reaped
-        // in place): keep background processes alive so `nohup ... &` services
-        // can outlive this call. Without this the guard would kill them on drop.
-        pgid_guard.disarm();
+        // 调用结束即收掉整个进程组（超时分支已在上面就地收过并 disarm，Drop 是
+        // 无操作；正常退出与取消都靠这里的 Drop 收组）。**必须在 `reader_wait`
+        // 之前显式 drop**：后台子孙若继承着 stdout/stderr 管道写端，只有先杀掉
+        // 它们，reader 才会看到 EOF 干净收尾，而不是等到 idle_limit 超时。
+        //
+        // 需要跨调用长期存活的后台服务请用 `process_start`（受管进程由它自己的
+        // 生命周期管理），普通 `bash` 调用不再保留 `nohup ... &` 这类逃逸进程。
+        drop(pgid_guard);
 
         // Wait for the reader tasks to finish so we have all stdout/stderr
         // chunks. The process has exited (or was killed) so the pipes will
@@ -1419,27 +1440,90 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn bash_normal_exit_keeps_background_process_alive() {
+    async fn normal_exit_reaps_background_grandchild_in_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(ToolsContext::new(dir.path().to_path_buf()));
+        let tool = BashTool::new(ctx);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+
+        let out = tool
+            .call_stream(
+                serde_json::json!({
+                    "command": "sleep 30 </dev/null >/dev/null 2>&1 & echo $!",
+                    // 回归时孤儿子孙攥着管道写端，reader_wait 会等满
+                    // idle_limit；把上限压到 2s 只影响失败分支跑的时长，
+                    // 正常路径读到 EOF 立刻返回。
+                    "expected_timeout_sec": 2
+                }),
+                tx,
+            )
+            .await;
+        while rx.try_recv().is_ok() {}
+        assert!(
+            !out.is_error,
+            "bash must succeed on a backgrounded command: {:?}",
+            out.content
+        );
+
+        let text = text_result(&out);
+        let bg_pid: i32 = text
+            .split("stdout:\n")
+            .nth(1)
+            .expect("result must carry a stdout section")
+            .split("\nstderr:")
+            .next()
+            .expect("result must carry a stderr section")
+            .trim()
+            .lines()
+            .last()
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+
+        // Poll briefly for SIGKILL delivery to complete.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let mut alive = true;
+        while std::time::Instant::now() < deadline {
+            if unsafe { libc::kill(bg_pid, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                alive = false;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        if alive {
+            unsafe { libc::kill(bg_pid, libc::SIGKILL) };
+        }
+        assert!(
+            !alive,
+            "background grandchild {bg_pid} escaped bash normal exit"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_normal_exit_reaps_background_process_group() {
         let tmp = TempDir::new().unwrap();
         let tool = make_tool(&tmp);
 
-        // 命令：前台先同步写下后台进程的 pid，再退出；后台进程长睡着。
+        // 正常退出（exit 0）也要收掉整组：`bash` 工具的后台子孙不许逃逸后继续
+        // 跑下去（需要长期存活的服务请走 `process_start`，由它自己的生命周期
+        // 管理）。前台先同步写下后台 pid，保证断言能区分「后台进程被误杀」与
+        // 「后台进程压根没起来」。
         //
-        // 前台同步写 pid 是关键——这样 pid 一定可读，断言才能精确区分「后台进程被
-        // 误杀」与「后台进程压根没起来」这两种截然不同的故障。若让后台进程自己晚点
-        // 写，两者症状相同（文件不出现），就无法归因。
-        //
-        // 只用 `sh`（它在 PATH 上，否则本用例的 `sh -c` 根本起不来）与 /bin 的
-        // `sleep`：不依赖 /usr/bin 的 `nohup`/`touch`，避免受限 PATH 下解析失败又被
-        // `>/dev/null 2>&1` 吞掉、外层仍 `exit 0` 的静默误报。
+        // 只用 `sh`（它在 PATH 上）与 `sleep`：不依赖 /usr/bin 的 `nohup`/`touch`，
+        // 避免受限 PATH 下解析失败又被 `>/dev/null 2>&1` 吞掉、外层仍 `exit 0`
+        // 的静默误报。
         let pid_file = tmp.path().join("bg.pid");
         let cmd = format!(
             "sh -c 'sleep 30' >/dev/null 2>&1 & echo $! > {}; exit 0",
             pid_file.display()
         );
         let result = tool
-            // 显式给出 expected_timeout_sec：正常结束时后台进程仍攥着管道，
-            // reader_wait 需等到 idle_limit 才放弃；不设则默认 180s，测试会久等。
+            // 显式给出 expected_timeout_sec：整组先被收掉后子进程持有管道的写端
+            // 立即释放，reader 应很快看到 EOF；上限设小只为让回归更快失败。
             .call(serde_json::json!({
                 "command": cmd,
                 "timeout": 5,
@@ -1468,15 +1552,25 @@ mod tests {
                 )
             });
 
-        // 核心断言：调用已返回，后台进程必须仍活着。这是被测属性本身，
-        // 确定且即时——不再依赖「等它稍后写一个文件」这种间接代理。
+        // 核心断言：调用返回后，后台进程必须已被整组回收（轮询等内核收完）。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let mut alive = true;
+        while std::time::Instant::now() < deadline {
+            if unsafe { libc::kill(pid as libc::pid_t, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                alive = false;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        if alive {
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        }
         assert!(
-            pid_alive(pid),
-            "background process (pid {pid}) must survive normal exit; cmd={cmd:?}"
+            !alive,
+            "background process (pid {pid}) must be reaped on normal exit (use process_start for long-lived services); cmd={cmd:?}"
         );
-
-        // 收尾：不留 `sleep 30` 给后续测试添乱。
-        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
     }
 
     #[cfg(unix)]

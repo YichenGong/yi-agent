@@ -381,7 +381,7 @@ where
 
         let in_flight_interjections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
-        self.threads.insert(
+        let replaced_session = self.threads.insert(
             thread_id.to_string(),
             ThreadSession {
                 thread_id: thread_id.to_string(),
@@ -392,6 +392,7 @@ where
                 persistent_mode,
                 detected_urls: Arc::clone(&detected_urls),
                 process_manager: Arc::clone(&process_manager),
+                mcp: mcp.clone(),
                 prompt_tx,
                 interrupt_tx,
                 interject_tx,
@@ -414,6 +415,11 @@ where
         // 继续订阅被丢弃的那份 manager,`process/updated` 就此静默失联。
         if let Some(previous) = self.process_watches.remove(thread_id) {
             previous.stop().await;
+        }
+        // 覆盖旧活会话时：旧 manager 若不再被任何活会话共享，显式关闭。
+        if let Some(previous_session) = replaced_session {
+            previous_session.request_cancel_active_turn();
+            crate::session::close_removed_session(&previous_session, self.threads).await;
         }
         let watch_hub = Arc::clone(&hub);
         let rx = process_manager.subscribe();

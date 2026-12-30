@@ -467,7 +467,7 @@ pub(crate) async fn handle(
 
             let in_flight_interjections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
-            state.threads.insert(
+            let replaced_session = state.threads.insert(
                 thread_id.clone(),
                 ThreadSession {
                     thread_id: thread_id.clone(),
@@ -478,6 +478,7 @@ pub(crate) async fn handle(
                     persistent_mode,
                     detected_urls: Arc::clone(&detected_urls),
                     process_manager: Arc::clone(&process_manager),
+                    mcp: mcp.clone(),
                     prompt_tx,
                     interrupt_tx,
                     interject_tx,
@@ -493,6 +494,12 @@ pub(crate) async fn handle(
                     context_inspector: Arc::clone(&context_inspector),
                 },
             );
+            // resume 覆盖一个活会话时，旧会话的 manager 已被这份新的取代；
+            // 若旧 manager 不再被任何活会话共享，显式关闭它（回收旧管理的进程与 MCP）。
+            if let Some(previous_session) = replaced_session {
+                previous_session.request_cancel_active_turn();
+                crate::session::close_removed_session(&previous_session, state.threads).await;
+            }
 
             if let Some(paused) = paused_writer {
                 paused.stop();
