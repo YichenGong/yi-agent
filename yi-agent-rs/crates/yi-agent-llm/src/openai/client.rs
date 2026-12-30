@@ -461,4 +461,102 @@ mod tests {
     fn default_stream_timeout_is_five_minutes() {
         assert_eq!(DEFAULT_TIMEOUT_SECS, 300);
     }
+
+    use super::guard_terminal;
+    use crate::openai::stream::OpenaiStream;
+    use bytes::Bytes;
+    use futures::StreamExt;
+    use yi_agent_core::{ProviderEvent, StopReason, ThinkingToken};
+
+    async fn collect_guarded(body: &'static str) -> Vec<ProviderEvent> {
+        let byte_stream = futures::stream::iter(vec![Ok::<_, reqwest::Error>(Bytes::from_static(
+            body.as_bytes(),
+        ))]);
+        let event_stream = OpenaiStream::new(byte_stream)
+            .map(|item| item.unwrap_or_else(ProviderEvent::StreamError))
+            .boxed();
+        guard_terminal(event_stream).collect().await
+    }
+
+    #[tokio::test]
+    async fn guard_terminal_preserves_thinking_block_and_trailing_usage_on_stop() {
+        let body = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think \"}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"deep\"}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n\
+             data: [DONE]\n\n";
+        let events = collect_guarded(body).await;
+
+        let thinking = events.iter().find_map(|e| match e {
+            ProviderEvent::ThinkingBlock { text, token } => Some((text.as_str(), token)),
+            _ => None,
+        });
+        assert_eq!(thinking, Some(("think deep", &ThinkingToken::None)));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ProviderEvent::Stop {
+                reason: StopReason::EndTurn
+            }
+        )));
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                ProviderEvent::Usage(u) if u.input_tokens == 10 && u.output_tokens == 5
+            )),
+            "trailing Usage chunk after finish_reason must not be truncated by guard_terminal"
+        );
+    }
+
+    #[tokio::test]
+    async fn guard_terminal_preserves_thinking_block_and_trailing_usage_on_tool_calls() {
+        let body = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"plan tool\"}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n\
+             data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":8}}\n\n\
+             data: [DONE]\n\n";
+        let events = collect_guarded(body).await;
+
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ProviderEvent::ToolUseEnd { id } if id == "call_1"))
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ProviderEvent::ThinkingBlock { text, token: ThinkingToken::None } if text == "plan tool"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ProviderEvent::Usage(u) if u.input_tokens == 20 && u.output_tokens == 8
+        )));
+    }
+
+    #[tokio::test]
+    async fn guard_terminal_preserves_thinking_block_on_done_without_finish_reason() {
+        let body = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"implicit stop\"}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n\
+             data: [DONE]\n\n";
+        let events = collect_guarded(body).await;
+
+        let thinking_pos = events
+            .iter()
+            .position(|e| matches!(
+                e,
+                ProviderEvent::ThinkingBlock { text, token: ThinkingToken::None } if text == "implicit stop"
+            ))
+            .expect("ThinkingBlock must survive guard_terminal");
+        let stop_pos = events
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    ProviderEvent::Stop {
+                        reason: StopReason::EndTurn
+                    }
+                )
+            })
+            .expect("Stop must be present");
+        assert!(thinking_pos < stop_pos);
+    }
 }
