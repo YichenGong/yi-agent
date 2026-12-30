@@ -1481,6 +1481,10 @@ impl Harness {
                 // 收到,自造第二份会投进没人听的通道。
                 lead_inbox: lead_inbox.clone(),
                 lead_action_inbox: lead_action_inbox.clone(),
+                // 测试里绝不 spawn 真实 daemon：钩子直接回错误，由 RPC 臂记 warn 并继续。
+                kanban_wake_override: Some(Arc::new(|_| {
+                    Err("test harness: daemon wake disabled".to_string())
+                })),
                 peer_inbox: peer_inbox.clone(),
                 peer_gate,
                 persistent_gate,
@@ -3093,6 +3097,7 @@ impl MergedHarness {
                 // 测试注入:同上,不拉起真实 daemon。
                 lead_inbox: crate::lead::LeadInbox::new(),
                 lead_action_inbox: crate::lead::LeadActionInbox::new(),
+                kanban_wake_override: None,
             },
             build_test_agent,
             Scope::Admin,

@@ -197,6 +197,8 @@ where
         // 重启自动续跑实验开关。每请求现读的闭包；运行期账本写盘与
         // `initialize` 能力位都经它。
         auto_resume_gate,
+        // 测试注入的看板唤醒钩子：`Some` 时后台拉起不 spawn 真实 daemon。
+        kanban_wake_override,
     } = attachments;
     // 活跃父来源表:一个进程一份。driver 在会话 attach / 每轮刷新后把发布器放进
     // 这里,resolver 优先读它;只有父不在本进程驱动时才冷读磁盘。
@@ -301,7 +303,8 @@ where
     // 进程级探测去重表：整个主循环共用一份，`model/probe` 与 `model/upsert`
     // 的后台探测都从这里 `try_begin`。只活在内存里，重启即清空。
     let probes = crate::rpc::model::ProbeRegistry::default();
-    let kanban_wakes = crate::kanban_wake::KanbanWakeRegistry::new();
+    let kanban_wakes =
+        crate::kanban_wake::KanbanWakeRegistry::with_wake_override(kanban_wake_override);
     // driver task 会 clone 该 sender 上报 turn 完成事件;主循环持有它,
     // 保证 `turn_rx` 不会提前关闭。
     let (turn_tx, mut turn_rx) = mpsc::channel::<TurnEvent>(64);
@@ -540,6 +543,17 @@ where
                 "upgraded kanban supervisor manifests to the built-in cli"
             );
         }
+    }
+
+    // 存量自愈：已有 `added.json` 但历史上漏登 `resident-daemons.json` 的项目，
+    // 在这里补登记，用户升级后无需手工改 JSON。幂等、失败不阻断启动。
+    let repaired =
+        crate::rpc::kanban::reconcile_added_resident_registrations(&orphan_projects, &resident_dir);
+    if repaired > 0 {
+        tracing::info!(
+            count = repaired,
+            "backfilled missing resident registrations for added kanban projects"
+        );
     }
 
     // 启动自动续跑（Spec §3.3.1）：在所有共享状态就绪后、进入 `select!` 主循环与

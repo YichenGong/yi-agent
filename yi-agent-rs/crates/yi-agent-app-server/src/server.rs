@@ -342,6 +342,9 @@ pub(crate) struct RuntimeAttachments {
     /// [`crate::auto_resume_gate::from_process_environment`]，测试注入
     /// [`crate::auto_resume_gate::constant`]。
     pub(crate) auto_resume_gate: crate::auto_resume_gate::AutoResumeGate,
+    /// 测试注入的看板唤醒钩子：`Some` 时 `kanban/add` 与 `kanban/board` 的
+    /// 后台拉起走它而不是 `spawn_detached` 真起 daemon。生产为 `None`。
+    pub(crate) kanban_wake_override: Option<crate::kanban_wake::KanbanWakeHook>,
     /// Where `preferences.json` lives, for the `onboarding_dismissed` marker.
     /// Injectable for the same reason `models_path` is: dismissing the first-run
     /// guide must never touch the developer's real preferences file.
