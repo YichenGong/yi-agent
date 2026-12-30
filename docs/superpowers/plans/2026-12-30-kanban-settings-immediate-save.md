@@ -29,7 +29,7 @@
 - Consumes: `ConcurrencyCalendar::from_global_patch_json(&self, value: &serde_json::Value) -> Result<Self, SettingsError>`
 - Produces: 同签名函数，支持 `default_max_tasks`、`windows`、`auto_merge` 任意子集 patch（省略或 `null` 保留 `self` 原值；非对象根值或显式非法字段返回 `Err(SettingsError)`）。
 
-- [ ] **Step 1: 在 `calendar.rs` 编写局部 patch 失败测试**
+- [x] **Step 1: 在 `calendar.rs` 编写局部 patch 失败测试**
 
 在 `yi-agent-rs/crates/yi-agent-kanban-core/src/calendar.rs` 的测试模块末尾新增单测 `from_global_patch_json_supports_partial_field_updates`：
 
@@ -98,12 +98,12 @@
     }
 ```
 
-- [ ] **Step 2: 运行测试确认当前失败**
+- [x] **Step 2: 运行测试确认当前失败**
 
 Run: `cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-kanban-core -E 'test(from_global_patch_json_supports_partial_field_updates)'`
 Expected: FAIL（当前 `from_global_patch_json` 要求 `default_max_tasks` 与 `windows` 必传）。
 
-- [ ] **Step 3: 更新 `from_global_patch_json` 实现**
+- [x] **Step 3: 更新 `from_global_patch_json` 实现**
 
 修改 `yi-agent-rs/crates/yi-agent-kanban-core/src/calendar.rs:347-383`：
 
@@ -159,14 +159,14 @@ Expected: FAIL（当前 `from_global_patch_json` 要求 `default_max_tasks` 与 
     }
 ```
 
-- [ ] **Step 4: 在 `yi-agent-app-server` 补充 `write_global_settings_in` 局部写入单测**
+- [x] **Step 4: 在 `yi-agent-app-server` 补充 `write_global_settings_in` 局部写入单测**
 
 在 `yi-agent-rs/crates/yi-agent-app-server/src/rpc/kanban/mod.rs` 的测试模块中添加单测 `write_global_settings_in_supports_partial_patch_and_updates_effective_limit`，验证：
 1. 先写入完整设置（`default_max_tasks: 3`, `windows: []`, `auto_merge: false`）。
 2. 仅传 `{ "auto_merge": true }`，断言返回 `auto_merge == true`、`default_max_tasks == 3`、`effective_limit == 3`。
 3. 再仅传 `{ "default_max_tasks": 0 }`，断言返回 `default_max_tasks == 0`、`auto_merge == true`、`effective_limit == 0`。
 
-- [ ] **Step 5: 运行 Rust 单测验证通过**
+- [x] **Step 5: 运行 Rust 单测验证通过**
 
 Run:
 ```bash
@@ -174,7 +174,7 @@ cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-kanban-core -E 't
 ```
 Expected: 全部 PASS。
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add yi-agent-rs/crates/yi-agent-kanban-core/src/calendar.rs yi-agent-rs/crates/yi-agent-app-server/src/rpc/kanban/mod.rs
@@ -197,7 +197,7 @@ git commit -m "feat(kanban): allow partial field patches in global settings writ
   - `export function validateKanbanWindows(windows: readonly KanbanConcurrencyWindow[]): string | null`
   - `export async function writeKanbanSettingsPatch(call: KanbanSettingsCall, patch: KanbanSettingsPatch): Promise<KanbanConcurrencySettings>`
 
-- [ ] **Step 1: 在 `desktop/src/lib/kanbanSettings.test.ts` 编写失败测试**
+- [x] **Step 1: 在 `desktop/src/lib/kanbanSettings.test.ts` 编写失败测试**
 
 在 `desktop/src/lib/kanbanSettings.test.ts` 导入 `validateDefaultMaxTasks`、`validateKanbanWindows`、`writeKanbanSettingsPatch`，新增测试：
 
@@ -246,12 +246,12 @@ describe("granular validators and partial patch write", () => {
 });
 ```
 
-- [ ] **Step 2: 运行测试确认失败**
+- [x] **Step 2: 运行测试确认失败**
 
 Run: `cd desktop && npx vitest run src/lib/kanbanSettings.test.ts`
 Expected: FAIL（新增导出尚不存在）。
 
-- [ ] **Step 3: 实现 `desktop/src/lib/kanbanSettings.ts` 的拆分校验与局部写入**
+- [x] **Step 3: 实现 `desktop/src/lib/kanbanSettings.ts` 的拆分校验与局部写入**
 
 1. 在 `KanbanSettingsDraft` 下方新增：
 ```ts
@@ -326,12 +326,12 @@ export async function writeKanbanSettings(
 }
 ```
 
-- [ ] **Step 4: 运行测试验证通过**
+- [x] **Step 4: 运行测试验证通过**
 
 Run: `cd desktop && npx vitest run src/lib/kanbanSettings.test.ts`
 Expected: 全部 PASS。
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add desktop/src/lib/kanbanSettings.ts desktop/src/lib/kanbanSettings.test.ts
@@ -350,7 +350,7 @@ git commit -m "feat(desktop): add partial patch write and granular kanban settin
 - Consumes: Task 2 导出的 `validateDefaultMaxTasks`、`validateKanbanWindows`、`writeKanbanSettingsPatch`。
 - Produces: `SettingsKanbanTab` 组件（props 签名 `{ call: KanbanSettingsCall; isMobile?: boolean }` 保持不变）。
 
-- [ ] **Step 1: 在 `SettingsKanbanTab.test.tsx` 更新并新增交互测试**
+- [x] **Step 1: 在 `SettingsKanbanTab.test.tsx` 更新并新增交互测试**
 
 调整原本依赖「点击自动合并/改默认并发数后再点保存」的旧断言，并补齐以下关键场景测试：
 1. **自动合并即时生效**：点击「自动合并」立即调用 `kanban/settingsWrite` 并仅发送 `{ auto_merge: true }`，底部「保存」按钮仍为禁用；写入失败时复选框回滚为 `false` 并在自动合并区域就地显示 `role="alert"` 错误。
@@ -363,12 +363,12 @@ git commit -m "feat(desktop): add partial patch write and granular kanban settin
    - 将「默认并发数」输入非法值 `""` 后点击底部「保存」，时段规则依然能正常发出 `{ windows: [...] }` 并保存成功。
 4. **连续点击串行化**：用延迟 Promise 模拟第一次 `auto_merge: true` 尚未返回时再次点击取消 `auto_merge: false`，验证第二次请求在第一次 resolve 后才发出，最终复选框状态为 `false`。
 
-- [ ] **Step 2: 运行测试确认失败**
+- [x] **Step 2: 运行测试确认失败**
 
 Run: `cd desktop && npx vitest run src/components/SettingsKanbanTab.test.tsx`
 Expected: FAIL（当前自动合并与默认并发数仍需点「保存」）。
 
-- [ ] **Step 3: 重构 `desktop/src/components/SettingsKanbanTab.tsx`**
+- [x] **Step 3: 重构 `desktop/src/components/SettingsKanbanTab.tsx`**
 
 核心实现要点：
 1. 引入 `useRef`，维护：
@@ -400,7 +400,7 @@ Expected: FAIL（当前自动合并与默认并发数仍需点「保存」）。
    - 「自动合并」卡片内就地渲染 `autoMergeError`（`role="alert"`）；
    - 「时段并发规则」底部保留「保存」按钮（`disabled={windowsSaving || !windowsDirty}`）、`windowsToast` 与 `windowsError`（`role="alert"`）。
 
-- [ ] **Step 4: 运行前端测试与构建检查**
+- [x] **Step 4: 运行前端测试与构建检查**
 
 Run:
 ```bash
@@ -409,7 +409,7 @@ cd desktop && npx vitest run src/lib/kanbanSettings.test.ts src/components/Setti
 （若 `package.json` 无 `typecheck` 脚本则跑 `npx tsc --noEmit`。）
 Expected: 全部 PASS，无类型错误。
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add desktop/src/components/SettingsKanbanTab.tsx desktop/src/components/SettingsKanbanTab.test.tsx
@@ -423,7 +423,7 @@ git commit -m "feat(desktop): auto-save kanban auto_merge and default_max_tasks 
 **Files:**
 - Verify only（不改业务逻辑；如 `docs/project-management/` 有对应进度项则按需同步更新）
 
-- [ ] **Step 1: 运行 Rust 格式化与快速门禁**
+- [x] **Step 1: 运行 Rust 格式化与快速门禁**
 
 Run:
 ```bash
@@ -431,7 +431,7 @@ cd yi-agent-rs && cargo fmt --all && just ci-fast
 ```
 Expected: 全绿。
 
-- [ ] **Step 2: 运行桌面端完整相关测试**
+- [x] **Step 2: 运行桌面端完整相关测试**
 
 Run:
 ```bash
@@ -439,6 +439,6 @@ cd desktop && npx vitest run src/lib/kanbanSettings.test.ts src/components/Setti
 ```
 Expected: 全绿。
 
-- [ ] **Step 3: 合并前完整 CI 验证**
+- [x] **Step 3: 合并前完整 CI 验证**
 
 按 `CLAUDE.md` 规范在合并到 `main` 前跑 `cd yi-agent-rs && just ci` 确认全绿。

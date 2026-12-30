@@ -53,6 +53,9 @@ export interface KanbanSettingsDraft {
   auto_merge: boolean;
 }
 
+/** 局部补丁：只传本次改动的区块，未传字段由后端保留现值。 */
+export type KanbanSettingsPatch = Partial<KanbanSettingsDraft>;
+
 /** 设置页注入的 RPC 调用签名；默认实现由外层把 `request` 包一层即可。 */
 export type KanbanSettingsCall = (
   method: "kanban/settingsRead" | "kanban/settingsWrite",
@@ -149,17 +152,19 @@ function isTaskLimit(value: unknown): value is number {
   );
 }
 
-/**
- * 校验一份待写入设置。合法返回 `null`，否则返回一条可直接展示给用户的中文原因。
- *
- * 只做**结构性**校验（范围、格式、空星期、`start < end`）；业务上是否冲突
- * （窗口重叠、覆盖不全）交给用户判断，不在这里代替他们做决定。
- */
-export function validateKanbanSettings(draft: KanbanSettingsDraft): string | null {
-  if (!isTaskLimit(draft.default_max_tasks)) {
+/** 校验默认并发数（0..=65535 整数）。 */
+export function validateDefaultMaxTasks(value: number): string | null {
+  if (!isTaskLimit(value)) {
     return t("settings.kanban.invalid.default");
   }
-  for (const [index, window] of draft.windows.entries()) {
+  return null;
+}
+
+/** 校验时段并发规则列表。 */
+export function validateKanbanWindows(
+  windows: readonly KanbanConcurrencyWindow[],
+): string | null {
+  for (const [index, window] of windows.entries()) {
     const n = index + 1;
     if (parseDays(window.days).every((day) => !day)) {
       return t("settings.kanban.invalid.days", { n });
@@ -179,6 +184,16 @@ export function validateKanbanSettings(draft: KanbanSettingsDraft): string | nul
     }
   }
   return null;
+}
+
+/**
+ * 校验一份待写入设置。合法返回 `null`，否则返回一条可直接展示给用户的中文原因。
+ *
+ * 只做**结构性**校验（范围、格式、空星期、`start < end`）；业务上是否冲突
+ * （窗口重叠、覆盖不全）交给用户判断，不在这里代替他们做决定。
+ */
+export function validateKanbanSettings(draft: KanbanSettingsDraft): string | null {
+  return validateDefaultMaxTasks(draft.default_max_tasks) ?? validateKanbanWindows(draft.windows);
 }
 
 /** 对象且非数组才可能是窗口条目。 */
@@ -257,15 +272,27 @@ export async function readKanbanSettings(
   return parseKanbanSettings(raw);
 }
 
-/** 写回设置并用后端回执刷新界面（以服务端为准，避免乐观更新掩盖校验差异）。 */
+/** 按局部补丁写回设置并用后端回执刷新对应字段与实时负载。 */
+export async function writeKanbanSettingsPatch(
+  call: KanbanSettingsCall,
+  patch: KanbanSettingsPatch,
+): Promise<KanbanConcurrencySettings> {
+  const params: Record<string, unknown> = {};
+  if (patch.default_max_tasks !== undefined) params.default_max_tasks = patch.default_max_tasks;
+  if (patch.windows !== undefined) params.windows = patch.windows;
+  if (patch.auto_merge !== undefined) params.auto_merge = patch.auto_merge;
+  const raw = await call("kanban/settingsWrite", params);
+  return parseKanbanSettings(raw);
+}
+
+/** 写回全量设置并用后端回执刷新界面（以服务端为准，避免乐观更新掩盖校验差异）。 */
 export async function writeKanbanSettings(
   call: KanbanSettingsCall,
   draft: KanbanSettingsDraft,
 ): Promise<KanbanConcurrencySettings> {
-  const raw = await call("kanban/settingsWrite", {
+  return writeKanbanSettingsPatch(call, {
     default_max_tasks: draft.default_max_tasks,
     windows: draft.windows,
     auto_merge: draft.auto_merge,
   });
-  return parseKanbanSettings(raw);
 }

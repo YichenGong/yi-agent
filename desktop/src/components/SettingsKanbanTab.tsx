@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../lib/i18n";
 import { Checkbox } from "../ui/Checkbox";
 import {
@@ -6,12 +6,13 @@ import {
   parseDays,
   readKanbanSettings,
   renderDays,
-  validateKanbanSettings,
+  validateDefaultMaxTasks,
+  validateKanbanWindows,
   weekdayLabel,
-  writeKanbanSettings,
+  writeKanbanSettingsPatch,
   type KanbanConcurrencySettings,
+  type KanbanConcurrencyWindow,
   type KanbanSettingsCall,
-  type KanbanSettingsDraft,
 } from "../lib/kanbanSettings";
 
 /** 表单里一条时段的可编辑形态：数字与时间都以字符串保存，保留用户原始输入。 */
@@ -23,24 +24,11 @@ interface EditableWindow {
   max_tasks: string;
 }
 
-/** 整个表单的可编辑形态。 */
-interface EditableSettings {
-  default_max_tasks: string;
-  auto_merge: boolean;
-  windows: EditableWindow[];
-}
-
 /** 后端算出的只读观测值，刷新只影响这一块，不动正在编辑的表单。 */
 interface LiveLoad {
   effective_limit: number;
   running_sessions: number;
 }
-
-const EMPTY_DRAFT: EditableSettings = {
-  default_max_tasks: "3",
-  auto_merge: false,
-  windows: [],
-};
 
 /** 新增时段的默认值，与短任务说明保持一致。 */
 const NEW_WINDOW: EditableWindow = {
@@ -62,47 +50,37 @@ function errText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-/** 把服务端设置收敛成可编辑表单。 */
-function toDraft(settings: KanbanConcurrencySettings): EditableSettings {
-  return {
-    default_max_tasks: String(settings.default_max_tasks),
-    auto_merge: settings.auto_merge,
-    windows: settings.windows.map((window) => ({
-      days: window.days,
-      start: window.start,
-      end: window.end,
-      all_day: window.all_day,
-      max_tasks: String(window.max_tasks),
-    })),
-  };
+/** 把服务端时段收敛成可编辑形态。 */
+function toEditableWindows(
+  windows: readonly KanbanConcurrencyWindow[],
+): EditableWindow[] {
+  return windows.map((window) => ({
+    days: window.days,
+    start: window.start,
+    end: window.end,
+    all_day: window.all_day,
+    max_tasks: String(window.max_tasks),
+  }));
 }
 
-/** 把可编辑表单转成后端载荷。仅在校验通过后调用。 */
-function toPayload(draft: EditableSettings): KanbanSettingsDraft {
-  return {
-    default_max_tasks: toCount(draft.default_max_tasks),
-    auto_merge: draft.auto_merge,
-    windows: draft.windows.map((window) => ({
-      days: window.days,
-      start: window.start,
-      end: window.end,
-      all_day: window.all_day,
-      max_tasks: toCount(window.max_tasks),
-    })),
-  };
-}
-
-/** 判断表单是否偏离了上次读/存时的快照。 */
-function isDirty(draft: EditableSettings, saved: EditableSettings): boolean {
-  return JSON.stringify(draft) !== JSON.stringify(saved);
+/** 把可编辑时段转成后端载荷。仅在窗口校验通过后调用。 */
+function toWindowPayloads(windows: readonly EditableWindow[]): KanbanConcurrencyWindow[] {
+  return windows.map((window) => ({
+    days: window.days,
+    start: window.start,
+    end: window.end,
+    all_day: window.all_day,
+    max_tasks: toCount(window.max_tasks),
+  }));
 }
 
 /**
  * 「看板」设置页：按服务机器本地时间给看板任务分配并发额度。
  *
- * 数据全部走宿主接缝（`kanban/settingsRead` / `kanban/settingsWrite`）。校验在
- * 客户端先跑一遍（见 `lib/kanbanSettings`），失败时保留用户输入并把原因就地
- * 展示，绝不清空表单——这些人正在调的是会影响真实任务的参数。
+ * 数据全部走宿主接缝（`kanban/settingsRead` / `kanban/settingsWrite`）。三个区块
+ * 各自独立保存：自动合并点击即生效、默认并发数在失焦 / 回车时生效、时段规则
+ * 仍由底部「保存」按钮显式提交。所有写入都过同一条 Promise 队列串行执行，避免
+ * 快速连点让后发请求被先发请求的回执覆盖。
  */
 export function SettingsKanbanTab({
   call,
@@ -111,25 +89,83 @@ export function SettingsKanbanTab({
   call: KanbanSettingsCall;
   isMobile?: boolean;
 }) {
-  const [draft, setDraft] = useState<EditableSettings>(EMPTY_DRAFT);
-  const [saved, setSaved] = useState<EditableSettings>(EMPTY_DRAFT);
+  // 负载
   const [live, setLive] = useState<LiveLoad>({ effective_limit: 0, running_sessions: 0 });
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+
+  // 默认并发数
+  const [defaultMaxTasksDraft, setDefaultMaxTasksDraft] = useState("3");
+  const [defaultError, setDefaultError] = useState<string | null>(null);
+  const [defaultSaving, setDefaultSaving] = useState(false);
+
+  // 自动合并
+  const [autoMerge, setAutoMerge] = useState(false);
+  const [autoMergeError, setAutoMergeError] = useState<string | null>(null);
+  const [autoMergeSaving, setAutoMergeSaving] = useState(false);
+
+  // 时段规则
+  const [savedWindows, setSavedWindows] = useState<EditableWindow[]>([]);
+  const [windowsDraft, setWindowsDraft] = useState<EditableWindow[]>([]);
+  const [windowsSaving, setWindowsSaving] = useState(false);
+  const [windowsError, setWindowsError] = useState<string | null>(null);
+  const [windowsToast, setWindowsToast] = useState<string | null>(null);
+
+  // 加载
   const [loading, setLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [toast, setToast] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   // 译函数叫 `tr`：下面的时段循环里 `t` 已被局部变量占用。
   const { t: tr } = useI18n();
 
   const touch = isMobile ? "min-h-11" : "";
 
-  const applySettings = useCallback((settings: KanbanConcurrencySettings) => {
-    const next = toDraft(settings);
-    setDraft(next);
-    setSaved(next);
+  const mountedRef = useRef(true);
+  const writeQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const savedAutoMergeRef = useRef(false);
+  const savedDefaultRef = useRef(3);
+  const lastRequestedDefaultRef = useRef<number | null>(null);
+  const defaultDraftRef = useRef("3");
+  const autoMergePendingRef = useRef(0);
+  const defaultPendingRef = useRef(0);
+  const autoMergeLatestRef = useRef(0);
+  const defaultLatestRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  /** 串行执行写入：单个任务失败只影响自己，不阻塞后续排队的写入。 */
+  const enqueueWrite = useCallback((run: () => Promise<void>) => {
+    const next = writeQueueRef.current.then(run, run).catch(() => {
+      // 各任务的错误都在 run 内部就地落成区块错误，这里只兜底保证队尾不 reject。
+    });
+    writeQueueRef.current = next;
+    return next;
+  }, []);
+
+  /** 初始加载与失败重试时用服务端整份设置播种三个区块。 */
+  const applyFullSettings = useCallback((settings: KanbanConcurrencySettings) => {
+    const editableWindows = toEditableWindows(settings.windows);
+    setDefaultMaxTasksDraft(String(settings.default_max_tasks));
+    defaultDraftRef.current = String(settings.default_max_tasks);
+    savedDefaultRef.current = settings.default_max_tasks;
+    lastRequestedDefaultRef.current = null;
+    setDefaultError(null);
+    // 让重新读取之前还在路上的写入回执失效，避免旧值盖回刚读到的服务端设置。
+    defaultLatestRef.current += 1;
+    setAutoMerge(settings.auto_merge);
+    savedAutoMergeRef.current = settings.auto_merge;
+    setAutoMergeError(null);
+    autoMergeLatestRef.current += 1;
+    setWindowsDraft(editableWindows);
+    setSavedWindows(editableWindows);
+    setWindowsError(null);
+    setWindowsToast(null);
     setLive({
       effective_limit: settings.effective_limit,
       running_sessions: settings.running_sessions,
@@ -140,22 +176,22 @@ export function SettingsKanbanTab({
     async (isCancelled?: () => boolean) => {
       setLoading(true);
       setLoadFailed(false);
-      setError(null);
+      setLoadError(null);
       try {
         const settings = await readKanbanSettings(call);
         if (isCancelled?.()) return;
-        applySettings(settings);
+        applyFullSettings(settings);
       } catch (e) {
         if (isCancelled?.()) return;
         // 读不到服务端设置时绝不能退化成可编辑的空表单：那会让一次保存把真实
         // 时段规则整片抹掉。改为阻断表单，只给重新读取。
-        setError(tr("settings.kanban.loadFailed", { message: errText(e) }));
+        setLoadError(tr("settings.kanban.loadFailed", { message: errText(e) }));
         setLoadFailed(true);
       } finally {
         if (!isCancelled?.()) setLoading(false);
       }
     },
-    [applySettings, call],
+    [applyFullSettings, call],
   );
 
   useEffect(() => {
@@ -169,34 +205,129 @@ export function SettingsKanbanTab({
   /** 刷新只更新负载数字；用户还没保存的编辑保持原样。 */
   const refresh = async () => {
     setRefreshing(true);
-    setError(null);
+    setRefreshError(null);
     try {
       const settings = await readKanbanSettings(call);
+      if (!mountedRef.current) return;
       setLive({
         effective_limit: settings.effective_limit,
         running_sessions: settings.running_sessions,
       });
     } catch (e) {
-      setError(tr("settings.kanban.refreshFailed", { message: errText(e) }));
+      if (!mountedRef.current) return;
+      setRefreshError(tr("settings.kanban.refreshFailed", { message: errText(e) }));
     } finally {
-      setRefreshing(false);
+      if (mountedRef.current) setRefreshing(false);
     }
   };
 
-  const dirty = useMemo(() => isDirty(draft, saved), [draft, saved]);
+  const applyLive = (settings: KanbanConcurrencySettings) => {
+    setLive({
+      effective_limit: settings.effective_limit,
+      running_sessions: settings.running_sessions,
+    });
+  };
+
+  /** 默认并发数：失焦 / 回车时校验并只提交 `{ default_max_tasks }`。 */
+  const commitDefaultMaxTasks = () => {
+    const parsed = toCount(defaultMaxTasksDraft);
+    const problem = validateDefaultMaxTasks(parsed);
+    if (problem) {
+      setDefaultError(problem);
+      return;
+    }
+    // 与「最新意图值」比较，而不是服务端确认值：写入还在路上时用户改回旧值
+    // 仍需排队补一次写，否则回执落地后服务端与输入框会悄悄分叉。
+    const effectiveDefault = lastRequestedDefaultRef.current ?? savedDefaultRef.current;
+    if (parsed === effectiveDefault) {
+      setDefaultError(null);
+      return;
+    }
+    lastRequestedDefaultRef.current = parsed;
+    setDefaultError(null);
+    defaultPendingRef.current += 1;
+    defaultLatestRef.current += 1;
+    const ticket = defaultLatestRef.current;
+    setDefaultSaving(true);
+    void enqueueWrite(async () => {
+      try {
+        const settings = await writeKanbanSettingsPatch(call, {
+          default_max_tasks: parsed,
+        });
+        if (!mountedRef.current) return;
+        savedDefaultRef.current = settings.default_max_tasks;
+        if (lastRequestedDefaultRef.current === parsed) lastRequestedDefaultRef.current = null;
+        if (ticket === defaultLatestRef.current) {
+          // 写还在路上时用户可能已经改了输入框：只在框里仍是本次提交的
+          // 那个值时，才用服务端回执回填，避免把正在输入的新值冲掉。
+          if (toCount(defaultDraftRef.current) === parsed) {
+            setDefaultMaxTasksDraft(String(settings.default_max_tasks));
+            defaultDraftRef.current = String(settings.default_max_tasks);
+          }
+          setDefaultError(null);
+        }
+        applyLive(settings);
+      } catch (e) {
+        if (!mountedRef.current) return;
+        // 失败保留用户输入，并把去重标记复位，允许原值重试。
+        if (lastRequestedDefaultRef.current === parsed) lastRequestedDefaultRef.current = null;
+        if (ticket === defaultLatestRef.current) {
+          setDefaultError(tr("settings.kanban.saveFailed", { message: errText(e) }));
+        }
+      } finally {
+        defaultPendingRef.current -= 1;
+        if (mountedRef.current) setDefaultSaving(defaultPendingRef.current > 0);
+      }
+    });
+  };
+
+  /** 自动合并：点击立即只提交 `{ auto_merge }`，失败回滚到服务端确认值。 */
+  const toggleAutoMerge = (next: boolean) => {
+    setAutoMerge(next);
+    setAutoMergeError(null);
+    autoMergePendingRef.current += 1;
+    autoMergeLatestRef.current += 1;
+    const ticket = autoMergeLatestRef.current;
+    setAutoMergeSaving(true);
+    void enqueueWrite(async () => {
+      try {
+        const settings = await writeKanbanSettingsPatch(call, { auto_merge: next });
+        if (!mountedRef.current) return;
+        savedAutoMergeRef.current = settings.auto_merge;
+        if (ticket === autoMergeLatestRef.current) {
+          setAutoMerge(settings.auto_merge);
+          setAutoMergeError(null);
+        }
+        applyLive(settings);
+      } catch (e) {
+        if (!mountedRef.current) return;
+        // 只有最新一次点击的回滚与报错才会落屏，避免旧失败盖掉新状态。
+        if (ticket === autoMergeLatestRef.current) {
+          setAutoMerge(savedAutoMergeRef.current);
+          setAutoMergeError(tr("settings.kanban.saveFailed", { message: errText(e) }));
+        }
+      } finally {
+        autoMergePendingRef.current -= 1;
+        if (mountedRef.current) setAutoMergeSaving(autoMergePendingRef.current > 0);
+      }
+    });
+  };
+
+  const windowsDirty = useMemo(
+    () => JSON.stringify(windowsDraft) !== JSON.stringify(savedWindows),
+    [windowsDraft, savedWindows],
+  );
 
   const updateWindow = (index: number, patch: Partial<EditableWindow>) => {
-    setDraft((prev) => ({
-      ...prev,
-      windows: prev.windows.map((window, i) => (i === index ? { ...window, ...patch } : window)),
-    }));
-    setToast(null);
+    setWindowsDraft((prev) =>
+      prev.map((window, i) => (i === index ? { ...window, ...patch } : window)),
+    );
+    setWindowsToast(null);
   };
 
   const toggleDay = (index: number, dayIndex: number) => {
-    setDraft((prev) => ({
-      ...prev,
-      windows: prev.windows.map((window, i) => {
+    setWindowsDraft((prev) =>
+      prev.map((window, i) => {
         if (i !== index) return window;
         const flags = parseDays(window.days);
         flags[dayIndex] = !flags[dayIndex];
@@ -204,57 +335,61 @@ export function SettingsKanbanTab({
         if (flags.every((day) => !day)) return window;
         return { ...window, days: renderDays(flags) };
       }),
-    }));
-    setToast(null);
+    );
+    setWindowsToast(null);
   };
 
   const moveWindow = (index: number, direction: -1 | 1) => {
-    setDraft((prev) => {
+    setWindowsDraft((prev) => {
       const target = index + direction;
-      if (target < 0 || target >= prev.windows.length) return prev;
-      const windows = [...prev.windows];
+      if (target < 0 || target >= prev.length) return prev;
+      const windows = [...prev];
       const [moved] = windows.splice(index, 1);
       windows.splice(target, 0, moved);
-      return { ...prev, windows };
+      return windows;
     });
-    setToast(null);
+    setWindowsToast(null);
   };
 
   const removeWindow = (index: number) => {
-    setDraft((prev) => ({
-      ...prev,
-      windows: prev.windows.filter((_, i) => i !== index),
-    }));
-    setToast(null);
+    setWindowsDraft((prev) => prev.filter((_, i) => i !== index));
+    setWindowsToast(null);
   };
 
   const addWindow = () => {
-    setDraft((prev) => ({ ...prev, windows: [...prev.windows, { ...NEW_WINDOW }] }));
-    setToast(null);
+    setWindowsDraft((prev) => [...prev, { ...NEW_WINDOW }]);
+    setWindowsToast(null);
   };
 
-  const save = async () => {
-    const payload = toPayload(draft);
-    const problem = validateKanbanSettings(payload);
+  const saveWindows = () => {
+    const payload = toWindowPayloads(windowsDraft);
+    const problem = validateKanbanWindows(payload);
     if (problem) {
-      setToast(null);
-      setError(problem);
+      setWindowsToast(null);
+      setWindowsError(problem);
       return;
     }
 
-    setSaving(true);
-    setError(null);
-    setToast(null);
-    try {
-      const settings = await writeKanbanSettings(call, payload);
-      applySettings(settings);
-      setToast(tr("settings.kanban.saved"));
-    } catch (e) {
-      // 失败时不动 draft：用户刚填的值必须留在屏幕上。
-      setError(tr("settings.kanban.saveFailed", { message: errText(e) }));
-    } finally {
-      setSaving(false);
-    }
+    setWindowsError(null);
+    setWindowsToast(null);
+    setWindowsSaving(true);
+    void enqueueWrite(async () => {
+      try {
+        const settings = await writeKanbanSettingsPatch(call, { windows: payload });
+        if (!mountedRef.current) return;
+        const next = toEditableWindows(settings.windows);
+        setSavedWindows(next);
+        setWindowsDraft(next);
+        applyLive(settings);
+        setWindowsToast(tr("settings.kanban.saved"));
+      } catch (e) {
+        if (!mountedRef.current) return;
+        // 失败时不动草稿：用户刚填的值必须留在屏幕上。
+        setWindowsError(tr("settings.kanban.saveFailed", { message: errText(e) }));
+      } finally {
+        if (mountedRef.current) setWindowsSaving(false);
+      }
+    });
   };
 
   if (loading)
@@ -269,7 +404,7 @@ export function SettingsKanbanTab({
       <section className="p-5">
         <div className="rounded-md border border-line bg-panel p-4">
           <p role="alert" className="text-sm text-fg">
-            {error ?? tr("settings.kanban.loadFailedFallback")}
+            {loadError ?? tr("settings.kanban.loadFailedFallback")}
           </p>
           <button
             type="button"
@@ -312,49 +447,72 @@ export function SettingsKanbanTab({
         >
           {tr("settings.kanban.refresh")}
         </button>
+        {refreshError && (
+          <p role="alert" className="mt-3 text-xs text-fg">
+            {refreshError}
+          </p>
+        )}
       </div>
 
       <h2 className="mt-8 text-sm font-medium text-fg">
         {tr("settings.kanban.default.title")}
       </h2>
-      <div className="mt-3 rounded-md border border-line bg-panel p-4">
+      <div
+        className="mt-3 rounded-md border border-line bg-panel p-4"
+        aria-busy={defaultSaving}
+      >
         <input
           type="number"
           aria-label={tr("settings.kanban.default.aria")}
           min={0}
           max={65535}
           step={1}
-          value={draft.default_max_tasks}
+          value={defaultMaxTasksDraft}
           onChange={(e) => {
-            setDraft((prev) => ({ ...prev, default_max_tasks: e.target.value }));
-            setToast(null);
+            setDefaultMaxTasksDraft(e.target.value);
+            defaultDraftRef.current = e.target.value;
+            setDefaultError(null);
+          }}
+          onBlur={() => commitDefaultMaxTasks()}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") commitDefaultMaxTasks();
           }}
           className={`w-32 rounded border border-line bg-surface px-3 py-1.5 text-sm text-fg ${touch}`}
         />
         <p className="mt-3 text-xs text-fg-subtle">
           {tr("settings.kanban.default.hint")}
         </p>
+        {defaultError && (
+          <p role="alert" className="mt-3 text-xs text-fg">
+            {defaultError}
+          </p>
+        )}
       </div>
 
       <h2 className="mt-8 text-sm font-medium text-fg">
         {tr("settings.kanban.autoMerge.title")}
       </h2>
-      <div className="mt-3 rounded-md border border-line bg-panel p-4">
+      <div
+        className="mt-3 rounded-md border border-line bg-panel p-4"
+        aria-busy={autoMergeSaving}
+      >
         <label className="flex cursor-pointer select-none items-center gap-2 text-sm text-fg">
           <Checkbox
             aria-label={tr("settings.kanban.autoMerge.label")}
-            checked={draft.auto_merge}
+            checked={autoMerge}
             touchTarget={isMobile}
-            onChange={(next) => {
-              setDraft((prev) => ({ ...prev, auto_merge: next }));
-              setToast(null);
-            }}
+            onChange={(next) => toggleAutoMerge(next)}
           />
           {tr("settings.kanban.autoMerge.label")}
         </label>
         <p className="mt-3 text-xs text-fg-subtle">
           {tr("settings.kanban.autoMerge.hint")}
         </p>
+        {autoMergeError && (
+          <p role="alert" className="mt-3 text-xs text-fg">
+            {autoMergeError}
+          </p>
+        )}
       </div>
 
       <h2 className="mt-8 text-sm font-medium text-fg">
@@ -365,7 +523,7 @@ export function SettingsKanbanTab({
       </p>
 
       <div className="mt-3 flex flex-col gap-3">
-        {draft.windows.map((window, index) => {
+        {windowsDraft.map((window, index) => {
           const flags = parseDays(window.days);
           const n = index + 1;
           return (
@@ -387,7 +545,7 @@ export function SettingsKanbanTab({
                   <button
                     type="button"
                     aria-label={tr("settings.kanban.window.moveDown", { n })}
-                    disabled={index === draft.windows.length - 1}
+                    disabled={index === windowsDraft.length - 1}
                     onClick={() => moveWindow(index, 1)}
                     className={`rounded border border-line-strong px-3 py-1 text-xs text-fg disabled:opacity-40 ${touch}`}
                   >
@@ -496,22 +654,22 @@ export function SettingsKanbanTab({
       <div className="mt-8 flex flex-wrap items-center gap-3 border-t border-line pt-4">
         <button
           type="button"
-          onClick={() => void save()}
-          disabled={saving || !dirty}
+          onClick={saveWindows}
+          disabled={windowsSaving || !windowsDirty}
           className={`rounded bg-raised px-4 py-1.5 text-sm text-fg disabled:opacity-50 ${touch}`}
         >
-          {saving ? tr("settings.kanban.saving") : tr("settings.kanban.save")}
+          {windowsSaving ? tr("settings.kanban.saving") : tr("settings.kanban.save")}
         </button>
-        {toast && (
+        {windowsToast && (
           <span role="status" className="text-xs text-fg-muted">
-            {toast}
+            {windowsToast}
           </span>
         )}
       </div>
 
-      {error && (
+      {windowsError && (
         <p role="alert" className="mt-3 text-xs text-fg">
-          {error}
+          {windowsError}
         </p>
       )}
     </section>

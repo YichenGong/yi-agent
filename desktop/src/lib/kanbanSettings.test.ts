@@ -4,8 +4,11 @@ import {
   parseKanbanSettings,
   readKanbanSettings,
   renderDays,
+  validateDefaultMaxTasks,
   validateKanbanSettings,
+  validateKanbanWindows,
   writeKanbanSettings,
+  writeKanbanSettingsPatch,
 } from "./kanbanSettings";
 
 describe("kanbanSettings days helpers", () => {
@@ -211,5 +214,48 @@ describe("parseKanbanSettings round-trips", () => {
     expect(parsed.windows).toEqual([
       { days: "Mon", start: "00:00", end: "09:00", all_day: false, max_tasks: 2 },
     ]);
+  });
+});
+
+describe("granular validators and partial patch write", () => {
+  it("validates default_max_tasks and windows independently", () => {
+    expect(validateDefaultMaxTasks(0)).toBeNull();
+    expect(validateDefaultMaxTasks(65535)).toBeNull();
+    expect(validateDefaultMaxTasks(-1)).toContain("默认并发数");
+    expect(validateDefaultMaxTasks(Number.NaN)).toContain("默认并发数");
+
+    expect(
+      validateKanbanWindows([
+        { days: "Mon-Fri", start: "00:00", end: "09:00", all_day: false, max_tasks: 5 },
+      ]),
+    ).toBeNull();
+    expect(
+      validateKanbanWindows([
+        { days: "Mon", start: "12:00", end: "09:00", all_day: false, max_tasks: 2 },
+      ]),
+    ).toContain("早于结束时间");
+  });
+
+  it("sends only defined keys in writeKanbanSettingsPatch", async () => {
+    const call = vi.fn().mockResolvedValue({
+      default_max_tasks: 3,
+      windows: [],
+      auto_merge: true,
+      effective_limit: 3,
+      running_sessions: 0,
+    });
+
+    await writeKanbanSettingsPatch(call, { auto_merge: true });
+    expect(call).toHaveBeenLastCalledWith("kanban/settingsWrite", { auto_merge: true });
+
+    await writeKanbanSettingsPatch(call, { default_max_tasks: 0 });
+    expect(call).toHaveBeenLastCalledWith("kanban/settingsWrite", { default_max_tasks: 0 });
+
+    await writeKanbanSettingsPatch(call, {
+      windows: [{ days: "Sat,Sun", start: "00:00", end: "24:00", all_day: true, max_tasks: 8 }],
+    });
+    expect(call).toHaveBeenLastCalledWith("kanban/settingsWrite", {
+      windows: [{ days: "Sat,Sun", start: "00:00", end: "24:00", all_day: true, max_tasks: 8 }],
+    });
   });
 });
