@@ -295,7 +295,22 @@ impl BoardService {
                 // 所以这里的 objective 永远是实现卡文案；合并轮文案由
                 // `promote_merge_queue` 的 `queued_merge_objective` 负责。
                 let objective = card
-                    .map(|card| crate::tick::engagement_objective_in(card, &self.state_dir))
+                    .map(|card| {
+                        let plan_path = crate::worktree::worktree_relative_doc_path(
+                            &self.project_root,
+                            &card.plan_path,
+                        );
+                        let spec_path = crate::worktree::worktree_relative_doc_path(
+                            &self.project_root,
+                            &card.spec_path,
+                        );
+                        crate::tick::engagement_objective_for_paths_in(
+                            &plan_path,
+                            &spec_path,
+                            &card.id.0,
+                            &self.state_dir,
+                        )
+                    })
                     .unwrap_or_else(|| {
                         crate::tick::engagement_objective_for_paths_in(
                             "",
