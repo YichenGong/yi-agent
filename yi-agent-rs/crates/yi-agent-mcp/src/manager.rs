@@ -25,6 +25,8 @@ use yi_agent_core::{Tool, ToolRegistry, ToolResult, ToolSource};
 use crate::cache::{CacheLookup, CachedTool, McpCache, RETRY_AFTER_SECS, TTL_SECS};
 use crate::config::{McpConfig, ServerConfig, Transport};
 use crate::tool::McpTool;
+#[cfg(windows)]
+use crate::win_job;
 
 /// Upper bound on a single remote tool call.
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
