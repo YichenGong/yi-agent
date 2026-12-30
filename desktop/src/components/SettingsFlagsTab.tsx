@@ -165,7 +165,7 @@ export function SettingsFlagsTab({ call }: { call: FlagsCall }) {
                     onKeyDown={(event) => {
                       if (event.key === "Enter") void commitLeadLimit();
                     }}
-                    className="mt-1 w-24 rounded border border-line bg-base px-2 py-1 text-sm text-fg"
+                    className="mt-1 w-24 rounded border border-line bg-surface px-2 py-1 text-sm text-fg"
                   />
                   <p className="mt-1 text-xs text-fg-subtle">
                     {t("settings.flags.leadLimitHelp", {
