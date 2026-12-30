@@ -20,6 +20,7 @@ describe("markdownUrlTransform", () => {
     expect(markdownUrlTransform("javascript:alert(1)")).toBe("");
     expect(markdownUrlTransform("data:text/html,hi")).toBe("");
     expect(markdownUrlTransform("vbscript:msgbox(1)")).toBe("");
+    expect(markdownUrlTransform("java\tscript:alert(1)")).toBe("");
   });
 });
 
@@ -97,6 +98,8 @@ describe("parseInlineCodeFileRef", () => {
     expect(parseInlineCodeFileRef("git status", { workspaceRoot: root })).toBeNull();
     expect(parseInlineCodeFileRef("https://a.com/b.md", { workspaceRoot: root })).toBeNull();
     expect(parseInlineCodeFileRef("docs/superpowers/", { workspaceRoot: root })).toBeNull();
+    expect(parseInlineCodeFileRef("FOO=bar/baz", { workspaceRoot: root })).toBeNull();
+    expect(parseInlineCodeFileRef("key=docs/spec.md", { workspaceRoot: root })).toBeNull();
   });
 });
 
@@ -134,6 +137,13 @@ describe("derivePreferredWorktreeFromItems & dirNameOf", () => {
     expect(
       derivePreferredWorktreeFromItems(
         [{ type: "toolCall", name: "write", input: { path: "docs/spec.md" } }],
+        "/Users/dev/repo",
+      ),
+    ).toBeNull();
+    // workspaceRoot 已知时，根外仓库的 .worktrees 不应被采纳。
+    expect(
+      derivePreferredWorktreeFromItems(
+        [{ type: "toolCall", name: "write", input: { path: "/Users/dev/other/.worktrees/feat-x/a.md" } }],
         "/Users/dev/repo",
       ),
     ).toBeNull();

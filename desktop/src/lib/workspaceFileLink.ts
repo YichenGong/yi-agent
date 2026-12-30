@@ -39,7 +39,7 @@ const FILENAME_LINE = /^[^\s:]+:\d+(?::\d+)?$/;
 const LINE_SUFFIX = /:(\d+)(?::(\d+))?$/;
 
 const MAX_INLINE_LENGTH = 260;
-const INLINE_FORBIDDEN = /[\s|&;$<>*?(){}[\]"'`]/;
+const INLINE_FORBIDDEN = /[\s|&;$<>*?(){}=[\]"'`]/;
 const INLINE_EXTENSIONS = [
   ".md",
   ".mdx",
@@ -234,7 +234,9 @@ export function parseInlineCodeFileRef(
 export function markdownUrlTransform(url: string): string {
   const trimmed = url.trim();
   if (!trimmed) return "";
-  if (DANGEROUS_SCHEME.test(trimmed)) return "";
+  // 先剥掉 ASCII 控制字符再判协议，挡住 `java\tscript:` 这类混淆写法。
+  const cleaned = trimmed.replace(/[\u0000-\u001f\u007f]/g, "");
+  if (DANGEROUS_SCHEME.test(cleaned)) return "";
   if (FILENAME_LINE.test(trimmed)) return trimmed;
   if (
     trimmed.startsWith("#") ||
@@ -244,7 +246,7 @@ export function markdownUrlTransform(url: string): string {
   ) {
     return trimmed;
   }
-  const scheme = ANY_SCHEME.exec(trimmed);
+  const scheme = ANY_SCHEME.exec(cleaned);
   if (scheme) {
     return ALLOWED_SCHEMES.has(scheme[1].toLowerCase()) ? trimmed : "";
   }
@@ -274,11 +276,14 @@ function extractWorktreePrefix(rawPath: string, workspaceRoot: string | null): s
     const root = normalizeRoot(workspaceRoot);
     if (root && root !== "/" && path.startsWith(`${root}/`)) {
       path = path.slice(root.length + 1);
-    } else {
+    } else if (root === null) {
       const marker = "/.worktrees/";
       const idx = path.indexOf(marker);
       if (idx === -1) return null;
       path = path.slice(idx + 1);
+    } else {
+      // workspaceRoot 已知时，根外绝对路径不属于本工作区，不能从别的仓库里推断 worktree。
+      return null;
     }
   }
   while (path.startsWith("./")) path = path.slice(2);
