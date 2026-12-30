@@ -160,4 +160,4 @@ pub(crate) fn evict_idle_runtimes(
 ///
 /// 这个上限保护的是**后台标题任务**本身（不让它无限期挂着一个 task），与 turn
 /// 收尾无关——标题生成已不在收尾路径上，超时与否都不影响 turn 完成。
-pub(crate) const TITLE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const TITLE_TIMEOUT: Duration = Duration::from_secs(30);
