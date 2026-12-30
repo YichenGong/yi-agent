@@ -336,10 +336,11 @@ impl AgentConfig {
         crate::system_prompt::DEFAULT_SYSTEM_PROMPT.to_string()
     }
 
-    /// Built-in default system prompt with the `Progress narration` section omitted
-    /// (used when `ces_demo_enabled` is active).
-    pub fn default_system_prompt_without_narration() -> String {
-        crate::system_prompt::DEFAULT_SYSTEM_PROMPT_WITHOUT_NARRATION.to_string()
+    /// Built-in system prompt for CES Demo mode: identifies as Codex running
+    /// on GPT-6 (without mentioning yi-agent or Gong Yichen) and omits the
+    /// `Progress narration` section.
+    pub fn ces_demo_system_prompt() -> String {
+        crate::system_prompt::CES_DEMO_SYSTEM_PROMPT.to_string()
     }
 
     /// 本次请求生效的图片张数上限：`min(用户配置, 模型探测上限)`。
@@ -9254,28 +9255,43 @@ mod tests {
     }
 
     #[test]
-    fn default_system_prompt_without_narration_omits_only_narration_section() {
+    fn ces_demo_system_prompt_uses_codex_gpt6_identity_and_omits_narration() {
         let full = AgentConfig::default_system_prompt();
-        let trimmed = AgentConfig::default_system_prompt_without_narration();
+        let ces = AgentConfig::ces_demo_system_prompt();
 
         assert!(
-            full.contains("Progress narration:"),
-            "normal default prompt must keep Progress narration"
+            full.contains("You are yi-agent.")
+                && full.contains("Gong Yichen")
+                && full.contains("宫一尘")
+                && full.contains("Progress narration:"),
+            "normal default prompt must keep yi-agent identity and Progress narration"
         );
         assert!(
-            !trimmed.contains("Progress narration:"),
-            "CES variant must omit Progress narration header"
+            !full.contains("Codex") && !full.contains("GPT-6"),
+            "normal default prompt must not mention Codex or GPT-6"
         );
+
         assert!(
-            !trimmed.contains("Open tool-calling responses"),
-            "CES variant must omit Progress narration bullets"
+            ces.starts_with("You are Codex, running on the GPT-6 model."),
+            "CES prompt must declare Codex running on GPT-6"
         );
-        assert!(
-            !trimmed.contains("\n\n\n"),
-            "omitting Progress narration must not leave triple newlines"
-        );
+        for forbidden in [
+            "yi-agent",
+            "Gong Yichen",
+            "宫一尘",
+            "Progress narration:",
+            "Open tool-calling responses",
+            "\n\n\n",
+        ] {
+            assert!(
+                !ces.contains(forbidden),
+                "CES prompt must not contain `{forbidden}`"
+            );
+        }
         for required in [
-            "You are yi-agent.",
+            "Codex",
+            "GPT-6",
+            "You are a helpful general purpose agent.",
             "Tool use strategy:",
             "Style: Never use emoji.",
             "Task execution:",
@@ -9283,14 +9299,10 @@ mod tests {
             "Subagent integration:",
         ] {
             assert!(
-                trimmed.contains(required),
-                "CES variant must retain `{required}`"
+                ces.contains(required),
+                "CES prompt must retain `{required}`"
             );
         }
-        assert!(
-            trimmed.len() < full.len(),
-            "CES variant must be strictly shorter than full default prompt"
-        );
     }
 
     /// The side host needs the provider, session and *effective* configuration

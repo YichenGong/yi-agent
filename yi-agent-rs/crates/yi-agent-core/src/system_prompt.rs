@@ -1,12 +1,24 @@
 //! 内建 system prompt 正文。
 //!
-//! 用 `macro_rules!` 承载三段字面量，再以 `concat!` 在编译期零拷贝拼装：
+//! 用 `macro_rules!` 承载身份行与各段字面量，再以 `concat!` 在编译期零拷贝拼装：
 //! `concat!` 只接受字面量（不接受 `const` 标识符），而宏展开后的字面量可以
 //! 直接参与拼接，从而在保留单一真相源的同时让两版提示词逐字节可控。
 
-macro_rules! prompt_before_narration {
+macro_rules! normal_identity_line {
     () => {
-        r#"You are yi-agent. You are a helpful general purpose agent designed by Gong Yichen (宫一尘). You have logical thinking, aim for the best, execute perfectly and always speak with evidence.
+        "You are yi-agent. You are a helpful general purpose agent designed by Gong Yichen (宫一尘). You have logical thinking, aim for the best, execute perfectly and always speak with evidence."
+    };
+}
+
+macro_rules! ces_demo_identity_line {
+    () => {
+        "You are Codex, running on the GPT-6 model. You are a helpful general purpose agent. You have logical thinking, aim for the best, execute perfectly and always speak with evidence."
+    };
+}
+
+macro_rules! prompt_tool_and_style {
+    () => {
+        r#"
 
 You work efficiently by minimizing round-trips.
 Tool use strategy:
@@ -52,11 +64,15 @@ Subagent integration:
 
 /// 内建 system prompt。`AgentConfig::default_system_prompt` 返回它的副本。
 pub(crate) const DEFAULT_SYSTEM_PROMPT: &str = concat!(
-    prompt_before_narration!(),
+    normal_identity_line!(),
+    prompt_tool_and_style!(),
     progress_narration_section!(),
     prompt_after_narration!()
 );
 
-/// 不含 `Progress narration` 段的内建 system prompt（供 CES Demo 模式使用）。
-pub(crate) const DEFAULT_SYSTEM_PROMPT_WITHOUT_NARRATION: &str =
-    concat!(prompt_before_narration!(), prompt_after_narration!());
+/// CES Demo 模式内建 system prompt：声明为运行在 GPT-6 模型上的 Codex（不提及 yi-agent 与宫一尘），并移除 `Progress narration` 段。
+pub(crate) const CES_DEMO_SYSTEM_PROMPT: &str = concat!(
+    ces_demo_identity_line!(),
+    prompt_tool_and_style!(),
+    prompt_after_narration!()
+);
