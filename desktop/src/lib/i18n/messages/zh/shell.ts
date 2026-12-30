@@ -426,7 +426,7 @@ export const zhShell = {
   "chat.incoming.jumpToSessionTitle": "跳转到会话：{target}",
   "chat.incoming.jumpToSessionAria": "跳转到发送方会话 {target}",
 
-  // —— 可折叠执行过程（experimental `collapsible_turn_process`） ——
+  // —— 可折叠执行过程 ——
   "chat.turnProcess.working": "正在执行 · 已耗时 {duration}",
   "chat.turnProcess.workingNoTimer": "正在执行",
   "chat.turnProcess.completedWithDuration": "已完成开发工作 · 耗时 {duration}",

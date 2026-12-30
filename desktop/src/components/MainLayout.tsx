@@ -346,8 +346,6 @@ export interface MainLayoutModel {
     onToggleLiveStage: (next: boolean) => void;
     cesDemoEnabled: boolean;
     onToggleCesDemo: (next: boolean) => void;
-    /** 实验 flag `collapsible_turn_process`（只认本机槽位，默认关）。 */
-    collapsibleTurnProcessEnabled: boolean;
     buildKind: "dev" | "release" | "nogit" | null;
     /** 应用版本展示串（壳版本优先、后端 `build/info` 兜底）；`null` = 尚未读到。 */
     appVersion: string | null;
@@ -522,7 +520,6 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     onToggleLiveStage,
     cesDemoEnabled,
     onToggleCesDemo,
-    collapsibleTurnProcessEnabled,
     buildKind,
     appVersion,
     restartSidecar,
@@ -1309,10 +1306,8 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                                 compactRetryDisabled={Boolean(
                                   view && (view.compacting || isCompactBlockedByTurn(view)),
                                 )}
-                                // 实验 flag `collapsible_turn_process`（默认关）：只对**主**
-                                // 对话流生效，旁支 ChatView 刻意不传（保持平铺）。开关在
-                                // 设置「实验功能」里拨动后立即热切换。
-                                collapsibleTurnProcess={collapsibleTurnProcessEnabled}
+                                // 主对话流默认开启可折叠执行过程；旁支 SideChatPanel 刻意不传（保持平铺）。
+                                collapsibleTurnProcess
                                 turnActive={view?.session.turnActive ?? false}
                                 activeTurnId={view?.session.activeTurnId ?? null}
                                 turnTimings={view?.session.turnTimings}

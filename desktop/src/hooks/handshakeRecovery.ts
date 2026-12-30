@@ -153,14 +153,6 @@ export interface HandshakeRecoveryDeps
    */
   setPersistentModeFlagEnabled: (v: boolean) => void;
   /**
-   * 可折叠执行过程开关（`flags/list` 的 `collapsible_turn_process`）。
-   *
-   * UI 实验开关：它描述的是**本机**这块界面，故只认本机槽位（`globalReader`），
-   * 连远端项目时也不看远端宿主那份 flags。读不到 / 非布尔 / `-32601` 一律按关
-   * （fail-closed）。
-   */
-  setCollapsibleTurnProcessEnabled: (v: boolean) => void;
-  /**
    * 推理速度可视化开关（`ui/settings/read` 的 `inference_telemetry_enabled`）。
    *
    * 已从实验开关毕业成 `preferences.json` 里的普通偏好：与灵动岛同一趟 read
@@ -216,13 +208,6 @@ export interface HandshakeRecoveryDeps
    * 用户刚拨下的开关悄悄拨回去。
    */
   cesDemoTouchedRef: React.MutableRefObject<boolean>;
-  /**
-   * 用户是否已拨过可折叠执行过程开关。
-   *
-   * 与 `cesDemoTouchedRef` 同一理由：在途的 `flags/list` 迟到时不能把用户刚
-   * 拨下的开关悄悄拨回去。
-   */
-  collapsibleTurnProcessTouchedRef: React.MutableRefObject<boolean>;
   /**
    * 切会话。返回值是这次首屏选了哪条路（`cache_none` / `running_read` /
    * `full_resume` / `warm` / `unknown`），只用于耗时归因。
@@ -307,7 +292,6 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
     setServerVersion,
     setLeadAgentEnabled,
     setPersistentModeFlagEnabled,
-    setCollapsibleTurnProcessEnabled,
     setInferenceTelemetryEnabled,
     setLivePreviewEnabled,
     setIslandEnabled,
@@ -316,7 +300,6 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
     liveStageTouchedRef,
     setCesDemoEnabled,
     cesDemoTouchedRef,
-    collapsibleTurnProcessTouchedRef,
     selectThread,
     prefetchInputs,
     applyPrefetchedTail,
@@ -464,39 +447,12 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
       // 连远端项目时按本机开关值渲染组长样式,而远端宿主的开关关着。`-32601`
       // (老宿主没有这个方法)同样落到 fail-closed 分支。
       //
-      // 灵动岛、推理速度可视化、实时演播台与看板**都不在这里**读：
+      // 灵动岛、推理速度可视化、实时演播台、看板与可折叠执行过程**都不在这里**读：
       // - 灵动岛、推理速度可视化与实时演播台已从实验开关毕业成
       //   `preferences.json` 里的普通偏好，随下面 `ui/settings/read` 一起回来。
-      // - 看板已转正为默认功能，不再经 `flags/list` 门控：入口对 release 与 dev
-      //   一律可见，故握手不再消费 `superpowers_kanban`（老宿主磁盘上即便还留着
-      //   这个键也不看）。
-      // 可折叠执行过程（`collapsible_turn_process`）与组长不同：它是 **UI 实验
-      // 开关**，描述的是本机这块界面，故只认本机槽位（`globalReader`）。活动槽位
-      // 就是本机时（`globalReader === client`）直接复用同一次 `flags/list` 响应，
-      // 不多发 RPC；活动槽位是远端时单独问本机槽位一次（远端那份描述的是那台
-      // 机器）。失败与 `-32601` 一律 fail-closed 为 false；用户已拨过开关时
-      // （`collapsibleTurnProcessTouchedRef`）迟到的回包不得覆盖。
-      const localIsActive = globalReader === client;
-      let localFlagsP: Promise<void> | null = null;
-      if (!localIsActive) {
-        localFlagsP = (async () => {
-          try {
-            const localFlags = await globalReader.request<{
-              flags?: Array<{ name?: unknown; enabled?: unknown }>;
-            }>("flags/list", {});
-            if (isStale()) return;
-            if (collapsibleTurnProcessTouchedRef.current) return;
-            const localRows = localFlags.flags ?? [];
-            setCollapsibleTurnProcessEnabled(
-              localRows.find((f) => f.name === "collapsible_turn_process")?.enabled === true,
-            );
-          } catch {
-            if (isStale()) return;
-            if (collapsibleTurnProcessTouchedRef.current) return;
-            setCollapsibleTurnProcessEnabled(false);
-          }
-        })();
-      }
+      // - 看板与可折叠执行过程（`collapsible_turn_process`）已转正为默认功能，
+      //   不再经 `flags/list` 门控：入口/能力对 release 与 dev 一律生效，老宿主
+      //   磁盘上即便还留着旧键也不消费。
       let leadOn = false;
       const flagsP = timed("flags/list", async () => {
         try {
@@ -510,22 +466,12 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
           leadOn = read("lead_agent");
           setLeadAgentEnabled(leadOn);
           setPersistentModeFlagEnabled(read("persistent_mode"));
-          if (localIsActive && !collapsibleTurnProcessTouchedRef.current) {
-            setCollapsibleTurnProcessEnabled(read("collapsible_turn_process"));
-          }
         } catch {
           if (isStale()) return;
           // fail-closed：读不到就当关，与 Rust 侧同一口径。
           leadOn = false;
           setLeadAgentEnabled(false);
           setPersistentModeFlagEnabled(false);
-          if (localIsActive && !collapsibleTurnProcessTouchedRef.current) {
-            setCollapsibleTurnProcessEnabled(false);
-          }
-        } finally {
-          // 活动槽位是远端时，本机槽位那份 flags/list 与上面并行发出；等它一并落定，
-          // 握手完成即意味着 UI 实验开关已经采纳完毕。
-          if (localFlagsP !== null) await localFlagsP;
         }
       });
 

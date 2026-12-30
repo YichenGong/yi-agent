@@ -105,6 +105,14 @@ describe("TurnProcessFold", () => {
     expect(
       container.querySelector("[data-turn-process-steps]")?.textContent,
     ).toBe("3 次工具调用");
+    expect(
+      container.querySelector("[data-turn-process-meta-sep]")?.textContent,
+    ).toBe("·");
+    expect(
+      container
+        .querySelector("[data-turn-process-meta-sep]")
+        ?.getAttribute("aria-hidden"),
+    ).toBe("true");
 
     fireEvent.click(button as HTMLButtonElement);
     expect(onToggle).toHaveBeenCalledTimes(1);
@@ -126,6 +134,7 @@ describe("TurnProcessFold", () => {
     expect(text).not.toContain("< 1 秒");
     // 标题已是步数兜底时不再重复渲染工具调用副标签。
     expect(container.querySelector("[data-turn-process-steps]")).toBeNull();
+    expect(container.querySelector("[data-turn-process-meta-sep]")).toBeNull();
     expect(
       screen.getByRole("button", { name: /查看执行过程（4 步）/ }),
     ).toBeTruthy();
@@ -277,6 +286,44 @@ describe("TurnProcessFold", () => {
     expect(
       container.querySelector("[data-turn-process-steps]")?.textContent,
     ).toBe("3 次工具调用");
+  });
+
+  it("renders a · separator between title and tool-call count only when tool-call meta is shown", () => {
+    const { container, rerender } = render(
+      <TurnProcessFold
+        groupKey="g-sep"
+        isActive
+        expanded
+        onToggle={() => {}}
+        timing={{ turnId: "t1", startedAt: Date.now() - 5_000 }}
+        stepCount={2}
+        toolCallCount={3}
+      >
+        <div>body</div>
+      </TurnProcessFold>,
+    );
+    expect(
+      container.querySelector("[data-turn-process-meta-sep]")?.textContent,
+    ).toBe("·");
+    expect(
+      container.querySelector("[data-turn-process-steps]")?.textContent,
+    ).toBe("3 次工具调用");
+
+    rerender(
+      <TurnProcessFold
+        groupKey="g-sep"
+        isActive={false}
+        expanded={false}
+        onToggle={() => {}}
+        timing={{ turnId: "t1", startedAt: 0, durationMs: 171_000 }}
+        stepCount={1}
+        toolCallCount={0}
+      >
+        <div>body</div>
+      </TurnProcessFold>,
+    );
+    expect(container.querySelector("[data-turn-process-meta-sep]")).toBeNull();
+    expect(container.querySelector("[data-turn-process-steps]")).toBeNull();
   });
 
   it("renders bottom collapse button only when expanded and reports toggle source", () => {

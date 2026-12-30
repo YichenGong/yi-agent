@@ -412,7 +412,7 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "chat.incoming.jumpToSessionTitle": "Jump to session: {target}",
   "chat.incoming.jumpToSessionAria": "Jump to sender session {target}",
 
-  // —— Collapsible turn process (experimental `collapsible_turn_process`) ——
+  // —— Collapsible turn process ——
   "chat.turnProcess.working": "Working · {duration}",
   "chat.turnProcess.workingNoTimer": "Working",
   "chat.turnProcess.completedWithDuration": "Worked for {duration}",

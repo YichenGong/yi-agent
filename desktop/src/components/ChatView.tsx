@@ -896,12 +896,12 @@ export function ChatView({
    */
   activeReasoningId?: string | null;
   /**
-   * 实验开关 `collapsible_turn_process`（默认 `false`）：
+   * 可折叠执行过程模式（主对话流默认开启，旁支 `SideChatPanel` 不传即平铺）：
    * `true` 时按回合分组渲染（进行中展开执行过程、结束后自动折叠），`false` 时
    * 完全走既有 `<HistoryWindow>` + `<LiveTail>` 路径，不调用归组函数、不加任何节点。
    */
   collapsibleTurnProcess?: boolean;
-  /** 当前是否有回合在执行中（`Session.turnActive`）。仅实验模式下参与归组。 */
+  /** 当前是否有回合在执行中（`Session.turnActive`）。`collapsibleTurnProcess` 模式下参与归组。 */
   turnActive?: boolean;
   /** 当前活跃回合的服务端 id（`Session.activeTurnId`），用于绑定本地乐观气泡。 */
   activeTurnId?: string | null;
@@ -976,7 +976,7 @@ export function ChatView({
     return measureTranscript(el);
   }, []);
 
-  // ---- 实验模式：可折叠执行过程（`collapsible_turn_process`）------------------
+  // ---- 可折叠执行过程（主对话流默认开启）----------------------------------------
   //
   // 以下整段只在 `collapsibleTurnProcess === true` 时生效。`false`（默认）时：
   // - `blocks` 恒为 `null`（不调用 `groupTranscriptByTurn`，归组零开销）；
@@ -1182,8 +1182,9 @@ export function ChatView({
   const prevBlocksRef = useRef<TranscriptBlock[] | null>(null);
   // 换会话：上一条会话的 `manualOverrides` 不属于这条会话（spec §3.5.1 按
   // threadId 隔离）。渲染期已用 `owner === threadId` 回退为空表兜底（首帧不会
-  // 闪现旧会话的展开态）；这里只在实验模式打开时把归属表重置到新会话，避免
-  // 切回旧会话时复活旧覆盖。flag 关闭时**不做任何 state 更新**（spec §3.5.3）。
+  // 闪现旧会话的展开态）；这里只在折叠模式打开时把归属表重置到新会话，避免
+  // 切回旧会话时复活旧覆盖。`collapsibleTurnProcess === false` 时**不做任何 state
+  // 更新**（spec §3.5.3）。
   // 注意这里**不再**清 `prevBlocksRef`：它在下面的 layout effect 里统一推进，
   // 否则 owner 变化触发的第二轮 effect 会把刚记下的块列表抹成 null，切进活跃
   // 会话后回合结束时找不到 `ended` 组、自动折叠失效。
@@ -2415,8 +2416,8 @@ export function ChatView({
             className="shrink-0"
             style={{ height: spacerTop }}
           />
-          {/* 实验模式 `collapsibleTurnProcess === true`：按回合块渲染；`false`（默认）
-              时走原 `<HistoryWindow>` + `<LiveTail>`，零 DOM/零行为变更（spec §3.5.3）。 */}
+          {/* `collapsibleTurnProcess === true`（主对话流默认）：按回合块渲染；
+              `false`（旁支默认）时走原 `<HistoryWindow>` + `<LiveTail>`，零 DOM/零行为变更（spec §3.5.3）。 */}
           {collapsibleTurnProcess && blocks && projection ? (
             <GroupedHistoryWindow
               items={items}
