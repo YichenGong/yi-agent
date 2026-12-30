@@ -260,4 +260,32 @@ describe("AttachmentChips", () => {
     expect(badges[3].className).toContain("bg-attach-badge-web");
     expect(badges[4].className).toContain("bg-attach-badge-text");
   });
+
+  it("renders a directory chip with a DIR badge, relative path label, no size, and remove", () => {
+    const onRemove = vi.fn();
+    render(
+      <AttachmentChips
+        attachments={[
+          {
+            path: "/repo/src/components",
+            name: "src/components",
+            size: 0,
+            kind: "directory",
+          },
+        ]}
+        onRemove={onRemove}
+        call={imageCall}
+      />,
+    );
+
+    const badge = screen.getByTestId("attachment-badge");
+    expect(badge.textContent).toBe("DIR");
+    expect(badge.className).toContain("bg-attach-badge-doc");
+    const label = screen.getByText("src/components");
+    expect(label.getAttribute("title")).toBe("/repo/src/components");
+    // `size: 0` must not render "0 B".
+    expect(screen.queryByText("0 B")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "移除 src/components" }));
+    expect(onRemove).toHaveBeenCalledWith("/repo/src/components");
+  });
 });

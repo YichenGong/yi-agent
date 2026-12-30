@@ -224,6 +224,26 @@ describe("ChatView user attachments", () => {
     const chips = getAllByTestId("bubble-attachment");
     expect(chips.map((c) => c.textContent)).toEqual(["abc-预算.xlsx"]);
   });
+
+  it("shows the directory path with a trailing slash for directory attachments", () => {
+    const { getAllByTestId } = render(
+      <ChatView
+        items={[
+          {
+            type: "userMessage",
+            id: "u4",
+            text: "看看这个目录",
+            attachments: [
+              { name: "components", path: "src/components", mime: "inode/directory", size: 0 },
+            ],
+          },
+        ]}
+      />,
+    );
+    const chips = getAllByTestId("bubble-attachment");
+    expect(chips.map((c) => c.textContent)).toEqual(["src/components/"]);
+    expect(chips[0].getAttribute("title")).toBe("src/components");
+  });
 });
 
 describe("ChatView user images", () => {

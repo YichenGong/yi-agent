@@ -259,7 +259,11 @@ const ChatItem = memo(
                     title={a.path}
                     data-testid="bubble-attachment"
                   >
-                    {a.name || fileNameOf(a.path)}
+                    {a.mime === "inode/directory"
+                      ? a.path.endsWith("/")
+                        ? a.path
+                        : `${a.path}/`
+                      : a.name || fileNameOf(a.path)}
                   </span>
                 ))}
               </div>
