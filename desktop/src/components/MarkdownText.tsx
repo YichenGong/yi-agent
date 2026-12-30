@@ -50,6 +50,14 @@ const BaseDirContext = createContext("");
  */
 const InPreContext = createContext(false);
 
+/**
+ * 标记「当前 code 位于链接文本内」。链接本身已渲染成可点击元素时，内部的行内
+ * 代码不能再嵌套第二个 `role="link"`：嵌套交互元素不符合可访问性语义，且内外
+ * 两层处理器会各触发一次 `openFile`（双开）。所有 `MarkdownLink` 分支都提供
+ * `true`（含惰性 span 与 http(s) `<a>`）。
+ */
+const InLinkContext = createContext(false);
+
 interface MarkdownLinkProps extends ComponentPropsWithoutRef<"a"> {
   node?: unknown;
 }
@@ -93,7 +101,11 @@ function useVerifiedFileEntry(
   useEffect(() => {
     if (!statStore || threadId === null || relPath === null) return;
     statStore.ensureChecked(threadId, relPath, preferredWorktree);
-  }, [statStore, threadId, relPath, preferredWorktree]);
+    // `entry` 必须在依赖里：`invalidateMissing` 清掉 `missing` 缓存并通知后，
+    // 快照从条目变成 `null`，只有重新触发本 effect 才会再次探测，把新出现的
+    // 文件升级成可点击链接。真实 store 的 `ensureChecked` 对新鲜缓存/在途请求
+    // 幂等，条目到达后再触发一次不会造成循环。
+  }, [statStore, threadId, relPath, preferredWorktree, entry]);
 
   return entry?.kind === "file" ? entry : null;
 }
@@ -117,6 +129,10 @@ function MarkdownLink({ href, children, node: _node }: MarkdownLinkProps) {
       ? parseMarkdownFileHref(href, { workspaceRoot: opener.workspaceRoot, baseDir })
       : null;
   const entry = useVerifiedFileEntry(opener, parsed);
+  // 链接文本内的行内代码不再二次链接化（见 InLinkContext）。
+  const linkChildren = (
+    <InLinkContext.Provider value={true}>{children}</InLinkContext.Provider>
+  );
 
   if (isHttp) {
     return (
@@ -130,7 +146,7 @@ function MarkdownLink({ href, children, node: _node }: MarkdownLinkProps) {
         }}
         rel="noreferrer"
       >
-        {children}
+        {linkChildren}
       </a>
     );
   }
@@ -155,13 +171,13 @@ function MarkdownLink({ href, children, node: _node }: MarkdownLinkProps) {
           }
         }}
       >
-        {children}
+        {linkChildren}
       </span>
     );
   }
 
   // 非 http(s)（相对路径、被 urlTransform 清空的危险协议等）渲染为惰性文本。
-  return <span>{children}</span>;
+  return <span>{linkChildren}</span>;
 }
 
 /**
@@ -175,8 +191,10 @@ function MarkdownCode({ children, className, node: _node, ...props }: MarkdownCo
   const opener = useOptionalWorkspaceFileOpener();
   const baseDir = useContext(BaseDirContext);
   const inPre = useContext(InPreContext);
+  const inLink = useContext(InLinkContext);
   const isFenced = inPre || !!className?.includes("language-");
-  const inlineText = !isFenced && typeof children === "string" ? children : null;
+  const inlineText =
+    !isFenced && !inLink && typeof children === "string" ? children : null;
   const parsed =
     inlineText !== null && opener
       ? parseInlineCodeFileRef(inlineText, { workspaceRoot: opener.workspaceRoot, baseDir })

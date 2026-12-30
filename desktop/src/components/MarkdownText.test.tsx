@@ -388,6 +388,14 @@ function makeFakeStatStore(
   const ensureChecked = vi.fn(
     (_threadId: string, _relPath: string, _preferredWorktree: string | null) => {},
   );
+  const invalidateMissing = vi.fn((tid: string) => {
+    for (const [key, entry] of [...entries]) {
+      const [keyThreadId] = key.split("\u0000");
+      if (entry.kind !== "missing" || keyThreadId !== tid) continue;
+      entries.delete(key);
+      for (const listener of [...(listeners.get(key) ?? [])]) listener();
+    }
+  });
   const store: WorkspaceFileStatStore = {
     subscribe(key, listener) {
       let set = listeners.get(key);
@@ -407,7 +415,7 @@ function makeFakeStatStore(
       return entries.get(workspaceFileStatKey(tid, relPath, worktree)) ?? null;
     },
     ensureChecked,
-    invalidateMissing: vi.fn(),
+    invalidateMissing,
     markMissing: vi.fn(),
     dispose: vi.fn(),
   };
@@ -420,7 +428,7 @@ function makeFakeStatStore(
     entries.set(key, entry);
     for (const listener of [...(listeners.get(key) ?? [])]) listener();
   };
-  return { store, ensureChecked, setEntry };
+  return { store, ensureChecked, setEntry, invalidateMissing };
 }
 
 function makeOpener(
@@ -680,5 +688,72 @@ describe("MarkdownText workspace file links", () => {
       setEntry({ path: "docs/spec.md", kind: "missing" });
     });
     expect(container.querySelector('[role="link"]')).toBeNull();
+  });
+
+  it("re-checks a path cleared by invalidateMissing and promotes it when the file appears", () => {
+    const { store, ensureChecked, setEntry, invalidateMissing } = makeFakeStatStore([
+      { path: "docs/spec.md", kind: "missing" },
+    ]);
+    const { opener } = makeOpener(store);
+
+    const { container } = renderInOpener("[Spec](docs/spec.md)", opener);
+    expect(container.querySelector('[role="link"]')).toBeNull();
+    const callsBeforeInvalidate = ensureChecked.mock.calls.length;
+    expect(callsBeforeInvalidate).toBeGreaterThanOrEqual(1);
+
+    act(() => {
+      invalidateMissing("t1");
+    });
+    // 缓存被清掉的瞬间仍旧是惰性的，但必须重新发起探测。
+    expect(container.querySelector('[role="link"]')).toBeNull();
+    expect(ensureChecked.mock.calls.length).toBeGreaterThan(callsBeforeInvalidate);
+    expect(ensureChecked).toHaveBeenLastCalledWith("t1", "docs/spec.md", null);
+
+    // 模拟下一次 statBatch 报告文件已存在。
+    act(() => {
+      setEntry({ path: "docs/spec.md", kind: "file" });
+    });
+    expect(container.querySelector('[role="link"]')?.textContent).toBe("Spec");
+  });
+
+  it("does not nest a second link when inline code sits inside a Markdown link", () => {
+    const { store } = makeFakeStatStore([{ path: "docs/spec.md", kind: "file" }]);
+    const { opener, openFile } = makeOpener(store);
+
+    const { container } = renderInOpener("[`docs/spec.md`](docs/spec.md)", opener);
+    const links = container.querySelectorAll<HTMLElement>('[role="link"]');
+    expect(links).toHaveLength(1);
+    expect(links[0].textContent).toBe("docs/spec.md");
+
+    const code = links[0].querySelector<HTMLElement>("code");
+    expect(code).not.toBeNull();
+    expect(code!.getAttribute("role")).toBeNull();
+    expect(code!.getAttribute("tabindex")).toBeNull();
+    expect(code!.hasAttribute("title")).toBe(false);
+
+    // 点击内层 code 只会由外层链接处理器触发一次 openFile。
+    fireEvent.click(code!);
+    expect(openFile).toHaveBeenCalledTimes(1);
+    expect(openFile).toHaveBeenLastCalledWith("docs/spec.md", { line: undefined });
+
+    openFile.mockClear();
+    fireEvent.keyDown(code!, { key: "Enter" });
+    expect(openFile).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not linkify inline code nested inside an http(s) link", () => {
+    const { store, ensureChecked } = makeFakeStatStore([
+      { path: "docs/spec.md", kind: "file" },
+    ]);
+    const { opener } = makeOpener(store);
+
+    const { container } = renderInOpener("[`docs/spec.md`](https://example.com/docs)", opener);
+    const anchor = container.querySelector("a");
+    expect(anchor).not.toBeNull();
+    const code = anchor!.querySelector<HTMLElement>("code");
+    expect(code).not.toBeNull();
+    expect(code!.getAttribute("role")).toBeNull();
+    expect(container.querySelectorAll('[role="link"]')).toHaveLength(0);
+    expect(ensureChecked).not.toHaveBeenCalled();
   });
 });
