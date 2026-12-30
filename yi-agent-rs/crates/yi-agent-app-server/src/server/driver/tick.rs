@@ -99,15 +99,54 @@ pub(crate) fn finish_driver_tick(in_flight: &AtomicBool) {
 /// 而项目列表（`resident::list`）本身是阻塞读盘，必须与探测一起放到阻塞线程。
 /// 调用方在主循环的其它分支不碰这个表（只有 tick 分支使用），在途期间它是空的，
 /// 结果回来时由 [`DriverPollOutcome::driver_locks`] 原样放回。
+///
+/// `host_activity` 同款搬入搬回：整机活动表的一行归**宿主进程**所有（而不是
+/// 每个项目一份），所以它由宿主主循环持有，只在探测期间借给阻塞线程去刷新
+/// `sessions_running`，结果回来时由 [`DriverPollOutcome::host_activity`] 放回。
 pub(crate) struct DriverPollInput {
     /// `Some` = 只驱动这些项目（单项目无头宿主）；`None` = 扫描常驻登记表。
     projects: Option<Vec<PathBuf>>,
     resident_dir: PathBuf,
     driver_locks: HashMap<PathBuf, yi_agent_store::flock::FileLock>,
+    host_activity: Option<yi_agent_store::activity::LocalActivity>,
     /// 每个 (项目, 插件) 这一拍上送的状态快照（`threads` / `results`）。
     state_snapshots: HashMap<(PathBuf, String), DriverStateSnapshot>,
     loaded_threads: Vec<crate::session_driver::LoadedThreadFacts>,
     sessions_running: u32,
+}
+
+/// 宿主进程级活动登记的 owner 序号：同一测试二进制并行跑多个宿主实例时，
+/// 光靠 PID 会撞名（`LocalActivity::publish` 会以 flock Contended 拒绝），
+/// 故加一个进程内单调递增序号。
+static HOST_ACTIVITY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_host_activity_owner() -> String {
+    let seq = HOST_ACTIVITY_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("host-{}-{seq}", std::process::id())
+}
+
+/// 按宿主粒度刷新整机活动表：一个宿主进程一行 `sessions_running`。
+///
+/// - `has_projects == false`：本宿主不再驱动任何项目，直接释放登记（drop
+///   `LocalActivity` 即释放 `flock`），不再占活动表条目；
+/// - 否则惰性创建登记并写入本宿主的会话数；失败只记日志，绝不中断轮询。
+fn sync_host_activity(
+    resident_dir: &Path,
+    has_projects: bool,
+    sessions_running: u32,
+    host_activity: &mut Option<yi_agent_store::activity::LocalActivity>,
+) {
+    if !has_projects {
+        *host_activity = None;
+        return;
+    }
+    let activity = host_activity.get_or_insert_with(|| {
+        let domain = yi_agent_store::activity::QuotaDomain::from_instance_home(resident_dir);
+        yi_agent_store::activity::LocalActivity::new(domain, next_host_activity_owner())
+    });
+    if let Err(error) = activity.publish(sessions_running) {
+        tracing::warn!(error = %error, "failed to publish host session activity");
+    }
 }
 
 /// [`DriverState`] 的可搬走快照。`DriverState` 自己不可 `Clone`（它跨拍累积、
@@ -134,6 +173,7 @@ pub(crate) struct DriverPollResult {
 /// 的人（见报告「探测期快照」一节）。
 pub(crate) struct DriverPollOutcome {
     pub driver_locks: HashMap<PathBuf, yi_agent_store::flock::FileLock>,
+    pub host_activity: Option<yi_agent_store::activity::LocalActivity>,
     pub results: Vec<DriverPollResult>,
     pub loaded_threads: Vec<crate::session_driver::LoadedThreadFacts>,
     pub sessions_running: u32,
@@ -149,6 +189,7 @@ pub(crate) fn prepare_driver_poll(
     projects: Option<&[PathBuf]>,
     resident_dir: &Path,
     driver_locks: &mut HashMap<PathBuf, yi_agent_store::flock::FileLock>,
+    host_activity: &mut Option<yi_agent_store::activity::LocalActivity>,
     drivers: &mut HashMap<(PathBuf, String), DriverState>,
     threads: &HashMap<String, ThreadSession>,
 ) -> DriverPollInput {
@@ -175,6 +216,7 @@ pub(crate) fn prepare_driver_poll(
         projects: projects.map(<[PathBuf]>::to_vec),
         resident_dir: resident_dir.to_path_buf(),
         driver_locks: std::mem::take(driver_locks),
+        host_activity: host_activity.take(),
         state_snapshots,
         loaded_threads: crate::session_driver::loaded_threads_snapshot(threads),
         sessions_running: crate::session_driver::running_sessions(threads),
@@ -193,6 +235,7 @@ pub(crate) async fn poll_driver_projects(input: DriverPollInput) -> DriverPollOu
             projects,
             resident_dir,
             mut driver_locks,
+            mut host_activity,
             state_snapshots,
             loaded_threads,
             sessions_running,
@@ -204,9 +247,11 @@ pub(crate) async fn poll_driver_projects(input: DriverPollInput) -> DriverPollOu
             &state_snapshots,
             &loaded_threads,
             sessions_running,
+            &mut host_activity,
         );
         DriverPollOutcome {
             driver_locks,
+            host_activity,
             results,
             loaded_threads,
             sessions_running,
@@ -219,6 +264,7 @@ pub(crate) async fn poll_driver_projects(input: DriverPollInput) -> DriverPollOu
             eprintln!("[app-server] driver tick: probe task failed: {error}");
             DriverPollOutcome {
                 driver_locks: HashMap::new(),
+                host_activity: None,
                 results: Vec::new(),
                 loaded_threads: Vec::new(),
                 sessions_running: 0,
@@ -234,6 +280,7 @@ fn poll_driver_projects_blocking(
     state_snapshots: &HashMap<(PathBuf, String), DriverStateSnapshot>,
     loaded_threads: &[crate::session_driver::LoadedThreadFacts],
     sessions_running: u32,
+    host_activity: &mut Option<yi_agent_store::activity::LocalActivity>,
 ) -> Vec<DriverPollResult> {
     let resident_projects;
     let projects: &[PathBuf] = match projects_override {
@@ -243,6 +290,14 @@ fn poll_driver_projects_blocking(
             &resident_projects
         }
     };
+    // 整机活动表按宿主粒度发布：先于任何项目轮询刷新本宿主那一行，这样即使
+    // 这一拍一个项目都问不通，其它宿主/看板也能看到本宿主还活着及其会话数。
+    sync_host_activity(
+        resident_dir,
+        !projects.is_empty(),
+        sessions_running,
+        host_activity,
+    );
     retain_project_driver_locks(driver_locks, projects);
     let idle_snapshot: HashMap<String, bool> = loaded_threads
         .iter()
@@ -448,9 +503,19 @@ pub(crate) async fn driver_tick<F>(
         &crate::server::SessionAssembleContext,
     ) -> anyhow::Result<BuiltAgent>,
 {
-    let input = prepare_driver_poll(None, resident_dir, driver_locks, drivers, threads);
+    let mut host_activity = None;
+    let input = prepare_driver_poll(
+        None,
+        resident_dir,
+        driver_locks,
+        &mut host_activity,
+        drivers,
+        threads,
+    );
     let outcome = poll_driver_projects(input).await;
     *driver_locks = outcome.driver_locks;
+    // 本函数无调用方（见上方注释）；活动登记随局部 `host_activity` 在返回时 Drop。
+    let _ = outcome.host_activity;
     apply_driver_poll_results(
         outcome.results,
         &outcome.loaded_threads,
@@ -498,7 +563,9 @@ pub(crate) async fn driver_tick<F>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn driver_tick_for_projects<F>(
     projects: &[PathBuf],
+    instance_home: &Path,
     driver_locks: &mut HashMap<PathBuf, yi_agent_store::flock::FileLock>,
+    host_activity: &mut Option<yi_agent_store::activity::LocalActivity>,
     drivers: &mut HashMap<(PathBuf, String), DriverState>,
     threads: &mut HashMap<String, ThreadSession>,
     pending_activation: &mut HashMap<String, Option<Arc<ThreadRoot>>>,
@@ -539,16 +606,18 @@ pub(crate) async fn driver_tick_for_projects<F>(
         &crate::server::SessionAssembleContext,
     ) -> anyhow::Result<BuiltAgent>,
 {
-    // `projects` 已给出时 `resident_dir` 不会被使用（仅在 `None` 时读常驻表）。
+    // `projects` 已给出时 `instance_home` 只用于定位整机活动表（宿主一行）。
     let input = prepare_driver_poll(
         Some(projects),
-        Path::new(""),
+        instance_home,
         driver_locks,
+        host_activity,
         drivers,
         threads,
     );
     let outcome = poll_driver_projects(input).await;
     *driver_locks = outcome.driver_locks;
+    *host_activity = outcome.host_activity;
     apply_driver_poll_results(
         outcome.results,
         &outcome.loaded_threads,
@@ -798,6 +867,138 @@ mod tests {
                 .is_some(),
             "retaining empty project list must release cached lock"
         );
+    }
+
+    /// 等整机活动表收敛到 `expected` 总数（有界 5s）。
+    ///
+    /// `flock` 释放与探测之间没有同步保证（见 `yi_agent_store::activity` 的单测
+    /// 注释），故断言有界收敛而非一拍即等。
+    fn wait_until_total(domain: &yi_agent_store::activity::QuotaDomain, expected: u32) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let total = yi_agent_store::activity::observe_machine(domain)
+                .unwrap()
+                .total();
+            if total == expected {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "machine activity never converged to {expected} sessions; last saw {total}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn host_publishes_single_activity_row_regardless_of_project_count() {
+        let resident_dir = tempfile::tempdir().unwrap();
+        let proj_a = tempfile::tempdir_in(resident_dir.path()).unwrap();
+        let proj_b = tempfile::tempdir_in(resident_dir.path()).unwrap();
+        for project in [proj_a.path(), proj_b.path()] {
+            yi_agent_store::resident::require(resident_dir.path(), project, "test").unwrap();
+        }
+
+        let domain = yi_agent_store::activity::QuotaDomain::from_instance_home(resident_dir.path());
+        let mut driver_locks = HashMap::new();
+        let state_snapshots = HashMap::new();
+        let loaded_threads: Vec<crate::session_driver::LoadedThreadFacts> = Vec::new();
+        let mut host_activity = None;
+
+        let _ = poll_driver_projects_blocking(
+            None,
+            resident_dir.path(),
+            &mut driver_locks,
+            &state_snapshots,
+            &loaded_threads,
+            3,
+            &mut host_activity,
+        );
+        let observed = yi_agent_store::activity::observe_machine(&domain).unwrap();
+        assert_eq!(
+            observed.total(),
+            3,
+            "host must publish its own session count: {observed:?}"
+        );
+        assert_eq!(
+            observed.per_owner.len(),
+            1,
+            "one host driving two projects must publish exactly one activity row: {observed:?}"
+        );
+        assert!(
+            host_activity.is_some(),
+            "host must retain its activity claim across ticks"
+        );
+
+        let _ = poll_driver_projects_blocking(
+            None,
+            resident_dir.path(),
+            &mut driver_locks,
+            &state_snapshots,
+            &loaded_threads,
+            4,
+            &mut host_activity,
+        );
+        let observed = yi_agent_store::activity::observe_machine(&domain).unwrap();
+        assert_eq!(
+            observed.total(),
+            4,
+            "re-publish must update the same host row: {observed:?}"
+        );
+        assert_eq!(
+            observed.per_owner.len(),
+            1,
+            "re-publish must not create a second row: {observed:?}"
+        );
+
+        drop(host_activity);
+        wait_until_total(&domain, 0);
+    }
+
+    #[test]
+    fn host_releases_activity_when_no_resident_projects_remain() {
+        let resident_dir = tempfile::tempdir().unwrap();
+        let proj = tempfile::tempdir_in(resident_dir.path()).unwrap();
+        yi_agent_store::resident::require(resident_dir.path(), proj.path(), "test").unwrap();
+
+        let domain = yi_agent_store::activity::QuotaDomain::from_instance_home(resident_dir.path());
+        let mut driver_locks = HashMap::new();
+        let state_snapshots = HashMap::new();
+        let loaded_threads: Vec<crate::session_driver::LoadedThreadFacts> = Vec::new();
+        let mut host_activity = None;
+
+        let _ = poll_driver_projects_blocking(
+            None,
+            resident_dir.path(),
+            &mut driver_locks,
+            &state_snapshots,
+            &loaded_threads,
+            2,
+            &mut host_activity,
+        );
+        assert_eq!(
+            yi_agent_store::activity::observe_machine(&domain)
+                .unwrap()
+                .total(),
+            2
+        );
+        assert!(host_activity.is_some());
+
+        let no_projects: &[PathBuf] = &[];
+        let _ = poll_driver_projects_blocking(
+            Some(no_projects),
+            resident_dir.path(),
+            &mut driver_locks,
+            &state_snapshots,
+            &loaded_threads,
+            2,
+            &mut host_activity,
+        );
+        assert!(
+            host_activity.is_none(),
+            "no projects left must drop the host activity claim"
+        );
+        wait_until_total(&domain, 0);
     }
 
     #[test]

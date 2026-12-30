@@ -249,6 +249,9 @@ where
     // 每个项目一把 `session-driver.lock`，跨拍缓存：同一项目同一时刻至多一个宿主
     // 问 `driver/next`。与 `drivers` 一样只被主循环的 tick 分支读写。
     let mut driver_locks: HashMap<PathBuf, yi_agent_store::flock::FileLock> = HashMap::new();
+    // 整机活动表的一行归宿主进程所有（不是每个项目一份）：探测期间随 `driver_locks`
+    // 一起搬进阻塞线程，结果回来时放回。`None` = 尚未发布（或没有任何常驻项目）。
+    let mut host_activity: Option<yi_agent_store::activity::LocalActivity> = None;
     // 旁支桥接:一个进程一份。注入的那份(测试)已经带好替身 resolver;生产在这里
     // 自建,resolver 走「活父优先,否则按 threadId 定位 store 后严格冷读」。
     let side_bridge = side_bridge.unwrap_or_else(|| {
@@ -1187,6 +1190,7 @@ where
                         None,
                         &resident_dir,
                         &mut driver_locks,
+                        &mut host_activity,
                         &mut drivers,
                         &threads,
                     );
@@ -1227,11 +1231,13 @@ where
             Some(outcome) = driver_poll_rx.recv() => {
                 let DriverPollOutcome {
                     driver_locks: restored_locks,
+                    host_activity: restored_host_activity,
                     results,
                     loaded_threads,
                     sessions_running,
                 } = outcome;
                 driver_locks = restored_locks;
+                host_activity = restored_host_activity;
                 apply_driver_poll_results(
                     results,
                     &loaded_threads,
