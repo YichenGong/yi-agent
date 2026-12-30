@@ -1581,6 +1581,58 @@ mod tests {
     }
 
     #[test]
+    fn write_global_settings_in_supports_partial_patch_and_updates_effective_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = chrono::Local::now();
+
+        // 先写入完整设置
+        let initial = write_global_settings_in(
+            Some(dir.path()),
+            &serde_json::json!({
+                "default_max_tasks": 3,
+                "windows": [],
+                "auto_merge": false
+            }),
+            now,
+            0,
+        )
+        .unwrap();
+        assert_eq!(initial["default_max_tasks"], 3);
+        assert_eq!(initial["auto_merge"], false);
+        assert_eq!(initial["effective_limit"], 3);
+
+        // 仅 patch auto_merge，其余字段保留
+        let only_auto_merge = write_global_settings_in(
+            Some(dir.path()),
+            &serde_json::json!({ "auto_merge": true }),
+            now,
+            0,
+        )
+        .unwrap();
+        assert_eq!(only_auto_merge["auto_merge"], true);
+        assert_eq!(only_auto_merge["default_max_tasks"], 3);
+        assert_eq!(only_auto_merge["effective_limit"], 3);
+
+        // 仅 patch default_max_tasks，auto_merge 保留
+        let only_default_max_tasks = write_global_settings_in(
+            Some(dir.path()),
+            &serde_json::json!({ "default_max_tasks": 0 }),
+            now,
+            0,
+        )
+        .unwrap();
+        assert_eq!(only_default_max_tasks["default_max_tasks"], 0);
+        assert_eq!(only_default_max_tasks["auto_merge"], true);
+        assert_eq!(only_default_max_tasks["effective_limit"], 0);
+
+        // 落盘结果与返回一致
+        let reloaded = read_global_settings_in(Some(dir.path()), now, 0);
+        assert_eq!(reloaded["default_max_tasks"], 0);
+        assert_eq!(reloaded["auto_merge"], true);
+        assert_eq!(reloaded["effective_limit"], 0);
+    }
+
+    #[test]
     fn settings_write_preserves_runtime_fields_and_allows_zero() {
         use chrono::TimeZone;
         let dir = tempfile::tempdir().unwrap();

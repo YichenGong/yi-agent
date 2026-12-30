@@ -344,33 +344,43 @@ impl ConcurrencyCalendar {
         })
     }
 
-    /// 仅更新设置在界面可见的全局字段（`default_max_tasks`、`windows` 与可选的
-    /// 布尔补丁字段 `auto_merge`），保留既有节拍与归档/抢锁参数。任何非法字段
-    /// 都在此拒绝，保证调用方零落盘。
+    /// 仅更新设置在界面可见的全局字段（`default_max_tasks`、`windows`、`auto_merge`
+    /// 均为可选补丁字段，省略或传 `null` 保留既有值），同时保留既有节拍与归档/抢锁
+    /// 参数。任何非法字段都在此拒绝，保证调用方零落盘。
     pub fn from_global_patch_json(&self, value: &serde_json::Value) -> Result<Self, SettingsError> {
-        let default_max_tasks = value
-            .get("default_max_tasks")
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| {
-                SettingsError("default_max_tasks must be a non-negative integer".into())
-            })?;
-        let default_max_tasks = u16::try_from(default_max_tasks).map_err(|_| {
-            SettingsError(format!(
-                "default_max_tasks must be <= {}, got {default_max_tasks}",
-                u16::MAX
-            ))
-        })?;
-        let raw_windows = value
-            .get("windows")
-            .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| SettingsError("windows must be an array".into()))?;
-        let mut windows = Vec::with_capacity(raw_windows.len());
-        for (index, raw) in raw_windows.iter().enumerate() {
-            windows.push(
-                decode_window(raw)
-                    .map_err(|error| SettingsError(format!("window #{index}: {error}")))?,
-            );
+        if !value.is_object() {
+            return Err(SettingsError("settings patch must be a JSON object".into()));
         }
+        let default_max_tasks = match value.get("default_max_tasks") {
+            None | Some(serde_json::Value::Null) => self.default_max_tasks,
+            Some(raw) => {
+                let count = raw.as_u64().ok_or_else(|| {
+                    SettingsError("default_max_tasks must be a non-negative integer".into())
+                })?;
+                u16::try_from(count).map_err(|_| {
+                    SettingsError(format!(
+                        "default_max_tasks must be <= {}, got {count}",
+                        u16::MAX
+                    ))
+                })?
+            }
+        };
+        let windows = match value.get("windows") {
+            None | Some(serde_json::Value::Null) => self.windows.clone(),
+            Some(raw) => {
+                let raw_windows = raw
+                    .as_array()
+                    .ok_or_else(|| SettingsError("windows must be an array".into()))?;
+                let mut parsed = Vec::with_capacity(raw_windows.len());
+                for (index, item) in raw_windows.iter().enumerate() {
+                    parsed.push(
+                        decode_window(item)
+                            .map_err(|error| SettingsError(format!("window #{index}: {error}")))?,
+                    );
+                }
+                parsed
+            }
+        };
         let auto_merge = parse_optional_auto_merge(value, self.auto_merge)?;
         Ok(Self {
             default_max_tasks,
@@ -1424,5 +1434,79 @@ max_tasks = 3
         }))
         .unwrap();
         assert!(!settings_null.auto_merge);
+    }
+
+    #[test]
+    fn from_global_patch_json_supports_partial_field_updates() {
+        let base = ConcurrencyCalendar {
+            default_max_tasks: 4,
+            interval_secs: 30,
+            archive_grace_hours: 48,
+            instance_wait_secs: 20,
+            auto_merge: false,
+            windows: vec![ConcurrencyWindow {
+                days: vec![
+                    Weekday::Mon,
+                    Weekday::Tue,
+                    Weekday::Wed,
+                    Weekday::Thu,
+                    Weekday::Fri,
+                ],
+                start: NaiveTime::MIN,
+                end: NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
+                all_day: false,
+                max_tasks: 5,
+            }],
+        };
+
+        // 1. 仅更新 auto_merge，保留 default_max_tasks 与 windows
+        let only_auto_merge = base
+            .from_global_patch_json(&serde_json::json!({ "auto_merge": true }))
+            .unwrap();
+        assert!(only_auto_merge.auto_merge);
+        assert_eq!(only_auto_merge.default_max_tasks, 4);
+        assert_eq!(only_auto_merge.windows.len(), 1);
+        assert_eq!(only_auto_merge.interval_secs, 30);
+
+        // 2. 仅更新 default_max_tasks，保留 windows 与 auto_merge
+        let only_default = only_auto_merge
+            .from_global_patch_json(&serde_json::json!({ "default_max_tasks": 0 }))
+            .unwrap();
+        assert_eq!(only_default.default_max_tasks, 0);
+        assert!(only_default.auto_merge);
+        assert_eq!(only_default.windows.len(), 1);
+
+        // 3. 仅更新 windows，保留 default_max_tasks 与 auto_merge
+        let only_windows = only_default
+            .from_global_patch_json(&serde_json::json!({ "windows": [] }))
+            .unwrap();
+        assert_eq!(only_windows.default_max_tasks, 0);
+        assert!(only_windows.auto_merge);
+        assert!(only_windows.windows.is_empty());
+
+        // 4. 显式 null 保留原值；非对象根值与非法类型仍拒绝
+        let null_fields = base
+            .from_global_patch_json(&serde_json::json!({
+                "default_max_tasks": null,
+                "windows": null,
+                "auto_merge": null
+            }))
+            .unwrap();
+        assert_eq!(null_fields.default_max_tasks, 4);
+        assert_eq!(null_fields.windows.len(), 1);
+        assert!(!null_fields.auto_merge);
+
+        assert!(
+            base.from_global_patch_json(&serde_json::json!(123))
+                .is_err()
+        );
+        assert!(
+            base.from_global_patch_json(&serde_json::json!({ "default_max_tasks": -1 }))
+                .is_err()
+        );
+        assert!(
+            base.from_global_patch_json(&serde_json::json!({ "windows": "not-an-array" }))
+                .is_err()
+        );
     }
 }
