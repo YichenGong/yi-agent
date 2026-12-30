@@ -209,6 +209,7 @@ pub fn import_settings_into_catalog(
             reasoning_effort: None,
             reasoning_capabilities: None,
             context_length: None,
+            max_tokens: None,
             limits: None,
         },
         crate::models::DefaultPolicy::Always,
@@ -330,7 +331,10 @@ fn failure(error: yi_agent_core::ProviderError) -> ConnectionOutcome {
                 "无法连接 API 地址".to_string()
             }
         }
-        ProviderError::Server(message) | ProviderError::Stream(message) => {
+        ProviderError::Server(message)
+        | ProviderError::Stream(message)
+        | ProviderError::WorkerRecovering { message, .. }
+        | ProviderError::InvalidModelToolOutput(message) => {
             format!("服务端错误：{}", truncate(&message, 120))
         }
     };
@@ -364,6 +368,7 @@ mod tests {
             reasoning_effort: None,
             reasoning_capabilities: None,
             context_length: None,
+            max_tokens: None,
             limits: None,
         });
         catalog.default_model = Some("entry".to_string());
@@ -489,6 +494,7 @@ mod tests {
                     reasoning_effort: None,
                     reasoning_capabilities: None,
                     context_length: None,
+                    max_tokens: None,
                     limits: None,
                 }],
                 default_model: Some("old".into()),

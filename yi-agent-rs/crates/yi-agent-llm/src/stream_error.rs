@@ -42,6 +42,13 @@ enum Class {
     /// A label whose only meaning is "an error happened"; it carries no
     /// classification and must not be allowed to shadow a precise sibling.
     Generic,
+    /// The gateway's worker is restarting; the same request is expected to
+    /// succeed after a wait. More specific than `Server`, because the caller
+    /// applies a dedicated recovery schedule (and honours `Retry-After`).
+    WorkerRecovering,
+    /// The model produced unusable tool-call output. A precise condition, so it
+    /// must beat the generic `server_error` type the board sends alongside it.
+    InvalidModelToolOutput,
     /// Not recognised.
     Unknown,
 }
@@ -59,15 +66,18 @@ enum Class {
 ///    billing problem into a retryable rate limit.
 /// 2. `Auth` / `InvalidRequest` — deterministic conditions never become
 ///    retryable, even when a broad `rate_limit`/`server` label sits beside them.
-/// 3. `Server` / `RateLimited` — capacity conditions.
-/// 4. A generic placeholder (`error`, `unknown_error`) is only taken when
+/// 3. `WorkerRecovering` / `InvalidModelToolOutput` — precise capacity codes
+///    the board sends next to `type: "server_error"`; the exact code must win
+///    over the generic type.
+/// 4. `Server` / `RateLimited` — capacity conditions.
+/// 5. A generic placeholder (`error`, `unknown_error`) is only taken when
 ///    nothing else is known; a precise `code` is preferred, but a generic
 ///    `code` must never shadow a precise `type`. (`invalid_request_error` is
 ///    **not** a placeholder in this list: as a label it names a deterministic
 ///    parameter error, so step 2 claims it before this step is reached. OpenAI
 ///    does attach it as the `code` of an otherwise generic 400 frame, which is
 ///    exactly why it must be classified at step 2 rather than lumped in here.)
-/// 5. Nothing recognised -> [`ProviderError::Stream`] (terminal).
+/// 6. Nothing recognised -> [`ProviderError::Stream`] (terminal).
 ///
 /// The upstream `message` is folded into the diagnostics string of every
 /// returned error; for [`ProviderError::RateLimited`] (a payload-less variant)
@@ -87,6 +97,11 @@ pub(crate) fn classify_stream_error(error: &Value) -> ProviderError {
     match combine(code, kind, status) {
         Class::QuotaExhausted | Class::InvalidRequest => ProviderError::InvalidRequest(diagnostics),
         Class::Auth => ProviderError::Auth(diagnostics),
+        Class::WorkerRecovering => ProviderError::WorkerRecovering {
+            retry_after_secs: None,
+            message: diagnostics,
+        },
+        Class::InvalidModelToolOutput => ProviderError::InvalidModelToolOutput(diagnostics),
         Class::Server => ProviderError::Server(diagnostics),
         Class::RateLimited => {
             // `RateLimited` has no payload: the structured details would be
@@ -156,13 +171,21 @@ fn combine(code: Option<&str>, kind: Option<&str>, status: Option<&str>) -> Clas
             return terminal;
         }
     }
-    // 3. Capacity conditions, most specific first.
+    // 3. Precise capacity conditions, before the generic `Server` label: the
+    //    board sends `worker_recovering` / `invalid_model_tool_output` in
+    //    `code` alongside `type: "server_error"`, and the precise code must win.
+    for precise in [Class::WorkerRecovering, Class::InvalidModelToolOutput] {
+        if labels.contains(&Some(precise)) {
+            return precise;
+        }
+    }
+    // 4. Capacity conditions, most specific first.
     for capacity in [Class::Server, Class::RateLimited] {
         if labels.contains(&Some(capacity)) {
             return capacity;
         }
     }
-    // 4. A generic placeholder is better than nothing, but only as a last
+    // 5. A generic placeholder is better than nothing, but only as a last
     //    resort before "unknown".
     if labels.contains(&Some(Class::Generic)) {
         return Class::Generic;
@@ -207,6 +230,9 @@ fn classify_label(label: &str) -> Class {
         | "internal_server_error"
         | "service_unavailable"
         | "upstream_error" => Class::Server,
+
+        "worker_recovering" => Class::WorkerRecovering,
+        "invalid_model_tool_output" => Class::InvalidModelToolOutput,
 
         // `rate_limit_error` is Anthropic's spelling; OpenAI uses
         // `rate_limit_exceeded`. Both mean "the same request, later, may work".
@@ -496,6 +522,40 @@ mod tests {
                 other => panic!("{label}: expected a payload-carrying variant, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn stream_error_classifies_worker_recovering_over_server_error_type() {
+        // The board sends both labels on the same frame: the precise `code`
+        // must beat the broad `server_error` type, otherwise the agent sees a
+        // retryable Server error instead of the dedicated recovery wait.
+        let error = classify_stream_error(&json!({
+            "code": "worker_recovering",
+            "type": "server_error",
+            "message": "restarting"
+        }));
+        assert_eq!(
+            error,
+            ProviderError::WorkerRecovering {
+                retry_after_secs: None,
+                message: "code=worker_recovering, type=server_error: restarting".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn stream_error_classifies_invalid_model_tool_output_over_server_error_type() {
+        let error = classify_stream_error(&json!({
+            "code": "invalid_model_tool_output",
+            "type": "server_error",
+            "message": "bad tool call"
+        }));
+        assert_eq!(
+            error,
+            ProviderError::InvalidModelToolOutput(
+                "code=invalid_model_tool_output, type=server_error: bad tool call".to_string()
+            )
+        );
     }
 
     #[test]

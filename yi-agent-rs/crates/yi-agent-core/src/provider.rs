@@ -274,6 +274,17 @@ pub enum ProviderError {
     Server(String),
     #[error("stream error: {0}")]
     Stream(String),
+    /// 网关声明后台 worker 正在恢复（HTTP 503 `worker_recovering` 或 SSE 同码）：
+    /// 请求本身没有问题，等待后可原样重投；`retry_after_secs` 来自 HTTP
+    /// `Retry-After` 头（非正/非法/缺失时为 `None`）。
+    #[error("worker recovering: {message}")]
+    WorkerRecovering {
+        retry_after_secs: Option<u64>,
+        message: String,
+    },
+    /// 模型在工具调用通道上产出了无法使用的内容（板端 `invalid_model_tool_output`）。
+    #[error("invalid model tool output: {0}")]
+    InvalidModelToolOutput(String),
 }
 
 /// How a provider stream ended. A transport failure keeps its classified error
@@ -284,6 +295,8 @@ pub enum StreamEnd {
     Stopped(StopReason),
     /// A mid-stream transport failure (e.g. a request deadline).
     Failed(ProviderError),
+    /// Active stream guard aborted the stream due to event cap or repetition loop.
+    GuardTripped(crate::stream_guard::StreamGuardTrip),
 }
 
 /// Accumulate a provider stream into content blocks, stop reason, and last usage.
@@ -309,23 +322,32 @@ where
 /// The reason a guarded accumulation stopped early.
 pub const BUDGET_EXHAUSTED: &str = "side production budget exhausted";
 
-/// [`accumulate_stream`] with a production-side admission check.
+/// One accumulated stream: content, how it ended, usage and per-channel counters.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccumulateOutcome {
+    pub content: Vec<ContentBlock>,
+    pub end: StreamEnd,
+    pub usage: Option<TokenUsage>,
+    pub counts: crate::stream_guard::StreamChannelCounts,
+}
+
+/// [`accumulate_stream_guarded`] plus optional active stream-guard protection
+/// and per-channel event/byte counters.
 ///
-/// `admit(bytes)` is called **before** a fragment is appended to the in-flight
-/// buffers (assistant text, tool-call JSON), so a side run cannot grow its
-/// accumulation area without bound (spec §5.3, §7.1). When `admit` returns
-/// `false` the stream breaks immediately and the partial content is *not*
-/// returned as a valid result: the caller must not commit it to the session.
-pub async fn accumulate_stream_guarded<'a, F, G>(
+/// `guard` is consulted after each event is counted: a trip ends the stream with
+/// [`StreamEnd::GuardTripped`] before that event is forwarded or accumulated.
+pub async fn accumulate_stream_with_guard<'a, F, G>(
     mut stream: BoxStream<'a, ProviderEvent>,
     mut on_event: F,
     idle_timeout: Option<std::time::Duration>,
     mut admit: G,
-) -> Result<(Vec<ContentBlock>, StreamEnd, Option<TokenUsage>), ProviderError>
+    mut guard: Option<&mut crate::stream_guard::StreamGuard>,
+) -> Result<AccumulateOutcome, ProviderError>
 where
     F: FnMut(ProviderEvent),
     G: FnMut(usize) -> bool,
 {
+    let mut counts = crate::stream_guard::StreamChannelCounts::default();
     let mut content = Vec::new();
     let mut current_text = String::new();
     let mut tool_uses: std::collections::HashMap<String, (String, String)> =
@@ -334,7 +356,7 @@ where
     let mut received_stop = false;
     // A transport failure ends the loop early; it must not be mistaken for an
     // EOF-without-stop below, which would overwrite the classified error.
-    let mut transport_failed = false;
+    let mut saw_terminal = false;
     let mut last_usage: Option<TokenUsage> = None;
 
     tracing::debug!(
@@ -361,13 +383,22 @@ where
 
         let Some(event) = next else { break false };
         event_count += 1;
+        counts.record(&event);
+        let trip = guard
+            .as_deref_mut()
+            .and_then(|active_guard| active_guard.observe(&event));
+        if let Some(trip) = trip {
+            end = StreamEnd::GuardTripped(trip);
+            saw_terminal = true;
+            break false;
+        }
         match event {
             ProviderEvent::TextDelta(s) => {
                 // Reserve before appending: the budget must refuse the bytes
                 // before they exist in the accumulator, not after.
                 if !admit(s.len()) {
                     end = StreamEnd::Failed(ProviderError::Stream(BUDGET_EXHAUSTED.into()));
-                    transport_failed = true;
+                    saw_terminal = true;
                     break false;
                 }
                 current_text.push_str(&s);
@@ -397,7 +428,7 @@ where
                 if tool_uses.contains_key(&id) {
                     if !admit(partial_json.len()) {
                         end = StreamEnd::Failed(ProviderError::Stream(BUDGET_EXHAUSTED.into()));
-                        transport_failed = true;
+                        saw_terminal = true;
                         break false;
                     }
                     if let Some((_, json)) = tool_uses.get_mut(&id) {
@@ -437,7 +468,7 @@ where
                 // so far is still returned so consumers keep showing it.
                 tracing::warn!(event_count, error = %error, "accumulate_stream: transport failure");
                 end = StreamEnd::Failed(error);
-                transport_failed = true;
+                saw_terminal = true;
                 break false;
             }
             ProviderEvent::Usage(u) => {
@@ -458,7 +489,7 @@ where
             ProviderEvent::ThinkingBlock { text, token } => {
                 if !admit(text.len()) {
                     end = StreamEnd::Failed(ProviderError::Stream(BUDGET_EXHAUSTED.into()));
-                    transport_failed = true;
+                    saw_terminal = true;
                     break false;
                 }
                 // Flush any buffered text first, mirroring the ToolUseStart
@@ -484,8 +515,8 @@ where
         }
     };
 
-    if transport_failed {
-        // `end` already holds the classified failure; keep it as-is.
+    if saw_terminal {
+        // `end` already holds the classified failure or the guard trip; keep it.
     } else if stalled {
         tracing::info!(
             event_count,
@@ -519,7 +550,33 @@ where
     if !current_text.is_empty() {
         content.push(ContentBlock::Text(current_text));
     }
-    Ok((content, end, last_usage))
+    Ok(AccumulateOutcome {
+        content,
+        end,
+        usage: last_usage,
+        counts,
+    })
+}
+
+/// [`accumulate_stream`] with a production-side admission check.
+///
+/// `admit(bytes)` is called **before** a fragment is appended to the in-flight
+/// buffers (assistant text, tool-call JSON), so a side run cannot grow its
+/// accumulation area without bound (spec §5.3, §7.1). When `admit` returns
+/// `false` the stream breaks immediately and the partial content is *not*
+/// returned as a valid result: the caller must not commit it to the session.
+pub async fn accumulate_stream_guarded<'a, F, G>(
+    stream: BoxStream<'a, ProviderEvent>,
+    on_event: F,
+    idle_timeout: Option<std::time::Duration>,
+    admit: G,
+) -> Result<(Vec<ContentBlock>, StreamEnd, Option<TokenUsage>), ProviderError>
+where
+    F: FnMut(ProviderEvent),
+    G: FnMut(usize) -> bool,
+{
+    let outcome = accumulate_stream_with_guard(stream, on_event, idle_timeout, admit, None).await?;
+    Ok((outcome.content, outcome.end, outcome.usage))
 }
 
 /// LLM provider trait.
@@ -559,6 +616,13 @@ pub trait Provider: Send + Sync {
         let stop_reason = match end {
             StreamEnd::Stopped(reason) => reason,
             StreamEnd::Failed(error) => return Err(error),
+            // `Provider::call` accumulates without a guard, so a trip cannot
+            // occur here; map it to a terminal stream error if one ever does.
+            StreamEnd::GuardTripped(trip) => {
+                return Err(ProviderError::Stream(format!(
+                    "stream guard tripped: {trip:?}"
+                )));
+            }
         };
         Ok(ProviderResponse {
             content,
@@ -1636,6 +1700,101 @@ mod tests {
             ],
             "wire order must be preserved: text buffered before the thinking block \
              must be flushed first, not coalesced after it"
+        );
+    }
+
+    #[tokio::test]
+    async fn accumulate_stream_with_guard_trips_and_records_channel_counts() {
+        use crate::stream_guard::{
+            StreamChannelCounts, StreamGuard, StreamGuardTrip, StreamResilienceConfig,
+        };
+
+        let mut config = StreamResilienceConfig::ces_demo_default();
+        config.max_events_per_turn = 3;
+        let mut guard = StreamGuard::new(&config);
+
+        let stream = futures::stream::iter(vec![
+            ProviderEvent::ToolUseStart {
+                id: "t1".into(),
+                name: "write".into(),
+            },
+            ProviderEvent::ReasoningDelta {
+                text: "abcd".into(),
+                kind: ReasoningKind::Content,
+            },
+            text_event("hello"),
+            text_event(" world"),
+            ProviderEvent::Stop {
+                reason: StopReason::EndTurn,
+            },
+        ])
+        .boxed();
+        let mut forwarded = Vec::new();
+        let outcome = accumulate_stream_with_guard(
+            stream,
+            |event| forwarded.push(event),
+            None,
+            |_| true,
+            Some(&mut guard),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            outcome.end,
+            StreamEnd::GuardTripped(StreamGuardTrip::MaxEventsExceeded {
+                events: 4,
+                limit: 3,
+            })
+        );
+        assert_eq!(
+            outcome.counts,
+            StreamChannelCounts {
+                total_events: 4,
+                reasoning_events: 1,
+                text_events: 2,
+                tool_delta_events: 0,
+                other_events: 1,
+                reasoning_bytes: 4,
+                text_bytes: 11,
+                tool_delta_bytes: 0,
+            },
+            "the trip event is counted before the guard aborts the stream"
+        );
+        assert_eq!(outcome.content, vec![ContentBlock::Text("hello".into())]);
+        assert_eq!(outcome.usage, None);
+        assert_eq!(
+            forwarded.len(),
+            3,
+            "the tripping event must not be forwarded to the caller"
+        );
+    }
+
+    #[tokio::test]
+    async fn accumulate_stream_with_guard_records_counts_without_a_guard() {
+        use crate::stream_guard::StreamChannelCounts;
+
+        let stream = futures::stream::iter(vec![
+            text_event("hello"),
+            ProviderEvent::Stop {
+                reason: StopReason::EndTurn,
+            },
+        ])
+        .boxed();
+        let outcome = accumulate_stream_with_guard(stream, |_| {}, None, |_| true, None)
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.end, StreamEnd::Stopped(StopReason::EndTurn));
+        assert_eq!(
+            outcome.counts,
+            StreamChannelCounts {
+                total_events: 2,
+                text_events: 1,
+                other_events: 1,
+                text_bytes: 5,
+                ..StreamChannelCounts::default()
+            }
         );
     }
 

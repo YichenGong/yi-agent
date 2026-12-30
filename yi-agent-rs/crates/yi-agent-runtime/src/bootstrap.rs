@@ -464,6 +464,7 @@ pub fn build_agent_config(
         // 或 app-server 注入的会话覆盖写进 `cfg.reasoning_effort`）。`None`
         // 表示不发该字段 ⇒ 零回归；precedence 由 `cfg` 单一权威。
         gen_params: yi_agent_core::GenParams {
+            max_tokens: cfg.max_tokens,
             reasoning_effort: cfg.reasoning_effort.clone(),
             ..Default::default()
         },
@@ -485,6 +486,15 @@ pub fn build_agent_config(
         // 图片长边在构建期取一次静态值；运行期改动经 `LiveAgentSnapshot` 到达
         // core（见 `RuntimeSettingsBinding::agent_source`）。
         max_image_dimension: cfg.max_image_dimension,
+        // CES Demo stream-resilience: thresholds always present, but whether the
+        // guard/corrective retry is active is decided live by the process gate
+        // (same shape as `OpenaiProviderOpts::server_abort_enabled`), so a
+        // settings hot-toggle takes effect on the next attempt without
+        // rebuilding the session.
+        stream_resilience: yi_agent_core::StreamResilienceConfig::ces_demo_default(),
+        stream_resilience_gate: Some(yi_agent_core::StreamResilienceGate::new(
+            crate::ces_demo_gate::is_process_ces_demo_enabled,
+        )),
         ..Default::default()
     }
 }
@@ -1335,6 +1345,23 @@ mod tests {
         assert_eq!(ac.request_max_images, None);
     }
 
+    /// `cfg.max_tokens` 必须原样进 `gen_params.max_tokens`：`None` 保持 `None`
+    /// （绝不变成某个「合理默认值」），`Some` 精确透传。
+    #[test]
+    fn build_agent_config_forwards_optional_max_tokens() {
+        let mut cfg = sample_config();
+        cfg.max_tokens = None;
+        let ac = build_agent_config(&cfg, None);
+        assert_eq!(
+            ac.gen_params.max_tokens, None,
+            "unset max_tokens must stay None (no hardcoded default)"
+        );
+
+        cfg.max_tokens = Some(4096);
+        let ac = build_agent_config(&cfg, None);
+        assert_eq!(ac.gen_params.max_tokens, Some(4096));
+    }
+
     /// 未设置 effort ⇒ `None` ⇒ provider 不发该字段（零回归）。这条钉住的是
     /// 「缺省即不发」的核心契约，任何把 `None` 变成默认档位的改动都会让它失败。
     #[test]
@@ -2105,6 +2132,45 @@ mod tests {
 
         let after = handle.current_system_prompt().unwrap();
         assert!(after.contains("bar"), "new skill must appear after refresh");
+    }
+
+    /// CES Demo stream-resilience wiring: `build_agent_config` must attach
+    /// the CES demo defaults plus the live process gate, so flipping the CES
+    /// Demo flag takes effect on the next attempt without rebuilding a session.
+    #[test]
+    fn build_agent_config_wires_ces_demo_stream_resilience_gate() {
+        let _lock = crate::ces_demo_gate::CES_DEMO_GATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::ces_demo_gate::set_ces_demo_enabled(false);
+
+        let cfg = sample_config();
+        let ac = build_agent_config(&cfg, None);
+
+        assert_eq!(
+            ac.stream_resilience,
+            yi_agent_core::StreamResilienceConfig::ces_demo_default(),
+            "the CES demo defaults must be injected"
+        );
+        assert!(
+            ac.stream_resilience_gate.is_some(),
+            "the live CES demo gate must be attached"
+        );
+        assert!(
+            !ac.effective_stream_resilience().enabled,
+            "gate off must disable resilience even though the defaults are enabled"
+        );
+        {
+            let _guard = crate::ces_demo_gate::CesDemoGateGuard::set(true);
+            assert!(
+                ac.effective_stream_resilience().enabled,
+                "flipping the process gate on must enable resilience live"
+            );
+        }
+        assert!(
+            !ac.effective_stream_resilience().enabled,
+            "flipping the gate back off must disable it again"
+        );
     }
 
     #[test]

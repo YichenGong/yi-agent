@@ -82,6 +82,13 @@ pub struct ModelEntry {
     /// 该条目的上下文窗口（tokens）；`None` = 沿用 cfg 的既有阈值。
     #[serde(default)]
     pub context_length: Option<u32>,
+    /// 可选单轮生成 token 上限（`models.json` 按模型配置）；`None` = 不向服务端发送 `max_tokens` 字段。
+    #[serde(
+        default,
+        deserialize_with = "de_optional_u32",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_tokens: Option<u32>,
     /// 单请求图片张数上限的探测结果；`None` = 从未探测（行为与探测上线前一致）。
     ///
     /// 两条宽容语义：整个 `limits` 不是对象 → 按「未探测」处理；对象内部某个
@@ -1167,6 +1174,9 @@ pub fn resolve_effective(
                 .map(ApiStyle::parse)
                 .unwrap_or(RuntimeConfig::default_api_style());
             out.reasoning_effort = entry.reasoning_effort.clone();
+            // `max_tokens` 是可选配置：`0` 视为"未配置"（不能发 0 让服务端必拒），
+            // 未配置则保持 `None`——绝不补一个硬编码默认数。
+            out.max_tokens = entry.max_tokens.filter(|&v| v > 0);
             // 能力可信且该档不在支持列表里 → 按「未发送」处理：发出去必然被拒，
             // 只会让 provider 白跑一轮「剥离字段重投」。`None`（能力未知）不受影响。
             if let Some(effort) = out.reasoning_effort.clone()
@@ -1289,6 +1299,7 @@ mod tests {
             reasoning_effort: None,
             reasoning_capabilities: None,
             context_length: None,
+            max_tokens: None,
             limits: None,
         }
     }
@@ -2350,6 +2361,7 @@ mod resolve_tests {
             // Base values for the two fields the resolver also rewrites.
             api_style: yi_agent_core::ApiStyle::Chat,
             reasoning_effort: Some("base-effort".into()),
+            max_tokens: None,
             max_turns: 200,
             max_resident_subagents: 64,
             max_direct_children: crate::config::DIRECT_CHILDREN_DEFAULT,
@@ -2410,6 +2422,7 @@ mod resolve_tests {
                 reasoning_effort: None,
                 reasoning_capabilities: None,
                 context_length: None,
+                max_tokens: None,
                 limits: None,
             }],
             default_model: Some("catalog-only".into()),
@@ -2434,6 +2447,7 @@ mod resolve_tests {
             reasoning_effort: None,
             reasoning_capabilities: None,
             context_length: None,
+            max_tokens: None,
             limits: None,
         }
     }
@@ -2449,6 +2463,7 @@ mod resolve_tests {
             reasoning_effort: effort.map(str::to_string),
             reasoning_capabilities: None,
             context_length: None,
+            max_tokens: None,
             limits: None,
         }
     }
@@ -2606,6 +2621,7 @@ mod resolve_tests {
                     reasoning_effort: None,
                     reasoning_capabilities: None,
                     context_length: None,
+                    max_tokens: None,
                     limits: None,
                 },
                 ModelEntry {
@@ -2618,6 +2634,7 @@ mod resolve_tests {
                     reasoning_effort: None,
                     reasoning_capabilities: None,
                     context_length: None,
+                    max_tokens: None,
                     limits: None,
                 },
             ],
@@ -2625,6 +2642,49 @@ mod resolve_tests {
             subagent_model: None,
             subagent_role_models: Default::default(),
         }
+    }
+
+    /// `max_tokens` 与 `context_length` 同一条宽容口径：缺失、`null`、`0`、非法值
+    /// 均降级为 `None`（不向服务端发该字段），且坏值不能让整条模型被跳过。
+    #[test]
+    fn model_entry_max_tokens_omitted_or_zero_resolves_to_none() {
+        let cases = [
+            ("missing", String::new()),
+            ("null", r#","max_tokens":null"#.to_string()),
+            ("zero", r#","max_tokens":0"#.to_string()),
+            ("negative", r#","max_tokens":-1"#.to_string()),
+            ("float", r#","max_tokens":1.5"#.to_string()),
+            ("non-numeric string", r#","max_tokens":"8192""#.to_string()),
+        ];
+        for (case, field) in cases {
+            let json = format!(
+                r#"{{"models":[{{"name":"A","provider":"openai","api_url":"https://a","model":"m"{field}}}]}}"#
+            );
+            let catalog = parse_catalog(&json, Path::new("x")).unwrap();
+            assert_eq!(catalog.models.len(), 1, "{case}: entry must survive");
+            // `0` 是合法 u32，归一化发生在 `resolve_effective`；其余各形态直接读作 `None`。
+            assert!(
+                matches!(catalog.models[0].max_tokens, None | Some(0)),
+                "{case}: only absent/zero/invalid may survive parsing, got {:?}",
+                catalog.models[0].max_tokens
+            );
+            let out = resolve_effective(&cfg(), &catalog, Some("A"));
+            assert_eq!(
+                out.max_tokens, None,
+                "{case}: must resolve to None, never to a default number"
+            );
+        }
+    }
+
+    /// 正整数 `max_tokens` 从 `models.json` 读入后经 `resolve_effective` 精确透传。
+    #[test]
+    fn model_entry_max_tokens_positive_flows_through_resolve_effective() {
+        let json = r#"{"models":[{"name":"A","provider":"openai","api_url":"https://a","model":"m",
+            "max_tokens":8192}]}"#;
+        let catalog = parse_catalog(json, Path::new("x")).unwrap();
+        assert_eq!(catalog.models[0].max_tokens, Some(8192));
+        let out = resolve_effective(&cfg(), &catalog, Some("A"));
+        assert_eq!(out.max_tokens, Some(8192));
     }
 
     #[test]

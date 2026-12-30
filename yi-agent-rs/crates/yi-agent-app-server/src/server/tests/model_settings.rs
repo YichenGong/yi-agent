@@ -3892,6 +3892,7 @@ fn capability_catalog(
                 ..Default::default()
             }),
             context_length: None,
+            max_tokens: None,
             limits: None,
         }],
         default_model: Some(name.to_string()),

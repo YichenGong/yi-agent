@@ -5080,6 +5080,7 @@ mod tests {
             reasoning_effort: effort.map(str::to_string),
             reasoning_capabilities: None,
             context_length: None,
+            max_tokens: None,
             limits: None,
         };
         // `/model Y`: Y declares no effort of its own.
@@ -5193,6 +5194,7 @@ mod tests {
                 reasoning_effort: effort.map(str::to_string),
                 reasoning_capabilities: None,
                 context_length: None,
+                max_tokens: None,
                 limits: None,
             }],
             default_model: Some(default.into()),
@@ -5384,6 +5386,7 @@ mod tests {
             reasoning_effort: effort.map(str::to_string),
             reasoning_capabilities: None,
             context_length: None,
+            max_tokens: None,
             limits: None,
         };
         let catalog = ModelCatalog {
@@ -5473,6 +5476,7 @@ mod tests {
             reasoning_effort: effort.map(str::to_string),
             reasoning_capabilities: None,
             context_length: None,
+            max_tokens: None,
             limits: None,
         };
         let make_catalog = |default: &str| ModelCatalog {
@@ -5539,6 +5543,7 @@ mod tests {
             reasoning_effort: effort.map(str::to_string),
             reasoning_capabilities: None,
             context_length: None,
+            max_tokens: None,
             limits: None,
         };
         let catalog = ModelCatalog {
@@ -5611,6 +5616,7 @@ mod tests {
             reasoning_effort: None,
             reasoning_capabilities: None,
             context_length: None,
+            max_tokens: None,
             limits: None,
         };
         let catalog = |default: &str| ModelCatalog {
@@ -6008,6 +6014,7 @@ mod tests {
             model: "claude-sonnet-4-5".into(),
             api_style: yi_agent_core::ApiStyle::Auto,
             reasoning_effort: None,
+            max_tokens: None,
             max_turns: 50,
             max_resident_subagents: yi_agent_runtime::config::RESIDENT_SUBAGENTS_DEFAULT,
             max_direct_children: yi_agent_runtime::config::DIRECT_CHILDREN_DEFAULT,

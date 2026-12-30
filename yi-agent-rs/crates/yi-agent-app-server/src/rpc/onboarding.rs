@@ -233,6 +233,7 @@ mod tests {
             model: "cfg-model".to_string(),
             api_style: yi_agent_core::ApiStyle::Auto,
             reasoning_effort: None,
+            max_tokens: None,
             max_turns: 20,
             max_resident_subagents: yi_agent_runtime::config::RESIDENT_SUBAGENTS_DEFAULT,
             max_direct_children: yi_agent_runtime::config::DIRECT_CHILDREN_DEFAULT,

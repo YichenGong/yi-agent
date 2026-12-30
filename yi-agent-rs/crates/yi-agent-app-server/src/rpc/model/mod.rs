@@ -373,7 +373,7 @@ fn refresh_live_sessions_after_upsert(
 /// 比较条目的「影响运行时」字段是否变化。
 ///
 /// 只比较会改变 provider 构造或 agent 配置的字段：连接三件套、模型串、通道
-/// 风格、默认 effort、上下文声明与探测上限。**不比较** `name`（改名由调用方
+/// 风格、默认 effort、上下文声明、生成上限与探测上限。**不比较** `name`（改名由调用方
 /// 单独判定）与 `reasoning_capabilities`（能力缓存不影响运行时代码路径）。
 fn entry_runtime_changed(
     old: &yi_agent_runtime::models::ModelEntry,
@@ -386,6 +386,7 @@ fn entry_runtime_changed(
         || old.api_style != new.api_style
         || old.reasoning_effort != new.reasoning_effort
         || old.context_length != new.context_length
+        || old.max_tokens != new.max_tokens
         || old.limits != new.limits
 }
 
@@ -547,6 +548,7 @@ mod tests {
             reasoning_effort: None,
             reasoning_capabilities: None,
             context_length: None,
+            max_tokens: None,
             limits: None,
         }
     }

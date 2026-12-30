@@ -158,6 +158,8 @@ pub struct RuntimeConfig {
     pub api_style: ApiStyle,
     /// 推理努力档位（七档之一）；`None` = 请求体不带该字段（零回归默认）。
     pub reasoning_effort: Option<String>,
+    /// 可选单轮生成 token 上限；`None` = 请求体不带 `max_tokens` 字段（不写死默认值）。
+    pub max_tokens: Option<u32>,
     pub max_turns: u32,
     /// Resident subagent capacity for the daemon this config starts. Roots do not
     /// consume it. Defaults to [`RESIDENT_SUBAGENTS_DEFAULT`].
@@ -549,6 +551,7 @@ impl RuntimeConfig {
                 model,
                 api_style: RuntimeConfig::default_api_style(),
                 reasoning_effort: None,
+                max_tokens: None,
                 max_turns,
                 max_resident_subagents,
                 max_direct_children,
@@ -658,6 +661,7 @@ pub(crate) fn sample_config() -> RuntimeConfig {
         model: "test-model".to_string(),
         api_style: RuntimeConfig::default_api_style(),
         reasoning_effort: None,
+        max_tokens: None,
         max_turns: 20,
         max_resident_subagents: RESIDENT_SUBAGENTS_DEFAULT,
         max_direct_children: DIRECT_CHILDREN_DEFAULT,

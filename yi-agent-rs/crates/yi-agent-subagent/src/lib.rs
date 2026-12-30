@@ -866,7 +866,10 @@ fn provider_retry_failure(error: &AgentError) -> Option<RetryFailure> {
             Some(RetryFailure::ProviderStream)
         }
         AgentError::Provider(ProviderError::RateLimited) => Some(RetryFailure::ProviderRateLimited),
-        AgentError::Provider(ProviderError::Server(_)) => Some(RetryFailure::ProviderServer),
+        AgentError::Provider(ProviderError::Server(_))
+        | AgentError::Provider(
+            ProviderError::WorkerRecovering { .. } | ProviderError::InvalidModelToolOutput(_),
+        ) => Some(RetryFailure::ProviderServer),
         AgentError::Provider(ProviderError::Auth(_) | ProviderError::InvalidRequest(_))
         | AgentError::ProviderTurnAdmission(_)
         // A failed settings snapshot is a controlled stop, not a transport
@@ -1922,6 +1925,7 @@ mod tests {
             model: "base-model".into(),
             api_style: yi_agent_core::ApiStyle::Auto,
             reasoning_effort: None,
+            max_tokens: None,
             max_turns: 4,
             max_resident_subagents: 8,
             max_direct_children: yi_agent_runtime::config::DIRECT_CHILDREN_DEFAULT,

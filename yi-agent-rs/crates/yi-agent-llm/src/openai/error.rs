@@ -9,18 +9,72 @@ use yi_agent_core::ProviderError;
 /// | 401, 403          | `Auth`                       |
 /// | 429               | `RateLimited`                |
 /// | 400, 422          | `InvalidRequest`             |
-/// | 499, 500..=599    | `Server`                     |
+/// | 499, 500..=599    | `Server` (503 `worker_recovering` -> `WorkerRecovering`) |
 /// | other 4xx         | `InvalidRequest` (deterministic) |
 /// | other 5xx         | `Server`                     |
 pub async fn map_status_error(resp: reqwest::Response) -> ProviderError {
     let status = resp.status().as_u16();
+    // The header must be read before `text()` consumes the response.
+    let retry_after_secs = parse_retry_after_secs(resp.headers());
     let body = resp.text().await.unwrap_or_default();
-    map_status_error_from(status, &body)
+    map_status_error_with_retry_after(status, &body, retry_after_secs)
+}
+
+/// Parse the HTTP `Retry-After` header as a positive decimal number of seconds.
+///
+/// Only the integer-seconds form is accepted (`Retry-After: 15`); an HTTP-date,
+/// a non-positive value or any unparsable value is ignored (`None`) rather than
+/// trusted, because the wait schedule clamps it anyway.
+pub fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        // HTTP `delta-seconds` is a run of ASCII digits only: a leading `+`
+        // (which `str::parse::<u64>` would accept) or a fraction is invalid.
+        .filter(|trimmed| !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|trimmed| trimmed.parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+}
+
+/// Whether a response body is the gateway's structured `worker_recovering` error.
+///
+/// Only the structured `error.code` field counts, matched case-insensitively;
+/// free text that merely mentions the phrase is not a signal.
+pub fn is_worker_recovering_body(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .map(|value| {
+            value
+                .get("error")
+                .and_then(|error| error.get("code"))
+                .and_then(|code| code.as_str())
+                .is_some_and(|code| code.eq_ignore_ascii_case("worker_recovering"))
+        })
+        .unwrap_or(false)
+}
+
+/// Classify a status + already-read body, with an optional `Retry-After` hint.
+pub fn map_status_error_with_retry_after(
+    status: u16,
+    body: &str,
+    retry_after_secs: Option<u64>,
+) -> ProviderError {
+    if status == 503 && is_worker_recovering_body(body) {
+        return ProviderError::WorkerRecovering {
+            retry_after_secs,
+            message: format!("{}: {}", status, body),
+        };
+    }
+    map_status_error_arms(status, body)
 }
 
 /// Classify a status + already-read body. Split out so callers that must read
 /// the body themselves (e.g. the auto-fallback probe) can reuse the same arms.
 pub fn map_status_error_from(status: u16, body: &str) -> ProviderError {
+    map_status_error_with_retry_after(status, body, None)
+}
+
+fn map_status_error_arms(status: u16, body: &str) -> ProviderError {
     match status {
         401 | 403 => ProviderError::Auth(format!("{}: {}", status, body)),
         429 => ProviderError::RateLimited,
@@ -96,8 +150,110 @@ pub fn is_effort_rejection(status: u16, body: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_effort_rejection, is_transient_gateway_rejection, map_status_error_from};
+    use super::{
+        is_effort_rejection, is_transient_gateway_rejection, map_status_error,
+        map_status_error_from, map_status_error_with_retry_after, parse_retry_after_secs,
+    };
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
     use yi_agent_core::ProviderError;
+
+    #[tokio::test]
+    async fn status_503_worker_recovering_with_retry_after_header_maps_to_worker_recovering() {
+        let body = r#"{"error":{"code":"worker_recovering","message":"worker restarting"}}"#;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(
+                ResponseTemplate::new(503)
+                    .insert_header("Retry-After", "15")
+                    .set_body_string(body),
+            )
+            .mount(&server)
+            .await;
+
+        let resp = reqwest::Client::new()
+            .post(server.uri())
+            .send()
+            .await
+            .expect("the mock server answers");
+
+        assert_eq!(
+            map_status_error(resp).await,
+            ProviderError::WorkerRecovering {
+                retry_after_secs: Some(15),
+                message: format!("503: {body}"),
+            },
+            "the Retry-After header must be read before the body is consumed"
+        );
+    }
+
+    #[test]
+    fn parse_retry_after_secs_accepts_only_positive_decimal_values() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, "15".parse().unwrap());
+        assert_eq!(parse_retry_after_secs(&headers), Some(15));
+
+        // HTTP delta-seconds is digits only: a leading `+` is rejected too
+        // (`"+15".parse::<u64>()` would otherwise accept it).
+        for raw in ["0", "-1", "abc", "1.5", "", "+15"] {
+            headers.insert(reqwest::header::RETRY_AFTER, raw.parse().unwrap());
+            assert_eq!(
+                parse_retry_after_secs(&headers),
+                None,
+                "{raw:?} must be ignored instead of trusted"
+            );
+        }
+        assert_eq!(
+            parse_retry_after_secs(&reqwest::header::HeaderMap::new()),
+            None,
+            "a missing header is None"
+        );
+    }
+
+    #[test]
+    fn status_503_generic_body_stays_server_error() {
+        assert_eq!(
+            map_status_error_from(503, "boom"),
+            ProviderError::Server("503: boom".to_string())
+        );
+        let overloaded = r#"{"error":{"code":"overloaded","message":"busy"}}"#;
+        assert!(
+            matches!(
+                map_status_error_from(503, overloaded),
+                ProviderError::Server(_)
+            ),
+            "a 503 whose code is not worker_recovering keeps the generic Server arm"
+        );
+        let not_json = r#"{"error":{"message":"worker_recovering"}}"#;
+        assert!(
+            matches!(
+                map_status_error_from(503, not_json),
+                ProviderError::Server(_)
+            ),
+            "the marker must sit in error.code, not in free text"
+        );
+    }
+
+    #[test]
+    fn status_503_worker_recovering_body_without_retry_after_has_no_header_hint() {
+        let body = r#"{"error":{"code":"Worker_Recovering","message":"restarting"}}"#;
+        assert_eq!(
+            map_status_error_from(503, body),
+            ProviderError::WorkerRecovering {
+                retry_after_secs: None,
+                message: format!("503: {body}"),
+            },
+            "error.code matching is case-insensitive and header-less mapping yields None"
+        );
+        assert!(
+            matches!(
+                map_status_error_with_retry_after(500, body, Some(9)),
+                ProviderError::Server(_)
+            ),
+            "only status 503 maps to WorkerRecovering"
+        );
+    }
 
     #[test]
     fn retryable_and_deterministic_statuses_are_classified_apart() {

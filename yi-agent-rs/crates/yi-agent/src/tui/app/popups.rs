@@ -406,6 +406,7 @@ pub(crate) fn handle_wizard_action(
                     reasoning_effort: None,
                     reasoning_capabilities: None,
                     context_length: None,
+                    max_tokens: None,
                     limits: None,
                 },
                 yi_agent_runtime::models::DefaultPolicy::IfUnset,

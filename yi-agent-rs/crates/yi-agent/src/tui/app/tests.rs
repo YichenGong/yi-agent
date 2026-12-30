@@ -8572,6 +8572,7 @@ fn model_catalog_for_tests() -> yi_agent_runtime::models::ModelCatalog {
         reasoning_effort: None,
         reasoning_capabilities: None,
         context_length: None,
+        max_tokens: None,
         limits: None,
     };
     ModelCatalog {
@@ -10592,6 +10593,7 @@ fn saving_an_additional_model_leaves_the_current_session_alone() {
             reasoning_effort: None,
             reasoning_capabilities: None,
             context_length: None,
+            max_tokens: None,
             limits: None,
         },
         yi_agent_runtime::models::DefaultPolicy::Always,
@@ -10668,6 +10670,7 @@ fn a_colliding_name_is_saved_with_a_suffix_and_selected_by_that_name() {
             reasoning_effort: None,
             reasoning_capabilities: None,
             context_length: None,
+            max_tokens: None,
             limits: None,
         },
         yi_agent_runtime::models::DefaultPolicy::Always,
@@ -11054,6 +11057,7 @@ fn reload_picks_up_a_new_entry_after_a_write() {
             reasoning_effort: None,
             reasoning_capabilities: None,
             context_length: None,
+            max_tokens: None,
             limits: None,
         },
         yi_agent_runtime::models::DefaultPolicy::IfUnset,
@@ -11959,6 +11963,7 @@ fn session_picker_scrolls_to_keep_bottom_action_visible() {
             reasoning_effort: None,
             reasoning_capabilities: None,
             context_length: None,
+            max_tokens: None,
             limits: None,
         })
         .collect();

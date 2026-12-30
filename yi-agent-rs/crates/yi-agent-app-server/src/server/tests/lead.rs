@@ -2943,6 +2943,7 @@ fn role_catalog(
             reasoning_effort: None,
             reasoning_capabilities: None,
             context_length: None,
+            max_tokens: None,
             limits: None,
         },
         ModelEntry {
@@ -2955,6 +2956,7 @@ fn role_catalog(
             reasoning_effort: None,
             reasoning_capabilities: None,
             context_length: None,
+            max_tokens: None,
             limits: None,
         },
     ];
@@ -2969,6 +2971,7 @@ fn role_catalog(
             reasoning_effort: None,
             reasoning_capabilities: None,
             context_length: None,
+            max_tokens: None,
             limits: None,
         });
     }
@@ -2986,6 +2989,7 @@ fn role_catalog(
             reasoning_effort: None,
             reasoning_capabilities: None,
             context_length: None,
+            max_tokens: None,
             limits: None,
         });
     }

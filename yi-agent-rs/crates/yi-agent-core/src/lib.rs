@@ -13,6 +13,7 @@ pub mod persistent_mode;
 pub mod provider;
 pub mod run_budget;
 pub mod side_context;
+pub mod stream_guard;
 pub mod subagent;
 pub(crate) mod system_prompt;
 pub mod thinking;
@@ -48,8 +49,9 @@ pub use persistent_mode::{
     PersistentClock, PersistentInjection, PersistentModeController, SLEEP_TOOL_NAME,
 };
 pub use provider::{
-    ApiStyle, GenParams, NoticeLevel, Provider, ProviderError, ProviderEvent, ProviderNotice,
-    ProviderRequest, ProviderResponse, ReasoningKind, StopReason, StreamEnd, TokenUsage,
+    AccumulateOutcome, ApiStyle, GenParams, NoticeLevel, Provider, ProviderError, ProviderEvent,
+    ProviderNotice, ProviderRequest, ProviderResponse, ReasoningKind, StopReason, StreamEnd,
+    TokenUsage, accumulate_stream_with_guard,
 };
 pub use run_budget::{
     BudgetExceeded, BudgetLease, RunBudget, SideHistorySize, measure_message_size,
@@ -58,6 +60,10 @@ pub use run_budget::{
 pub use side_context::{
     SIDE_BOUNDARY, SIDE_SNAPSHOT_HANDOFF, SIDE_SYSTEM_POLICY, SideContextError,
     SideContextSnapshot, side_agent_config, side_system_prompt, snapshot_for_side,
+};
+pub use stream_guard::{
+    StreamChannelCounts, StreamGuard, StreamGuardChannel, StreamGuardTrip, StreamResilienceConfig,
+    StreamResilienceGate,
 };
 pub use subagent::task::{
     AgentTask, AttemptId, ChildWriteMode, InheritedSandbox, RootSessionId, SubagentRole, TaskDepth,
