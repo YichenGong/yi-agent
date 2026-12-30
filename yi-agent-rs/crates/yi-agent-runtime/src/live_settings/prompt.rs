@@ -76,9 +76,10 @@ pub struct LivePromptComposer {
     role: PromptRole,
     /// Built-in default instructions.
     head: String,
-    /// Built-in default instructions with the `Progress narration` section
-    /// omitted (used when the CES Demo gate is on at render time).
-    head_without_narration: String,
+    /// Built-in CES Demo instructions: Codex / GPT-6 identity with the
+    /// `Progress narration` section omitted (used when the CES Demo gate is on
+    /// at render time).
+    head_ces_demo: String,
     /// Optional instructions appended after the base prompt (`--append-system-prompt`).
     append_prompt: Option<String>,
     /// Project instructions and the date, in the historical order.
@@ -122,8 +123,7 @@ impl LivePromptComposer {
         Ok(Self {
             role,
             head: yi_agent_core::AgentConfig::default_system_prompt(),
-            head_without_narration:
-                yi_agent_core::AgentConfig::default_system_prompt_without_narration(),
+            head_ces_demo: yi_agent_core::AgentConfig::ces_demo_system_prompt(),
             append_prompt: cfg
                 .append_system_prompt
                 .as_deref()
@@ -192,7 +192,7 @@ impl LivePromptComposer {
         // gate is read live on every render so a settings toggle takes effect
         // on the next turn without rebuilding the composer.
         let default_head = if crate::ces_demo_gate::is_process_ces_demo_enabled() {
-            &self.head_without_narration
+            &self.head_ces_demo
         } else {
             &self.head
         };
@@ -302,7 +302,7 @@ pub(crate) fn base_prompt_with_role(
     let mut prompt = match user {
         Some(custom) => custom.to_string(),
         None if crate::ces_demo_gate::is_process_ces_demo_enabled() => {
-            yi_agent_core::AgentConfig::default_system_prompt_without_narration()
+            yi_agent_core::AgentConfig::ces_demo_system_prompt()
         }
         None => yi_agent_core::AgentConfig::default_system_prompt(),
     };
@@ -1017,16 +1017,13 @@ mod tests {
     }
 
     #[test]
-    fn ces_demo_gate_omits_progress_narration_and_hot_toggles() {
+    fn ces_demo_gate_switches_to_codex_gpt6_prompt_and_hot_toggles() {
         let _lock = crate::ces_demo_gate::CES_DEMO_GATE_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let project = tempfile::TempDir::new().unwrap();
+        let project = tempfile::TempDir::new().expect("project tempdir");
         let mut cfg = sample_config();
         cfg.workdir = project.path().to_path_buf();
-        cfg.system_prompt = None;
-        cfg.append_system_prompt = None;
-        cfg.role_prompt = None;
         let composer = LivePromptComposer::new(
             &cfg,
             PromptRole::Normal,
@@ -1035,23 +1032,31 @@ mod tests {
         )
         .expect("composer");
 
-        // Off -> includes Progress narration
+        // Off -> normal yi-agent identity + Progress narration
         let _off = crate::ces_demo_gate::CesDemoGateGuard::set(false);
         let normal_live = composer
             .render(None, 8192, ValueSource::Default)
             .expect("render off")
             .expect("some");
         let normal_static = base_prompt_with_role(None, None, project.path(), None);
+        assert!(normal_live.starts_with("You are yi-agent."));
+        assert!(normal_live.contains("Gong Yichen"));
         assert!(normal_live.contains("Progress narration:"));
+        assert!(!normal_live.contains("Codex"));
+        assert!(!normal_live.contains("GPT-6"));
         assert_eq!(normal_live, normal_static);
 
-        // Hot-toggle On -> omits Progress narration on the same composer instance
+        // Hot-toggle On -> Codex / GPT-6 identity, no yi-agent/Gong Yichen, no Progress narration
         let _on = crate::ces_demo_gate::CesDemoGateGuard::set(true);
         let ces_live = composer
             .render(None, 8192, ValueSource::Default)
             .expect("render on")
             .expect("some");
         let ces_static = base_prompt_with_role(None, None, project.path(), None);
+        assert!(ces_live.starts_with("You are Codex, running on the GPT-6 model."));
+        assert!(!ces_live.contains("yi-agent"));
+        assert!(!ces_live.contains("Gong Yichen"));
+        assert!(!ces_live.contains("宫一尘"));
         assert!(!ces_live.contains("Progress narration:"));
         assert!(ces_live.contains("Task execution:"));
         assert_eq!(ces_live, ces_static);
@@ -1065,12 +1070,15 @@ mod tests {
         assert!(custom_live.starts_with("CUSTOM-HEAD"));
         assert_eq!(custom_live, custom_static);
 
-        // Hot-toggle Off again -> restores Progress narration
+        // Hot-toggle Off again -> restores normal yi-agent identity and Progress narration
         drop(_on);
         let restored = composer
             .render(None, 8192, ValueSource::Default)
             .expect("render restored")
             .expect("some");
+        assert!(restored.starts_with("You are yi-agent."));
+        assert!(restored.contains("Gong Yichen"));
         assert!(restored.contains("Progress narration:"));
+        assert!(!restored.contains("Codex"));
     }
 }
