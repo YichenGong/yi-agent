@@ -289,7 +289,7 @@ describe("TurnMilestoneRail", () => {
     expect(container.querySelector("[data-turn-milestone-popover]")).toBeTruthy();
   });
 
-  it("jumps to selected milestone or latest milestone and closes popover immediately", () => {
+  it("jumps to selected milestone, closes popover immediately, and omits the header jump-latest button", () => {
     const scrollerRef = { current: null };
     const onJump = vi.fn();
     const milestones = makeMilestones(4);
@@ -306,13 +306,14 @@ describe("TurnMilestoneRail", () => {
     const rail = container.querySelector<HTMLElement>("[data-turn-milestone-rail]")!;
     fireEvent.mouseEnter(rail);
 
+    // 浮窗右上角不再渲染「最新」跳转按钮；列表最后一项行内的「最新」徽标保持存在。
+    expect(screen.queryByRole("button", { name: "跳转到上一次交互" })).toBeNull();
+    expect(
+      container.querySelector<HTMLElement>('[data-turn-milestone-item="user-t4"]')!.textContent,
+    ).toContain("最新");
+
     fireEvent.click(screen.getByText("问题 2"));
     expect(onJump).toHaveBeenCalledWith(milestones[1]);
-    expect(container.querySelector("[data-turn-milestone-popover]")).toBeNull();
-
-    fireEvent.mouseEnter(rail);
-    fireEvent.click(screen.getByRole("button", { name: "跳转到上一次交互" }));
-    expect(onJump).toHaveBeenCalledWith(milestones[3]);
     expect(container.querySelector("[data-turn-milestone-popover]")).toBeNull();
   });
 
@@ -603,6 +604,7 @@ describe("TurnMilestoneRail", () => {
     expect(popover.className).toContain("max-h-[360px]");
     const list = container.querySelector<HTMLElement>("[data-turn-milestone-list]")!;
     expect(list.className).toContain("overflow-y-auto");
+    expect(list.className).toContain("[scrollbar-width:none]");
     expect(
       container.querySelector('[data-turn-milestone-item="user-t5"]')!.getAttribute("aria-current"),
     ).toBe("location");
@@ -733,7 +735,7 @@ describe("TurnMilestoneRail", () => {
     fireEvent.mouseEnter(rail);
     expect(screen.getByText("Timeline · 2 turns")).toBeTruthy();
     expect(screen.getByText("Scroll up to load earlier turns")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Jump to latest interaction" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Jump to latest interaction" })).toBeNull();
     expect(container.querySelector('[data-turn-milestone-item="user-t1"]')!.textContent).toContain(
       "10s",
     );

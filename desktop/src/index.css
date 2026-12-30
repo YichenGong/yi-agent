@@ -1088,3 +1088,12 @@ mark.search-hit[data-search-active="true"] {
   max-width: 100%;
   overflow-x: auto;
 }
+
+/* 对话时间线浮窗列表隐藏原生滚动条，保留滚轮/触控板与左侧刻度联动滚动能力。 */
+[data-turn-milestone-list] {
+  scrollbar-width: none;
+}
+
+[data-turn-milestone-list]::-webkit-scrollbar {
+  display: none;
+}

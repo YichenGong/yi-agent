@@ -436,7 +436,6 @@ export function TurnMilestoneRail({
     return null;
   }
 
-  const latest = milestones[milestones.length - 1];
   const railLeftPx = Math.max(8, Math.min(Math.floor(leftSlack / 2) - 10, leftSlack - 28));
 
   return (
@@ -536,18 +535,10 @@ export function TurnMilestoneRail({
             }}
             className="absolute left-full top-1/2 ml-2 flex max-h-[360px] w-64 -translate-y-1/2 flex-col rounded-lg border border-line-strong bg-panel/95 p-2 shadow-lg backdrop-blur-sm"
           >
-            <div className="mb-1.5 flex items-center justify-between gap-2 border-b border-line pb-1.5">
+            <div className="mb-1.5 flex items-center border-b border-line pb-1.5">
               <span className="truncate text-xs font-medium text-fg-muted">
                 {t("chat.milestones.header", { count: milestones.length })}
               </span>
-              <button
-                type="button"
-                aria-label={t("chat.milestones.jumpLatestAria")}
-                onClick={() => handleSelect(latest, { closePopover: true })}
-                className="shrink-0 rounded border border-line bg-raised/70 px-1.5 py-0.5 text-[11px] font-medium text-blue-500 transition-colors hover:bg-raised"
-              >
-                {t("chat.milestones.jumpLatest")}
-              </button>
             </div>
 
             {hasOlder && (
@@ -559,7 +550,7 @@ export function TurnMilestoneRail({
             <div
               ref={listRef}
               data-turn-milestone-list=""
-              className="relative flex max-h-[360px] min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto"
+              className="relative flex max-h-[360px] min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto [scrollbar-width:none]"
             >
               {milestones.map((m) => {
                 const isActive = m.id === activeId;
