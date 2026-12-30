@@ -74,6 +74,15 @@ pub enum ResumeStaleRequest {
     Denied(String),
 }
 
+/// 用户从界面/控制面主动取消一张卡片的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelCardOutcome {
+    /// 已原子落盘为 `CardState::Cancelled`，附带原卡片绑定的执行会话 id（若有）。
+    Cancelled { thread_id: Option<String> },
+    /// 业务规则拒绝（未知卡或已是终态），不是 I/O 故障。
+    Denied(String),
+}
+
 /// 释放合并名额的结果。
 ///
 /// 只有两种结局：**名额本来就在我手上**（`Released`）与**本来就不在**（`Cleared`）。
@@ -791,6 +800,51 @@ impl BoardService {
             }
             Ok(())
         })
+    }
+
+    /// 用户主动取消一张卡片：任意非终态原子迁移到 `CardState::Cancelled`。
+    ///
+    /// - 未知卡或已处于终态时返回 `Ok(CancelCardOutcome::Denied(_))`，不修改卡片状态。
+    /// - 清理 `detail`、`merge_queued_at`、`auto_merge_opt_out` 与进程内
+    ///   `pending_stale_resumes`，但不删除 worktree/分支，也不强拆合并安全门
+    ///   （由既有的 `is_merge_settled_state(Cancelled)` + 会话空闲/git 检查结算）。
+    pub fn cancel_card(&self, card_id: &str) -> Result<CancelCardOutcome, String> {
+        let id = CardId::new(card_id);
+        let outcome = persist::with_board(&self.state_dir, |board| {
+            let Some(card) = board.get(&id) else {
+                return Ok(CancelCardOutcome::Denied(format!(
+                    "unknown card: {card_id}"
+                )));
+            };
+            if card.state.is_terminal() {
+                return Ok(CancelCardOutcome::Denied(format!(
+                    "card {card_id} is already {:?} and cannot be cancelled",
+                    card.state
+                )));
+            }
+            let thread_id = card
+                .thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|tid| !tid.is_empty())
+                .map(str::to_string);
+            board
+                .transition(&id, CardState::Cancelled)
+                .map_err(|error| error.to_string())?;
+            board
+                .set_detail(&id, None)
+                .map_err(|error| error.to_string())?;
+            if let Some(card) = board.get_mut(&id) {
+                card.clear_merge_queued();
+                card.auto_merge_opt_out = false;
+            }
+            Ok(CancelCardOutcome::Cancelled { thread_id })
+        })?;
+        if matches!(outcome, CancelCardOutcome::Cancelled { .. }) {
+            let mut inner = self.lock();
+            inner.pending_stale_resumes.retain(|queued| queued != &id);
+        }
+        Ok(outcome)
     }
 
     /// 整表替换一张卡的依赖，返回落盘后的列表（已去重、保持调用方给的顺序）。

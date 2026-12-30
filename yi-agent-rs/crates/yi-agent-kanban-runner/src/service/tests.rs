@@ -7724,3 +7724,265 @@ fn auto_merge_does_not_enqueue_when_board_switch_is_disabled() {
         CardState::AwaitingMerge
     );
 }
+
+#[test]
+fn cancel_card_cancels_all_non_terminal_states_and_clears_pending_state() {
+    use crate::service::CancelCardOutcome;
+    use yi_agent_kanban_core::card::CardState;
+
+    let temp = tempfile::tempdir().unwrap();
+    let service = BoardService::new(temp.path().join("state"), temp.path().to_path_buf(), None);
+
+    // 1) PreQueued / Queued / Running / NeedsYou / AwaitingMerge / MergeQueued 均可取消
+    let states = [
+        ("c-pre", CardState::PreQueued, None),
+        ("c-q", CardState::Queued, None),
+        ("c-run", CardState::Running, Some("thread-run")),
+        ("c-ny", CardState::NeedsYou, Some("thread-ny")),
+        ("c-am", CardState::AwaitingMerge, Some("thread-am")),
+        ("c-mq", CardState::MergeQueued, Some("thread-mq")),
+    ];
+
+    persist::with_board(&service.state_dir, |board| {
+        let now = chrono::Local::now();
+        for (id, state, thread_id) in &states {
+            let cid = CardId::new(*id);
+            if *state == CardState::PreQueued {
+                board.enqueue_prequeued(cid.clone(), format!("title-{id}"), None, now);
+            } else {
+                board.enqueue(
+                    cid.clone(),
+                    PathBuf::from(format!("docs/{id}-spec.md")),
+                    PathBuf::from(format!("docs/{id}-plan.md")),
+                    now,
+                );
+                if *state != CardState::Queued {
+                    board.transition(&cid, *state).unwrap();
+                }
+            }
+            if let Some(tid) = thread_id {
+                board.get_mut(&cid).unwrap().thread_id = Some((*tid).to_string());
+            }
+            board.get_mut(&cid).unwrap().detail = Some("some detail".to_string());
+            if *state == CardState::MergeQueued {
+                board.get_mut(&cid).unwrap().merge_queued_at = Some(now);
+                board.get_mut(&cid).unwrap().auto_merge_opt_out = true;
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    // 预先往 pending_stale_resumes 放一张 Running 卡，验证取消会清理它
+    {
+        let mut inner = service.lock();
+        inner.pending_stale_resumes.push_back(CardId::new("c-run"));
+    }
+
+    for (id, _state, expected_tid) in &states {
+        let outcome = service.cancel_card(id).unwrap();
+        assert_eq!(
+            outcome,
+            CancelCardOutcome::Cancelled {
+                thread_id: expected_tid.map(str::to_string),
+            },
+            "card {id} should cancel and return original thread_id"
+        );
+    }
+
+    let board = persist::read_board(&service.state_dir);
+    for (id, _, _) in &states {
+        let card = board.get(&CardId::new(*id)).unwrap();
+        assert_eq!(card.state, CardState::Cancelled);
+        assert!(card.terminal_at.is_some());
+        assert!(card.detail.is_none());
+        assert!(card.merge_queued_at.is_none());
+        assert!(!card.auto_merge_opt_out);
+    }
+    assert!(
+        !service
+            .lock()
+            .pending_stale_resumes
+            .contains(&CardId::new("c-run"))
+    );
+}
+
+#[test]
+fn cancel_card_denies_unknown_and_terminal_cards() {
+    use crate::service::CancelCardOutcome;
+    use yi_agent_kanban_core::card::CardState;
+
+    let temp = tempfile::tempdir().unwrap();
+    let service = BoardService::new(temp.path().join("state"), temp.path().to_path_buf(), None);
+
+    persist::with_board(&service.state_dir, |board| {
+        let now = chrono::Local::now();
+        for (id, state) in [
+            ("c-done", CardState::Done),
+            ("c-fail", CardState::Failed),
+            ("c-cancel", CardState::Cancelled),
+        ] {
+            let cid = CardId::new(id);
+            board.enqueue(
+                cid.clone(),
+                PathBuf::from(format!("docs/{id}-spec.md")),
+                PathBuf::from(format!("docs/{id}-plan.md")),
+                now,
+            );
+            board.transition(&cid, state).unwrap();
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    assert!(matches!(
+        service.cancel_card("no-such-card").unwrap(),
+        CancelCardOutcome::Denied(reason) if reason.contains("unknown card")
+    ));
+    for id in ["c-done", "c-fail", "c-cancel"] {
+        assert!(matches!(
+            service.cancel_card(id).unwrap(),
+            CancelCardOutcome::Denied(reason) if reason.contains("cannot be cancelled")
+        ));
+    }
+}
+
+/// 取消一张**正在合并**（`merge.lock` 已持有、记录已 `Accepted`）的卡：只把卡
+/// 迁到 `Cancelled`，绝不直接拆安全门（`merge.lock` / `merge_attempt.json`）。
+/// 门仍要等原合并会话明确空闲才由既有放门路径释放（spec §5 第 1 条）。
+#[test]
+fn cancel_card_keeps_merge_gate_until_the_session_is_idle() {
+    use crate::service::{CancelCardOutcome, DriverAction};
+    use yi_agent_kanban_core::card::CardState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_with_worktree(dir.path());
+    let (service, _source) = service_with_merge_bound_card(&project);
+    let resume_caps = caps(&["resume_append"]);
+
+    // 1) 派发一次真实合并回合：盘上有安全记录、holder 指向 card-1。
+    service.merge_request("card-1").unwrap();
+    let action = service
+        .driver_step(&[], &[], None, &resume_caps)
+        .unwrap()
+        .expect("a merge turn");
+    assert!(
+        matches!(action, DriverAction::ResumeAppend { ref card_id, .. } if card_id == "card-1"),
+        "{action:?}"
+    );
+    let action_id = crate::merge_attempt::read(&service.state_dir)
+        .unwrap()
+        .expect("the attempt on record")
+        .action_id;
+    assert_eq!(
+        crate::merge_lock::read_holder_strict(&service.state_dir)
+            .unwrap()
+            .map(|holder| holder.card_id),
+        Some("card-1".to_string()),
+        "dispatch must hold the gate for card-1"
+    );
+
+    // 2) 宿主的成功回报：记录由 Pending 升到 Accepted（会话仍忙，门不放）。
+    let ok = DriverResult {
+        action_id,
+        ok: true,
+        thread_id: Some("thread-1".to_string()),
+        error: None,
+        error_code: None,
+    };
+    service
+        .driver_step(
+            &[facts("thread-1", false, true)],
+            &[ok],
+            Some(1),
+            &resume_caps,
+        )
+        .unwrap();
+    assert_eq!(
+        crate::merge_attempt::read(&service.state_dir)
+            .unwrap()
+            .map(|record| record.phase),
+        Some(crate::merge_attempt::MergePhase::Accepted),
+        "the success report accepts the attempt"
+    );
+    assert!(
+        crate::merge_lock::read_holder_strict(&service.state_dir)
+            .unwrap()
+            .is_some(),
+        "accepted but busy session must keep the gate"
+    );
+
+    // 3) 用户取消这张正在合并的卡：卡到终态，但门与记录原样保留。
+    assert_eq!(
+        service.cancel_card("card-1").unwrap(),
+        CancelCardOutcome::Cancelled {
+            thread_id: Some("thread-1".to_string()),
+        }
+    );
+    assert_eq!(
+        persist::read_board(&service.state_dir)
+            .get(&CardId::new("card-1"))
+            .unwrap()
+            .state,
+        CardState::Cancelled
+    );
+    assert_eq!(
+        crate::merge_attempt::read(&service.state_dir)
+            .unwrap()
+            .map(|record| record.phase),
+        Some(crate::merge_attempt::MergePhase::Accepted),
+        "cancel_card must not clear the merge attempt record"
+    );
+    assert_eq!(
+        crate::merge_lock::read_holder_strict(&service.state_dir)
+            .unwrap()
+            .map(|holder| holder.card_id),
+        Some("card-1".to_string()),
+        "cancel_card must not hard-clear the merge safety gate"
+    );
+
+    // 4) 会话仍忙（idle=false, alive=true）：即使卡已 Cancelled 也不放门。
+    service
+        .driver_step(
+            &[facts("thread-1", false, true)],
+            &[],
+            Some(1),
+            &resume_caps,
+        )
+        .unwrap();
+    assert_eq!(
+        crate::merge_attempt::read(&service.state_dir)
+            .unwrap()
+            .map(|record| record.phase),
+        Some(crate::merge_attempt::MergePhase::Accepted),
+        "a busy merge session must keep the gate even after cancel"
+    );
+    assert!(
+        crate::merge_lock::read_holder_strict(&service.state_dir)
+            .unwrap()
+            .is_some(),
+        "a busy merge session must keep the holder even after cancel"
+    );
+
+    // 5) 会话明确空闲（idle=true, alive=true）且仓库干净：既有放门路径结算。
+    service
+        .driver_step(&[facts("thread-1", true, true)], &[], Some(1), &resume_caps)
+        .unwrap();
+    assert_eq!(
+        crate::merge_attempt::read(&service.state_dir).unwrap(),
+        None,
+        "idle after cancel releases the settled merge attempt"
+    );
+    assert_eq!(
+        crate::merge_lock::read_holder_strict(&service.state_dir).unwrap(),
+        None,
+        "idle after cancel clears the gate holder"
+    );
+    assert!(
+        wait_until(|| matches!(
+            crate::merge_lock::acquire_with_holder(&service.state_dir, "next"),
+            Ok(crate::merge_lock::MergeAttempt::Granted(_))
+        )),
+        "the next merge must be able to take the gate once released"
+    );
+}

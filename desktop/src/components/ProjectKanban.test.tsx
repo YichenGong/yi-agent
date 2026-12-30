@@ -612,6 +612,68 @@ describe("ProjectKanban", () => {
     await waitFor(() => expect(boardReads(call).length).toBe(before + 1));
   });
 
+  it("打开非终态卡抽屉并点「取消任务」→「确认取消」：调用 cancelCard 并立刻重读板面", async () => {
+    const call = boardWith(
+      [{ id: "c-cancel-1", title: "待取消的卡", state: "running" }],
+      (method) => {
+        if (method === "kanban/cancelCard") {
+          return { status: "cancelled", sessionInterrupted: true };
+        }
+        return { status: "ok" };
+      },
+    );
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    fireEvent.click(await screen.findByText("待取消的卡"));
+    const dialog = await screen.findByRole("dialog");
+    const before = boardReads(call).length;
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消任务" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认取消" }));
+
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("kanban/cancelCard", {
+        project: "/proj/a",
+        cardId: "c-cancel-1",
+      }),
+    );
+    await waitFor(() => expect(boardReads(call).length).toBe(before + 1));
+  });
+
+  it("cancelCard 被 denied 时给出局部错误条，可关闭，并重读板面", async () => {
+    const call = boardWith(
+      [{ id: "c-cancel-2", title: "已被抢跑的卡", state: "queued" }],
+      (method) => {
+        if (method === "kanban/cancelCard") {
+          return {
+            status: "denied",
+            reason: "card c-cancel-2 is already Done and cannot be cancelled",
+          };
+        }
+        return { status: "ok" };
+      },
+    );
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    fireEvent.click(await screen.findByText("已被抢跑的卡"));
+    const dialog = await screen.findByRole("dialog");
+    const before = boardReads(call).length;
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消任务" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认取消" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(
+      within(alert).getByText(
+        "card c-cancel-2 is already Done and cannot be cancelled",
+      ),
+    ).toBeTruthy();
+    await waitFor(() => expect(boardReads(call).length).toBe(before + 1));
+
+    fireEvent.click(screen.getByRole("button", { name: "关闭错误提示" }));
+    expect(
+      screen.queryByText("card c-cancel-2 is already Done and cannot be cancelled"),
+    ).toBeNull();
+  });
+
   /**
    * 一次重启后卡住的合并：卡已 `done`、`merging` 为 false，顶层带着 `uncertain`
    * 的记录。这正是「明明已完成却顶着合并中标签、且队列全停」的那种状态。
