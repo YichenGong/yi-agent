@@ -23,6 +23,8 @@ export interface WorkspaceNewTabProps {
   showInference: boolean;
   /** 实时演播台实验开关是否打开；关时不渲染该卡片。 */
   showPreview: boolean;
+  /** 侧边聊天实验开关是否打开；关时不渲染该卡片。 */
+  showSideChat?: boolean;
   /** 正在运行的子 agent 数；> 0 时在卡片标题旁显示计数药丸。 */
   activeSubagentCount?: number;
   /** 正在运行的后台进程数；> 0 时在卡片标题旁显示计数药丸。 */
@@ -61,6 +63,12 @@ const CARD_SPECS: CardSpec[] = [
     countKind: "processes",
   },
   {
+    kind: "side_chat",
+    icon: "side_chat",
+    titleKey: "app.detail.tab.sideChat",
+    descKey: "app.workspace.card.sideChat.desc",
+  },
+  {
     kind: "inference",
     icon: "inference",
     titleKey: "app.detail.tab.inference",
@@ -78,6 +86,7 @@ export function WorkspaceNewTab({
   onSelect,
   showInference,
   showPreview,
+  showSideChat = false,
   activeSubagentCount = 0,
   activeProcessCount = 0,
 }: WorkspaceNewTabProps) {
@@ -89,6 +98,7 @@ export function WorkspaceNewTab({
     processes: true,
     inference: showInference,
     preview: showPreview,
+    side_chat: showSideChat,
   };
 
   const countFor = (spec: CardSpec): number => {

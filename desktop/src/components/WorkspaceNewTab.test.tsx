@@ -111,6 +111,22 @@ describe("WorkspaceNewTab", () => {
     expect(within(card("subagents")).queryByText("0")).toBeNull();
   });
 
+  it("hides the side_chat card by default and renders it when showSideChat is true", () => {
+    renderLauncher({ showSideChat: false });
+    expect(queryCard("side_chat")).toBeNull();
+
+    cleanup();
+    const { onSelect } = renderLauncher({ showSideChat: true });
+    const sideCard = card("side_chat");
+    expect(within(sideCard).getByText("Side chat")).toBeTruthy();
+    expect(
+      within(sideCard).getByText("Ask follow-up questions alongside the main conversation"),
+    ).toBeTruthy();
+
+    fireEvent.click(sideCard);
+    expect(onSelect).toHaveBeenCalledWith("side_chat");
+  });
+
   it("localizes the launcher copy from the active locale", () => {
     render(
       <I18nProvider language="zh-CN">

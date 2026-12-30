@@ -72,7 +72,6 @@ import { CacheNotice } from "./CacheNotice";
 import { WorkspaceActionsProvider } from "../contexts/WorkspaceActionsContext";
 import { useAppServices } from "../contexts/AppServicesContext";
 import { SideBackBar } from "./SideBackBar";
-import { SideChatPanel } from "./SideChatPanel";
 import { ErrorBoundary } from "../ui/ErrorBoundary";
 import { TranscriptPlaceholder } from "./TranscriptPlaceholder";
 import { ChatView } from "./ChatView";
@@ -237,6 +236,10 @@ export interface MainLayoutModel {
     closeSubagentPanel: () => void;
     openSubagentTask: (threadId: string, taskId: string) => void;
     leaveSubagentTask: () => void;
+    /** 启动器卡片点开 `side_chat` 标签后的按需 `side/open`。 */
+    openSideFromTab: () => void;
+    /** 关闭 `side_chat` 标签：退出并销毁旁问（标签即会话）。 */
+    closeSideFromTab: () => void;
   };
 
   /** 转录区与输入卡的 ref 与派生值。 */
@@ -445,6 +448,8 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     closeSubagentPanel,
     openSubagentTask,
     leaveSubagentTask,
+    openSideFromTab,
+    closeSideFromTab,
   } = model.rail;
   const {
     current,
@@ -545,9 +550,6 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
    * 它挂在主区顶部拖拽条的右端（`[data-main-topbar]`），不再占用状态栏：
    * 状态栏是窗口级信息，面板开关属于会话区。
    */
-  const sidePanelActive =
-    !isMobile &&
-    (activeSide !== null || sideSessionRef.current.phase === "opening");
   // 桌面端右侧分栏时主区仍是主会话（side 不占整页）：状态栏、徽章、遥测
   // 都该继续反映主会话，而不是把主视图说成「/side」。只有移动端整页切换才
   // 把「当前视图 = side」。
@@ -557,29 +559,14 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
       <button
         type="button"
         aria-label={tr("app.aria.detailPanelToggle")}
-        aria-expanded={sidePanelActive ? false : sess.panelOpen}
-        title={
-          sidePanelActive
-            ? tr("app.detail.expand")
-            : sess.panelOpen
-              ? tr("app.detail.collapse")
-              : tr("app.detail.expand")
-        }
-        onClick={() => {
-          if (sidePanelActive) {
-            // 右侧分栏互斥（spec §2.5）：先关掉侧边聊天再展开详情栏。
-            sideSessionRef.current.closeSide("panel-switch");
-            onClearSideQuote();
-            sess.setPanelOpen(true);
-            return;
-          }
-          sess.setPanelOpen((v) => !v);
-        }}
+        aria-expanded={sess.panelOpen}
+        title={sess.panelOpen ? tr("app.detail.collapse") : tr("app.detail.expand")}
+        onClick={() => sess.setPanelOpen((v) => !v)}
         className={`flex items-center gap-1 rounded p-1 hover:bg-raised/50 hover:text-fg ${
           panelRailRows.length > 0 || proc.processes.length > 0
             ? "text-fg-muted"
             : "text-fg-subtle"
-        } ${!sidePanelActive && sess.panelOpen ? "bg-raised/40" : ""}`}
+        } ${sess.panelOpen ? "bg-raised/40" : ""}`}
       >
         <svg
           viewBox="0 0 16 16"
@@ -1542,39 +1529,36 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
           可见性由主区顶部拖拽条右端那颗图标管（`panelOpen`）；手机端不渲染（窄屏
           上它会挤没聊天区，与侧栏同一理由）。
         */}
-          {!isMobile && sidePanelActive ? (
-            <SideChatPanel
-              side={activeSide}
-              phase={sideSessionRef.current.phase}
-              openError={sideSessionRef.current.error}
-              notice={activeSide?.notice ?? sideNotice}
-              pendingSideQuote={pendingSideQuote}
-              quoteRevision={sideQuoteRevision}
-              onClearQuote={onClearSideQuote}
-              onSubmit={(text, rawDraft) =>
-                sideSessionRef.current.submit(text, rawDraft)
-              }
-              onSideCommand={runSideCommand}
-              supported={composerConversation.supported}
-              canControl={sideCanControl}
-              onStop={() => void sideSessionRef.current.stop()}
-              onClose={() => {
-                sideSessionRef.current.closeSide("panel-close");
-                onClearSideQuote();
-              }}
-              onDismissError={() => sideSessionRef.current.dismissError()}
-              draft={activeSide?.draft ?? ""}
-              onDraftChange={(text) => sideSessionRef.current.setDraft(text)}
-              structuralVersion={sideStructuralVersionValue}
-              isRemote={isRemoteClient()}
-            />
-          ) : sess.currentId && sess.panelOpen && !isMobile ? (
+          {sess.currentId && sess.panelOpen && !isMobile ? (
             <ThreadDetailPanel
               workspaceTabs={workspaceTabs}
               threadId={sess.currentId}
               workspaceRoot={current?.info?.cwd ?? null}
               call={rpcCall}
               onClose={() => closeSubagentPanel()}
+              sideChatEnabled={composerConversation.supported}
+              onOpenSideChat={openSideFromTab}
+              onCloseSideChat={closeSideFromTab}
+              sideChatProps={{
+                side: activeSide,
+                phase: sideSessionRef.current.phase,
+                openError: sideSessionRef.current.error,
+                notice: activeSide?.notice ?? sideNotice,
+                pendingSideQuote,
+                quoteRevision: sideQuoteRevision,
+                onClearQuote: onClearSideQuote,
+                onSubmit: (text, rawDraft) =>
+                  sideSessionRef.current.submit(text, rawDraft),
+                onSideCommand: runSideCommand,
+                supported: composerConversation.supported,
+                canControl: sideCanControl,
+                onStop: () => void sideSessionRef.current.stop(),
+                onDismissError: () => sideSessionRef.current.dismissError(),
+                draft: activeSide?.draft ?? "",
+                onDraftChange: (text) => sideSessionRef.current.setDraft(text),
+                structuralVersion: sideStructuralVersionValue,
+                isRemote: isRemoteClient(),
+              }}
               // 开关与快照都在这里一次性交给面板：面板本身不持有开关，
               // 也不决定何时可用——门控只有一个来源。
               inferenceTelemetryEnabled={inferenceTelemetryEnabled}

@@ -12,7 +12,7 @@
  * 抽成 hook 只为止行数与职责：它是一段「按序执行的外部资源切换」，不持有
  * 渲染状态（所有记账都是 App 传入的 ref）。行为逐字搬移。
  */
-import { useCallback } from "react";
+import { useCallback, useRef } from "react";
 
 import { formatError } from "../lib/errorMessage";
 import { LOCAL_SLOT, type Slot } from "../lib/slots";
@@ -53,6 +53,15 @@ export interface UseSlotSwitchingDeps {
   setCurrentError: (message: string) => void;
   /** 切槽位时退出新建草稿态（可选，省略时等同无草稿）。 */
   onClearDraft?: () => void;
+  /**
+   * 切槽位前的会话收尾（可选）。在改写 `activeSlotRef` / 切换活动客户端**之前**
+   * 调用，这样收尾里的 `side/close` 仍发给**旧槽位**的连接；并应递增 `navRev`
+   * 让旧会话桶里的 `side_chat` 标签收敛（spec §4.2.4）。
+   *
+   * 与 `onClearDraft` 一样不进 `useCallback` 依赖：每次渲染镜像进 ref，由
+   * `switchSlot` 读最新实现——调用方传内联箭头函数也不会让 `switchSlot` 抖动。
+   */
+  onLeaveSlot?: () => void;
 }
 
 export function useSlotSwitching({
@@ -73,11 +82,22 @@ export function useSlotSwitching({
   setRemoteNeedsModels,
   setCurrentError,
   onClearDraft,
+  onLeaveSlot,
 }: UseSlotSwitchingDeps): (target: Slot) => Promise<void> {
+  // 两个可选收尾回调不进 `useCallback` 依赖：每次渲染镜像进 ref，`switchSlot`
+  // 读最新实现。这样调用方传内联箭头函数也不会让 `switchSlot` 身份抖动，且不会
+  // 因闭包冻结而调用到旧的收尾逻辑（旧写法把 `onLeaveSlot` / `onClearDraft` 读在
+  // `[sess, store]` 依赖的回调里，二者都不在依赖中）。
+  const slotCallbacksRef = useRef({ onLeaveSlot, onClearDraft });
+  slotCallbacksRef.current = { onLeaveSlot, onClearDraft };
   return useCallback(
     async (target: Slot): Promise<void> => {
       if (target === activeSlotRef.current) return;
-      onClearDraft?.();
+      // 离开旧槽位：销毁旁问并发起导航清理。必须早于下面改写 `activeSlotRef` 与
+      // `syncActiveClientRef`——旁问属于旧槽位，`side/close` 必须发给旧连接
+      // （spec §4.2.4「切槽位」）。幂等：target 等于当前槽位时已早退。
+      slotCallbacksRef.current.onLeaveSlot?.();
+      slotCallbacksRef.current.onClearDraft?.();
       const previous = activeSlotRef.current;
       // 本次切换的序号。建连/握手都要 `await`（远端可能等安装），期间用户完全
       // 可能又切到第三个槽位。没有这个序号的话，先发起的那一次会在 await 之后

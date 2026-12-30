@@ -21,7 +21,7 @@ import type { SingletonTabKind, WorkspaceTab } from "../../hooks/useWorkspaceTab
  *   `markdown` / `code` / `image` / `pdf` 与 `lib/threadFs` 的
  *   `classifyFileKind()` 返回值同名，调用方可直接透传。
  * - 标签类：`new_tab` 与 `SingletonTabKind`（`files` / `subagents` /
- *   `processes` / `inference` / `preview`），`file` 表示按路径派生。
+ *   `processes` / `inference` / `preview` / `side_chat`），`file` 表示按路径派生。
  */
 export type FileIconKind =
   | "folder"
@@ -110,6 +110,13 @@ const GLYPHS: Record<FileIconKind, ReactNode> = {
       <path d="M8.5 21h7" />
       <path d="M12 17v4" />
       <path d="m10 8.5 4 2-4 2v-4Z" />
+    </>
+  ),
+  side_chat: (
+    <>
+      <path d="M5 6.5A2.5 2.5 0 0 1 7.5 4h9A2.5 2.5 0 0 1 19 6.5v6A2.5 2.5 0 0 1 16.5 15H11l-4 4v-4H7.5A2.5 2.5 0 0 1 5 12.5v-6Z" />
+      <path d="M9 8.5h6" />
+      <path d="M9 11.5h4" />
     </>
   ),
 };

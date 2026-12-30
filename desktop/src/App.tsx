@@ -983,6 +983,10 @@ export default function App() {
       closedReason.current = reason;
       // `setSideNotice` 是 `useState` setter，本身就驱动重渲染。
       setSideNotice(describeCloseReason(reason));
+      // 标签即会话：旁问被服务端关掉时，`side_chat` 标签也必须消失（覆盖
+      // `opening` 阶段就被关闭——那时 `active` 一直是 null，`prevSideIdRef`
+      // 的「非空 → 空」判据捕不到）。
+      workspaceTabsRef.current.removeSingletonTabEverywhere("side_chat");
     },
   });
   const sideSessionRef = useRef(sideSession);
@@ -1000,6 +1004,9 @@ export default function App() {
     if (prevSideIdRef.current !== null) {
       prevSideIdRef.current = null;
       setPendingSideQuote(null);
+      // 标签即会话：旁问被销毁（`/back`、`/side-close`、`side/closed`、切会话）
+      // 时，所有会话桶里的 `side_chat` 标签一并收敛掉（幂等）。
+      workspaceTabsRef.current.removeSingletonTabEverywhere("side_chat");
     }
   }, [sideSession.active]);
 
@@ -1084,20 +1091,10 @@ export default function App() {
    * 目标身份取自**这次调用时**的槽位与绑定代际：闭包捕获它们，之后用户切走
    * 也不会把动作发到新选择上（控制器的动作回调同样传捕获值）。
    */
-  /** 打开右侧详情栏前先关掉侧边聊天（右侧分栏互斥，spec §2.5）。 */
-  const closeSideForPanel = useCallback(() => {
-    const side = sideSessionRef.current;
-    if (!isMobile && (side.active !== null || side.phase === "opening")) {
-      side.closeSide("panel-switch");
-      setPendingSideQuote(null);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isMobile]);
-
   const openSubagentTask = useCallback(
     (threadId: string, taskId: string) => {
       // 点卡片即回到右栏：打开栏并把标签拨回「子 agent」（它可能正停在别的标签）。
-      closeSideForPanel();
+      // 标签即会话：侧边聊天不再与详情栏互斥，`side_chat` 标签保持打开继续保活。
       sess.setPanelOpen(true);
       workspaceTabsRef.current.openSingletonTab("subagents");
       // 手机端只读态下 `agent/*` 会被 `require_known_thread` 拒：先轻量激活。刻意
@@ -1112,7 +1109,7 @@ export default function App() {
     },
     // `sess` 的 setter 身份稳定（useState 的 setter），故无需进依赖。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [serverBindingGeneration, trace.controller, closeSideForPanel],
+    [serverBindingGeneration, trace.controller],
   );
 
   /**
@@ -1151,11 +1148,53 @@ export default function App() {
    * 否则用户会看到栏先闪一下默认标签。
    */
   const openInferenceTab = useCallback(() => {
-    closeSideForPanel();
     sess.setPanelOpen(true);
     changeDetailTab("inference");
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [changeDetailTab, closeSideForPanel]);
+  }, [changeDetailTab]);
+
+  /**
+   * 打开右侧栏并激活 `side_chat` 标签（桌面端）。
+   *
+   * 标签即会话：打开标签不销毁任何旁问，已存在就只激活它；`side/open` 由调用方
+   * 按 `sideSession` 的当前状态决定是否发起（`openSideFromTab` / `askInSideChat`）。
+   *
+   * 草稿态（`sess.currentId === null`）没有可挂载 `side_chat` 面板的宿主：
+   * `MainLayout` 只在 `sess.currentId` 非空时渲染 `ThreadDetailPanel`，而
+   * `side/open` 会以 `noParent` 拒绝。此时不插标签——否则它会落进无会话桶，
+   * 反过来让下面 `composerFeedback` 的 `side_chat` 抑制条件把 `noParent` 错误吞掉。
+   */
+  const openSideChatTab = useCallback(() => {
+    if (isMobile) return;
+    if (sess.currentIdRef.current === null) return;
+    sess.setPanelOpen(true);
+    workspaceTabsRef.current.openSingletonTab("side_chat");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isMobile]);
+
+  /** 启动器卡片点开 `side_chat` 标签后的按需 `side/open`（已有旁问时什么都不做）。 */
+  const openSideFromTab = useCallback(() => {
+    const side = sideSessionRef.current;
+    if (side.active === null && side.phase === "idle") {
+      void side.open("");
+    }
+  }, []);
+
+  /**
+   * 关闭 `side_chat` 标签：标签即会话，关标签 = 退出并销毁旁问。
+   *
+   * 打开失败（`active` 一直 null、`error` 非空）时标签内显示错误横幅，这里只清
+   * 掉错误，让下次打开重新开始。待发引用一并丢弃。
+   */
+  const closeSideFromTab = useCallback(() => {
+    const side = sideSessionRef.current;
+    if (side.active !== null || side.phase === "opening") {
+      side.closeSide("tab-close");
+    } else if (side.error !== null) {
+      side.dismissError();
+    }
+    setPendingSideQuote(null);
+  }, []);
 
   // 会话级后台进程关注点（列表/详情 id/增量输出 + 详情轮询与列表重拉）整体搬进
   // hook，见 `hooks/useProcessState.ts`。详情 Tab 的开合不在这里：它属会话关注点，
@@ -1598,6 +1637,7 @@ export default function App() {
     draftAttachments: pending[DRAFT_ATTACHMENT_KEY],
     draftQuotes: pendingQuotes[DRAFT_ATTACHMENT_KEY],
     sideSessionRef,
+    bumpNavRev,
     store,
     trace,
   });
@@ -2705,7 +2745,6 @@ export default function App() {
     onChangeFontScale: prefs.changeFontScale,
     onStopTurn: () => stopTurn(),
     onOpenDetailTab: (tab) => {
-      closeSideForPanel();
       if (!sess.panelOpen) sess.setPanelOpen(true);
       changeDetailTab(tab);
     },
@@ -2789,10 +2828,20 @@ export default function App() {
     tone: "error" | "warn" | "info";
     text: string;
   } | null = (() => {
-    if (!isMobile && (activeSide !== null || sideSession.phase === "opening")) {
-      // 桌面端侧边聊天是右侧独立面板：旁支的提示/错误由面板自己展示，不串到
-      // 左边主输入区（两边的反馈各归各）。`opening` 阶段面板已经挂载（含打开
-      // 失败横幅），同样由面板负责，避免同一句提示两边各显示一遍。
+    if (
+      !isMobile &&
+      (activeSide !== null ||
+        sideSession.phase === "opening" ||
+        // 只有确实存在宿主面板（有当前会话）时，`side_chat` 标签才能替面板承接
+        // 反馈。草稿态（`sess.currentId === null`）不渲染 `ThreadDetailPanel`，
+        // 无会话桶里的标签什么都展示不出来，绝不能拿它压掉 `noParent` 之类的错误。
+        (sess.currentId !== null &&
+          workspaceTabs.tabs.some((tab) => tab.kind === "side_chat")))
+    ) {
+      // 桌面端侧边聊天是右侧工作区的 `side_chat` 标签：旁支的提示/错误由标签内
+      // 的 `SideChatPanel` 自己展示，不串到左边主输入区（两边的反馈各归各）。
+      // `opening` 阶段面板已经挂载（含打开失败横幅），同样由面板负责，避免同一句
+      // 提示两边各显示一遍。
       return null;
     }
     if (activeSide !== null) {
@@ -2852,6 +2901,35 @@ export default function App() {
     supported: sideSupported,
     canControl: sideCanControl,
   };
+
+  /*
+   * 移动导航时清掉 `side_chat` 标签（spec §4.2.4）。
+   *
+   * 切主会话 / 切项目 / 切槽位都会递增 `navRev`；在 `opening` 阶段切走时
+   * `active` 一直是 null，`prevSideIdRef` 的「非空 → 空」判据捕不到，旧会话桶会
+   * 残留一个空的 `side_chat` 标签。按 `navRev` 的**变化**（而非首次挂载）清理，
+   * 否则初始挂载会把合法存在于桶里的标签误删。
+   */
+  const prevNavRevRef = useRef(navRev);
+  useEffect(() => {
+    if (prevNavRevRef.current === navRev) return;
+    prevNavRevRef.current = navRev;
+    workspaceTabsRef.current.removeSingletonTabEverywhere("side_chat");
+  }, [navRev]);
+
+  /*
+   * 宿主能力不支持旁问时收敛 `side_chat` 标签（spec §4.2.5）。
+   *
+   * 与 `inferenceTelemetryEnabled` / `livePreviewEnabled` 的收拾 effect 对称：
+   * 能力位可能被握手 fail-closed 或自愈重握手翻成不支持，只认「此刻不支持」即可
+   * —— 没有 `side_chat` 标签时 `removeSingletonTabEverywhere` 返回同一个引用，
+   * 不会引起重渲染。
+   */
+  useEffect(() => {
+    if (!composerConversation.supported) {
+      workspaceTabsRef.current.removeSingletonTabEverywhere("side_chat");
+    }
+  }, [composerConversation.supported]);
 
   // ---- 划词引用附件的宿主状态（spec §2.2–2.3）------------------------------
   /** 当前待发引用所属的桶：草稿态用专用键，否则用当前会话 id。 */
@@ -2975,19 +3053,20 @@ export default function App() {
   }, []);
 
   /**
-   * 划词气泡「在侧边聊天中提问」：写入待发引用、收起详情栏、必要时新开旁支。
-   * 侧边面板已打开时不重复 `side/open`；只更新待发引用并让面板重新聚焦。
+   * 划词气泡「在侧边聊天中提问」：写入待发引用、展开右栏并激活 `side_chat`
+   * 标签、必要时新开旁支。标签已激活时不重复 `side/open`；只更新待发引用并
+   * 让面板重新聚焦。
    */
   const askInSideChat = useCallback((quote: PendingSideQuote) => {
     setActiveQuoteId(null);
     setPendingSideQuote(quote);
     setSideQuoteRevision((n) => n + 1);
-    closeSubagentPanel();
+    openSideChatTab();
     const side = sideSessionRef.current;
     if (side.active === null && side.phase === "idle") {
       void side.open("");
     }
-  }, [closeSubagentPanel]);
+  }, [openSideChatTab]);
 
   const clearSideQuote = useCallback(() => {
     setPendingSideQuote(null);
@@ -3019,7 +3098,7 @@ export default function App() {
     setSideNotice,
     setCurrentError,
     tr,
-    closeDetailPanel: closeSubagentPanel,
+    openSideTab: openSideChatTab,
   });
 
   /**
@@ -3066,6 +3145,17 @@ export default function App() {
   const handshakeRef = useRef<(client: RpcClient) => Promise<void>>(async () => {});
 
   /**
+   * 切槽位前的会话收尾（spec §4.2.4「切槽位」）：先销毁当前旁问（`side/close`
+   * 必须发给**旧槽位**的连接，`useSlotSwitching` 会在切换活动客户端之前调用），
+   * 再递增 `navRev` 让所有会话桶里的 `side_chat` 标签收敛（覆盖 `opening` 阶段
+   * 切走时 `active` 仍为 null、`prevSideIdRef` 捕不到的情况）。
+   */
+  const leaveSlotForSide = useCallback(() => {
+    sideSessionRef.current.closeSide("slot-switch");
+    bumpNavRev();
+  }, [bumpNavRev]);
+
+  /**
    * 切到另一个环境（本机 ↔ 某台 SSH 服务器）的**唯一**入口。
    *
    * 整段「按依赖顺序切换外部资源」的逻辑搬进 `hooks/useSlotSwitching.ts`：
@@ -3089,6 +3179,7 @@ export default function App() {
     setRemoteNeedsModels,
     setCurrentError,
     onClearDraft: clearDraftState,
+    onLeaveSlot: leaveSlotForSide,
   });
 
   const switchSlotRef = useRef<(slot: Slot) => Promise<void>>(async () => {});
@@ -3282,6 +3373,8 @@ export default function App() {
       closeSubagentPanel,
       openSubagentTask,
       leaveSubagentTask,
+      openSideFromTab,
+      closeSideFromTab,
     },
     composerView: {
       current,

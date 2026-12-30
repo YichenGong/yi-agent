@@ -128,6 +128,7 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "app.detail.tab.preview": "Live Stage",
   "app.detail.tab.files": "Files",
   "app.detail.tab.newTab": "New tab",
+  "app.detail.tab.sideChat": "Side chat",
 
   // ══════════════════════════════════════════════════════════════════════════
   // app.workspace.* — browser-style tab strip and New Tab launcher
@@ -139,6 +140,7 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "app.workspace.card.processes.desc": "Monitor managed background processes",
   "app.workspace.card.inference.desc": "Live token throughput and telemetry",
   "app.workspace.card.preview.desc": "Interactive local dev preview stage",
+  "app.workspace.card.sideChat.desc": "Ask follow-up questions alongside the main conversation",
   "app.workspace.tab.add": "Open new tab",
   "app.workspace.tab.close": "Close tab",
 

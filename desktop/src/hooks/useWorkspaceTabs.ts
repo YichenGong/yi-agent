@@ -9,8 +9,8 @@
  * 语义要点：
  * - 初始状态是单个 `new_tab`（新标签页启动器）。
  * - 单例标签（`files` / `subagents` / `processes` / `inference` /
- *   `preview`）打开时复用已有标签：当前是 `new_tab` 就原地替换，已有同名单例
- *   就激活它并顺手去掉当前这个冗余的 `new_tab`。
+ *   `preview` / `side_chat`）打开时复用已有标签：当前是 `new_tab` 就原地
+ *   替换，已有同名单例就激活它并顺手去掉当前这个冗余的 `new_tab`。
  * - 文件标签按 `path` 去重（同路径只聚焦、不重复开）；标题取路径的 basename。
  * - 关闭当前标签后激活右邻居，没有右邻居则激活左邻居；关掉最后一个标签时
  *   替换成一个全新的 `new_tab`，右栏永不塌成空白。
@@ -22,7 +22,8 @@ export type SingletonTabKind =
   | "subagents"
   | "processes"
   | "inference"
-  | "preview";
+  | "preview"
+  | "side_chat";
 
 export type WorkspaceTab =
   | { id: string; kind: "new_tab" }

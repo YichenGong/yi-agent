@@ -4760,11 +4760,11 @@ describe("App 会话详情栏的开合", () => {
   /**
    * 入口与 Tab 栏是同一批子 agent 的两个视图，数字必须一致。
    *
-   * 桌面端右侧分栏：`/side` 打开侧边聊天时自动收起详情栏（互斥，spec §2.5），
-   * 但状态栏入口的活跃数仍必须与 Tab 栏一致——不能因为侧栏被收起就把入口硬置 0
-   * 回退到总数「3」。点入口再展开详情栏时先关侧边聊天，Tab 栏恢复「2/3」。
+   * 桌面端右侧分栏（标签即会话）：`/side` 打开 `side_chat` 标签但不收起右栏，
+   * 状态栏入口的活跃数仍必须与 Tab 栏一致——「子 agent」标签上的「2/3」在打开
+   * 旁支前后都不变。
    */
-  it("旁支分栏与详情栏互斥，入口与 Tab 栏给出同一个活跃数", async () => {
+  it("旁支标签与详情标签并存，入口与 Tab 栏给出同一个活跃数", async () => {
     state.sideSupported = true;
     state.dataSources["agent/children/list"] = () => ({
       children: [
@@ -4782,28 +4782,28 @@ describe("App 会话详情栏的开合", () => {
       expect(screen.getByRole("tab", { name: /子 agent/ }).textContent).toContain("2/3"),
     );
 
-    // 进旁支：右侧分栏互斥，详情栏自动收起，侧边聊天面板展开。
+    // 进旁支：右栏展开并激活 `side_chat` 标签；详情栏与「子 agent」标签仍在。
     const box = screen
       .getByTestId("composer-card")
       .querySelector("textarea") as HTMLTextAreaElement;
     fireEvent.change(box, { target: { value: "/side" } });
     fireEvent.keyDown(box, { key: "Enter" });
     await waitFor(() => expect(screen.getByTestId("side-chat-panel")).toBeTruthy());
-    expect(screen.queryByLabelText("会话详情")).toBeNull();
+    expect(screen.getByLabelText("会话详情")).toBeTruthy();
 
     // 入口仍报同一句话：活跃/总数（2/3），而不是只剩总数「3」。
     expect(entry.textContent).toContain("2/3");
 
-    // 点入口切回详情栏：先关侧边聊天，Tab 栏恢复并仍是「2/3」。
+    // 点回「子 agent」标签：Tab 栏仍是「2/3」，旁支标签保持打开（不互斥）。
     clients[0].requests.length = 0;
-    fireEvent.click(entry);
-    await waitFor(() =>
-      expect(clients[0].requests.some((r) => r.method === "side/close")).toBe(true),
-    );
-    await waitFor(() => expect(screen.queryByTestId("side-chat-panel")).toBeNull());
+    fireEvent.click(screen.getByRole("tab", { name: /子 agent/ }));
     const restoredTab = await screen.findByRole("tab", { name: /子 agent/ });
     await waitFor(() => expect(restoredTab.textContent).toContain("2/3"));
     expect(entry.textContent).toContain("2/3");
+    expect(document.querySelector('[data-tab-kind="side_chat"]')).toBeTruthy();
+    expect(
+      clients[0].requests.some((r) => r.method === "side/close"),
+    ).toBe(false);
   });
 
   it("栏宽度可拖拽调整", async () => {
@@ -8744,14 +8744,91 @@ describe("App 旁支视图", () => {
     // 打开旁支不需要也不允许对父会话做任何动作。
     expect(methods()).not.toContain("turn/interrupt");
     expect(methods()).not.toContain("turn/start");
-    // 进入之后仍然没有模块；桌面端主会话仍在左侧，右侧是独立面板。
+    // 进入之后仍然没有模块；桌面端主会话仍在左侧，右侧是 `side_chat` 标签面板。
     expectNoSideChrome();
-    expect(within(sidePanel()).getByText("侧边聊天")).toBeTruthy();
-    expect(within(sidePanel()).getByText("/side")).toBeTruthy();
+    // 面板已改为嵌入式（无内部顶栏）：标题与 `/side` 徽标不再出现在面板里，
+    // 由右栏标签条承担标题。
+    expect(within(sidePanel()).queryByText("侧边聊天")).toBeNull();
+    expect(within(sidePanel()).queryByText("/side")).toBeNull();
+    // 右栏已展开并激活 `side_chat` 标签（标签即会话）。
+    expect(screen.getByLabelText("会话详情")).toBeTruthy();
+    const sideTab = document.querySelector('[data-tab-kind="side_chat"]') as HTMLElement;
+    expect(sideTab).toBeTruthy();
+    expect(within(sideTab).getByRole("tab").getAttribute("aria-selected")).toBe("true");
     // 主输入框仍在（分栏而非整页切换）；桌面没有返回条，也没有移动端状态栏标记。
     expect(mainBox()).toBeTruthy();
     expect(screen.queryByRole("button", { name: "返回主会话" })).toBeNull();
     expect(screen.queryByText(/^\/side · /)).toBeNull();
+  });
+
+  /**
+   * 草稿态（`sess.currentId === null`）没有可挂载 `side_chat` 面板的宿主：
+   * `MainLayout` 不渲染 `ThreadDetailPanel`，`side/open` 会以 `noParent` 拒绝。
+   * 桌面端必须把这条错误显示在输入区上方（`composerFeedback`），且不能留下一个
+   * 无会话桶里的空 `side_chat` 标签把它压掉。
+   */
+  it("surfaces the blocked noParent error for /side in a draft thread", async () => {
+    await readyWithSide();
+    reset();
+    await command("/side");
+    await waitSidePanel();
+    expect(document.querySelector('[data-tab-kind="side_chat"]')).toBeTruthy();
+
+    // 进草稿：导航收尾销毁旁问并收敛旧桶标签；`sess.currentId` 变成 null。
+    fireEvent.click(await screen.findByRole("button", { name: /新建会话/ }));
+    await screen.findByTestId("workspace-bubble");
+    await waitFor(() =>
+      expect(screen.queryByTestId("side-chat-panel")).toBeNull(),
+    );
+    reset();
+
+    // 草稿里 `/side`：`side/open` 以 noParent 拒绝，错误必须当场可见。
+    const box = screen
+      .getByTestId("composer-card")
+      .querySelector("textarea") as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "/side" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(await screen.findByText("先打开一条会话，再发起旁问")).toBeTruthy();
+    // 没有留下无会话桶里的空 `side_chat` 标签，也不发 `side/open`。
+    expect(document.querySelector('[data-tab-kind="side_chat"]')).toBeNull();
+    expect(methods()).not.toContain("side/open");
+  });
+
+  /**
+   * 旁问已存在时再次敲裸 `/side`（无首问）：输入框里的 `/side` 必须被清掉，并把
+   * 用户带回 `side_chat` 标签；不能再发一次 `side/open`（`open("")` 会返回 false，
+   * 旧写法因此留着文本）。
+   */
+  it("re-activates the side_chat tab and clears the composer on a bare /side while a side is active", async () => {
+    await readyWithSide();
+    await command("/side");
+    await waitSidePanel();
+    await waitFor(() => expect(methods()).toContain("side/open"));
+    reset();
+
+    // 右栏新开一个启动器标签：`side_chat` 标签还在，但不再是激活的。
+    fireEvent.click(screen.getByLabelText("新建标签页"));
+    await waitFor(() =>
+      expect(
+        document
+          .querySelector('[data-tab-kind="side_chat"]')!
+          .querySelector('[role="tab"]')!
+          .getAttribute("aria-selected"),
+      ).toBe("false"),
+    );
+
+    await command("/side");
+    await waitFor(() =>
+      expect(
+        document
+          .querySelector('[data-tab-kind="side_chat"]')!
+          .querySelector('[role="tab"]')!
+          .getAttribute("aria-selected"),
+      ).toBe("true"),
+    );
+    // 输入框被清空，且不重复 `side/open`。
+    await waitFor(() => expect(mainBox().value).toBe(""));
+    expect(methods()).not.toContain("side/open");
   });
 
   it("opens with the question typed after /btw, and only once", async () => {
@@ -8890,10 +8967,16 @@ describe("App 旁支视图", () => {
     await readyWithSide();
     await command("/side");
     await waitSidePanel();
+    // 标签即会话：`side_chat` 标签随旁问存在。
+    expect(document.querySelector('[data-tab-kind="side_chat"]')).toBeTruthy();
     reset();
 
     await command("/back");
     await waitFor(() => expect(screen.queryByTestId("side-chat-panel")).toBeNull());
+    // 旁问被销毁时 `side_chat` 标签一并移除（不留一个空标签）。
+    await waitFor(() =>
+      expect(document.querySelector('[data-tab-kind="side_chat"]')).toBeNull(),
+    );
     // 新契约里返回 == 退出并销毁（spec §6.1）：发 `side/close`，不打断父会话。
     await waitFor(() => expect(methods()).toContain("side/close"));
     expect(methods()).not.toContain("turn/interrupt");
@@ -8902,23 +8985,100 @@ describe("App 旁支视图", () => {
   });
 
   /**
-   * 桌面端侧边面板顶栏的关闭按钮：关闭是退出并销毁，同样要发 `side/close`。
-   * 返回条（`SideBackBar`）只在移动端整页视图里；桌面改用面板关闭按钮。
+   * `side_chat` 标签的关闭按钮（✕）：标签即会话，关标签 = 退出并销毁，同样要发
+   * `side/close`。返回条（`SideBackBar`）只在移动端整页视图里。
    */
-  it("gets back to the parent from the visible close button", async () => {
+  it("gets back to the parent from the side_chat tab close button", async () => {
     await readyWithSide();
     await command("/side");
     await waitSidePanel();
     reset();
 
-    const close = within(sidePanel()).getByRole("button", {
-      name: "关闭侧边聊天",
-    });
+    const close = document.querySelector(
+      '[data-tab-kind="side_chat"] [data-tab-close]',
+    ) as HTMLElement;
+    expect(close).not.toBeNull();
     fireEvent.click(close);
 
     await waitFor(() => expect(screen.queryByTestId("side-chat-panel")).toBeNull());
     await waitFor(() => expect(methods()).toContain("side/close"));
+    expect(document.querySelector('[data-tab-kind="side_chat"]')).toBeNull();
     expect(methods()).not.toContain("turn/interrupt");
+  });
+
+  /**
+   * 启动器卡片是桌面端打开旁支的第二个入口：点 `side_chat` 卡片要打开（或激活）
+   * `side_chat` 标签并按需发起一次 `side/open`；旁问已存在时不重复 open。
+   */
+  it("opens the side_chat tab from the launcher card and sends side/open once", async () => {
+    await readyWithSide();
+    fireEvent.click(await screen.findByLabelText("会话详情面板"));
+    expect(await screen.findByLabelText("会话详情")).toBeTruthy();
+    reset();
+
+    const card = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>('[data-workspace-card="side_chat"]');
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    fireEvent.click(card);
+
+    await waitSidePanel();
+    await waitFor(() => expect(methods()).toContain("side/open"));
+    expect(methods().filter((m) => m === "side/open")).toHaveLength(1);
+    const sideTab = document.querySelector('[data-tab-kind="side_chat"]') as HTMLElement;
+    expect(sideTab).toBeTruthy();
+    expect(within(sideTab).getByRole("tab").getAttribute("aria-selected")).toBe("true");
+    expect(within(sidePanel()).queryByText("/side")).toBeNull();
+
+    // 新开一个启动器标签，再点一次卡片：标签复用、旁问已有 → 不重复 `side/open`。
+    reset();
+    fireEvent.click(screen.getByLabelText("新建标签页"));
+    fireEvent.click(
+      await waitFor(() => {
+        const el = document.querySelector<HTMLElement>('[data-workspace-card="side_chat"]');
+        expect(el).not.toBeNull();
+        return el!;
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        document
+          .querySelector('[data-tab-kind="side_chat"]')!
+          .querySelector('[role="tab"]')!
+          .getAttribute("aria-selected"),
+      ).toBe("true"),
+    );
+    expect(screen.getByTestId("side-chat-panel")).toBeTruthy();
+    expect(methods()).not.toContain("side/open");
+  });
+
+  /**
+   * `side/open` 失败时标签保持打开（用户在标签内看到错误横幅），点标签 ✕ 清掉
+   * 错误并移除标签，不发 `side/close`（没有 active 可关）。
+   */
+  it("keeps the side_chat tab open after a failed open and clears the error on tab close", async () => {
+    await readyWithSide({ sideOpenError: { code: -32603, message: "open failed" } });
+    await command("/side");
+    await waitSidePanel();
+    expect(await within(sidePanel()).findByText(/open failed/)).toBeTruthy();
+    expect(document.querySelector('[data-tab-kind="side_chat"]')).toBeTruthy();
+
+    reset();
+    fireEvent.click(
+      document.querySelector('[data-tab-kind="side_chat"] [data-tab-close]') as HTMLElement,
+    );
+    await waitFor(() => expect(screen.queryByTestId("side-chat-panel")).toBeNull());
+    expect(document.querySelector('[data-tab-kind="side_chat"]')).toBeNull();
+    expect(methods()).not.toContain("side/close");
+
+    // 错误已被清掉：能力恢复后再 `/side` 会重新发起 `side/open`，旧的失败横幅不再。
+    state.sideOpenError = null;
+    reset();
+    await command("/side");
+    await waitSidePanel();
+    await waitFor(() => expect(methods()).toContain("side/open"));
+    expect(within(sidePanel()).queryByText(/open failed/)).toBeNull();
   });
 
   /**
@@ -9096,8 +9256,11 @@ describe("App 旁支视图", () => {
     await waitFor(() => expect(methods()).toContain("side/close"));
     const close = clients[0].requests.find((r) => r.method === "side/close");
     expect(close?.params).toMatchObject({ sideId: "side-1" });
-    // 退出后回到主视图，父会话没被顺带停掉。
+    // 退出后回到主视图，父会话没被顺带停掉；`side_chat` 标签一并移除。
     await waitFor(() => expect(screen.queryByTestId("side-chat-panel")).toBeNull());
+    await waitFor(() =>
+      expect(document.querySelector('[data-tab-kind="side_chat"]')).toBeNull(),
+    );
     expect(methods()).not.toContain("turn/interrupt");
     expect(methods()).not.toContain("side/exit");
   });
@@ -9156,12 +9319,117 @@ describe("App 旁支视图", () => {
     );
     // 缺能力是终态：入口整个不出现，而不是点了弹一句"不支持"。
     expectNoSideChrome();
+    // 启动器里也没有 `side_chat` 卡片（能力门控，与推理速度/实时演播台同款）。
+    fireEvent.click(await screen.findByLabelText("会话详情面板"));
+    expect(await screen.findByLabelText("会话详情")).toBeTruthy();
+    expect(document.querySelector('[data-workspace-card="side_chat"]')).toBeNull();
     // 显式键入也不当普通消息发给模型：明确说明不支持。
     fireEvent.change(mainBox(), { target: { value: "/side" } });
     fireEvent.keyDown(mainBox(), { key: "Enter" });
     expect(await screen.findByText("当前宿主不支持旁问")).toBeTruthy();
     expect(methods()).not.toContain("side/open");
     expect(methods()).not.toContain("turn/start");
+    // 没有 `side_chat` 标签被打开。
+    expect(document.querySelector('[data-tab-kind="side_chat"]')).toBeNull();
+  });
+
+  /**
+   * 能力在运行中被翻成不支持（自愈重握手 / 服务端换进程）：`side_chat` 标签在
+   * 所有会话桶里收敛掉（spec §4.2.5），防止留下一个永远空着的标签。
+   */
+  it("removes side_chat tabs when the host stops declaring the capability", async () => {
+    await readyWithSide();
+    await command("/side");
+    await waitSidePanel();
+    expect(document.querySelector('[data-tab-kind="side_chat"]')).toBeTruthy();
+
+    // 模拟 app-server 重启后新进程不再声明 `side_conversation_v2`，触发自愈重握手。
+    await act(async () => {
+      await clients[0].recover!(async (method) => {
+        if (method === "initialize") {
+          return { server: "yi-agent-app-server", version: "0.1.0", capabilities: {} };
+        }
+        return {};
+      });
+    });
+
+    await waitFor(() =>
+      expect(document.querySelector('[data-tab-kind="side_chat"]')).toBeNull(),
+    );
+    await waitFor(() => expect(screen.queryByTestId("side-chat-panel")).toBeNull());
+  });
+
+  /**
+   * 切主会话（`navRev` 变化）时 `side_chat` 标签一并移除（spec §4.2.4），
+   * 包括 `opening` 阶段切走（那时 `active` 一直是 null，`prevSideIdRef` 捕不到）。
+   */
+  it("removes the side_chat tab when navigating to another thread", async () => {
+    state.threads = [
+      { thread_id: "t1", title: "one", permission_mode: "normal" },
+      { thread_id: "t2", title: "two", permission_mode: "normal" },
+    ];
+    await readyWithSide();
+    await command("/side");
+    await waitSidePanel();
+    expect(document.querySelector('[data-tab-kind="side_chat"]')).toBeTruthy();
+
+    // 侧栏切到另一条会话：旁问被关闭，`side_chat` 标签在所有桶里移除。
+    reset();
+    const sidebar = document.querySelector("aside") as HTMLElement;
+    fireEvent.click(within(sidebar).getByText("two"));
+    await waitFor(() => expect(methods()).toContain("side/close"));
+    await waitFor(() =>
+      expect(document.querySelector('[data-tab-kind="side_chat"]')).toBeNull(),
+    );
+  });
+
+  /**
+   * 切槽位（本机 ↔ 远端，spec §4.2.4「切槽位」）：旁问属于旧槽位，必须先在
+   * **旧连接**上 `side/close` 销毁，并把所有会话桶里的 `side_chat` 标签收敛掉。
+   * 漏掉这一步的话切过去后旧旁问仍活着，之后再关会把 `side/close` 发给新槽位。
+   */
+  it("closes the side session on the old slot and removes the side_chat tab when switching slots", async () => {
+    const GPU = { id: "gpu-1", label: "构建机", host: "dev@build-box" };
+    state.remote.enabled = true;
+    state.remote.servers = [GPU];
+    await readyWithSide();
+    const switcher = () => screen.getByRole("button", { name: "切换环境" });
+
+    // 先把两个槽位都连上（本机已有连接，远端建一次），再切回本机。这样下面那次
+    // 本机 → 远端走的是「目标槽位客户端已存在、不握手」的直达收尾路径——切向一个
+    // 尚未建连的槽位会触发握手恢复 `selectThread → closeSide("session-switch")`，
+    // 那是另一条路径，会掩盖本用例要测的「切槽位收尾」。
+    fireEvent.click(switcher());
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /构建机/ }));
+    await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
+    const local = clients[0];
+    const remote = clients[clients.length - 1];
+    expect(remote).not.toBe(local);
+    fireEvent.click(switcher());
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /本机/ }));
+    await waitFor(() => expect(switcher().textContent).toContain("本机"));
+
+    // 在本机槽位开一条旁问。
+    await waitFor(() => expect(screen.queryByTestId("side-chat-panel")).toBeNull());
+    await command("/side");
+    await waitSidePanel();
+    expect(document.querySelector('[data-tab-kind="side_chat"]')).toBeTruthy();
+
+    // 切到远端槽位：`side/close` 必须落在旧槽位（本机）的连接上，不能发给切过去后
+    // 的远端连接；所有会话桶里的 `side_chat` 标签一并移除，旁问面板随之消失。
+    local.requests.length = 0;
+    remote.requests.length = 0;
+    fireEvent.click(switcher());
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /构建机/ }));
+    await waitFor(() => expect(switcher().textContent).toContain("构建机"));
+    await waitFor(() =>
+      expect(local.requests.some((r) => r.method === "side/close")).toBe(true),
+    );
+    expect(remote.requests.some((r) => r.method === "side/close")).toBe(false);
+    await waitFor(() =>
+      expect(document.querySelector('[data-tab-kind="side_chat"]')).toBeNull(),
+    );
+    await waitFor(() => expect(screen.queryByTestId("side-chat-panel")).toBeNull());
   });
 
   it("lets a read-only device open nothing and refuses a question", async () => {
@@ -9246,8 +9514,11 @@ describe("App 旁支视图", () => {
       }
     });
 
-    // 回到主视图，并说明为什么。
+    // 回到主视图，并说明为什么。`side_chat` 标签随服务端关闭一并移除。
     await waitFor(() => expect(screen.queryByTestId("side-chat-panel")).toBeNull());
+    await waitFor(() =>
+      expect(document.querySelector('[data-tab-kind="side_chat"]')).toBeNull(),
+    );
     expect(await screen.findByText(/长时间空闲已关闭/)).toBeTruthy();
     // 任何输入都不会被当作旁支消息再发出去。
     expect(methods()).not.toContain("side/turnStart");
@@ -9322,30 +9593,94 @@ describe("App 旁支视图", () => {
   });
 
   /**
-   * 桌面端右侧分栏：主会话仍在左侧，父审批的操作 UI 也仍在主列（一次批准
-   * 落到父线程，正是它该落的地方）；侧边面板里没有审批弹窗。右侧分栏与详情栏
-   * 互斥（spec §2.5）。
+   * 桌面端右侧分栏的「标签即会话」（spec §4.2）：`/side` 不再收起详情栏或与
+   * 详情标签互斥，而是打开右栏并激活 `side_chat` 标签；切到别的标签、或收起整个
+   * 右栏都不销毁旁问；入口与 Tab 栏仍给出同一个活跃数。
    */
-  it("keeps the desktop main column and side panel mutually exclusive with detail", async () => {
+  it("keeps the side chat alive when switching tabs or collapsing the right panel", async () => {
+    state.dataSources["agent/children/list"] = () => ({
+      children: [
+        { taskId: "task-1", objective: "整理日志", state: "running", lastStep: null },
+        { taskId: "task-2", objective: "写报告", state: "waiting_for_permission", lastStep: null },
+        { taskId: "task-3", objective: "已完成", state: "completed", lastStep: null },
+      ],
+    });
     await readyWithSide();
-    // 打开详情栏。
-    const toggle = await screen.findByLabelText("会话详情面板");
-    fireEvent.click(toggle);
-    expect(await screen.findByLabelText("会话详情")).toBeTruthy();
 
-    // 主输入 `/side` 必须收起详情栏并展示侧边面板。
-    await command("/side");
+    const entry = await screen.findByLabelText("会话详情面板");
+    await openDetailTab("subagents");
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: /子 agent/ }).textContent).toContain("2/3"),
+    );
+
+    // `/side`：右栏展开并激活 `side_chat` 标签，详情栏仍在（不再互斥）。
+    const box = mainBox();
+    fireEvent.change(box, { target: { value: "/side" } });
+    fireEvent.keyDown(box, { key: "Enter" });
     await waitSidePanel();
-    expect(screen.queryByLabelText("会话详情")).toBeNull();
+    expect(screen.getByLabelText("会话详情")).toBeTruthy();
+    expect(
+      document
+        .querySelector('[data-tab-kind="side_chat"]')!
+        .querySelector('[role="tab"]')!
+        .getAttribute("aria-selected"),
+    ).toBe("true");
+    // 入口仍报同一句话：活跃/总数（2/3），而不是只剩总数「3」。
+    expect(entry.textContent).toContain("2/3");
 
-    // 点顶部工具栏的详情栏开关：先关侧边聊天，再展开详情栏。
+    // 旁问里已有消息：切标签与收起/展开右栏后它必须仍在。
+    act(() => {
+      for (const cb of state.notifHandlers) {
+        cb({
+          method: "side/itemUpdated",
+          params: {
+            side_id: "side-1",
+            seq: 1,
+            item: { type: "agentMessage", id: "a1", text: "SIDE_KEEP_ALIVE_TEXT" },
+          },
+        });
+      }
+    });
+    expect(await within(sidePanel()).findByText("SIDE_KEEP_ALIVE_TEXT")).toBeTruthy();
+
+    // 切到「子 agent」标签：`side_chat` 保活（host 仍在 DOM 里，但 hidden），
+    // 不发送 `side/close`。
     reset();
-    fireEvent.click(screen.getByLabelText("会话详情面板"));
-    await waitFor(() => expect(methods()).toContain("side/close"));
-    await waitFor(() => expect(screen.queryByTestId("side-chat-panel")).toBeNull());
-    expect(await screen.findByLabelText("会话详情")).toBeTruthy();
+    fireEvent.click(screen.getByRole("tab", { name: /子 agent/ }));
+    expect(within(screen.getByRole("tab", { name: /子 agent/ })).queryByText("2/3")).toBeTruthy();
+    const host = document.querySelector("[data-side-chat-pane-host]") as HTMLElement;
+    expect(host).toBeTruthy();
+    expect(host.className).toContain("hidden");
+    expect(screen.getByTestId("side-chat-panel")).toBeTruthy();
+    expect(methods()).not.toContain("side/close");
+    expect(entry.textContent).toContain("2/3");
 
-    // 父审批的 dialog 仍会出现在主列（桌面端侧边面板不会拿走父审批）。
+    // 切回 `side_chat` 标签：同一面板重新可见（消息仍在）。
+    fireEvent.click(
+      within(document.querySelector('[data-tab-kind="side_chat"]') as HTMLElement).getByRole(
+        "tab",
+      ),
+    );
+    await waitFor(() =>
+      expect(
+        (document.querySelector("[data-side-chat-pane-host]") as HTMLElement).className,
+      ).not.toContain("hidden"),
+    );
+    expect(within(sidePanel()).getByText("SIDE_KEEP_ALIVE_TEXT")).toBeTruthy();
+
+    // 点顶部栏收起整个右栏：不发送 `side/close`，`side_chat` 标签保留；
+    // 重新展开后标签、旁问面板与既有消息都还在。
+    fireEvent.click(screen.getByLabelText("会话详情面板"));
+    await waitFor(() => expect(screen.queryByLabelText("会话详情")).toBeNull());
+    expect(methods()).not.toContain("side/close");
+    fireEvent.click(screen.getByLabelText("会话详情面板"));
+    expect(await screen.findByLabelText("会话详情")).toBeTruthy();
+    expect(document.querySelector('[data-tab-kind="side_chat"]')).toBeTruthy();
+    expect(screen.getByTestId("side-chat-panel")).toBeTruthy();
+    expect(within(sidePanel()).getByText("SIDE_KEEP_ALIVE_TEXT")).toBeTruthy();
+    expect(methods()).not.toContain("side/close");
+
+    // 父审批的 dialog 仍会出现在主列（桌面端侧边标签不会拿走父审批）。
     act(() => {
       state.approvalHandlers[0]({
         id: "perm-1",
@@ -9417,9 +9752,14 @@ describe("App 旁支视图", () => {
     } finally {
       restore();
     }
-    // `side/open` 失败：active 保持 null，待发引用原地保留供重试。
+    // `side/open` 失败：active 保持 null，待发引用原地保留供重试；标签保持打开
+    // 让用户在标签内看到错误横幅（标签即会话）。
     await waitFor(() => expect(methods()).toContain("side/open"));
-    expect(screen.queryByTestId("side-chat-panel")).toBeNull();
+    await waitFor(() => expect(screen.getByTestId("side-chat-panel")).toBeTruthy());
+    expect(
+      await within(screen.getByTestId("side-chat-panel")).findByText(/open failed/),
+    ).toBeTruthy();
+    expect(document.querySelector('[data-tab-kind="side_chat"]')).toBeTruthy();
 
     // 切到另一条会话后重新打开侧边聊天：旧线程的待发引用不能带过来。
     fireEvent.click(screen.getByText("two"));
