@@ -7846,3 +7846,143 @@ fn cancel_card_denies_unknown_and_terminal_cards() {
         ));
     }
 }
+
+/// 取消一张**正在合并**（`merge.lock` 已持有、记录已 `Accepted`）的卡：只把卡
+/// 迁到 `Cancelled`，绝不直接拆安全门（`merge.lock` / `merge_attempt.json`）。
+/// 门仍要等原合并会话明确空闲才由既有放门路径释放（spec §5 第 1 条）。
+#[test]
+fn cancel_card_keeps_merge_gate_until_the_session_is_idle() {
+    use crate::service::{CancelCardOutcome, DriverAction};
+    use yi_agent_kanban_core::card::CardState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_with_worktree(dir.path());
+    let (service, _source) = service_with_merge_bound_card(&project);
+    let resume_caps = caps(&["resume_append"]);
+
+    // 1) 派发一次真实合并回合：盘上有安全记录、holder 指向 card-1。
+    service.merge_request("card-1").unwrap();
+    let action = service
+        .driver_step(&[], &[], None, &resume_caps)
+        .unwrap()
+        .expect("a merge turn");
+    assert!(
+        matches!(action, DriverAction::ResumeAppend { ref card_id, .. } if card_id == "card-1"),
+        "{action:?}"
+    );
+    let action_id = crate::merge_attempt::read(&service.state_dir)
+        .unwrap()
+        .expect("the attempt on record")
+        .action_id;
+    assert_eq!(
+        crate::merge_lock::read_holder_strict(&service.state_dir)
+            .unwrap()
+            .map(|holder| holder.card_id),
+        Some("card-1".to_string()),
+        "dispatch must hold the gate for card-1"
+    );
+
+    // 2) 宿主的成功回报：记录由 Pending 升到 Accepted（会话仍忙，门不放）。
+    let ok = DriverResult {
+        action_id,
+        ok: true,
+        thread_id: Some("thread-1".to_string()),
+        error: None,
+        error_code: None,
+    };
+    service
+        .driver_step(
+            &[facts("thread-1", false, true)],
+            &[ok],
+            Some(1),
+            &resume_caps,
+        )
+        .unwrap();
+    assert_eq!(
+        crate::merge_attempt::read(&service.state_dir)
+            .unwrap()
+            .map(|record| record.phase),
+        Some(crate::merge_attempt::MergePhase::Accepted),
+        "the success report accepts the attempt"
+    );
+    assert!(
+        crate::merge_lock::read_holder_strict(&service.state_dir)
+            .unwrap()
+            .is_some(),
+        "accepted but busy session must keep the gate"
+    );
+
+    // 3) 用户取消这张正在合并的卡：卡到终态，但门与记录原样保留。
+    assert_eq!(
+        service.cancel_card("card-1").unwrap(),
+        CancelCardOutcome::Cancelled {
+            thread_id: Some("thread-1".to_string()),
+        }
+    );
+    assert_eq!(
+        persist::read_board(&service.state_dir)
+            .get(&CardId::new("card-1"))
+            .unwrap()
+            .state,
+        CardState::Cancelled
+    );
+    assert_eq!(
+        crate::merge_attempt::read(&service.state_dir)
+            .unwrap()
+            .map(|record| record.phase),
+        Some(crate::merge_attempt::MergePhase::Accepted),
+        "cancel_card must not clear the merge attempt record"
+    );
+    assert_eq!(
+        crate::merge_lock::read_holder_strict(&service.state_dir)
+            .unwrap()
+            .map(|holder| holder.card_id),
+        Some("card-1".to_string()),
+        "cancel_card must not hard-clear the merge safety gate"
+    );
+
+    // 4) 会话仍忙（idle=false, alive=true）：即使卡已 Cancelled 也不放门。
+    service
+        .driver_step(
+            &[facts("thread-1", false, true)],
+            &[],
+            Some(1),
+            &resume_caps,
+        )
+        .unwrap();
+    assert_eq!(
+        crate::merge_attempt::read(&service.state_dir)
+            .unwrap()
+            .map(|record| record.phase),
+        Some(crate::merge_attempt::MergePhase::Accepted),
+        "a busy merge session must keep the gate even after cancel"
+    );
+    assert!(
+        crate::merge_lock::read_holder_strict(&service.state_dir)
+            .unwrap()
+            .is_some(),
+        "a busy merge session must keep the holder even after cancel"
+    );
+
+    // 5) 会话明确空闲（idle=true, alive=true）且仓库干净：既有放门路径结算。
+    service
+        .driver_step(&[facts("thread-1", true, true)], &[], Some(1), &resume_caps)
+        .unwrap();
+    assert_eq!(
+        crate::merge_attempt::read(&service.state_dir).unwrap(),
+        None,
+        "idle after cancel releases the settled merge attempt"
+    );
+    assert_eq!(
+        crate::merge_lock::read_holder_strict(&service.state_dir).unwrap(),
+        None,
+        "idle after cancel clears the gate holder"
+    );
+    assert!(
+        wait_until(|| matches!(
+            crate::merge_lock::acquire_with_holder(&service.state_dir, "next"),
+            Ok(crate::merge_lock::MergeAttempt::Granted(_))
+        )),
+        "the next merge must be able to take the gate once released"
+    );
+}

@@ -804,7 +804,7 @@ impl BoardService {
 
     /// 用户主动取消一张卡片：任意非终态原子迁移到 `CardState::Cancelled`。
     ///
-    /// - 未知卡或已处于终态时返回 `Ok(CancelCardOutcome::Denied(_))`，不写盘。
+    /// - 未知卡或已处于终态时返回 `Ok(CancelCardOutcome::Denied(_))`，不修改卡片状态。
     /// - 清理 `detail`、`merge_queued_at`、`auto_merge_opt_out` 与进程内
     ///   `pending_stale_resumes`，但不删除 worktree/分支，也不强拆合并安全门
     ///   （由既有的 `is_merge_settled_state(Cancelled)` + 会话空闲/git 检查结算）。
