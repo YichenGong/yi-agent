@@ -276,6 +276,7 @@ fn is_write(method: &str) -> bool {
             | "merge_recover"
             | "merge_cancel"
             | "resume_stale"
+            | "cancel_card"
             | "card.state"
             | "card.deps"
             | "lifecycle/create"
@@ -616,6 +617,24 @@ fn dispatch_in(
                 crate::service::ResumeStaleRequest::Denied(reason) => {
                     Ok(json!({ "status": "denied", "reason": reason }))
                 }
+            }
+        }
+        "cancel_card" => {
+            let card_id = params
+                .get("card_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| "cancel_card needs a non-empty `card_id`".to_string())?;
+            match service.cancel_card(card_id)? {
+                crate::service::CancelCardOutcome::Cancelled { thread_id } => Ok(json!({
+                    "status": "cancelled",
+                    "thread_id": thread_id,
+                })),
+                crate::service::CancelCardOutcome::Denied(reason) => Ok(json!({
+                    "status": "denied",
+                    "reason": reason,
+                })),
             }
         }
         // 模型声明一张卡现在处于什么状态。这是 daemon 之外**唯一**写状态的
@@ -2597,5 +2616,55 @@ max_tasks = 5
                 .state,
             yi_agent_kanban_core::card::CardState::PreQueued,
         );
+    }
+
+    #[test]
+    fn dispatch_cancel_card_is_write_and_returns_cancelled_or_denied() {
+        assert!(is_write("cancel_card"));
+
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        // 缺少 card_id 返回错误
+        assert!(dispatch_with_global(&state, None, "cancel_card", &json!({})).is_err());
+        assert!(
+            dispatch_with_global(&state, None, "cancel_card", &json!({ "card_id": "   " }))
+                .is_err()
+        );
+
+        // 未知卡返回 denied
+        let denied = dispatch_with_global(
+            &state,
+            None,
+            "cancel_card",
+            &json!({ "card_id": "missing" }),
+        )
+        .unwrap();
+        assert_eq!(denied["status"], "denied");
+        assert!(denied["reason"].as_str().unwrap().contains("unknown card"));
+
+        // 正常排队卡取消返回 cancelled + thread_id
+        crate::persist::with_board(&state, |board| {
+            let now = chrono::Local::now();
+            let cid = yi_agent_kanban_core::card::CardId::new("card-cancel-1");
+            board.enqueue(
+                cid.clone(),
+                PathBuf::from("docs/a.md"),
+                PathBuf::from("docs/b.md"),
+                now,
+            );
+            board.get_mut(&cid).unwrap().thread_id = Some("thr-123".to_string());
+            Ok(())
+        })
+        .unwrap();
+
+        let cancelled = dispatch_with_global(
+            &state,
+            None,
+            "cancel_card",
+            &json!({ "card_id": "card-cancel-1" }),
+        )
+        .unwrap();
+        assert_eq!(cancelled["status"], "cancelled");
+        assert_eq!(cancelled["thread_id"], "thr-123");
     }
 }

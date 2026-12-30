@@ -7724,3 +7724,125 @@ fn auto_merge_does_not_enqueue_when_board_switch_is_disabled() {
         CardState::AwaitingMerge
     );
 }
+
+#[test]
+fn cancel_card_cancels_all_non_terminal_states_and_clears_pending_state() {
+    use crate::service::CancelCardOutcome;
+    use yi_agent_kanban_core::card::CardState;
+
+    let temp = tempfile::tempdir().unwrap();
+    let service = BoardService::new(temp.path().join("state"), temp.path().to_path_buf(), None);
+
+    // 1) PreQueued / Queued / Running / NeedsYou / AwaitingMerge / MergeQueued 均可取消
+    let states = [
+        ("c-pre", CardState::PreQueued, None),
+        ("c-q", CardState::Queued, None),
+        ("c-run", CardState::Running, Some("thread-run")),
+        ("c-ny", CardState::NeedsYou, Some("thread-ny")),
+        ("c-am", CardState::AwaitingMerge, Some("thread-am")),
+        ("c-mq", CardState::MergeQueued, Some("thread-mq")),
+    ];
+
+    persist::with_board(&service.state_dir, |board| {
+        let now = chrono::Local::now();
+        for (id, state, thread_id) in &states {
+            let cid = CardId::new(*id);
+            if *state == CardState::PreQueued {
+                board.enqueue_prequeued(cid.clone(), format!("title-{id}"), None, now);
+            } else {
+                board.enqueue(
+                    cid.clone(),
+                    PathBuf::from(format!("docs/{id}-spec.md")),
+                    PathBuf::from(format!("docs/{id}-plan.md")),
+                    now,
+                );
+                if *state != CardState::Queued {
+                    board.transition(&cid, *state).unwrap();
+                }
+            }
+            if let Some(tid) = thread_id {
+                board.get_mut(&cid).unwrap().thread_id = Some((*tid).to_string());
+            }
+            board.get_mut(&cid).unwrap().detail = Some("some detail".to_string());
+            if *state == CardState::MergeQueued {
+                board.get_mut(&cid).unwrap().merge_queued_at = Some(now);
+                board.get_mut(&cid).unwrap().auto_merge_opt_out = true;
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    // 预先往 pending_stale_resumes 放一张 Running 卡，验证取消会清理它
+    {
+        let mut inner = service.lock();
+        inner.pending_stale_resumes.push_back(CardId::new("c-run"));
+    }
+
+    for (id, _state, expected_tid) in &states {
+        let outcome = service.cancel_card(id).unwrap();
+        assert_eq!(
+            outcome,
+            CancelCardOutcome::Cancelled {
+                thread_id: expected_tid.map(str::to_string),
+            },
+            "card {id} should cancel and return original thread_id"
+        );
+    }
+
+    let board = persist::read_board(&service.state_dir);
+    for (id, _, _) in &states {
+        let card = board.get(&CardId::new(*id)).unwrap();
+        assert_eq!(card.state, CardState::Cancelled);
+        assert!(card.terminal_at.is_some());
+        assert!(card.detail.is_none());
+        assert!(card.merge_queued_at.is_none());
+        assert!(!card.auto_merge_opt_out);
+    }
+    assert!(
+        !service
+            .lock()
+            .pending_stale_resumes
+            .contains(&CardId::new("c-run"))
+    );
+}
+
+#[test]
+fn cancel_card_denies_unknown_and_terminal_cards() {
+    use crate::service::CancelCardOutcome;
+    use yi_agent_kanban_core::card::CardState;
+
+    let temp = tempfile::tempdir().unwrap();
+    let service = BoardService::new(temp.path().join("state"), temp.path().to_path_buf(), None);
+
+    persist::with_board(&service.state_dir, |board| {
+        let now = chrono::Local::now();
+        for (id, state) in [
+            ("c-done", CardState::Done),
+            ("c-fail", CardState::Failed),
+            ("c-cancel", CardState::Cancelled),
+        ] {
+            let cid = CardId::new(id);
+            board.enqueue(
+                cid.clone(),
+                PathBuf::from(format!("docs/{id}-spec.md")),
+                PathBuf::from(format!("docs/{id}-plan.md")),
+                now,
+            );
+            board.transition(&cid, state).unwrap();
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    assert!(matches!(
+        service.cancel_card("no-such-card").unwrap(),
+        CancelCardOutcome::Denied(reason) if reason.contains("unknown card")
+    ));
+    for id in ["c-done", "c-fail", "c-cancel"] {
+        assert!(matches!(
+            service.cancel_card(id).unwrap(),
+            CancelCardOutcome::Denied(reason) if reason.contains("cannot be cancelled")
+        ));
+    }
+}
