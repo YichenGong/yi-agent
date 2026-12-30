@@ -13,6 +13,7 @@ pub mod persistent_mode;
 pub mod provider;
 pub mod run_budget;
 pub mod side_context;
+pub mod stream_guard;
 pub mod subagent;
 pub(crate) mod system_prompt;
 pub mod thinking;
@@ -58,6 +59,10 @@ pub use run_budget::{
 pub use side_context::{
     SIDE_BOUNDARY, SIDE_SNAPSHOT_HANDOFF, SIDE_SYSTEM_POLICY, SideContextError,
     SideContextSnapshot, side_agent_config, side_system_prompt, snapshot_for_side,
+};
+pub use stream_guard::{
+    StreamChannelCounts, StreamGuard, StreamGuardChannel, StreamGuardTrip, StreamResilienceConfig,
+    StreamResilienceGate,
 };
 pub use subagent::task::{
     AgentTask, AttemptId, ChildWriteMode, InheritedSandbox, RootSessionId, SubagentRole, TaskDepth,
