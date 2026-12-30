@@ -896,4 +896,66 @@ describe("TurnMilestoneRail", () => {
       false,
     );
   });
+
+  it("keeps popover and pointer tracking active across consecutive track/tick clicks without leaving the rail", () => {
+    const onJump = vi.fn();
+    const milestones = makeMilestones(5);
+    const { container } = render(
+      <RailHarness milestones={milestones} onJump={onJump} leftSlackOverride={100} />,
+    );
+    stubTicksRect(container, 100, 5);
+
+    const rail = container.querySelector<HTMLElement>("[data-turn-milestone-rail]")!;
+    const track = container.querySelector<HTMLElement>("[data-turn-milestone-track]")!;
+    const tick2 = container.querySelector<HTMLButtonElement>('[data-turn-milestone-tick="user-t2"]')!;
+    const tick4 = container.querySelector<HTMLButtonElement>('[data-turn-milestone-tick="user-t4"]')!;
+
+    fireEvent.mouseEnter(rail);
+    fireEvent.mouseMove(track, { clientY: 124 });
+    expect(container.querySelector("[data-turn-milestone-popover]")).toBeTruthy();
+
+    // 第一次点击刻度：触发跳转，但不关闭浮层、不清除指针态
+    fireEvent.click(tick2);
+    expect(onJump).toHaveBeenNthCalledWith(1, milestones[1]);
+    expect(container.querySelector("[data-turn-milestone-popover]")).toBeTruthy();
+    expect(container.querySelector('[data-turn-milestone-nearest="true"]')).toBeTruthy();
+
+    // 不离开磁力条，继续移动并第二次点击另一刻度与轨道间隙，均应立即生效
+    fireEvent.mouseMove(track, { clientY: 156 });
+    fireEvent.click(tick4);
+    expect(onJump).toHaveBeenNthCalledWith(2, milestones[3]);
+    expect(container.querySelector("[data-turn-milestone-popover]")).toBeTruthy();
+
+    fireEvent.click(track, { clientY: 108 });
+    expect(onJump).toHaveBeenNthCalledWith(3, milestones[0]);
+    expect(container.querySelector("[data-turn-milestone-popover]")).toBeTruthy();
+  });
+
+  it("re-opens the popover on track mousemove after a popover item click without requiring mouseleave first", () => {
+    const onJump = vi.fn();
+    const milestones = makeMilestones(4);
+    const { container } = render(
+      <RailHarness milestones={milestones} onJump={onJump} leftSlackOverride={100} />,
+    );
+    stubTicksRect(container, 100, 4);
+
+    const rail = container.querySelector<HTMLElement>("[data-turn-milestone-rail]")!;
+    const track = container.querySelector<HTMLElement>("[data-turn-milestone-track]")!;
+
+    fireEvent.mouseEnter(rail);
+    expect(container.querySelector("[data-turn-milestone-popover]")).toBeTruthy();
+
+    // 从浮层内点击条目：浮层仍立即收起
+    fireEvent.click(screen.getByText("问题 2"));
+    expect(onJump).toHaveBeenNthCalledWith(1, milestones[1]);
+    expect(container.querySelector("[data-turn-milestone-popover]")).toBeNull();
+
+    // 不触发 mouseLeave，直接在轨道上移动鼠标：浮层应立刻重新展开并可再次点击
+    fireEvent.mouseMove(track, { clientY: 140 });
+    expect(container.querySelector("[data-turn-milestone-popover]")).toBeTruthy();
+
+    fireEvent.click(screen.getByText("问题 3"));
+    expect(onJump).toHaveBeenNthCalledWith(2, milestones[2]);
+    expect(container.querySelector("[data-turn-milestone-popover]")).toBeNull();
+  });
 });

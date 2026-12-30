@@ -382,11 +382,13 @@ export function TurnMilestoneRail({
   );
 
   const handleSelect = useCallback(
-    (milestone: TurnMilestone) => {
+    (milestone: TurnMilestone, options?: { closePopover?: boolean }) => {
       clearCloseTimer();
-      setOpen(false);
-      setPointerY(null);
-      setFocusedTickIndex(null);
+      if (options?.closePopover) {
+        setOpen(false);
+        setPointerY(null);
+        setFocusedTickIndex(null);
+      }
       onJump(milestone);
     },
     [clearCloseTimer, onJump],
@@ -403,10 +405,11 @@ export function TurnMilestoneRail({
     (e: MouseEvent<HTMLDivElement>) => {
       const y = resolvePointerY(e.clientY);
       if (y === null) return;
+      handleOpen();
       setPointerY(y);
       setFocusedTickIndex(null);
     },
-    [resolvePointerY],
+    [resolvePointerY, handleOpen],
   );
 
   const handleTrackMouseLeave = useCallback(() => {
@@ -540,7 +543,7 @@ export function TurnMilestoneRail({
               <button
                 type="button"
                 aria-label={t("chat.milestones.jumpLatestAria")}
-                onClick={() => handleSelect(latest)}
+                onClick={() => handleSelect(latest, { closePopover: true })}
                 className="shrink-0 rounded border border-line bg-raised/70 px-1.5 py-0.5 text-[11px] font-medium text-blue-500 transition-colors hover:bg-raised"
               >
                 {t("chat.milestones.jumpLatest")}
@@ -575,7 +578,7 @@ export function TurnMilestoneRail({
                     data-turn-milestone-item={m.id}
                     data-turn-milestone-previewed={isPreviewed ? "true" : undefined}
                     aria-current={isActive ? "location" : undefined}
-                    onClick={() => handleSelect(m)}
+                    onClick={() => handleSelect(m, { closePopover: true })}
                     className={[
                       "flex w-full shrink-0 items-center gap-1.5 rounded-md px-2 py-1 text-left text-xs transition-colors",
                       isPreviewed
