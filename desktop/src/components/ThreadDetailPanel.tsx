@@ -13,6 +13,9 @@
  *   草稿、冲突状态与命令式保存回调在切换标签时都不丢；
  * - `subagents` / `processes` / `inference` → 既有对应视图；
  * - `preview` → `LivePreviewPanel`，只在预览标签存在时挂载并保活，关掉标签才卸载。
+ * - `side_chat` → `SideChatPanel`，同理在 `side_chat` 标签存在时挂载并保活；
+ *   打开/关闭该标签分别回调 `onOpenSideChat` / `onCloseSideChat` 管理旁支会话；
+ *   旁支在跑时标签内显示运行点。
  *
  * 关闭 dirty 文件标签前先把它切到当前标签，再弹内联确认条（保存并关闭 / 放弃修改 /
  * 取消）：「保存并关闭」先 `await` 该标签注册的保存回调，只有返回 `true` 才真正
@@ -41,6 +44,7 @@ import { useI18n, type MessageKey, type TranslateFn } from "../lib/i18n";
 import { InferencePanel } from "./InferencePanel";
 import type { ThreadTelemetrySnapshot } from "../lib/inferenceTelemetry";
 import { LivePreviewPanel, type LivePreviewPanelProps } from "./LivePreviewPanel";
+import { SideChatPanel, type SideChatPanelProps } from "./SideChatPanel";
 import { WorkspaceNewTab } from "./WorkspaceNewTab";
 import { FileExplorerPane } from "./files/FileExplorerPane";
 import { FileTabView, type FileSaveHandler } from "./files/FileTabView";
@@ -176,6 +180,10 @@ export function ThreadDetailPanel({
   inferenceProps,
   livePreviewEnabled = false,
   previewProps,
+  sideChatEnabled = false,
+  sideChatProps,
+  onOpenSideChat,
+  onCloseSideChat,
 }: {
   workspaceTabs: UseWorkspaceTabsResult;
   /** 当前会话 id（`thread/fs/*` 以它的 cwd 为根）。 */
@@ -232,6 +240,20 @@ export function ThreadDetailPanel({
    * 旧 dev server 继续活着），而同会话内切标签只隐藏、不卸载（保活）。
    */
   previewProps?: LivePreviewPanelProps & { threadId: string };
+  /**
+   * 侧边聊天实验开关。为假时启动器不渲染「侧边聊天」卡片。
+   */
+  sideChatEnabled?: boolean;
+  /**
+   * 「侧边聊天」标签的面板 props（`active` 由本组件按当前标签决定，故省略）。
+   *
+   * `threadId` 只用作 key：换会话必须卸载旧旁支面板；同会话内切标签只隐藏保活。
+   */
+  sideChatProps?: Omit<SideChatPanelProps, "active">;
+  /** 从启动器打开 `side_chat` 标签时回调（宿主据此发起 side/open）。 */
+  onOpenSideChat?: () => void;
+  /** 关闭 `side_chat` 标签时回调（宿主据此收掉旁支会话）。 */
+  onCloseSideChat?: () => void;
 }) {
   const { t } = useI18n();
   const { tabs, activeTab, openNewTab, openSingletonTab, openFileTab, activateTab, closeTab } =
@@ -371,6 +393,9 @@ export function ThreadDetailPanel({
       return;
     }
     closeTab(tab.id);
+    if (tab.kind === "side_chat") {
+      onCloseSideChat?.();
+    }
   };
 
   const discardAndClose = (tabId: string) => {
@@ -402,6 +427,9 @@ export function ThreadDetailPanel({
   const filesTabOpen = tabs.some((tab) => tab.kind === "files");
   const previewTabOpen = tabs.some((tab) => tab.kind === "preview");
   const showPreviewHost = livePreviewEnabled && previewProps !== undefined && previewTabOpen;
+  const sideChatTabOpen = tabs.some((tab) => tab.kind === "side_chat");
+  const showSideChatHost =
+    sideChatEnabled && sideChatProps !== undefined && sideChatTabOpen;
   const activeKind = activeTab.kind;
 
   return (
@@ -482,6 +510,13 @@ export function ThreadDetailPanel({
                       data-dirty-dot=""
                       aria-hidden="true"
                       className="size-1.5 shrink-0 rounded-full bg-accent-solid"
+                    />
+                  ) : null}
+                  {tab.kind === "side_chat" && sideChatProps?.side?.running ? (
+                    <span
+                      data-side-running-dot=""
+                      aria-hidden="true"
+                      className="size-1.5 shrink-0 animate-pulse rounded-full bg-accent-solid"
                     />
                   ) : null}
                 </button>
@@ -579,6 +614,21 @@ export function ThreadDetailPanel({
         ) : null}
 
         {/*
+          侧边聊天的**保活宿主**：只要 `side_chat` 标签存在且开关开着、props 在时
+          挂载；切到别的标签加 `hidden`（旁支正文、草稿不丢），关闭标签才卸载，
+          换会话由 `key={`side-chat-${threadId}`}` 重建整棵子树。
+        */}
+        {showSideChatHost ? (
+          <div
+            key={`side-chat-${threadId}`}
+            data-side-chat-pane-host=""
+            className={activeKind === "side_chat" ? "flex min-h-0 flex-1 flex-col" : "hidden"}
+          >
+            <SideChatPanel {...sideChatProps} active={activeKind === "side_chat"} />
+          </div>
+        ) : null}
+
+        {/*
           文件标签全部保活：切走只加 `hidden`，草稿、冲突横幅与保存回调不丢。
         */}
         {fileTabs.map((tab) => (
@@ -620,7 +670,11 @@ export function ThreadDetailPanel({
 
         {activeKind === "new_tab" ? (
           <WorkspaceNewTab
-            onSelect={(kind) => openSingletonTab(kind)}
+            onSelect={(kind) => {
+              openSingletonTab(kind);
+              if (kind === "side_chat") onOpenSideChat?.();
+            }}
+            showSideChat={sideChatEnabled}
             showInference={inferenceTelemetryEnabled}
             showPreview={livePreviewEnabled}
             activeSubagentCount={activeCount}

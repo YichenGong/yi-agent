@@ -12,6 +12,8 @@ import {
 import type { ComponentProps } from "react";
 import type { LivePreviewPanelProps } from "./LivePreviewPanel";
 import type { ThreadTelemetrySnapshot } from "../lib/inferenceTelemetry";
+import type { SideSession } from "../hooks/useSideSession";
+import type { SideChatPanelProps } from "./SideChatPanel";
 import { setActiveLocale } from "../lib/i18n";
 
 // MarkdownText 通过 opener 打开外链；FileTabView 的兜底卡片引用 revealItemInDir。
@@ -307,6 +309,10 @@ interface HarnessOverrides {
   inferenceProps?: { snapshot: ThreadTelemetrySnapshot };
   livePreviewEnabled?: boolean;
   previewProps?: LivePreviewPanelProps & { threadId: string };
+  sideChatEnabled?: boolean;
+  sideChatProps?: Omit<SideChatPanelProps, "active">;
+  onOpenSideChat?: () => void;
+  onCloseSideChat?: () => void;
 }
 
 function PanelHarness({
@@ -326,6 +332,10 @@ function PanelHarness({
   inferenceProps: inf,
   livePreviewEnabled = false,
   previewProps: preview,
+  sideChatEnabled = false,
+  sideChatProps: sideProps,
+  onOpenSideChat,
+  onCloseSideChat,
 }: HarnessOverrides) {
   const workspaceTabs = useWorkspaceTabs(hookThreadId);
   const resolvedCall = call ?? fallbackCall;
@@ -347,6 +357,10 @@ function PanelHarness({
       inferenceProps={inf}
       livePreviewEnabled={livePreviewEnabled}
       previewProps={preview}
+      sideChatEnabled={sideChatEnabled}
+      sideChatProps={sideProps}
+      onOpenSideChat={onOpenSideChat}
+      onCloseSideChat={onCloseSideChat}
     />
   );
 }
@@ -1330,5 +1344,65 @@ describe("ThreadDetailPanel workspace", () => {
         "docs/README.md",
       ),
     );
+  });
+});
+
+describe("ThreadDetailPanel side_chat tab", () => {
+  it("opens side_chat from launcher card, keeps it mounted when switching tabs, and closes via tab close button", () => {
+    const onOpenSideChat = vi.fn();
+    const onCloseSideChat = vi.fn();
+    const side: SideSession = {
+      sideId: "side-1",
+      parentId: "t1",
+      hostKey: "local",
+      status: "idle",
+      items: [],
+      draft: "keep me",
+      usage: {
+        total: { input: 0, output: 0, cache_creation: 0, cache_read: 0, reasoning: 0 },
+        complete: true,
+      },
+      running: true,
+      stopping: false,
+      error: null,
+      notice: null,
+      closed: false,
+    };
+
+    renderPanel({
+      sideChatEnabled: true,
+      onOpenSideChat,
+      onCloseSideChat,
+      sideChatProps: {
+        side,
+        phase: "open",
+        pendingSideQuote: null,
+        onClearQuote: vi.fn(),
+        onSubmit: vi.fn().mockResolvedValue(true),
+        onStop: vi.fn(),
+        draft: "keep me",
+        onDraftChange: vi.fn(),
+      },
+    });
+
+    // 1. 从启动器点「侧边聊天」卡片
+    fireEvent.click(document.querySelector('[data-workspace-card="side_chat"]')!);
+    expect(onOpenSideChat).toHaveBeenCalledTimes(1);
+    const host = document.querySelector("[data-side-chat-pane-host]") as HTMLElement;
+    expect(host).toBeTruthy();
+    expect(host.className).not.toContain("hidden");
+    expect(document.querySelector("[data-side-running-dot]")).toBeTruthy();
+
+    // 2. 新开一个标签并切到「子 agent」：side_chat 保持挂载但 hidden
+    fireEvent.click(screen.getByRole("button", { name: "新建标签页" }));
+    fireEvent.click(document.querySelector('[data-workspace-card="subagents"]')!);
+    expect(host.className).toContain("hidden");
+
+    // 3. 点 side_chat 标签的关闭按钮触发 onCloseSideChat 并卸载宿主
+    const sideTab = document.querySelector('[data-tab-kind="side_chat"]')!;
+    const closeBtn = sideTab.querySelector("[data-tab-close]")!;
+    fireEvent.click(closeBtn);
+    expect(onCloseSideChat).toHaveBeenCalledTimes(1);
+    expect(document.querySelector("[data-side-chat-pane-host]")).toBeNull();
   });
 });
