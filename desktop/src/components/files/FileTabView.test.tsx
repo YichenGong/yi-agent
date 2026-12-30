@@ -118,6 +118,8 @@ function renderTab(props: Partial<FileTabViewProps> & { call: RpcCall }) {
         call={props.call}
         onDirtyChange={onDirtyChange}
         registerSaveHandler={registerSaveHandler}
+        fileTreeOpen={props.fileTreeOpen}
+        onToggleFileTree={props.onToggleFileTree}
       />
     </I18nProvider>,
   );
@@ -788,6 +790,62 @@ describe("FileTabView", () => {
       );
       fireEvent.click(reveal);
       expect(revealSpy).toHaveBeenCalledWith("/Users/me/project/assets/blob.bin");
+    });
+  });
+
+  describe("file tree toggle button", () => {
+    it("is not rendered when onToggleFileTree is omitted", async () => {
+      const { call } = makeBackend({
+        readText: (params) => readResult(String(params.path), "content", 1000),
+      });
+      renderTab({ call, path: "src/a.txt" });
+      await waitFor(() => expect(document.querySelector("[data-file-view='code']")).not.toBeNull());
+      expect(document.querySelector("[data-toggle-file-tree]")).toBeNull();
+    });
+
+    it("renders pressed/hide state when fileTreeOpen and toggles on click", async () => {
+      const { call } = makeBackend({
+        readText: (params) => readResult(String(params.path), "content", 1000),
+      });
+      const onToggleFileTree = vi.fn();
+      renderTab({ call, path: "src/a.txt", fileTreeOpen: true, onToggleFileTree });
+      await waitFor(() => expect(document.querySelector("[data-file-view='code']")).not.toBeNull());
+
+      const btn = screen.getByRole("button", { name: "Hide file tree" });
+      expect(btn.getAttribute("data-toggle-file-tree")).toBe("");
+      expect(btn.getAttribute("aria-pressed")).toBe("true");
+      expect(btn.getAttribute("title")).toBe("Hide file tree");
+      fireEvent.click(btn);
+      expect(onToggleFileTree).toHaveBeenCalledTimes(1);
+    });
+
+    it("renders unpressed/show state when fileTreeOpen is false", async () => {
+      const { call } = makeBackend({
+        readText: (params) => readResult(String(params.path), "content", 1000),
+      });
+      const onToggleFileTree = vi.fn();
+      const { rerender } = renderTab({
+        call,
+        path: "src/a.txt",
+        fileTreeOpen: true,
+        onToggleFileTree,
+      });
+      await waitFor(() => expect(document.querySelector("[data-file-view='code']")).not.toBeNull());
+
+      rerender(
+        <I18nProvider language="en">
+          <FileTabView
+            threadId="thread-1"
+            path="src/a.txt"
+            call={call}
+            fileTreeOpen={false}
+            onToggleFileTree={onToggleFileTree}
+          />
+        </I18nProvider>,
+      );
+      const btn = screen.getByRole("button", { name: "Show file tree" });
+      expect(btn.getAttribute("aria-pressed")).toBe("false");
+      expect(btn.getAttribute("title")).toBe("Show file tree");
     });
   });
 });
