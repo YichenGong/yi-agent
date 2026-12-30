@@ -615,6 +615,7 @@ async fn driver_ignores_interrupt_tagged_with_other_turn() {
             active_ledger: None,
             extra_session_env: Vec::new(),
             persistent_mode: crate::session::empty_persistent_mode_controller(),
+            title_model_source: None,
         },
         runtime: DriverRuntime {
             agent: built.agent,
@@ -1489,6 +1490,7 @@ async fn turn_driver_emits_failed_completion_when_event_stream_drops_without_ter
             active_ledger: None,
             extra_session_env: Vec::new(),
             persistent_mode: crate::session::empty_persistent_mode_controller(),
+            title_model_source: None,
         },
         runtime: DriverRuntime {
             agent,
@@ -1638,6 +1640,7 @@ async fn driver_uses_unique_item_ids_across_turns() {
             active_ledger: None,
             extra_session_env: Vec::new(),
             persistent_mode: crate::session::empty_persistent_mode_controller(),
+            title_model_source: None,
         },
         runtime: DriverRuntime {
             agent: built.agent,
@@ -1956,6 +1959,7 @@ async fn approval_request_survives_a_full_outbound_queue() {
             active_ledger: None,
             extra_session_env: Vec::new(),
             persistent_mode: crate::session::empty_persistent_mode_controller(),
+            title_model_source: None,
         },
         runtime: DriverRuntime {
             agent: built.agent,
@@ -2080,6 +2084,7 @@ async fn stale_interrupt_does_not_cancel_turn_during_approval() {
             active_ledger: None,
             extra_session_env: Vec::new(),
             persistent_mode: crate::session::empty_persistent_mode_controller(),
+            title_model_source: None,
         },
         runtime: DriverRuntime {
             agent: built.agent,
@@ -2895,6 +2900,7 @@ async fn spawn_approval_disconnect_driver(thread_id: &str) -> ApprovalDisconnect
             active_ledger: None,
             extra_session_env: Vec::new(),
             persistent_mode: crate::session::empty_persistent_mode_controller(),
+            title_model_source: None,
         },
         runtime: DriverRuntime {
             agent: built.agent,
@@ -5208,6 +5214,7 @@ async fn a_server_reloaded_during_a_turn_reaches_the_registry_on_the_next_turn()
             active_ledger: None,
             extra_session_env: Vec::new(),
             persistent_mode: crate::session::empty_persistent_mode_controller(),
+            title_model_source: None,
         },
         runtime: DriverRuntime {
             agent,
@@ -5801,6 +5808,7 @@ async fn driver_preserves_tool_events_and_records_preview_when_live_preview_enab
             active_ledger: None,
             extra_session_env: Vec::new(),
             persistent_mode: crate::session::empty_persistent_mode_controller(),
+            title_model_source: None,
         },
         runtime: DriverRuntime {
             agent,
@@ -6243,6 +6251,7 @@ async fn driver_records_preview_snapshot_for_bash_file_changes() {
             active_ledger: None,
             extra_session_env: Vec::new(),
             persistent_mode: crate::session::empty_persistent_mode_controller(),
+            title_model_source: None,
         },
         runtime: DriverRuntime {
             agent,
@@ -6595,6 +6604,7 @@ async fn preview_write_summary_uses_the_workspace_relative_path() {
             active_ledger: None,
             extra_session_env: Vec::new(),
             persistent_mode: crate::session::empty_persistent_mode_controller(),
+            title_model_source: None,
         },
         runtime: DriverRuntime {
             agent,
@@ -7365,6 +7375,7 @@ async fn turn_interrupt_cancels_during_slow_mcp_reload_before_stream_starts() {
             active_ledger: None,
             extra_session_env: Vec::new(),
             persistent_mode: crate::session::empty_persistent_mode_controller(),
+            title_model_source: None,
         },
         runtime: DriverRuntime {
             agent,

@@ -108,6 +108,9 @@ pub(crate) struct DriverServices {
     /// 本会话的持久模式控制器（与 `ThreadSession` 上那份是同一个 `Arc`），
     /// 账本条目据此记录 `persistent_mode`。
     pub(crate) persistent_mode: yi_agent_core::PersistentModeController,
+    /// 后台标题生成解析全局默认 `subagent_model` 所需的路径与基线配置；
+    /// `None` = 裸测试 driver，直接复用当前会话的 `provider` / `config`。
+    pub(crate) title_model_source: Option<crate::server::turn::TitleModelSource>,
 }
 
 /// driver 随运行演进的 agent 运行态。
@@ -444,6 +447,7 @@ impl ThreadDriver {
             active_ledger,
             extra_session_env,
             persistent_mode,
+            title_model_source,
             ..
         } = services;
         let DriverRuntime {
@@ -774,6 +778,7 @@ impl ThreadDriver {
                             fallback,
                             Arc::clone(provider),
                             config.clone(),
+                            title_model_source.clone(),
                             Arc::clone(store),
                             Arc::clone(hub),
                         ));
@@ -1672,6 +1677,7 @@ impl ThreadDriver {
             side_source,
             context_inspector,
             active_ledger,
+            title_model_source,
             ..
         } = services;
         let DriverRuntime {
@@ -1759,6 +1765,7 @@ impl ThreadDriver {
                 fallback,
                 Arc::clone(provider),
                 config.clone(),
+                title_model_source.clone(),
                 Arc::clone(store),
                 Arc::clone(hub),
             ));
