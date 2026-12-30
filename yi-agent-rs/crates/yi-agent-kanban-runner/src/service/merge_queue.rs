@@ -817,8 +817,10 @@ impl BoardService {
                     continue;
                 }
             }
-            let plan_path = card.plan_path.display().to_string();
-            let spec_path = card.spec_path.display().to_string();
+            let plan_path =
+                crate::worktree::worktree_relative_doc_path(&self.project_root, &card.plan_path);
+            let spec_path =
+                crate::worktree::worktree_relative_doc_path(&self.project_root, &card.spec_path);
             return Some(DriverAction::ResumeAppend {
                 action_id,
                 card_id: card.id.0.clone(),
