@@ -90,6 +90,42 @@ describe("TranscriptScrollCoordinator: reading anchor", () => {
     ).toEqual({ kind: "write", top: 10300, following: false });
   });
 
+  it("主动跳转开启 clamp 时，末尾轮次（desired > maxTop）夹紧到 maxTop 并消费 pending", () => {
+    const c = atRest();
+    const lastTurn: ViewAnchor = { itemId: "user-t12", offset: 12 };
+    c.requestRestore(lastTurn, { clamp: true });
+
+    expect(
+      c.planLayout(
+        layout({
+          maxTop: 1626,
+          scrollTop: 1070,
+          target: { itemId: "user-t12", top: 2200 },
+        }),
+      ),
+    ).toEqual({ kind: "write", top: 1626, following: false });
+    expect(c.hasPendingRestore()).toBe(false);
+    expect(c.pendingRestoreId()).toBeNull();
+  });
+
+  it("主动跳转开启 clamp 时，首条轮次（desired < 0）夹紧到 0 并消费 pending", () => {
+    const c = atRest();
+    const firstTurn: ViewAnchor = { itemId: "user-t1", offset: 12 };
+    c.requestRestore(firstTurn, { clamp: true });
+
+    expect(
+      c.planLayout(
+        layout({
+          maxTop: 1626,
+          scrollTop: 800,
+          target: { itemId: "user-t1", top: 4 },
+        }),
+      ),
+    ).toEqual({ kind: "write", top: 0, following: false });
+    expect(c.hasPendingRestore()).toBe(false);
+    expect(c.pendingRestoreId()).toBeNull();
+  });
+
   it("pending 恢复只在写入后消费一次，不每帧重复", () => {
     const c = atRest();
     c.requestRestore(anchor);

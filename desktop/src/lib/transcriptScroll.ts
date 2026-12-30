@@ -71,6 +71,15 @@ export type PositionPlan =
   | { kind: "none" }
   | { kind: "write"; top: number; following: boolean };
 
+export interface RestoreOptions {
+  /**
+   * 为 `true` 时表示主动跳转（如时间线点击、搜索定位），目标已挂载即可把
+   * `desired` 夹紧到 `[0, maxTop]` 并立即消费 `pendingRestore`。
+   * 默认 `false`，保持会话锚点恢复等待内容长高的语义。
+   */
+  clamp?: boolean;
+}
+
 /** 亚像素与行内重排不算位移，避免无意义地反复写 `scrollTop`。 */
 const WRITE_EPSILON_PX = 1;
 
@@ -80,6 +89,7 @@ export class TranscriptScrollCoordinator {
   readonly owner: string;
   private followingIntent = true;
   private pendingRestore: ViewAnchor | null = null;
+  private pendingRestoreClamp = false;
   /** 最近一次确认有效的阅读锚点。空白占位区不会用 null 覆盖它。 */
   private readingAnchor: ViewAnchor | null = null;
   private lastWrite: number | null = null;
@@ -130,6 +140,7 @@ export class TranscriptScrollCoordinator {
    */
   acceptUserScroll(top: number, maxTop: number, anchor?: ViewAnchor | null): void {
     this.pendingRestore = null;
+    this.pendingRestoreClamp = false;
     const atBottom = maxTop - top <= 1;
     if (atBottom) {
       this.followingIntent = true;
@@ -152,6 +163,7 @@ export class TranscriptScrollCoordinator {
   requestLatest(): void {
     this.followingIntent = true;
     this.pendingRestore = null;
+    this.pendingRestoreClamp = false;
     this.readingAnchor = null;
     this.readingAnchorBaseTop = null;
   }
@@ -185,8 +197,9 @@ export class TranscriptScrollCoordinator {
   }
 
   /** 请求把某个锚点恢复到它当初的视口偏移。 */
-  requestRestore(anchor: ViewAnchor): void {
+  requestRestore(anchor: ViewAnchor, options?: RestoreOptions): void {
     this.pendingRestore = anchor;
+    this.pendingRestoreClamp = options?.clamp ?? false;
   }
 
   /**
@@ -224,10 +237,11 @@ export class TranscriptScrollCoordinator {
       const target = layout.target ?? null;
       if (target !== null && target.itemId === this.pendingRestore.itemId) {
         const desired = target.top - this.pendingRestore.offset;
-        if (desired >= 0 && desired <= maxTop) {
+        if (this.pendingRestoreClamp || (desired >= 0 && desired <= maxTop)) {
           this.readingAnchor = this.pendingRestore;
           this.readingAnchorBaseTop = target.top;
           this.pendingRestore = null;
+          this.pendingRestoreClamp = false;
           return this.write(clamp(desired, 0, maxTop), false);
         }
       }

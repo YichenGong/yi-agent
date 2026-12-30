@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { TranscriptScrollCoordinator, type PositionPlan, type ScrollLayout } from "../lib/transcriptScroll";
+import {
+  TranscriptScrollCoordinator,
+  type PositionPlan,
+  type RestoreOptions,
+  type ScrollLayout,
+} from "../lib/transcriptScroll";
 import type { ViewAnchor } from "../lib/viewAnchor";
 
 /**
@@ -52,7 +57,7 @@ export interface TranscriptScrollApi {
   releaseFollow: () => void;
   isFollowing: () => boolean;
   /** 请求把某个锚点恢复到它当初的视口偏移。 */
-  requestRestore: (anchor: ViewAnchor) => void;
+  requestRestore: (anchor: ViewAnchor, options?: RestoreOptions) => void;
   /** 用户滚动后重新采集到的阅读锚点（以及量出的内容坐标，可省）。 */
   holdAnchor: (anchor: ViewAnchor, anchorTop?: number | null) => void;
   /**
@@ -272,8 +277,8 @@ export function useTranscriptScroll({
 
   const isFollowing = useCallback(() => coordRef.current?.isFollowing() ?? true, []);
 
-  const requestRestore = useCallback((anchor: ViewAnchor) => {
-    coordRef.current?.requestRestore(anchor);
+  const requestRestore = useCallback((anchor: ViewAnchor, options?: RestoreOptions) => {
+    coordRef.current?.requestRestore(anchor, options);
   }, []);
 
   const holdAnchor = useCallback((anchor: ViewAnchor, anchorTop?: number | null) => {
