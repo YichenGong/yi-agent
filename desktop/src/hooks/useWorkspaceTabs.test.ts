@@ -19,6 +19,7 @@ import {
   openNewTab,
   openSingletonTab,
   pinFileTab,
+  refreshActiveFileTab,
   remapFileTabPathsInState,
   removeSingletonTab,
   removeSingletonTabEverywhere,
@@ -811,5 +812,63 @@ describe("preview and pin file tabs", () => {
     act(() => result.current.openFileTab("src/b.ts", { preview: true }));
     expect(result.current.tabs.filter((t) => t.kind === "file")).toHaveLength(2);
     expect(result.current.activeTab).toMatchObject({ kind: "file", path: "src/b.ts", preview: true });
+  });
+});
+
+describe("file tab refresh and line jump", () => {
+  it("increments reloadNonce and sets jumpLine when opening an already-open file tab", () => {
+    let state = openFileTab(createInitialWorkspaceState(), "docs/spec.md", { preview: false });
+    const first = state.tabs.find((tab) => tab.kind === "file");
+    if (!first || first.kind !== "file") throw new Error("expected file tab");
+    expect(first.reloadNonce).toBeUndefined();
+    expect(first.jumpLine).toBeUndefined();
+
+    state = openFileTab(state, "docs/spec.md", { refreshIfOpen: true, line: 12 });
+    const second = state.tabs.find((tab) => tab.id === first.id);
+    expect(second).toMatchObject({ kind: "file", reloadNonce: 1 });
+    if (!second || second.kind !== "file") throw new Error("expected file tab");
+    expect(second.jumpLine?.line).toBe(12);
+
+    state = openFileTab(state, "docs/spec.md", { refreshIfOpen: true, line: 12 });
+    const third = state.tabs.find((tab) => tab.id === first.id);
+    if (!third || third.kind !== "file") throw new Error("expected file tab");
+    expect(third.reloadNonce).toBe(2);
+    expect(third.jumpLine?.nonce).not.toBe(second.jumpLine?.nonce);
+  });
+
+  it("attaches jumpLine when a new file tab is opened with a line", () => {
+    const state = openFileTab(createInitialWorkspaceState(), "src/a.ts", { line: 7 });
+    const tab = state.tabs.find((candidate) => candidate.id === state.activeTabId);
+    if (!tab || tab.kind !== "file") throw new Error("expected file tab");
+    expect(tab.jumpLine?.line).toBe(7);
+    expect(typeof tab.jumpLine?.nonce).toBe("number");
+  });
+
+  it("refreshActiveFileTab bumps reloadNonce only when the active tab is a file tab", () => {
+    const initial = createInitialWorkspaceState();
+    expect(refreshActiveFileTab(initial)).toBe(initial);
+
+    let state = openFileTab(createInitialWorkspaceState(), "docs/spec.md", { preview: false });
+    const fileId = state.activeTabId;
+    state = refreshActiveFileTab(state);
+    expect(state.tabs.find((tab) => tab.id === fileId)).toMatchObject({ reloadNonce: 1 });
+    state = refreshActiveFileTab(state);
+    expect(state.tabs.find((tab) => tab.id === fileId)).toMatchObject({ reloadNonce: 2 });
+
+    const singleton = openSingletonTab(createInitialWorkspaceState(), "subagents");
+    expect(refreshActiveFileTab(singleton)).toBe(singleton);
+  });
+
+  it("exposes refreshActiveFileTab and jump options through the hook", () => {
+    const { result } = renderHook(() => useWorkspaceTabs("thread-refresh-actions"));
+    act(() => result.current.openFileTab("docs/spec.md", { preview: false }));
+    act(() => result.current.openFileTab("docs/spec.md", { refreshIfOpen: true, line: 5 }));
+    expect(result.current.activeTab).toMatchObject({
+      kind: "file",
+      reloadNonce: 1,
+      jumpLine: { line: 5 },
+    });
+    act(() => result.current.refreshActiveFileTab());
+    expect(result.current.activeTab).toMatchObject({ kind: "file", reloadNonce: 2 });
   });
 });

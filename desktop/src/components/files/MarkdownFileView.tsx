@@ -8,6 +8,7 @@
 import type { KeyboardEvent } from "react";
 import { MarkdownText } from "../MarkdownText";
 import { useI18n } from "../../lib/i18n";
+import { dirNameOf } from "../../lib/workspaceFileLink";
 
 export type MarkdownFileMode = "preview" | "source";
 
@@ -20,6 +21,11 @@ export interface MarkdownFileViewProps {
   mode: MarkdownFileMode;
   onSave: () => void;
   saving: boolean;
+  /**
+   * 当前打开的文件相对路径（如 `docs/superpowers/specs/design.md`）。
+   * 预览模式下据此计算 `baseDir`，让文档里的相对链接按文档所在目录解析。
+   */
+  path?: string;
 }
 
 /** `Tab` 插入的缩进宽度。 */
@@ -64,10 +70,12 @@ export function MarkdownFileView({
   mode,
   onSave,
   saving,
+  path,
 }: MarkdownFileViewProps) {
   const { t } = useI18n();
   const dirty = draft !== content;
   const isPreview = mode === "preview";
+  const baseDir = path ? dirNameOf(path) : "";
 
   return (
     <div
@@ -83,7 +91,7 @@ export function MarkdownFileView({
       }
     >
       {isPreview ? (
-        <MarkdownText text={draft} />
+        <MarkdownText text={draft} baseDir={baseDir} />
       ) : (
         <textarea
           value={draft}

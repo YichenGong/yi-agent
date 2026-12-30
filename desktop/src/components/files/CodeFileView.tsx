@@ -6,7 +6,7 @@
  * 围栏代码块与文件视图的配色一致；未注册语言（如 `dockerfile`）、以及超过
  * 200 KiB 的大文件回退为纯文本，保证首屏响应。
  */
-import { useMemo, type KeyboardEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import hljs from "highlight.js/lib/common";
 import "highlight.js/styles/github-dark.css";
 import "../../lib/highlight-light.css";
@@ -25,6 +25,11 @@ export interface CodeFileViewProps {
   wordWrap: boolean;
   onSave: () => void;
   saving: boolean;
+  /**
+   * 文档内跳转目标：`line`（1-based）配合单调递增的 `nonce`。
+   * `nonce` 变化且处于只读态时滚动到目标行并临时高亮 2 秒。
+   */
+  jumpLine?: { line: number; nonce: number };
 }
 
 /** `Tab` 插入的缩进宽度。 */
@@ -32,6 +37,9 @@ const INDENT = "  ";
 
 /** 超过该体积不再做语法高亮（UTF-8 字节），避免大文件卡住渲染。 */
 const MAX_HIGHLIGHT_BYTES = 200 * 1024;
+
+/** 行跳转后的临时高亮时长（毫秒）。 */
+const JUMP_HIGHLIGHT_MS = 2000;
 
 const utf8Encoder = new TextEncoder();
 
@@ -132,6 +140,7 @@ export function CodeFileView({
   wordWrap,
   onSave,
   saving,
+  jumpLine,
 }: CodeFileViewProps) {
   const { t } = useI18n();
   const dirty = draft !== content;
@@ -139,6 +148,54 @@ export function CodeFileView({
   const { highlighted, lines } = useMemo(
     () => computeHighlight(draft, language, editing),
     [draft, language, editing],
+  );
+
+  const [highlightedLine, setHighlightedLine] = useState<number | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const handledJumpNonceRef = useRef<number | null>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const jumpNonce = jumpLine?.nonce;
+  const jumpTarget = jumpLine?.line;
+
+  useEffect(() => {
+    if (jumpNonce === undefined || jumpTarget === undefined) return;
+    if (handledJumpNonceRef.current === jumpNonce) return;
+    handledJumpNonceRef.current = jumpNonce;
+    if (editing || lines.length === 0) {
+      setHighlightedLine(null);
+      return;
+    }
+    const clamped = Math.min(lines.length, Math.max(1, Math.trunc(jumpTarget)));
+    setHighlightedLine(clamped);
+    const target = scrollRef.current?.querySelector<HTMLElement>(
+      `[data-line-num="${clamped}"]`,
+    );
+    target?.scrollIntoView?.({ block: "center" });
+    if (highlightTimerRef.current !== null) clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = setTimeout(() => {
+      highlightTimerRef.current = null;
+      setHighlightedLine(null);
+    }, JUMP_HIGHLIGHT_MS);
+  }, [jumpNonce, jumpTarget, editing, lines.length]);
+
+  useEffect(() => {
+    if (!editing) return;
+    setHighlightedLine(null);
+    if (highlightTimerRef.current !== null) {
+      clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+  }, [editing]);
+
+  useEffect(
+    () => () => {
+      if (highlightTimerRef.current !== null) {
+        clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
+    },
+    [],
   );
 
   const rootProps = {
@@ -171,6 +228,7 @@ export function CodeFileView({
   return (
     <div
       {...rootProps}
+      ref={scrollRef}
       data-highlighted={highlighted ? "true" : "false"}
       onDoubleClick={onEnterEdit}
       className="min-h-0 flex-1 overflow-auto bg-panel/50 py-2"
@@ -178,8 +236,17 @@ export function CodeFileView({
       <div
         className={`font-mono text-[12px] leading-5 text-fg ${wordWrap ? "w-full" : "w-max min-w-full"}`}
       >
-        {lines.map((line, index) => (
-          <div key={index} data-code-line="" className="flex">
+        {lines.map((line, index) => {
+          const lineNum = index + 1;
+          const jumped = highlightedLine === lineNum;
+          return (
+          <div
+            key={index}
+            data-code-line=""
+            data-line-num={lineNum}
+            data-highlighted-line={jumped ? "true" : undefined}
+            className={`flex${jumped ? " bg-accent-soft" : ""}`}
+          >
             <span
               data-line-number=""
               aria-hidden="true"
@@ -200,7 +267,8 @@ export function CodeFileView({
               </span>
             )}
           </div>
-        ))}
+          );
+        })}
       </div>
     </div>
   );

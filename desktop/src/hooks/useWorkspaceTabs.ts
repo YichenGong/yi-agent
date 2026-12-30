@@ -39,6 +39,10 @@ export type WorkspaceTab =
       dirty?: boolean;
       /** 临时预览标签（单击打开，最多一个，可被下一次单击原地替换）。 */
       preview?: boolean;
+      /** 每次递增触发一次静默的后台读盘刷新（不清空正文、不闪 loading）。 */
+      reloadNonce?: number;
+      /** 文档内跳转：`line` 配合单调递增的 `nonce` 触发滚动并临时高亮。 */
+      jumpLine?: { line: number; nonce: number };
     };
 
 type FileTab = Extract<WorkspaceTab, { kind: "file" }>;
@@ -46,6 +50,10 @@ type FileTab = Extract<WorkspaceTab, { kind: "file" }>;
 /** 打开文件标签的选项：`preview: true` 为单击预览，默认 `false`（固定标签）。 */
 export interface OpenFileTabOptions {
   preview?: boolean;
+  /** 跳转到指定行（1-based）；已有标签时更新 `jumpLine`。 */
+  line?: number;
+  /** 已有标签被聚焦时递增 `reloadNonce`，触发一次静默刷新。 */
+  refreshIfOpen?: boolean;
 }
 
 export interface ThreadWorkspaceState {
@@ -58,6 +66,13 @@ let tabIdSeq = 0;
 function nextTabId(): string {
   tabIdSeq += 1;
   return `ws-tab-${tabIdSeq}`;
+}
+
+/** 行跳转 nonce 生成器：每次设置 `jumpLine` 都分配新值，驱动视图重新滚动。 */
+let jumpNonceSeq = 0;
+function nextJumpNonce(): number {
+  jumpNonceSeq += 1;
+  return jumpNonceSeq;
 }
 
 function newLauncherTab(): Extract<WorkspaceTab, { kind: "new_tab" }> {
@@ -150,20 +165,27 @@ export function openFileTab(
   options?: OpenFileTabOptions,
 ): ThreadWorkspaceState {
   const preview = Boolean(options?.preview);
+  const refreshIfOpen = Boolean(options?.refreshIfOpen);
+  const line = options?.line;
   const existing = state.tabs.find(
     (tab): tab is FileTab => tab.kind === "file" && tab.path === path,
   );
   if (existing) {
-    if (!preview && existing.preview) {
-      return {
-        tabs: state.tabs.map((tab) =>
-          tab.id === existing.id ? { ...existing, preview: false } : tab,
-        ),
-        activeTabId: existing.id,
-      };
+    const unpin = !preview && Boolean(existing.preview);
+    if (!unpin && !refreshIfOpen && line === undefined) {
+      if (state.activeTabId === existing.id) return state;
+      return { tabs: state.tabs, activeTabId: existing.id };
     }
-    if (state.activeTabId === existing.id) return state;
-    return { tabs: state.tabs, activeTabId: existing.id };
+    const nextTab: FileTab = {
+      ...existing,
+      ...(unpin ? { preview: false } : {}),
+      ...(refreshIfOpen ? { reloadNonce: (existing.reloadNonce ?? 0) + 1 } : {}),
+      ...(line !== undefined ? { jumpLine: { line, nonce: nextJumpNonce() } } : {}),
+    };
+    return {
+      tabs: state.tabs.map((tab) => (tab.id === existing.id ? nextTab : tab)),
+      activeTabId: existing.id,
+    };
   }
 
   const opened: WorkspaceTab = {
@@ -172,6 +194,7 @@ export function openFileTab(
     path,
     title: basename(path),
     preview,
+    ...(line !== undefined ? { jumpLine: { line, nonce: nextJumpNonce() } } : {}),
   };
   const active = state.tabs.find((tab) => tab.id === state.activeTabId);
   if (active?.kind === "files") {
@@ -207,6 +230,25 @@ export function pinFileTab(
   return {
     tabs: state.tabs.map((tab) =>
       tab.id === tabId ? { ...target, preview: false } : tab,
+    ),
+    activeTabId: state.activeTabId,
+  };
+}
+
+/**
+ * 刷新当前激活的文件标签（回合结束时静默重读磁盘）：
+ * 激活的不是文件标签时原样返回（同一引用）。
+ */
+export function refreshActiveFileTab(
+  state: ThreadWorkspaceState,
+): ThreadWorkspaceState {
+  const active = state.tabs.find((tab) => tab.id === state.activeTabId);
+  if (!active || active.kind !== "file") return state;
+  return {
+    tabs: state.tabs.map((tab) =>
+      tab.id === active.id
+        ? { ...active, reloadNonce: (active.reloadNonce ?? 0) + 1 }
+        : tab,
     ),
     activeTabId: state.activeTabId,
   };
@@ -418,6 +460,8 @@ export interface UseWorkspaceTabsResult {
   activateTab: (tabId: string) => void;
   closeTab: (tabId: string) => void;
   setFileTabDirty: (tabId: string, dirty: boolean) => void;
+  /** 当前激活的是文件标签时递增其 `reloadNonce`（回合结束静默刷新）；否则 no-op。 */
+  refreshActiveFileTab: () => void;
   /** 移除指定单例标签；激活中时优先回退到「子 agent」，否则按邻居规则。 */
   removeSingletonTab: (kind: SingletonTabKind) => void;
   /**
@@ -492,6 +536,10 @@ export function useWorkspaceTabs(
     (tabId: string) => apply((current) => closeTab(current, tabId)),
     [apply],
   );
+  const refreshActiveFile = useCallback(
+    () => apply(refreshActiveFileTab),
+    [apply],
+  );
   const markFileDirty = useCallback(
     (tabId: string, dirty: boolean) =>
       apply((current) => setFileTabDirty(current, tabId, dirty)),
@@ -548,6 +596,7 @@ export function useWorkspaceTabs(
     activateTab: focusTab,
     closeTab: removeTab,
     setFileTabDirty: markFileDirty,
+    refreshActiveFileTab: refreshActiveFile,
     removeSingletonTab: removeSingleton,
     removeSingletonTabEverywhere: removeSingletonEverywhere,
     remapFileTabPaths: remapFileTabs,

@@ -277,4 +277,42 @@ describe("createWorkspaceFileStatStore", () => {
     expect(listener).not.toHaveBeenCalled();
     store.dispose();
   });
+
+  it("markMissing matches cached resolvedPath so remapped-link demotion works", async () => {
+    const resolved = {
+      entries: [
+        {
+          path: "docs/spec.md",
+          kind: "file" as const,
+          resolvedPath: ".worktrees/feat-a/docs/spec.md",
+        },
+        { path: "other.md", kind: "file" as const },
+      ],
+    };
+    const { call } = makeCall(() => resolved);
+    const store = createWorkspaceFileStatStore(call);
+    const remappedListener = vi.fn();
+    store.subscribe(workspaceFileStatKey("t1", "docs/spec.md", ".worktrees/feat-a"), remappedListener);
+
+    store.ensureChecked("t1", "docs/spec.md", ".worktrees/feat-a");
+    store.ensureChecked("t1", "other.md", null);
+    await vi.advanceTimersByTimeAsync(DEBOUNCE_MS);
+    expect(store.getSnapshot("t1", "docs/spec.md", ".worktrees/feat-a")).toEqual({
+      path: "docs/spec.md",
+      kind: "file",
+      resolvedPath: ".worktrees/feat-a/docs/spec.md",
+    });
+    remappedListener.mockClear();
+
+    // The file tab reports the resolved path it opened, not the parsed relPath.
+    store.markMissing("t1", ".worktrees/feat-a/docs/spec.md");
+
+    expect(store.getSnapshot("t1", "docs/spec.md", ".worktrees/feat-a")).toEqual({
+      path: "docs/spec.md",
+      kind: "missing",
+    });
+    expect(store.getSnapshot("t1", "other.md", null)?.kind).toBe("file");
+    expect(remappedListener).toHaveBeenCalledTimes(1);
+    store.dispose();
+  });
 });

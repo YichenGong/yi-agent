@@ -31,6 +31,7 @@ import {
   writeThreadTextFile,
   type FileViewerKind,
 } from "../../lib/threadFs";
+import { useOptionalWorkspaceFileOpener } from "../../contexts/WorkspaceFileOpenerContext";
 import { CodeFileView } from "./CodeFileView";
 import { ImageFileView, type ImageZoom } from "./ImageFileView";
 import { MarkdownFileView, type MarkdownFileMode } from "./MarkdownFileView";
@@ -64,6 +65,10 @@ export interface FileTabViewProps {
   fileTreeOpen?: boolean;
   /** 传入时在工具栏最右侧渲染文件目录切换按钮，点击时回调。 */
   onToggleFileTree?: () => void;
+  /** 递增时触发一次静默的后台刷新（不清空正文、不闪 loading）。 */
+  reloadNonce?: number;
+  /** 文档内跳转：滚动到并临时高亮目标行（只读代码视图）。 */
+  jumpLine?: { line: number; nonce: number };
 }
 
 const TOOLBAR_BUTTON =
@@ -219,6 +224,8 @@ export function FileTabView({
   registerSaveHandler,
   fileTreeOpen,
   onToggleFileTree,
+  reloadNonce,
+  jumpLine,
 }: FileTabViewProps) {
   const { t } = useI18n();
   const kind: FileViewerKind = classifyFileKind(path);
@@ -242,6 +249,14 @@ export function FileTabView({
       mountedRef.current = false;
     };
   }, []);
+
+  // 工作区 opener 只用于读盘失败时把该路径在存在性缓存里标成 missing（降级链接）。
+  // 放 ref 里，避免 opener 对象换身份时重新触发主读取 effect。
+  const opener = useOptionalWorkspaceFileOpener();
+  const openerRef = useRef(opener);
+  useEffect(() => {
+    openerRef.current = opener;
+  });
 
   // ---- 文本加载与编辑缓冲 ----
   const [textLoad, setTextLoad] = useState<TextLoad>({ status: "idle" });
@@ -275,6 +290,15 @@ export function FileTabView({
   useEffect(() => {
     dirtyRef.current = dirty;
   }, [dirty]);
+  /** 最新 content / modifiedMs（静默刷新回调用，避免闭包读到过期值）。 */
+  const contentRef = useRef(content);
+  useEffect(() => {
+    contentRef.current = content;
+  }, [content]);
+  const modifiedMsRef = useRef(modifiedMs);
+  useEffect(() => {
+    modifiedMsRef.current = modifiedMs;
+  }, [modifiedMs]);
 
   /**
    * 上一次渲染的 (threadId, path)。同一会话内 `path` 变化（文件移动后
@@ -348,6 +372,12 @@ export function FileTabView({
           setTextLoad({ status: "ready" });
           return;
         }
+        // 文件打不开（如已被删除）：把该路径在存在性缓存里标成 missing，让
+        // 引用它的文档链接降级为惰性文本（下次回合结束失效后会重新探测）。
+        const currentOpener = openerRef.current;
+        if (currentOpener && currentOpener.threadId === threadId) {
+          currentOpener.statStore.markMissing(threadId, path);
+        }
         setTextLoad({ status: "error", message: formatError(thrown) });
       });
 
@@ -355,6 +385,44 @@ export function FileTabView({
       active = false;
     };
   }, [threadId, path, needsText, reloadToken]);
+
+  // 静默刷新：父级递增 `reloadNonce` 时后台重读磁盘，不闪 loading、不清正文。
+  // 干净时原地替换内容；有未保存草稿时不覆盖草稿，只在磁盘 mtime 变化时拉起
+  // 既有的冲突横幅（Reload latest / Overwrite anyway）。
+  const prevRefreshRef = useRef({ threadId, path, reloadNonce });
+  useEffect(() => {
+    const prev = prevRefreshRef.current;
+    prevRefreshRef.current = { threadId, path, reloadNonce };
+    if (reloadNonce === undefined || reloadNonce === prev.reloadNonce) return;
+    if (prev.threadId !== threadId || prev.path !== path) return;
+    if (!needsText || fallback !== null || textLoad.status !== "ready") return;
+
+    let active = true;
+    void readThreadTextFile(callRef.current, threadId, path)
+      .then((result) => {
+        if (!active || !mountedRef.current) return;
+        if (dirtyRef.current) {
+          if (result.modifiedMs !== modifiedMsRef.current) setConflict(true);
+          return;
+        }
+        if (
+          result.modifiedMs !== modifiedMsRef.current ||
+          result.content !== contentRef.current
+        ) {
+          setContent(result.content);
+          setDraft(result.content);
+          setModifiedMs(result.modifiedMs);
+          setFileSize(result.size);
+        }
+      })
+      .catch(() => {
+        // 静默刷新失败不打断当前视图，保留已显示内容。
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [reloadNonce, threadId, path, needsText, fallback, textLoad.status]);
 
   // 记录本次已提交的 (threadId, path)。必须声明在两个消费方 effect 之后，
   // 这样它们体内读到的是「上一次」的值。
@@ -636,6 +704,7 @@ export function FileTabView({
     } else {
       body = (
         <MarkdownFileView
+          path={path}
           content={content}
           draft={draft}
           onDraftChange={setDraft}
@@ -662,6 +731,7 @@ export function FileTabView({
           wordWrap={wordWrap}
           onSave={onRequestSave}
           saving={saving}
+          jumpLine={jumpLine}
         />
       );
     }

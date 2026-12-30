@@ -1,8 +1,10 @@
 /** @vitest-environment jsdom */
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { I18nProvider, setActiveLocale } from "../../lib/i18n";
+import { WorkspaceFileOpenerProvider } from "../../contexts/WorkspaceFileOpenerContext";
+import type { WorkspaceFileStatStore } from "../../lib/workspaceFileStat";
 import { MarkdownFileView, type MarkdownFileViewProps } from "./MarkdownFileView";
 
 vi.mock("@tauri-apps/plugin-opener", () => ({
@@ -154,5 +156,49 @@ describe("MarkdownFileView", () => {
     fireEvent.change(textarea, { target: { value: "# Edited in source" } });
 
     expect(screen.getByRole("heading", { level: 1, name: "Edited in source" })).toBeTruthy();
+  });
+
+  it("resolves relative document links against the directory of the opened file path", async () => {
+    const relPath = "docs/superpowers/plans/plan.md";
+    const verified = { path: relPath, kind: "file" as const };
+    const ensureChecked = vi.fn();
+    const statStore = {
+      subscribe: vi.fn(() => () => {}),
+      getSnapshot: vi.fn((_threadId: string, requested: string) =>
+        requested === relPath ? verified : null,
+      ),
+      ensureChecked,
+      invalidateMissing: vi.fn(),
+      markMissing: vi.fn(),
+      dispose: vi.fn(),
+    } as unknown as WorkspaceFileStatStore;
+    const openFile = vi.fn();
+    const opener = {
+      threadId: "t1",
+      workspaceRoot: null,
+      preferredWorktree: null,
+      statStore,
+      openFile,
+    };
+    const { container } = render(
+      <I18nProvider language="en">
+        <WorkspaceFileOpenerProvider value={opener}>
+          <MarkdownFileView
+            {...baseProps}
+            draft="[Plan](../plans/plan.md)"
+            path="docs/superpowers/specs/design.md"
+          />
+        </WorkspaceFileOpenerProvider>
+      </I18nProvider>,
+    );
+
+    const link = await waitFor(() => {
+      const el = container.querySelector<HTMLElement>("[role='link']");
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    expect(ensureChecked).toHaveBeenCalledWith("t1", relPath, null);
+    fireEvent.click(link);
+    expect(openFile).toHaveBeenCalledWith(relPath, { line: undefined });
   });
 });

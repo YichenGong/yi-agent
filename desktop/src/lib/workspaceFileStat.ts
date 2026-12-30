@@ -168,11 +168,17 @@ class WorkspaceFileStatStoreImpl implements WorkspaceFileStatStore {
   markMissing(threadId: string, relPath: string): void {
     const checkedAt = Date.now();
     const notified: string[] = [];
-    for (const key of this.entries.keys()) {
-      if (threadIdOfKey(key) === threadId && relPathOfKey(key) === relPath) {
-        this.entries.set(key, { entry: { path: relPath, kind: "missing" }, checkedAt });
-        notified.push(key);
-      }
+    for (const [key, cached] of this.entries) {
+      if (threadIdOfKey(key) !== threadId) continue;
+      // 打开 worktree 重映射链接时，文件标签拿到的是 `resolvedPath`（如
+      // `.worktrees/feat-a/docs/spec.md`），而缓存键按解析后的 `relPath` 建；
+      // 两者任一命中都要把该缓存降级为 `missing`。
+      if (relPathOfKey(key) !== relPath && cached.entry.resolvedPath !== relPath) continue;
+      this.entries.set(key, {
+        entry: { path: relPathOfKey(key), kind: "missing" },
+        checkedAt,
+      });
+      notified.push(key);
     }
     for (const key of notified) this.notify(key);
   }
