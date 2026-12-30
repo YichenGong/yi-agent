@@ -1904,15 +1904,15 @@ async fn wait_for_retry(
 ///
 /// Deliberately separate from [`wait_for_retry`]: the gateway is stating
 /// "worker restarting", not faulting the request, so this never touches the
-/// shared `stall_retries` budget. The turn lease is released before sleeping,
-/// and the wait honours cancellation exactly like a stall backoff.
+/// shared `stall_retries` budget. Callers release the turn lease before
+/// calling this (before any backoff sleep), and the wait honours cancellation
+/// exactly like a stall backoff.
 async fn wait_for_worker_recovering(
     ctx: &RunContext<'_>,
     turn: u32,
     attempt: u16,
     max: u16,
     retry_after_secs: Option<u64>,
-    lease: Option<Box<dyn ProviderTurnLease>>,
     policy: &RetryPolicy,
 ) -> RetryWait {
     let delay = worker_recovering_delay(
@@ -1924,9 +1924,11 @@ async fn wait_for_worker_recovering(
     );
     tracing::warn!(
         turn,
+        worker_recovering = true,
         attempt,
         max,
         delay_ms = delay.as_millis() as u64,
+        delay_secs = delay.as_secs(),
         retry_after_secs = ?retry_after_secs,
         "provider is recovering a worker; retrying after dedicated backoff"
     );
@@ -1943,7 +1945,6 @@ async fn wait_for_worker_recovering(
     {
         return RetryWait::Stopped;
     }
-    drop(lease);
     tokio::select! {
         _ = tokio::time::sleep(delay) => RetryWait::Retry,
         _ = ctx.cancel_token.cancelled() => {
@@ -1962,14 +1963,13 @@ const CORRECTIVE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_se
 /// the `corrective_retries` budget.
 ///
 /// The nudge itself is applied by the caller to the *next request copy*; this
-/// helper only owns the budget, the notification, the lease release and the
-/// cancellable 2s backoff.
+/// helper only owns the budget, the notification and the cancellable 2s
+/// backoff. Callers release the turn lease before calling it.
 async fn wait_for_corrective_retry(
     ctx: &RunContext<'_>,
     turn: u32,
     attempt: u16,
     max: u16,
-    lease: Option<Box<dyn ProviderTurnLease>>,
 ) -> RetryWait {
     tracing::warn!(
         turn,
@@ -1992,7 +1992,6 @@ async fn wait_for_corrective_retry(
     {
         return RetryWait::Stopped;
     }
-    drop(lease);
     tokio::select! {
         _ = tokio::time::sleep(CORRECTIVE_RETRY_DELAY) => RetryWait::Retry,
         _ = ctx.cancel_token.cancelled() => {
@@ -2588,6 +2587,7 @@ async fn consume_think_stream(
     req: &ProviderRequest,
     lease: Option<Box<dyn ProviderTurnLease>>,
     clock: AttemptClock,
+    resilience: &crate::stream_guard::StreamResilienceConfig,
 ) -> ConsumeOutcome {
     let tx = ctx.tx;
     let model = &ctx.config.model;
@@ -2647,12 +2647,12 @@ async fn consume_think_stream(
         }
     };
 
-    let resilience = ctx.config.effective_stream_resilience();
-    // The guard is only constructed when the (gate-resolved) config enables it:
+    // The guard is only constructed when the (gate-resolved) snapshot passed in
+    // by `think_phase` enables it:
     // the non-CES path pays nothing and cannot trip, keeping legacy behaviour
     // byte-for-byte.
     let mut guard = if resilience.enabled {
-        Some(crate::stream_guard::StreamGuard::new(&resilience))
+        Some(crate::stream_guard::StreamGuard::new(resilience))
     } else {
         None
     };
@@ -2737,29 +2737,31 @@ async fn consume_think_stream(
         );
     }
 
-    // A guard trip drops the local reader and asks the server to cancel the
-    // in-flight request (bounded) so a single-concurrency backend frees its
-    // slot before the corrective retry.
+    // A guard trip asks the server to cancel the in-flight request *while the
+    // reader is still alive*, then drains it to EOF (bounded by
+    // `SERVER_ABORT_DRAIN_TIMEOUT`, 3s). Order matters: real providers wrap the
+    // stream so its `Drop` deregisters the correlation id from the in-flight
+    // tracker, and `dispatch_abort` then finds no wire id and silently skips
+    // `POST /abort_requests` — the runaway generation would never be cancelled.
+    // Mirrors the cancel path above, which uses the same helper, and lets a
+    // single-concurrency backend free its slot before the corrective retry.
     if let StreamEnd::GuardTripped(_) = &outcome.end {
-        drop(stream);
-        let aborted = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            ctx.provider.abort_request(&request_id),
+        let outcome = finish_server_abort_during_stream(
+            ctx.provider.as_ref(),
+            turn,
+            &request_id,
+            &mut stream,
+            SERVER_ABORT_DRAIN_TIMEOUT,
         )
         .await;
-        match aborted {
-            Ok(dispatched) => tracing::warn!(
-                turn,
-                request_id = %request_id,
-                dispatched,
-                "stream guard tripped; server_abort triggered"
-            ),
-            Err(_) => tracing::warn!(
-                turn,
-                request_id = %request_id,
-                "stream guard tripped; server_abort timed out"
-            ),
-        }
+        drop(stream);
+        tracing::warn!(
+            turn,
+            request_id = %request_id,
+            dispatched = !matches!(outcome, ServerAbortOutcome::Skipped),
+            outcome = outcome.as_str(),
+            "stream guard tripped; server_abort triggered"
+        );
     }
 
     // The call is over the moment the stream is drained. A `Failed` end or a
@@ -2896,153 +2898,157 @@ async fn think_phase(
             })
             .await;
         let clock = AttemptClock::start(call_seq);
-        // Re-sample per attempt: a live gate may have flipped since the last
-        // one, and `consume_think_stream` samples the same value for the guard.
+        // Sample the resilience snapshot exactly once per attempt: a live gate
+        // may have flipped since the last attempt, but the guard built inside
+        // `consume_think_stream` and the retry decision below must agree. A
+        // second read could see a different value and leave a `GuardTripped`
+        // end with no corrective-retry branch to handle it.
         let resilience = ctx.config.effective_stream_resilience();
 
-        let attempt =
-            match consume_think_stream(ctx, turn, request_for_attempt, provider_turn_lease, clock)
+        let attempt = match consume_think_stream(
+            ctx,
+            turn,
+            request_for_attempt,
+            provider_turn_lease,
+            clock,
+            &resilience,
+        )
+        .await
+        {
+            ConsumeOutcome::Drained(attempt, lease) => {
+                // Release the turn lease before sleeping: a retry backoff must
+                // not hold provider capacity. The retry takes a fresh lease but
+                // keeps the original operation snapshot.
+                drop(lease);
+
+                // 1. `worker_recovering`: dedicated budget, never touches
+                //    `stall_retries`.
+                if let StreamEnd::Failed(ProviderError::WorkerRecovering {
+                    retry_after_secs, ..
+                }) = &attempt.end
+                    && worker_recovering_retries < policy.worker_recovering_retries
+                {
+                    worker_recovering_retries += 1;
+                    match wait_for_worker_recovering(
+                        ctx,
+                        turn,
+                        worker_recovering_retries,
+                        policy.worker_recovering_retries,
+                        *retry_after_secs,
+                        &policy,
+                    )
+                    .await
+                    {
+                        RetryWait::Retry => continue,
+                        RetryWait::Stopped => return ThinkOutcome::Stopped,
+                    }
+                }
+
+                // 2. Invalid model tool output: a short stream (< threshold)
+                //    gets exactly one plain retry through the shared budget
+                //    (no nudge); anything longer — or a second short failure —
+                //    goes straight to the corrective branch.
+                let invalid_tool_output = resilience.enabled
+                    && matches!(
+                        attempt.end,
+                        StreamEnd::Failed(ProviderError::InvalidModelToolOutput(_))
+                    );
+                let short_plain_retry = invalid_tool_output
+                    && attempt.counts.total_events < resilience.short_stream_event_threshold
+                    && !short_tool_output_plain_retried;
+                if short_plain_retry {
+                    short_tool_output_plain_retried = true;
+                } else if resilience.enabled
+                    && (matches!(attempt.end, StreamEnd::GuardTripped(_)) || invalid_tool_output)
+                {
+                    // 3. Ephemeral corrective retry: a guard trip, a long
+                    //    invalid-tool-output stream, or a second short one.
+                    if corrective_retries < resilience.max_corrective_retries {
+                        corrective_retries += 1;
+                        ephemeral_nudge = Some(CORRECTIVE_NUDGE_TEXT.to_string());
+                        match wait_for_corrective_retry(
+                            ctx,
+                            turn,
+                            corrective_retries,
+                            resilience.max_corrective_retries,
+                        )
+                        .await
+                        {
+                            RetryWait::Retry => continue,
+                            RetryWait::Stopped => return ThinkOutcome::Stopped,
+                        }
+                    }
+                    // Corrective budget spent: abandon the attempt so the
+                    // terminal error path reports it (never a silent extra
+                    // plain retry through the shared budget).
+                    break attempt;
+                }
+
+                match handle_think_retry(
+                    ctx,
+                    turn,
+                    ThinkFailure::Stream(&attempt.end),
+                    None,
+                    &mut stall_retries,
+                    &policy,
+                )
                 .await
-            {
-                ConsumeOutcome::Drained(attempt, lease) => {
-                    // Release the turn lease before sleeping: a retry backoff must
-                    // not hold provider capacity. The retry takes a fresh lease but
-                    // keeps the original operation snapshot.
+                {
+                    RetryDecision::Retry => continue,
+                    // Cancelled during the backoff: the terminal event is out.
+                    RetryDecision::Stopped => return ThinkOutcome::Stopped,
+                    RetryDecision::GiveUp => attempt,
+                }
+            }
+            ConsumeOutcome::Rejected(error, lease) => {
+                if let ProviderError::WorkerRecovering {
+                    retry_after_secs, ..
+                } = &error
+                    && worker_recovering_retries < policy.worker_recovering_retries
+                {
                     drop(lease);
-
-                    // 1. `worker_recovering`: dedicated budget, never touches
-                    //    `stall_retries`.
-                    if let StreamEnd::Failed(ProviderError::WorkerRecovering {
-                        retry_after_secs,
-                        ..
-                    }) = &attempt.end
-                        && worker_recovering_retries < policy.worker_recovering_retries
-                    {
-                        worker_recovering_retries += 1;
-                        match wait_for_worker_recovering(
-                            ctx,
-                            turn,
-                            worker_recovering_retries,
-                            policy.worker_recovering_retries,
-                            *retry_after_secs,
-                            None,
-                            &policy,
-                        )
-                        .await
-                        {
-                            RetryWait::Retry => continue,
-                            RetryWait::Stopped => return ThinkOutcome::Stopped,
-                        }
-                    }
-
-                    // 2. Invalid model tool output: a short stream (< threshold)
-                    //    gets exactly one plain retry through the shared budget
-                    //    (no nudge); anything longer — or a second short failure —
-                    //    goes straight to the corrective branch.
-                    let invalid_tool_output = resilience.enabled
-                        && matches!(
-                            attempt.end,
-                            StreamEnd::Failed(ProviderError::InvalidModelToolOutput(_))
-                        );
-                    let short_plain_retry = invalid_tool_output
-                        && attempt.counts.total_events < resilience.short_stream_event_threshold
-                        && !short_tool_output_plain_retried;
-                    if short_plain_retry {
-                        short_tool_output_plain_retried = true;
-                    } else if resilience.enabled
-                        && (matches!(attempt.end, StreamEnd::GuardTripped(_))
-                            || invalid_tool_output)
-                    {
-                        // 3. Ephemeral corrective retry: a guard trip, a long
-                        //    invalid-tool-output stream, or a second short one.
-                        if corrective_retries < resilience.max_corrective_retries {
-                            corrective_retries += 1;
-                            ephemeral_nudge = Some(CORRECTIVE_NUDGE_TEXT.to_string());
-                            match wait_for_corrective_retry(
-                                ctx,
-                                turn,
-                                corrective_retries,
-                                resilience.max_corrective_retries,
-                                None,
-                            )
-                            .await
-                            {
-                                RetryWait::Retry => continue,
-                                RetryWait::Stopped => return ThinkOutcome::Stopped,
-                            }
-                        }
-                        // Corrective budget spent: abandon the attempt so the
-                        // terminal error path reports it (never a silent extra
-                        // plain retry through the shared budget).
-                        break attempt;
-                    }
-
-                    match handle_think_retry(
+                    worker_recovering_retries += 1;
+                    match wait_for_worker_recovering(
                         ctx,
                         turn,
-                        ThinkFailure::Stream(&attempt.end),
-                        None,
-                        &mut stall_retries,
+                        worker_recovering_retries,
+                        policy.worker_recovering_retries,
+                        *retry_after_secs,
                         &policy,
                     )
                     .await
                     {
-                        RetryDecision::Retry => continue,
-                        // Cancelled during the backoff: the terminal event is out.
-                        RetryDecision::Stopped => return ThinkOutcome::Stopped,
-                        RetryDecision::GiveUp => attempt,
+                        RetryWait::Retry => continue,
+                        RetryWait::Stopped => return ThinkOutcome::Stopped,
                     }
                 }
-                ConsumeOutcome::Rejected(error, lease) => {
-                    if let ProviderError::WorkerRecovering {
-                        retry_after_secs, ..
-                    } = &error
-                        && worker_recovering_retries < policy.worker_recovering_retries
-                    {
-                        drop(lease);
-                        worker_recovering_retries += 1;
-                        match wait_for_worker_recovering(
-                            ctx,
-                            turn,
-                            worker_recovering_retries,
-                            policy.worker_recovering_retries,
-                            *retry_after_secs,
-                            None,
-                            &policy,
-                        )
-                        .await
-                        {
-                            RetryWait::Retry => continue,
-                            RetryWait::Stopped => return ThinkOutcome::Stopped,
-                        }
-                    }
-                    match handle_think_retry(
-                        ctx,
-                        turn,
-                        ThinkFailure::Rejected(&error),
-                        lease,
-                        &mut stall_retries,
-                        &policy,
-                    )
-                    .await
-                    {
-                        RetryDecision::Retry => continue,
-                        // Cancelled (or receiver gone) during the backoff: the
-                        // terminal event is already out, so reporting the rejection
-                        // too would contradict it.
-                        RetryDecision::Stopped => return ThinkOutcome::Stopped,
-                        // Not retryable, or the budget was exhausted.
-                        RetryDecision::GiveUp => {
-                            let _ = ctx
-                                .tx
-                                .send(AgentEvent::Error(AgentError::Provider(error)))
-                                .await;
-                            return ThinkOutcome::Stopped;
-                        }
+                match handle_think_retry(
+                    ctx,
+                    turn,
+                    ThinkFailure::Rejected(&error),
+                    lease,
+                    &mut stall_retries,
+                    &policy,
+                )
+                .await
+                {
+                    RetryDecision::Retry => continue,
+                    // Cancelled (or receiver gone) during the backoff: the
+                    // terminal event is already out, so reporting the rejection
+                    // too would contradict it.
+                    RetryDecision::Stopped => return ThinkOutcome::Stopped,
+                    // Not retryable, or the budget was exhausted.
+                    RetryDecision::GiveUp => {
+                        let _ = ctx
+                            .tx
+                            .send(AgentEvent::Error(AgentError::Provider(error)))
+                            .await;
+                        return ThinkOutcome::Stopped;
                     }
                 }
-                ConsumeOutcome::Stopped => return ThinkOutcome::Stopped,
-            };
+            }
+            ConsumeOutcome::Stopped => return ThinkOutcome::Stopped,
+        };
 
         break attempt;
     };
@@ -12538,14 +12544,51 @@ mod tests {
     // ephemeral corrective retry.
     // ------------------------------------------------------------------
 
+    /// Stream returned by [`AbortTrackingProvider`] that deregisters its
+    /// correlation id on `Drop`, exactly like the real providers'
+    /// `InflightGuardStream` (`yi-agent-llm/src/server_abort.rs`). This is what
+    /// makes the drop-before-abort ordering observable: if the production code
+    /// drops the reader first, `abort_request` sees an id that is no longer
+    /// registered and a real `dispatch_abort` would skip `POST /abort_requests`.
+    struct InflightDeregisteringStream {
+        inner: BoxStream<'static, ProviderEvent>,
+        request_id: String,
+        in_flight: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    }
+
+    impl futures::Stream for InflightDeregisteringStream {
+        type Item = ProviderEvent;
+
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<ProviderEvent>> {
+            self.inner.as_mut().poll_next(cx)
+        }
+    }
+
+    impl Drop for InflightDeregisteringStream {
+        fn drop(&mut self) {
+            self.in_flight.lock().unwrap().remove(&self.request_id);
+        }
+    }
+
     /// Scripted streams plus `abort_request` tracking: proves a guard trip
-    /// reaches `Provider::abort_request` with the attempt's correlation id,
-    /// and lets a test inspect what each attempt actually sent.
+    /// reaches `Provider::abort_request` with the attempt's correlation id
+    /// *while that id is still registered in flight*, and lets a test inspect
+    /// what each attempt actually sent.
     struct AbortTrackingProvider {
         /// Remaining scripts, popped front-to-back.
         steps: std::sync::Mutex<std::collections::VecDeque<Vec<ProviderEvent>>>,
         requests: std::sync::Mutex<Vec<ProviderRequest>>,
         aborted: std::sync::Mutex<Vec<String>>,
+        /// Emulates `InflightTracker`: ids registered by `call_stream`, removed
+        /// when the returned stream is dropped.
+        in_flight: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+        /// For each abort call, whether the id was still registered at call
+        /// time (`Some(id)`), mirroring `dispatch_abort`'s
+        /// `inflight.get(request_id)` lookup.
+        abort_in_flight: std::sync::Mutex<Vec<Option<String>>>,
     }
 
     impl AbortTrackingProvider {
@@ -12554,6 +12597,10 @@ mod tests {
                 steps: std::sync::Mutex::new(steps.into_iter().collect()),
                 requests: std::sync::Mutex::new(Vec::new()),
                 aborted: std::sync::Mutex::new(Vec::new()),
+                in_flight: std::sync::Arc::new(std::sync::Mutex::new(
+                    std::collections::HashSet::new(),
+                )),
+                abort_in_flight: std::sync::Mutex::new(Vec::new()),
             }
         }
 
@@ -12564,6 +12611,12 @@ mod tests {
         fn aborted_ids(&self) -> Vec<String> {
             self.aborted.lock().unwrap().clone()
         }
+
+        /// The wire id `dispatch_abort` would have found for each abort call, or
+        /// `None` when the id had already been deregistered by the stream drop.
+        fn abort_lookups(&self) -> Vec<Option<String>> {
+            self.abort_in_flight.lock().unwrap().clone()
+        }
     }
 
     #[async_trait]
@@ -12572,7 +12625,7 @@ mod tests {
             &self,
             req: ProviderRequest,
         ) -> Result<BoxStream<'static, ProviderEvent>, ProviderError> {
-            self.requests.lock().unwrap().push(req);
+            self.requests.lock().unwrap().push(req.clone());
             let next = self.steps.lock().unwrap().pop_front().unwrap_or_else(|| {
                 vec![
                     ProviderEvent::TextDelta("fallback".into()),
@@ -12581,11 +12634,21 @@ mod tests {
                     },
                 ]
             });
-            Ok(futures::stream::iter(next).boxed())
+            let request_id = req.request_id.unwrap_or_default();
+            self.in_flight.lock().unwrap().insert(request_id.clone());
+            let inner = futures::stream::iter(next).boxed();
+            Ok(InflightDeregisteringStream {
+                inner,
+                request_id,
+                in_flight: std::sync::Arc::clone(&self.in_flight),
+            }
+            .boxed())
         }
 
         async fn abort_request(&self, request_id: &str) -> bool {
             self.aborted.lock().unwrap().push(request_id.to_string());
+            let lookup = self.in_flight.lock().unwrap().get(request_id).cloned();
+            self.abort_in_flight.lock().unwrap().push(lookup);
             true
         }
     }
@@ -12741,6 +12804,158 @@ mod tests {
         );
     }
 
+    /// The `worker_recovering` dedicated branch must also fire when the error
+    /// arrives *mid-stream* (`StreamEnd::Failed(WorkerRecovering)`), not only
+    /// as a pre-stream rejection: the next attempt recovers through a fresh
+    /// lease and the shared `stall_retries` budget is untouched.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn worker_recovering_mid_stream_error_uses_dedicated_backoff_and_recovers() {
+        let provider = Arc::new(ScriptedResultProvider::new(vec![
+            Ok(vec![
+                ProviderEvent::TextDelta("partial".into()),
+                ProviderEvent::StreamError(ProviderError::WorkerRecovering {
+                    retry_after_secs: Some(0),
+                    message: "503: worker_recovering".into(),
+                }),
+            ]),
+            Ok(vec![
+                ProviderEvent::TextDelta("recovered".into()),
+                ProviderEvent::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ]),
+        ]));
+        let calls = provider.clone();
+        let config = AgentConfig {
+            worker_recovering_backoff_secs: vec![0, 0, 0, 0, 0, 0],
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(provider, Arc::new(ToolRegistry::new()), config);
+
+        let events = collect_events_async(agent.run("hi".into()).await.unwrap()).await;
+
+        assert_eq!(calls.calls(), 2, "mid-stream 503 then the recovery");
+        assert!(
+            matches!(
+                events.last(),
+                Some(AgentEvent::Done {
+                    reason: DoneReason::EndTurn
+                })
+            ),
+            "the run must recover and finish cleanly: {events:?}"
+        );
+        let retries: Vec<(u16, u16, RetryCause)> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ProviderRetry {
+                    attempt,
+                    max,
+                    cause,
+                    ..
+                } => Some((*attempt, *max, *cause)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            retries,
+            vec![(1, 6, RetryCause::ServerError)],
+            "exactly one dedicated worker_recovering retry, no shared-budget retry: {retries:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, AgentEvent::Error(_))),
+            "a recovered mid-stream 503 must not surface a terminal error: {events:?}"
+        );
+        assert_eq!(
+            agent.session().messages().last(),
+            Some(&Message::assistant(vec![ContentBlock::Text(
+                "recovered".into()
+            )])),
+            "only the recovered reply is committed, never the failed partial"
+        );
+    }
+
+    /// Exhausting the dedicated `worker_recovering_retries` budget terminates
+    /// with the provider error and never falls through to the shared
+    /// `stall_retries` / `provider_error_retry_limit` budget.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn worker_recovering_budget_exhaustion_is_terminal_and_does_not_consume_stall_retries() {
+        let worker_error = || ProviderError::WorkerRecovering {
+            retry_after_secs: None,
+            message: "503: worker_recovering".into(),
+        };
+        let provider = Arc::new(ScriptedResultProvider::new(vec![
+            // Attempt 1: rejected before any stream.
+            Err(worker_error()),
+            // Attempt 2: mid-stream 503 — the budget is already spent, so this
+            // one must be terminal.
+            Ok(vec![ProviderEvent::StreamError(worker_error())]),
+            // Never reached: a third call would mean the shared budget leaked.
+            Ok(vec![
+                ProviderEvent::TextDelta("should-not-run".into()),
+                ProviderEvent::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ]),
+        ]));
+        let calls = provider.clone();
+        let config = AgentConfig {
+            worker_recovering_retries: 1,
+            worker_recovering_backoff_secs: vec![0],
+            stream_resilience: crate::stream_guard::StreamResilienceConfig {
+                enabled: false,
+                ..crate::stream_guard::StreamResilienceConfig::ces_demo_default()
+            },
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(provider, Arc::new(ToolRegistry::new()), config);
+
+        let events = collect_events_async(agent.run("hi".into()).await.unwrap()).await;
+
+        assert_eq!(
+            calls.calls(),
+            2,
+            "one retry, then terminal — the shared stall/provider-error budget must not be spent"
+        );
+        let retries: Vec<(u16, u16)> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ProviderRetry { attempt, max, .. } => Some((*attempt, *max)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            retries,
+            vec![(1, 1)],
+            "only the dedicated budget (max 1) may be announced: {retries:?}"
+        );
+        assert!(
+            matches!(
+                events.last(),
+                Some(AgentEvent::Error(AgentError::Provider(
+                    ProviderError::WorkerRecovering { .. }
+                )))
+            ),
+            "an exhausted worker_recovering budget must terminate with the original error: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                AgentEvent::Done {
+                    reason: DoneReason::EndTurn
+                }
+            )),
+            "the run must not report a clean end: {events:?}"
+        );
+        assert!(
+            !agent
+                .session()
+                .messages()
+                .iter()
+                .any(|m| matches!(m.role, Role::Assistant)),
+            "a failed stream must not commit a partial assistant message"
+        );
+    }
+
     /// A guard trip calls `abort_request` for the tripped attempt and the
     /// corrective retry carries an ephemeral nudge that never reaches the
     /// session or any emitted event.
@@ -12787,6 +13002,17 @@ mod tests {
                     .expect("attempt carries a correlation id")
             ],
             "abort_request must be called with the tripped attempt's id"
+        );
+        assert_eq!(
+            provider.abort_lookups(),
+            vec![Some(
+                requests[0]
+                    .request_id
+                    .clone()
+                    .expect("attempt carries a correlation id")
+            )],
+            "the abort must be dispatched while the id is still registered in flight \
+             (drop(stream) must come after abort_request, mirroring InflightGuardStream)"
         );
         assert!(
             events.iter().any(|e| matches!(
