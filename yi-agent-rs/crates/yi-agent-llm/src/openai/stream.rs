@@ -139,6 +139,20 @@ impl OpenaiParser {
             }
         }
     }
+
+    /// Flush accumulated `reasoning_content` as a single `ThinkingBlock`.
+    ///
+    /// Must be called **before** pushing `ProviderEvent::Stop` so downstream
+    /// `guard_terminal` (which latches on `Stop`) never drops the block or
+    /// terminates the stream before a trailing `Usage` chunk arrives.
+    fn flush_reasoning_block(&mut self, events: &mut Vec<ProviderEvent>) {
+        if !self.reasoning_buffer.is_empty() {
+            events.push(ProviderEvent::ThinkingBlock {
+                text: std::mem::take(&mut self.reasoning_buffer),
+                token: yi_agent_core::ThinkingToken::None,
+            });
+        }
+    }
 }
 
 impl FrameParser for OpenaiParser {
@@ -148,16 +162,12 @@ impl FrameParser for OpenaiParser {
                 return Ok(vec![]);
             }
             self.stopped = true;
-            let mut events = vec![ProviderEvent::Stop {
+            let mut events = Vec::new();
+            // 流结束：整条消息的 reasoning 汇总为一个块，且必须在 Stop 之前发出。
+            self.flush_reasoning_block(&mut events);
+            events.push(ProviderEvent::Stop {
                 reason: StopReason::EndTurn,
-            }];
-            // 流结束：整条消息的 reasoning 汇总为一个块（DeepSeek 的粒度是消息级）。
-            if !self.reasoning_buffer.is_empty() {
-                events.push(ProviderEvent::ThinkingBlock {
-                    text: std::mem::take(&mut self.reasoning_buffer),
-                    token: yi_agent_core::ThinkingToken::None,
-                });
-            }
+            });
             return Ok(events);
         }
 
@@ -281,12 +291,14 @@ impl FrameParser for OpenaiParser {
                     match finish {
                         "stop" => {
                             self.stopped = true;
+                            self.flush_reasoning_block(&mut events);
                             events.push(ProviderEvent::Stop {
                                 reason: StopReason::EndTurn,
                             });
                         }
                         "length" => {
                             self.stopped = true;
+                            self.flush_reasoning_block(&mut events);
                             events.push(ProviderEvent::Stop {
                                 reason: StopReason::MaxTokens,
                             });
@@ -294,12 +306,14 @@ impl FrameParser for OpenaiParser {
                         "tool_calls" => {
                             self.stopped = true;
                             self.finish_tool_calls(&mut events);
+                            self.flush_reasoning_block(&mut events);
                             events.push(ProviderEvent::Stop {
                                 reason: StopReason::EndTurn,
                             });
                         }
                         other => {
                             self.stopped = true;
+                            self.flush_reasoning_block(&mut events);
                             events.push(ProviderEvent::Stop {
                                 reason: StopReason::Other(other.to_string()),
                             });
@@ -307,15 +321,6 @@ impl FrameParser for OpenaiParser {
                     }
                 }
             }
-        }
-
-        // 流结束：整条消息的 reasoning 汇总为一个块（DeepSeek 的粒度是消息级）。
-        // 两处（finish_reason 与 [DONE]）都用 `mem::take`——先到者清空缓冲，后者成为空操作。
-        if self.stopped && !self.reasoning_buffer.is_empty() {
-            events.push(ProviderEvent::ThinkingBlock {
-                text: std::mem::take(&mut self.reasoning_buffer),
-                token: yi_agent_core::ThinkingToken::None,
-            });
         }
 
         Ok(events)
@@ -823,6 +828,19 @@ mod tests {
             "整条消息的 reasoning_content 汇总为一个块"
         );
         assert_eq!(token, yi_agent_core::ThinkingToken::None, "DeepSeek 无凭证");
+
+        let thinking_pos = events
+            .iter()
+            .position(|e| matches!(e, ProviderEvent::ThinkingBlock { .. }))
+            .expect("ThinkingBlock must be present");
+        let stop_pos = events
+            .iter()
+            .position(|e| matches!(e, ProviderEvent::Stop { .. }))
+            .expect("Stop must be present");
+        assert!(
+            thinking_pos < stop_pos,
+            "ThinkingBlock (idx {thinking_pos}) must be emitted before Stop (idx {stop_pos})"
+        );
     }
 
     /// vLLM (and several other OpenAI-compatible servers) stream the chain of
