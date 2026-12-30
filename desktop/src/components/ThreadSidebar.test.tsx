@@ -3173,6 +3173,39 @@ describe("ThreadSidebar 行内浮层 containment 豁免标记", () => {
       /\[data-thread-row\]\[data-row-popover-open\]\s*\{[^}]*content-visibility:\s*visible\s*;/,
     );
   });
+
+  it("index.css 定义双主题 --scrollbar-thumb* token 与桌面隔离的 .subtle-scrollbar 细滚动条规则", () => {
+    const css = readFileSync(
+      String((import.meta as unknown as { dirname: string }).dirname) + "/../index.css",
+      "utf8",
+    );
+    // 深色主题（:root）与浅色主题（[data-theme="light"]）三档滑块 token
+    expect(css).toMatch(/--scrollbar-thumb:\s*rgb\(255 255 255 \/ 0\.14\)\s*;/);
+    expect(css).toMatch(/--scrollbar-thumb-hover:\s*rgb\(255 255 255 \/ 0\.26\)\s*;/);
+    expect(css).toMatch(/--scrollbar-thumb-active:\s*rgb\(255 255 255 \/ 0\.36\)\s*;/);
+    expect(css).toMatch(/--scrollbar-thumb:\s*rgb\(15 23 42 \/ 0\.12\)\s*;/);
+    expect(css).toMatch(/--scrollbar-thumb-hover:\s*rgb\(15 23 42 \/ 0\.24\)\s*;/);
+    expect(css).toMatch(/--scrollbar-thumb-active:\s*rgb\(15 23 42 \/ 0\.34\)\s*;/);
+
+    // 桌面隔离（排除 [data-mobile="true"]）与 6px 轨道 + 4px 视觉胶囊滑块
+    expect(css).toMatch(
+      /html:not\(\[data-mobile="true"\]\)\s+\.subtle-scrollbar::-webkit-scrollbar\s*\{[^}]*width:\s*6px\s*;[^}]*height:\s*6px\s*;/,
+    );
+    expect(css).toMatch(
+      /html:not\(\[data-mobile="true"\]\)\s+\.subtle-scrollbar::-webkit-scrollbar-thumb\s*\{[^}]*background-color:\s*var\(--scrollbar-thumb\)\s*;[^}]*border-radius:\s*9999px\s*;[^}]*border:\s*1px solid transparent\s*;[^}]*background-clip:\s*content-box\s*;/,
+    );
+    expect(css).toMatch(
+      /html:not\(\[data-mobile="true"\]\)\s+\.subtle-scrollbar::-webkit-scrollbar-thumb:hover\s*\{[^}]*background-color:\s*var\(--scrollbar-thumb-hover\)\s*;/,
+    );
+    expect(css).toMatch(
+      /html:not\(\[data-mobile="true"\]\)\s+\.subtle-scrollbar::-webkit-scrollbar-thumb:active\s*\{[^}]*background-color:\s*var\(--scrollbar-thumb-active\)\s*;/,
+    );
+
+    // Firefox 回退必须包裹在 @supports not selector(::-webkit-scrollbar) 中
+    expect(css).toMatch(
+      /@supports not selector\(::-webkit-scrollbar\)\s*\{[\s\S]*html:not\(\[data-mobile="true"\]\)\s+\.subtle-scrollbar\s*\{[^}]*scrollbar-width:\s*thin\s*;[^}]*scrollbar-color:\s*var\(--scrollbar-thumb\)\s+transparent\s*;/,
+    );
+  });
 });
 
 describe("ThreadSidebar Workspaces 区域与图标", () => {

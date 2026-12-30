@@ -118,6 +118,10 @@
   --scroll-bottom-fg: #f3f5f8;
   --scroll-bottom-shadow: 0 6px 20px -4px rgb(0 0 0 / 0.55), 0 2px 8px -2px rgb(0 0 0 / 0.35);
   --scroll-bottom-shadow-hover: 0 8px 24px -4px rgb(0 0 0 / 0.65), 0 3px 10px -2px rgb(0 0 0 / 0.42);
+  /* 会话选择栏与主会话区极浅细滚动条（深色主题） */
+  --scrollbar-thumb: rgb(255 255 255 / 0.14);
+  --scrollbar-thumb-hover: rgb(255 255 255 / 0.26);
+  --scrollbar-thumb-active: rgb(255 255 255 / 0.36);
   /* 左右底栏（侧栏设置区与主区 StatusBar）共享高度，保证两侧 border-t 严格齐平。 */
   --app-footer-height: 41px;
   /*
@@ -217,6 +221,10 @@
   --scroll-bottom-fg: #272a30;
   --scroll-bottom-shadow: 0 4px 16px -2px rgb(15 23 42 / 0.12), 0 2px 6px -1px rgb(15 23 42 / 0.06);
   --scroll-bottom-shadow-hover: 0 6px 20px -2px rgb(15 23 42 / 0.16), 0 3px 8px -1px rgb(15 23 42 / 0.08);
+  /* 会话选择栏与主会话区极浅细滚动条（浅色主题） */
+  --scrollbar-thumb: rgb(15 23 42 / 0.12);
+  --scrollbar-thumb-hover: rgb(15 23 42 / 0.24);
+  --scrollbar-thumb-active: rgb(15 23 42 / 0.34);
 }
 
 /* 把 token 暴露成 Tailwind 颜色工具类：bg-surface / text-fg / border-line … */
@@ -1087,4 +1095,53 @@ mark.search-hit[data-search-active="true"] {
 .trace-prose .katex-display {
   max-width: 100%;
   overflow-x: auto;
+}
+
+/*
+ * 会话选择栏与主会话转录区的极浅细滚动条（仅桌面端与非移动 Web 生效）。
+ *
+ * - 限定 `html:not([data-mobile="true"])`：iOS 保持原生叠加滚动条逐字节不变。
+ * - WebKit / Blink（macOS WKWebView、Windows WebView2、Chrome/Safari）走
+ *   `::-webkit-scrollbar*`：总宽 6px，滑块用 1px 透明边框 + `background-clip: content-box`
+ *   呈现 4px 视觉胶囊条与两侧 1px 呼吸边距，同时保留 6px 指针命中热区。
+ * - 标准 `scrollbar-width` / `scrollbar-color` 必须放进
+ *   `@supports not selector(::-webkit-scrollbar)`，否则 Chromium 121+ 与新版
+ *   WebKit 会在检测到标准属性时屏蔽 `::-webkit-scrollbar*`，导致粗细与圆角失效。
+ */
+html:not([data-mobile="true"]) .subtle-scrollbar::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+html:not([data-mobile="true"]) .subtle-scrollbar::-webkit-scrollbar-track,
+html:not([data-mobile="true"]) .subtle-scrollbar::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+html:not([data-mobile="true"]) .subtle-scrollbar::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+html:not([data-mobile="true"]) .subtle-scrollbar::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb);
+  border-radius: 9999px;
+  border: 1px solid transparent;
+  background-clip: content-box;
+}
+
+html:not([data-mobile="true"]) .subtle-scrollbar::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-thumb-hover);
+}
+
+html:not([data-mobile="true"]) .subtle-scrollbar::-webkit-scrollbar-thumb:active {
+  background-color: var(--scrollbar-thumb-active);
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  html:not([data-mobile="true"]) .subtle-scrollbar {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
 }
