@@ -89,6 +89,7 @@ export function WorkspaceNewTab({
     processes: true,
     inference: showInference,
     preview: showPreview,
+    side_chat: false,
   };
 
   const countFor = (spec: CardSpec): number => {

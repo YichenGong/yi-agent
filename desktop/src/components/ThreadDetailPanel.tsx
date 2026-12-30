@@ -91,6 +91,7 @@ const TAB_LABEL_KEYS: Record<SingletonTabKind | "new_tab", MessageKey> = {
   processes: "app.detail.tab.processes",
   inference: "app.detail.tab.inference",
   preview: "app.detail.tab.preview",
+  side_chat: "app.detail.tab.sideChat",
 };
 
 function tabLabel(tab: WorkspaceTab, t: TranslateFn): string {

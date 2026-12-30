@@ -579,3 +579,24 @@ describe("removeSingletonTabEverywhere", () => {
     expect(result.current.activeTab.kind).toBe("files");
   });
 });
+
+describe("side_chat singleton tab", () => {
+  it("opens, reuses, and removes side_chat across thread buckets", () => {
+    const initial = createInitialWorkspaceState();
+    const opened = openSingletonTab(initial, "side_chat");
+    expect(opened.tabs).toHaveLength(1);
+    expect(opened.tabs[0]?.kind).toBe("side_chat");
+    expect(opened.activeTabId).toBe(opened.tabs[0]?.id);
+
+    const reused = openSingletonTab(opened, "side_chat");
+    expect(reused).toBe(opened);
+
+    const buckets = new Map<string, ThreadWorkspaceState>([
+      ["t1", opened],
+      ["t2", openSingletonTab(openSingletonTab(createInitialWorkspaceState(), "files"), "side_chat")],
+    ]);
+    const cleaned = removeSingletonTabEverywhere(buckets, "side_chat");
+    expect(cleaned.get("t1")?.tabs.some((t) => t.kind === "side_chat")).toBe(false);
+    expect(cleaned.get("t2")?.tabs.some((t) => t.kind === "side_chat")).toBe(false);
+  });
+});

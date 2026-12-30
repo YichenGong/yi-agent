@@ -146,6 +146,7 @@ export const zhShell = {
   "app.detail.tab.preview": "实时演播台",
   "app.detail.tab.files": "文件",
   "app.detail.tab.newTab": "新标签页",
+  "app.detail.tab.sideChat": "侧边聊天",
 
   // ══════════════════════════════════════════════════════════════════════════
   // app.workspace.* —— 浏览器式标签条与新建标签页启动器
@@ -157,6 +158,7 @@ export const zhShell = {
   "app.workspace.card.processes.desc": "监控与管理后台子进程输出",
   "app.workspace.card.inference.desc": "查看实时推理速度与遥测数据",
   "app.workspace.card.preview.desc": "交互式本地实时演播预览台",
+  "app.workspace.card.sideChat.desc": "在不打断主对话的情况下就当前上下文旁问",
   "app.workspace.tab.add": "新建标签页",
   "app.workspace.tab.close": "关闭标签页",
 
