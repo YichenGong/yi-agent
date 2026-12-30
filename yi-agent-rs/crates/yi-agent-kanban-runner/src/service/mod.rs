@@ -12,7 +12,7 @@
 //! 从不参与判断。
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Local};
 use serde::Deserialize;
@@ -251,7 +251,7 @@ pub struct DriverResult {
 /// 同进程所有拍都会陪着一起卡。需要放掉 OS 锁句柄（`Lease` / `MergeLock`）时，
 /// 在锁内把它 `take` / `remove` 进局部变量，`drop(inner)` 之后再在外面 drop。
 ///
-/// 与其它锁的关系：**没有跨锁顺序**。`Inner`、`activity`、`board.lock` 三者
+/// 与其它锁的关系：**没有跨锁顺序**。`Inner` 与 `board.lock` 两者
 /// 任意时刻只能持有一把；需要同时用两把时，必须先在短锁内复制出局部数据并释放。
 ///
 /// 只放常量级字段：不随每拍变化、不可变的配置（如租约目录）挂在
@@ -405,10 +405,7 @@ enum PendingKind {
 /// - `inner`（`self.lock()`）只保护内存态：持锁期间禁止磁盘 I/O、`FileLock`
 ///   获取、子进程、存活探测。需要放掉 `Lease` / `MergeLock` 时，在锁内把它们
 ///   移进局部变量，`drop(inner)` 之后再在外面 drop。
-/// - `activity`（`self.lock_activity()`）是**叶子锁**：在里面绝不碰 `Inner`、
-///   `board.lock` 或任何其它服务锁。`LocalActivity::publish` 会写磁盘，那正是
-///   它必须独立成锁的原因。
-/// - 三者 `{Inner, activity, board.lock}` **没有**跨锁顺序：任意时刻只持一把。
+/// - `{Inner, board.lock}` **没有**跨锁顺序：任意时刻只持一把。
 ///
 /// 不可变的派生数据（`leases_dir`）直接挂在 `Self` 上，因此读它不需要任何锁。
 pub struct BoardService {
@@ -446,14 +443,6 @@ pub struct BoardService {
     /// **构造后不再变**，所以直接在 `Self` 上无锁读：它曾是 `Inner` 的字段，
     /// 每次 `next_launch` / `driver_step` 都要抢 `inner` 只为克隆一个路径。
     leases_dir: Option<PathBuf>,
-    /// 本实例在整机活动表里的登记（`<quota-domain>/activity/<owner>.activity`）。
-    ///
-    /// 惰性建立：只有真的推进过一拍才写。`None` 表示配额域不可解析（`HOME`
-    /// 缺失）或还没发布过——两者都不该让本实例"看起来在跑"。
-    ///
-    /// 独立的叶子锁：`publish` 会写磁盘，把它留在 `inner` 里等于每拍都持着
-    /// 服务主锁做一次文件 I/O。**锁内绝不碰 `Inner` 或 `board.lock`。**
-    activity: Mutex<Option<crate::quota::LocalActivity>>,
     launch_ack_timeout: std::time::Duration,
     /// 是否把队首实现卡的 worktree 预建放进后台线程（见 `ensure_head_worktree_ready_async`）。
     ///
@@ -517,7 +506,6 @@ impl BoardService {
             managed: false,
             home,
             leases_dir,
-            activity: Mutex::new(None),
             launch_ack_timeout: DEFAULT_LAUNCH_ACK_TIMEOUT,
             async_worktree: false,
             inner: Arc::new(Mutex::new(Inner {
@@ -612,14 +600,6 @@ impl BoardService {
         self.inner
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-    }
-
-    /// 活动登记的叶子锁。中毒同样照样用：那份状态只是要写出去的计数，
-    /// `panic` 不会让它半写，因此毒化不值得让整拍停摆。
-    fn lock_activity(&self) -> MutexGuard<'_, Option<crate::quota::LocalActivity>> {
-        self.activity
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// 这台宿主的管路里，请求常驻 daemon 的名字。写进登记文件的 `required_by`。

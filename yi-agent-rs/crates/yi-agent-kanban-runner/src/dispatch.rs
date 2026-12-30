@@ -1803,6 +1803,86 @@ mod tests {
         crate::service::BoardService::new(state, project.to_path_buf(), Some(home))
     }
 
+    /// 同 [`service_with_one_card`]，但用调用方指定的共享 home（多项目共宿主
+    /// 的回归用例据此让两个看板落在同一个整机配额域里）。
+    fn service_with_one_card_in(
+        project: &Path,
+        home: Option<PathBuf>,
+    ) -> crate::service::BoardService {
+        let state = state_dir(project);
+        std::fs::create_dir_all(&state).unwrap();
+        let mut board = yi_agent_kanban_core::board::Board::new();
+        board.enqueue(
+            yi_agent_kanban_core::card::CardId::new("card-1"),
+            "a.spec.md".into(),
+            "a.plan.md".into(),
+            chrono::Local::now(),
+        );
+        crate::persist::save_board(&state.join("board.json"), &board).unwrap();
+        crate::service::BoardService::new(state, project.to_path_buf(), home)
+    }
+
+    /// 单个宿主托管两个项目时，宿主下发的 `sessions.running` 是整机级数字，
+    /// 绝不能被每个项目的看板各自发布一遍，否则整机用量被放大 N 倍锁死配额。
+    #[test]
+    fn two_projects_under_one_host_do_not_multiply_quota_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        yi_agent_kanban_core::calendar::ConcurrencyCalendar {
+            default_max_tasks: 5,
+            ..Default::default()
+        }
+        .save_global_in(&home)
+        .unwrap();
+
+        let dir_a = dir.path().join("a");
+        let dir_b = dir.path().join("b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let proj_a = project_with_worktree(&dir_a);
+        let proj_b = project_with_worktree(&dir_b);
+        let state_a = state_dir(&proj_a);
+        let state_b = state_dir(&proj_b);
+        std::fs::create_dir_all(&state_a).unwrap();
+        std::fs::create_dir_all(&state_b).unwrap();
+
+        // Enqueue one card in project B so we can observe whether it launches.
+        let service_a =
+            crate::service::BoardService::new(state_a.clone(), proj_a.clone(), Some(home.clone()));
+        let service_b = service_with_one_card_in(&proj_b, Some(home.clone()));
+
+        // Host publishes a single host-level activity row with 3 running sessions.
+        let domain = crate::quota::QuotaDomain::resolve(&home).unwrap();
+        let mut host_activity = crate::quota::LocalActivity::new(domain.clone(), "host-test-1");
+        host_activity.publish(3).unwrap();
+
+        // Host polls both projects with the same machine-wide `sessions.running = 3`.
+        let _ = dispatch_with_service(
+            &service_a,
+            &state_a,
+            None,
+            "driver/next",
+            &json!({ "threads": [], "results": [], "sessions": { "running": 3 } }),
+        )
+        .unwrap();
+        let answer_b = dispatch_with_service(
+            &service_b,
+            &state_b,
+            None,
+            "driver/next",
+            &json!({ "threads": [], "results": [], "sessions": { "running": 3 } }),
+        )
+        .unwrap();
+
+        // Total observed activity must stay 3 (only the host row), NOT 3 + 3 + 3 = 9.
+        assert_eq!(crate::quota::observe_machine(&domain).unwrap().total(), 3);
+        assert_eq!(
+            answer_b["kind"].as_str(),
+            Some("launch"),
+            "with 3/5 used across 2 projects under one host, budget must be 2 and allow launch: {answer_b}"
+        );
+    }
+
     /// 真实的一拍：宿主给了完整热表快照，看板里绑定的那个会话就在里面，
     /// 于是 `list` 必须在**同一拍**报 `loaded`，而且不 stale。
     ///
@@ -2050,7 +2130,10 @@ mod tests {
     ///
     /// 这条是 T13 的核心红例。只用 `sessions.running` 实现时它会绿——两个实例
     /// 各自上报 0，各自看到"峰值 2 还有 2 个名额"，于是合计起 4 个。只有真的
-    /// 读整机活动表（别人持锁登记的会话数）才会红。
+    /// 读整机活动表（宿主持锁登记的会话数）才会红。
+    ///
+    /// 活动行由宿主发布（`BoardService` 只读观测），所以这里模拟一个活宿主
+    /// 把"整机 2 个运行会话"写进活动表。
     #[test]
     fn two_instances_do_not_each_get_the_full_machine_peak() {
         let workdir = tempfile::tempdir().unwrap();
@@ -2099,7 +2182,11 @@ mod tests {
             Some(home.clone()),
         );
 
-        // 实例 A 已经在跑 2 个会话（宿主上报，同时它会把 2 写进活动表）。
+        // 实例 A 的宿主已经在跑 2 个会话：宿主把整机计数发布进活动表。
+        let domain = crate::quota::QuotaDomain::resolve(&home).unwrap();
+        let mut host_activity =
+            crate::quota::LocalActivity::new(domain.clone(), "host-two-instances-test");
+        host_activity.publish(2).unwrap();
         dispatch_with_service(
             &service_a,
             &state_a,
@@ -2110,7 +2197,7 @@ mod tests {
         .unwrap();
 
         // 实例 B 自己也上报 0 —— 它只能看到自己。若直接拿 0 去比峰值，
-        // 它会以为还有 2 个名额。
+        // 它会以为还有 2 个名额；只有读整机活动表才看得到那 2 个。
         let value = dispatch_with_service(
             &service_b,
             &state_b,
@@ -2271,43 +2358,29 @@ max_tasks = 5
     }
 
     /// 实例关停后不能留下虚假活动继续扣额度。
+    ///
+    /// 活动行由宿主进程发布（每宿主 1 行），`BoardService` 只做只读观测；
+    /// 这里模拟宿主关闭：发布 1 后 drop，整机观测必须在有界时间内扣回 0，
+    /// 随后新宿主（另一 owner）发布时能重新计入。
     #[test]
     fn a_closed_instance_leaves_no_phantom_activity() {
-        let workdir = tempfile::tempdir().unwrap();
-        let project = project_with_worktree(workdir.path());
-        let state = state_dir(&project);
-        let home = project.join("home");
-        yi_agent_kanban_core::calendar::ConcurrencyCalendar {
-            default_max_tasks: 2,
-            ..Default::default()
-        }
-        .save_global_in(&home)
-        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let domain = crate::quota::QuotaDomain::resolve(&home).unwrap();
 
         {
-            let service = crate::service::BoardService::new(
-                state.clone(),
-                project.clone(),
-                Some(home.clone()),
+            let mut closing = crate::quota::LocalActivity::new(domain.clone(), "host-closing-test");
+            closing.publish(1).unwrap();
+            assert_eq!(
+                crate::quota::observe_machine(&domain).unwrap().total(),
+                1,
+                "a live host publisher must count"
             );
-            dispatch_with_service(
-                &service,
-                &state,
-                None,
-                "driver/next",
-                &json!({ "threads": [], "results": [], "sessions": { "running": 2 } }),
-            )
-            .unwrap();
         }
 
-        // 实例已 drop（flock 释放）。新实例必须看到整机空闲，而不是被
-        // 上一实例留下的数字继续扣着。
-        let fresh =
-            crate::service::BoardService::new(state.clone(), project.clone(), Some(home.clone()));
-        let domain = fresh.quota_domain().expect("shared domain");
-        // 有界收敛而不是一拍断言：`flock` 的释放与探测之间没有同步保证（内核
-        // 异步释放；`fork`/`exec` 之间的子进程共享描述符）。生产调用方每拍都
-        // 重算，同样只依赖最终一致。
+        // 宿主已 drop（flock 释放）。整机观测必须看到空闲，而不是被上一实例
+        // 留下的数字继续扣着。有界收敛而不是一拍断言：`flock` 的释放与探测之间
+        // 没有同步保证（内核异步释放；`fork`/`exec` 之间的子进程共享描述符）。
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let total = crate::quota::observe_machine(&domain).unwrap().total();
@@ -2320,6 +2393,15 @@ max_tasks = 5
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+
+        // 新宿主（另一 owner）随后可以发布并被观测到。
+        let mut fresh = crate::quota::LocalActivity::new(domain.clone(), "host-fresh-test");
+        fresh.publish(2).unwrap();
+        assert_eq!(
+            crate::quota::observe_machine(&domain).unwrap().total(),
+            2,
+            "a fresh host publisher must be observed after the old one closed"
+        );
     }
 
     /// 端到端跨进程契约：一张排队卡 → 恰好一个 `launch`，字段名逐字对齐宿主

@@ -248,9 +248,9 @@ impl BoardService {
         // 仍在跑回合的卡在租约里照样占着一个名额——状态只描述进展，不描述流量。
         let calendar = self.calendar();
         let limit = calendar.limit_at(chrono::Local::now());
-        // 先把本进程此刻的会话数**发布**到整机活动表，再算余量。顺序不能反：
-        // 反了的话本拍读到的是上一拍的自己，刚起的会话会少算一个名额。
-        self.publish_activity(sessions_running.unwrap_or(0));
+        // 整机活动行由宿主进程发布（每个宿主 1 行，内容是本宿主看到的全机会话数），
+        // 插件这里只通过下面的 `launch_budget` 只读观测；绝不再以 per-project 身份
+        // 重发宿主级 `sessions_running`，否则 N 个项目会把整机用量放大 N 倍。
         // 恰好在本拍到达的合法回报已在上面被消费；这里只回收既长期没有回报、
         // 又已超过最短拍数与墙钟窗口的普通 Launch。
         self.reap_expired_launches(tick_seq, std::time::Instant::now());
