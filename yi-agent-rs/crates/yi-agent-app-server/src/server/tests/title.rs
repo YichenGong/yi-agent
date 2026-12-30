@@ -897,8 +897,8 @@ async fn spawn_mock_openai_title_server(
 }
 
 /// 从捕获的请求体里挑出「标题请求」：`model/upsert` 会顺带触发后台能力探测，
-/// 探测请求也打到同一个桩服务，所以不能数总条数，只标题请求应携带
-/// `TITLE_INSTRUCTIONS`（以「生成一个简短的标题」开头的那段提示词）。
+/// 探测请求也打到同一个桩服务，所以不能数总条数，只统计携带
+/// `TITLE_INSTRUCTIONS` 的标题请求（以「生成一个简短的标题」开头的那段提示词）。
 fn title_request_bodies(bodies: &Arc<std::sync::Mutex<Vec<String>>>) -> Vec<String> {
     bodies
         .lock()

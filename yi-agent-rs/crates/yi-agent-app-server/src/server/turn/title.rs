@@ -410,7 +410,9 @@ mod tests {
         );
         assert_eq!(cfg.model, "session-model");
 
-        // 3. subagent_model points to an entry whose model string is blank (build_provider fails)
+        // 3. subagent_model points to an entry whose model string is blank: the loader
+        //    filters blank-model entries so the catalog loads empty → unset → fallback
+        //    (not the build_provider Err branch).
         let bad_catalog = yi_agent_runtime::models::ModelCatalog {
             models: vec![sample_entry("bad-sub", "   ")],
             default_model: None,
