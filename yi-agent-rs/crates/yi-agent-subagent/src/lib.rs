@@ -659,15 +659,7 @@ pub struct DaemonWorkspaceService {
 impl DaemonWorkspaceService {
     pub fn new(workspace: PathBuf) -> Self {
         let toplevel = git_output(&workspace, &["rev-parse", "--show-toplevel"]);
-        // Only a git workspace gets canonicalized: a plain directory keeps the
-        // path it was given, so a symlinked temp path is not rewritten under
-        // the caller's feet.
-        let workspace_path = match toplevel {
-            Some(_) => workspace
-                .canonicalize()
-                .unwrap_or_else(|_| workspace.clone()),
-            None => workspace.clone(),
-        };
+        let workspace_path = canonical_or_self(&workspace);
         let repository_root = toplevel
             .map(PathBuf::from)
             .unwrap_or_else(|| workspace_path.clone());
@@ -3405,7 +3397,7 @@ mod tests {
             .read_only_workspace(None, &TaskId::new())
             .expect("a non-git workdir still gets an in-place position");
 
-        assert_eq!(workspace.path, directory.path());
+        assert_eq!(workspace.path, canonical_or_self(directory.path()));
     }
 
     #[test]
