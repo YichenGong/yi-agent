@@ -81,12 +81,17 @@ import { resolveTagNames, type TagId } from "./lib/threadTags";
 import { SubscriptionWindow } from "./lib/subscriptionWindow";
 import { TranscriptResidencyTracker } from "./lib/transcriptEviction";
 import type { UsageTotals } from "./lib/protocol";
+import type { ThreadFsEntry } from "./lib/protocol";
 import type { CurrentConversation } from "./lib/currentConversation";
 import type { ImageReadCall } from "./lib/useImageData";
 import type { ViewAnchor } from "./lib/viewAnchor";
 import { ConnectionError } from "./lib/connectionError";
 import { formatError } from "./lib/errorMessage";
-import { classifyDroppedPaths, type PendingAttachment } from "./lib/attachmentLimits";
+import {
+  classifyDroppedPaths,
+  pendingAttachmentFromFsEntry,
+  type PendingAttachment,
+} from "./lib/attachmentLimits";
 import { onRuntimeSettingsInvalidated } from "./lib/runtimeSettingsBus";
 import { installContextMenuGuard } from "./lib/contextMenuGuard";
 import type { ThreadMode } from "./lib/threadPermissionMode";
@@ -3248,6 +3253,27 @@ export default function App() {
     isMobile,
   });
 
+  /**
+   * 侧栏文件树 → 主会话的跨区拖拽落点。
+   *
+   * `mainSessionDropRef` 挂主会话列容器（`MainLayout`），`fileTreeDragOverMain`
+   * 是 FileExplorerPane 悬停时的实时高亮态；松手回调把条目映射成待发附件，
+   * 与原生文件拖入共用 `addPendingAttachments` 一条通路。
+   */
+  const mainSessionDropRef = useRef<HTMLDivElement | null>(null);
+  const [fileTreeDragOverMain, setFileTreeDragOverMain] = useState(false);
+  const handleDropFsEntryToMainSession = (
+    entry: ThreadFsEntry,
+    rootPath: string,
+  ) => {
+    const mapped = pendingAttachmentFromFsEntry(rootPath, entry);
+    if ("error" in mapped) {
+      setCurrentError(mapped.error);
+      return;
+    }
+    addPendingAttachments([mapped.attachment]);
+  };
+
   // 主界面（Layer 4 视图层）已整体搬到 `components/MainLayout.tsx`：这里只把它
   // 需要的当帧快照与 intent 回调按关注点分组传进去。分组刻意做粗——90 个标量
   // props 的组件边界，与原来那个 684 行的 `const body` 在认知上没区别。
@@ -3402,6 +3428,12 @@ export default function App() {
       onDraftEffortChange: changeDraftEffort,
       onDraftWorkspaceSelect: selectDraftWorkspace,
       onDraftWorkspaceBrowse: browseDraftWorkspace,
+    },
+    fsDrag: {
+      mainSessionDropRef,
+      fileTreeDragOverMain,
+      onMainSessionDragOverChange: setFileTreeDragOverMain,
+      onDropToMainSession: handleDropFsEntryToMainSession,
     },
     searchbar: { open: searchOpen, input: searchInput, setInput: setSearchInput, query: searchQuery, close: closeSearch },
     sidebar: {

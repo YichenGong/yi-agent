@@ -1,5 +1,6 @@
 /** @vitest-environment jsdom */
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createRef, type RefObject } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { FileExplorerPane } from "./FileExplorerPane";
 import { I18nProvider, setActiveLocale } from "../../lib/i18n";
@@ -68,6 +69,10 @@ function renderPane(
     activeFilePath: string | null;
     onPinFile: (path: string) => void;
     compact: boolean;
+    onEntryDeleted: (path: string, isDir: boolean) => void;
+    onMainSessionDragOverChange: (active: boolean) => void;
+    onDropToMainSession: (entry: ThreadFsEntry, rootPath: string) => void;
+    mainDropTargetRef: RefObject<HTMLElement | null>;
   }> = {},
 ) {
   const onOpenFile = overrides.onOpenFile ?? vi.fn();
@@ -82,6 +87,10 @@ function renderPane(
         activeFilePath={overrides.activeFilePath}
         onPinFile={overrides.onPinFile ? onPinFile : undefined}
         compact={overrides.compact}
+        onEntryDeleted={overrides.onEntryDeleted}
+        mainDropTargetRef={overrides.mainDropTargetRef}
+        onMainSessionDragOverChange={overrides.onMainSessionDragOverChange}
+        onDropToMainSession={overrides.onDropToMainSession}
       />
     </I18nProvider>,
   );
@@ -1243,6 +1252,238 @@ describe("FileExplorerPane", () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(container.querySelector('[data-fs-path="docs/a.txt"]')).not.toBeNull();
   });
+
+  it("deletes a file via the right-click menu after confirmation and reloads its parent", async () => {
+    const backend = makeDndBackend({ "": [entry("a.txt", false), entry("docs", true)], docs: [] });
+    const onEntryDeleted = vi.fn();
+    const { container } = renderPane(backend.call, { onEntryDeleted });
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(2));
+
+    fireEvent.contextMenu(rowByPath(container, "a.txt"), { clientX: 40, clientY: 100 });
+    const menu = await screen.findByRole("menu");
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Delete" }));
+
+    const dialog = await screen.findByRole("dialog");
+    expect(
+      within(dialog).getByText('Permanently delete file "a.txt"? This cannot be undone.'),
+    ).toBeTruthy();
+    expect(backend.callsOf("thread/fs/delete")).toHaveLength(0);
+    // 破坏性确认默认焦点在「取消」：连按 Enter 不会误触永久删除。
+    await waitFor(() =>
+      expect(document.activeElement).toBe(within(dialog).getByRole("button", { name: "Cancel" })),
+    );
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete Permanently" }));
+
+    await waitFor(() => expect(onEntryDeleted).toHaveBeenCalledWith("a.txt", false));
+    expect(backend.callsOf("thread/fs/delete")).toHaveLength(1);
+    expect(backend.callsOf("thread/fs/delete")[0].params).toMatchObject({
+      threadId: "thread-1",
+      path: "a.txt",
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    // 父目录（根）重拉过，并且被删的文件从树上消失。
+    await waitFor(() =>
+      expect(backend.callsOf("thread/fs/list").filter((c) => c.params.path === "")).toHaveLength(2),
+    );
+    await waitFor(() => expect(container.querySelector('[data-fs-path="a.txt"]')).toBeNull());
+  });
+
+  it("deletes a directory via the right-click menu with a recursive-delete warning", async () => {
+    const backend = makeDndBackend({
+      "": [entry("a.txt", false), entry("src", true)],
+      src: [entry("src/main.ts", false)],
+    });
+    const onEntryDeleted = vi.fn();
+    const { container } = renderPane(backend.call, { onEntryDeleted });
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(2));
+
+    fireEvent.contextMenu(rowByPath(container, "src"), { clientX: 40, clientY: 120 });
+    const menu = await screen.findByRole("menu");
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Delete" }));
+
+    const dialog = await screen.findByRole("dialog");
+    expect(
+      within(dialog).getByText(
+        'Permanently delete folder "src" and all its contents? This cannot be undone.',
+      ),
+    ).toBeTruthy();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete Permanently" }));
+    await waitFor(() => expect(onEntryDeleted).toHaveBeenCalledWith("src", true));
+    expect(backend.callsOf("thread/fs/delete")[0].params).toMatchObject({
+      threadId: "thread-1",
+      path: "src",
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("shows a dismissible action-error banner when thread/fs/delete fails", async () => {
+    const backend = makeDndBackend(
+      { "": [entry("a.txt", false)] },
+      { deleteError: () => ({ code: -32603, message: "delete boom" }) },
+    );
+    const onEntryDeleted = vi.fn();
+    const { container } = renderPane(backend.call, { onEntryDeleted });
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(1));
+
+    fireEvent.contextMenu(rowByPath(container, "a.txt"), { clientX: 40, clientY: 100 });
+    fireEvent.click(within(await screen.findByRole("menu")).getByRole("menuitem", { name: "Delete" }));
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete Permanently" }),
+    );
+
+    const banner = await waitFor(() => {
+      const found = container.querySelector<HTMLElement>('[data-fs-action-error="true"]');
+      if (found === null) throw new Error("action error banner not rendered");
+      return found;
+    });
+    expect(banner.textContent).toContain("delete boom");
+    expect(onEntryDeleted).not.toHaveBeenCalled();
+
+    fireEvent.click(within(banner).getByRole("button"));
+    await waitFor(() =>
+      expect(container.querySelector('[data-fs-action-error="true"]')).toBeNull(),
+    );
+    // 删除失败不应把行从树上抹掉。
+    expect(container.querySelector('[data-fs-path="a.txt"]')).not.toBeNull();
+  });
+
+  it("clears stale delete state when Refresh runs while a delete is still in flight", async () => {
+    const gates: Array<() => void> = [];
+    let deferred = false;
+    const backend = makeDndBackend(
+      { "": [entry("a.txt", false), entry("b.txt", false)] },
+      {
+        deferDelete: () => {
+          if (deferred) return null;
+          deferred = true;
+          return new Promise<void>((resolve) => gates.push(resolve));
+        },
+      },
+    );
+    const onEntryDeleted = vi.fn();
+    const { container } = renderPane(backend.call, { onEntryDeleted });
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(2));
+
+    // 发一轮在途删除（挂起），随即按「刷新」作废这一轮的界面状态。
+    fireEvent.contextMenu(rowByPath(container, "a.txt"), { clientX: 40, clientY: 100 });
+    fireEvent.click(within(await screen.findByRole("menu")).getByRole("menuitem", { name: "Delete" }));
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete Permanently" }),
+    );
+    await waitFor(() => expect(backend.callsOf("thread/fs/delete")).toHaveLength(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // 旧请求随后才回来：结果被丢弃，且不得把「删除中」旗标 / 弹窗留在前台。
+    gates.shift()?.();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(onEntryDeleted).not.toHaveBeenCalled();
+
+    // 后续删除必须还能发起：确认按钮不能被 `disabled={deleting}` 永久锁死。
+    fireEvent.contextMenu(rowByPath(container, "b.txt"), { clientX: 40, clientY: 100 });
+    fireEvent.click(within(await screen.findByRole("menu")).getByRole("menuitem", { name: "Delete" }));
+    const dialog = await screen.findByRole("dialog");
+    const confirm = within(dialog).getByRole("button", { name: "Delete Permanently" });
+    expect(confirm.hasAttribute("disabled")).toBe(false);
+    fireEvent.click(confirm);
+    await waitFor(() => expect(onEntryDeleted).toHaveBeenCalledWith("b.txt", false));
+  });
+
+  it("drags a file onto the main-session drop target and hands it to onDropToMainSession", async () => {
+    const backend = makeDndBackend({
+      "": [entry("a.txt", false), entry("docs", true)],
+      docs: [],
+    });
+    const mainRef = createRef<HTMLDivElement>();
+    const onMainSessionDragOverChange = vi.fn();
+    const onDropToMainSession = vi.fn();
+    const view = render(
+      <I18nProvider language="en">
+        <div>
+          <FileExplorerPane
+            threadId="thread-1"
+            call={backend.call}
+            onOpenFile={vi.fn()}
+            mainDropTargetRef={mainRef}
+            onMainSessionDragOverChange={onMainSessionDragOverChange}
+            onDropToMainSession={onDropToMainSession}
+          />
+          <div ref={mainRef} data-test-main-drop="true" />
+        </div>
+      </I18nProvider>,
+    );
+    const { container } = view;
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(2));
+    const mainEl = container.querySelector<HTMLElement>('[data-test-main-drop="true"]');
+    if (mainEl === null) throw new Error("main drop target not rendered");
+    mainEl.getBoundingClientRect = () => rectOf(800, 80, 400, 300);
+
+    const layout = layoutTree(container);
+    beginDrag(layout, "a.txt", { x: 900, y: 120 });
+
+    expect(onMainSessionDragOverChange).toHaveBeenLastCalledWith(true);
+    const ghost = container.querySelector<HTMLElement>('[data-fs-drag-ghost="true"]');
+    expect(ghost).not.toBeNull();
+    expect(ghost?.textContent).toContain("Attach to chat");
+    expect(container.querySelector("[data-fs-drop-target]")).toBeNull();
+
+    dropDrag();
+
+    await waitFor(() =>
+      expect(onDropToMainSession).toHaveBeenCalledWith(
+        expect.objectContaining({ path: "a.txt", isDir: false }),
+        "/Users/me/project",
+      ),
+    );
+    expect(onMainSessionDragOverChange).toHaveBeenLastCalledWith(false);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(backend.callsOf("thread/fs/move")).toHaveLength(0);
+    expect(container.querySelector('[data-fs-drag-ghost="true"]')).toBeNull();
+  });
+
+  it("cancels a drag over the main-session target on Escape without dropping", async () => {
+    const backend = makeDndBackend({ "": [entry("a.txt", false)], docs: [] });
+    const mainRef = createRef<HTMLDivElement>();
+    const onMainSessionDragOverChange = vi.fn();
+    const onDropToMainSession = vi.fn();
+    const { container } = render(
+      <I18nProvider language="en">
+        <div>
+          <FileExplorerPane
+            threadId="thread-1"
+            call={backend.call}
+            onOpenFile={vi.fn()}
+            mainDropTargetRef={mainRef}
+            onMainSessionDragOverChange={onMainSessionDragOverChange}
+            onDropToMainSession={onDropToMainSession}
+          />
+          <div ref={mainRef} data-test-main-drop="true" />
+        </div>
+      </I18nProvider>,
+    );
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(1));
+    const mainEl = container.querySelector<HTMLElement>('[data-test-main-drop="true"]');
+    if (mainEl === null) throw new Error("main drop target not rendered");
+    mainEl.getBoundingClientRect = () => rectOf(800, 80, 400, 300);
+
+    const layout = layoutTree(container);
+    beginDrag(layout, "a.txt", { x: 900, y: 120 });
+    expect(onMainSessionDragOverChange).toHaveBeenLastCalledWith(true);
+
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    expect(onMainSessionDragOverChange).toHaveBeenLastCalledWith(false);
+    expect(container.querySelector('[data-fs-drag-ghost="true"]')).toBeNull();
+
+    dropDrag();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(onDropToMainSession).not.toHaveBeenCalled();
+    expect(backend.callsOf("thread/fs/move")).toHaveLength(0);
+  });
 });
 
 // ---- 拖放测试脚手架 --------------------------------------------------------
@@ -1269,6 +1510,9 @@ function makeDndBackend(
     root?: string;
     moveError?: (params: MoveParams) => unknown | null;
     importError?: (params: Record<string, unknown>) => unknown | null;
+    deleteError?: (params: Record<string, unknown>) => unknown | null;
+    /** 返回非 null 时，`thread/fs/delete` 先挂起，直到调用该 resolve 回调才返回。 */
+    deferDelete?: (params: Record<string, unknown>) => Promise<void> | null;
   } = {},
 ) {
   const root = options.root ?? "/Users/me/project";
@@ -1306,6 +1550,23 @@ function makeDndBackend(
         importedPaths.push(path);
       }
       return { importedPaths, skippedPaths: [] } as unknown as T;
+    }
+    if (method === "thread/fs/delete") {
+      const rejection = options.deleteError?.(record) ?? null;
+      if (rejection !== null) throw rejection;
+      const gate = options.deferDelete?.(record) ?? null;
+      if (gate !== null) await gate;
+      const path = String(record.path ?? "");
+      const parent = parentDir(path);
+      const victim = (dirs[parent] ?? []).find((e) => e.path === path);
+      const isDir = victim?.isDir ?? false;
+      dirs[parent] = (dirs[parent] ?? []).filter((e) => e.path !== path);
+      if (isDir) {
+        for (const key of Object.keys(dirs)) {
+          if (key === path || key.startsWith(`${path}/`)) delete dirs[key];
+        }
+      }
+      return { deleted: true, path, isDir } as unknown as T;
     }
     throw new Error(`unexpected method ${method}`);
   };

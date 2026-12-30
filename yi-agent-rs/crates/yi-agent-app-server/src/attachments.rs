@@ -74,6 +74,33 @@ pub fn store_attachment(
     max_bytes: u64,
 ) -> Result<Attachment, AttachmentError> {
     let meta = std::fs::metadata(src).map_err(AttachmentError::Io)?;
+    if meta.is_dir() {
+        let name = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| src.to_string_lossy().into_owned());
+        let path = match (cwd.canonicalize(), src.canonicalize()) {
+            (Ok(canon_cwd), Ok(canon_src)) => match canon_src.strip_prefix(&canon_cwd) {
+                Ok(rel) => {
+                    let s = rel
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    if s.is_empty() { ".".to_string() } else { s }
+                }
+                Err(_) => canon_src.to_string_lossy().into_owned(),
+            },
+            _ => src.to_string_lossy().into_owned(),
+        };
+        return Ok(Attachment {
+            name,
+            path,
+            mime: Some("inode/directory".to_string()),
+            size: 0,
+        });
+    }
     if !meta.is_file() {
         return Err(AttachmentError::NotAFile(src.to_path_buf()));
     }
@@ -278,15 +305,32 @@ pub fn prompt_with_attachments(text: &str, attachments: &[Attachment]) -> String
         return text.to_string();
     }
     let mut out = String::from(text);
-    out.push_str("\n\nAttached files (read them with read_document):\n");
+    let has_dir = attachments
+        .iter()
+        .any(|a| a.mime.as_deref() == Some("inode/directory"));
+    if has_dir {
+        out.push_str(
+            "\n\nAttached files and directories (use read_document or file tools as appropriate):\n",
+        );
+    } else {
+        out.push_str("\n\nAttached files (read them with read_document):\n");
+    }
     for a in attachments {
-        let mime = a.mime.as_deref().unwrap_or("application/octet-stream");
-        out.push_str(&format!(
-            "- {} ({mime}, {} bytes) -> {}\n",
-            manifest_name(&a.name),
-            a.size,
-            a.path
-        ));
+        if a.mime.as_deref() == Some("inode/directory") {
+            out.push_str(&format!(
+                "- {} (directory) -> {}\n",
+                manifest_name(&a.name),
+                a.path
+            ));
+        } else {
+            let mime = a.mime.as_deref().unwrap_or("application/octet-stream");
+            out.push_str(&format!(
+                "- {} ({mime}, {} bytes) -> {}\n",
+                manifest_name(&a.name),
+                a.size,
+                a.path
+            ));
+        }
     }
     out
 }
@@ -664,6 +708,36 @@ mod tests {
         assert_eq!(text, "看 @接口文档");
         assert_eq!(paths, vec!["/tmp/report.pdf".to_string()]);
         assert!(links.is_empty(), "{links:?}");
+    }
+
+    #[test]
+    fn directory_attachment_records_relative_path_without_copying() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("src/components");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.ts"), "export {}").unwrap();
+
+        let att = store_attachment(tmp.path(), "thread-1", &dir, 1024).unwrap();
+        assert_eq!(att.name, "components");
+        assert_eq!(att.path, "src/components");
+        assert_eq!(att.mime.as_deref(), Some("inode/directory"));
+        assert_eq!(att.size, 0);
+        assert!(!tmp.path().join(".yi-agent/attachments/thread-1").exists());
+    }
+
+    #[test]
+    fn prompt_with_attachments_formats_directory_entries() {
+        let dir_att = Attachment {
+            name: "components".into(),
+            path: "src/components".into(),
+            mime: Some("inode/directory".into()),
+            size: 0,
+        };
+        let prompt = prompt_with_attachments("看看这里", &[dir_att]);
+        assert!(
+            prompt.contains("\"components\" (directory) -> src/components"),
+            "{prompt}"
+        );
     }
 
     #[test]

@@ -10,7 +10,7 @@ import {
   DEFAULT_PANEL_WIDTH,
 } from "../lib/panelWidth";
 import { FILE_TREE_WIDTH_STORAGE_KEY } from "../lib/fileTreeWidth";
-import type { ComponentProps } from "react";
+import { createRef, type ComponentProps } from "react";
 import type { LivePreviewPanelProps } from "./LivePreviewPanel";
 import type { ThreadTelemetrySnapshot } from "../lib/inferenceTelemetry";
 import type { SideSession } from "../hooks/useSideSession";
@@ -166,6 +166,25 @@ function makeBackend(
         modifiedMs: 2000,
       } as unknown as T;
     }
+    if (method === "thread/fs/delete") {
+      const path = String(record.path ?? "");
+      // 模拟磁盘删除：从内存目录表剔掉该条目，并清掉目录子树（目录删除时）。
+      const dirs = handlers.dirs ?? {};
+      let isDir = false;
+      for (const [dir, entries] of Object.entries(dirs)) {
+        const hit = entries.find((e) => e.path === path);
+        if (hit) {
+          isDir = hit.isDir;
+          dirs[dir] = entries.filter((e) => e.path !== path);
+        }
+      }
+      if (isDir) {
+        for (const dir of Object.keys(dirs)) {
+          if (dir === path || dir.startsWith(`${path}/`)) delete dirs[dir];
+        }
+      }
+      return { deleted: true, path, isDir } as unknown as T;
+    }
     throw new Error(`unexpected method ${method}`);
   }) as RpcCall;
   return { call, calls };
@@ -314,6 +333,11 @@ interface HarnessOverrides {
   sideChatProps?: Omit<SideChatPanelProps, "active">;
   onOpenSideChat?: () => void;
   onCloseSideChat?: () => void;
+  mainDropTargetRef?: ComponentProps<typeof ThreadDetailPanel>["mainDropTargetRef"];
+  onMainSessionDragOverChange?: ComponentProps<
+    typeof ThreadDetailPanel
+  >["onMainSessionDragOverChange"];
+  onDropToMainSession?: ComponentProps<typeof ThreadDetailPanel>["onDropToMainSession"];
 }
 
 function PanelHarness({
@@ -337,6 +361,9 @@ function PanelHarness({
   sideChatProps: sideProps,
   onOpenSideChat,
   onCloseSideChat,
+  mainDropTargetRef,
+  onMainSessionDragOverChange,
+  onDropToMainSession,
 }: HarnessOverrides) {
   const workspaceTabs = useWorkspaceTabs(hookThreadId);
   const resolvedCall = call ?? fallbackCall;
@@ -362,6 +389,9 @@ function PanelHarness({
       sideChatProps={sideProps}
       onOpenSideChat={onOpenSideChat}
       onCloseSideChat={onCloseSideChat}
+      mainDropTargetRef={mainDropTargetRef}
+      onMainSessionDragOverChange={onMainSessionDragOverChange}
+      onDropToMainSession={onDropToMainSession}
     />
   );
 }
@@ -1350,6 +1380,86 @@ describe("ThreadDetailPanel workspace", () => {
         "docs/README.md",
       ),
     );
+  });
+
+  // ---- 6b. 删除同步关闭已打开的文件标签 ----------------------------------------
+
+  describe("file tree delete tab cleanup", () => {
+    it("closes the open file tab when its file is deleted from the tree", async () => {
+      const backend = guideBackend();
+      const { container } = renderPanel({ call: backend.call });
+      await openGuideFile();
+      // 打开后文件标签存在，且目录树仍可见（预览文件标签旁的分栏树）。
+      expect(screen.getByRole("tab", { name: "guide.md" })).toBeTruthy();
+
+      const row = container.querySelector<HTMLElement>('[data-fs-path="docs/guide.md"]');
+      if (row === null) throw new Error("guide row not rendered");
+      fireEvent.contextMenu(row, { clientX: 40, clientY: 100 });
+      const menu = await screen.findByRole("menu");
+      fireEvent.click(within(menu).getByRole("menuitem", { name: "删除" }));
+      const dialog = await screen.findByRole("dialog");
+      fireEvent.click(within(dialog).getByRole("button", { name: "永久删除" }));
+
+      await waitFor(() =>
+        expect(screen.queryByRole("tab", { name: "guide.md" })).toBeNull(),
+      );
+      expect(callsOf(backend.calls, "thread/fs/delete")).toHaveLength(1);
+      expect(callsOf(backend.calls, "thread/fs/delete")[0].params).toMatchObject({
+        threadId: "t1",
+        path: "docs/guide.md",
+      });
+    });
+  });
+
+  // ---- 6c. 文件树拖拽到主会话投放区 ------------------------------------------
+
+  describe("file tree drag to main session wiring", () => {
+    it("forwards drag-over state and the dropped entry with the workspace root", async () => {
+      const backend = guideBackend();
+      const mainRef = createRef<HTMLDivElement>();
+      const onMainSessionDragOverChange = vi.fn();
+      const onDropToMainSession = vi.fn();
+      renderPanel({
+        call: backend.call,
+        mainDropTargetRef: mainRef,
+        onMainSessionDragOverChange,
+        onDropToMainSession,
+      });
+      // 挂一个真实的「主会话投放区」元素并铺合成矩形（jsdom 的矩形恒为 0）。
+      render(<div ref={mainRef} data-test-main-drop="true" />);
+      const mainEl = document.querySelector<HTMLElement>('[data-test-main-drop="true"]');
+      if (mainEl === null) throw new Error("main drop target not rendered");
+      mainEl.getBoundingClientRect = () =>
+        ({ left: 800, top: 80, right: 1200, bottom: 380, width: 400, height: 300, x: 800, y: 80, toJSON: () => ({}) }) as DOMRect;
+
+      fireEvent.click(card("files"));
+      const row = await waitFor(() => {
+        const node = document.querySelector<HTMLElement>('[data-fs-path="docs/guide.md"]');
+        if (node === null) throw new Error("guide row not rendered");
+        return node;
+      });
+      const surface = document.querySelector<HTMLElement>("[data-fs-tree-surface]");
+      if (surface === null) throw new Error("file tree surface not rendered");
+      const rectOf = (top: number, height = 24): DOMRect =>
+        ({ left: 0, top, right: 200, bottom: top + height, width: 200, height, x: 0, y: top, toJSON: () => ({}) }) as DOMRect;
+      surface.getBoundingClientRect = () => rectOf(0, 200);
+      row.getBoundingClientRect = () => rectOf(0);
+
+      // 树内按下 → 指针移出树外、落在主会话投放区矩形内。
+      fireEvent.pointerDown(row, { clientX: 100, clientY: 12, button: 0, pointerId: 1 });
+      fireEvent.pointerMove(window, { clientX: 900, clientY: 120, pointerId: 1 });
+      expect(onMainSessionDragOverChange).toHaveBeenLastCalledWith(true);
+
+      fireEvent.pointerUp(window, { pointerId: 1 });
+      await waitFor(() =>
+        expect(onDropToMainSession).toHaveBeenCalledWith(
+          expect.objectContaining({ path: "docs/guide.md", isDir: false }),
+          "/Users/me/project",
+        ),
+      );
+      expect(onMainSessionDragOverChange).toHaveBeenLastCalledWith(false);
+      expect(callsOf(backend.calls, "thread/fs/move")).toHaveLength(0);
+    });
   });
 
   // ---- 7. 左右分栏文件工作区 ------------------------------------------------

@@ -91,7 +91,12 @@ export function AttachmentChips({
         // `name` 来自文件选择器；理论上可能为空（父级给的路径是唯一真相），
         // 那时退回路径的最后一段，而不是留一个没有标题的 chip。
         const label = a.name || fileNameOf(a.path);
-        const badge = a.kind === "image" ? null : documentBadgeSpec(label);
+        const badge =
+          a.kind === "image"
+            ? null
+            : a.kind === "directory"
+              ? { text: "DIR", bgClass: "bg-attach-badge-doc" }
+              : documentBadgeSpec(label);
         return (
           <span
             key={a.path}

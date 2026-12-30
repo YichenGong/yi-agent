@@ -13,7 +13,7 @@
  * 类型一律从既有 hook 推导，不手抄接口：手抄的副本不会随源改，漏一个字段只会
  * 在运行期变成 `undefined`，而推导版本漏掉就是编译错误。
  */
-import { type ReactNode, useCallback } from "react";
+import { type ReactNode, type RefObject, useCallback } from "react";
 
 import type { Item } from "../lib/generated/Item";
 import type { NoticeItem, ReasoningItem } from "../lib/session";
@@ -40,6 +40,7 @@ import type { UseSideSession } from "../hooks/useSideSession";
 import type { ThreadStatus, TurnStatus } from "../lib/protocol";
 import type { SideCommand } from "../lib/sideCommands";
 import type { CurrentConversation } from "../lib/currentConversation";
+import type { ThreadFsEntry } from "../lib/protocol";
 import type { WorkspaceActions } from "../contexts/WorkspaceActionsContext";
 import type { ThreadSelection } from "../hooks/useThreadSelection";
 import type { ThreadMutations } from "../hooks/useThreadMutations";
@@ -352,6 +353,18 @@ export interface MainLayoutModel {
     restartSidecar: () => void;
   };
 
+  /**
+   * 侧栏文件树 → 主会话的跨区拖拽（Pointer 拖拽落到主会话区即转为待发附件）。
+   * 主会话容器 ref 由 `App` 持有，按 `conversation.kind === "main"` 才启用。
+   */
+  fsDrag?: {
+    mainSessionDropRef: RefObject<HTMLDivElement | null>;
+    /** 文件树拖拽正悬停于主会话投放区（驱动输入框/主会话高亮）。 */
+    fileTreeDragOverMain: boolean;
+    onMainSessionDragOverChange: (active: boolean) => void;
+    onDropToMainSession: (entry: ThreadFsEntry, rootPath: string) => void;
+  };
+
   /** 会话内查找条（searchBar 常量与 ChatView 的 query/命中都用它）。 */
   searchbar: {
     open: boolean;
@@ -409,6 +422,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     setBannerTick,
     conversation,
   } = model.live;
+  const fsDrag = model.fsDrag;
   const {
     remoteEnabled,
     activeSlot,
@@ -743,8 +757,12 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
       }
       cardRef={composerCardRef}
       // 拖放落点判定的是父输入卡片的矩形；旁支没有附件入口，
-      // 因此不在旁支里高亮（也不接 drop）。
-      dropActive={conversation.kind === "main" && dragDrop.active}
+      // 因此不在旁支里高亮（也不接 drop）。侧栏文件树拖到主会话区时
+      // 同样点亮输入框（`fileTreeDragOverMain`），两路高亮共用同一视觉态。
+      dropActive={
+        conversation.kind === "main" &&
+        (dragDrop.active || fsDrag?.fileTreeDragOverMain === true)
+      }
       caretSeek={caretSeek}
       onCaretChange={(caret) => {
         composerCaret.current = caret;
@@ -1139,6 +1157,9 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                 文字、光标、输入法组合态与焦点都不会丢。
               */
               <div
+                // 主会话列容器（转录区 + 输入区）：侧栏文件树拖入这里松手即转为
+                // 附件。不挂 `.app-main`——那会把右侧详情栏（含文件树本身）也算进去。
+                ref={fsDrag?.mainSessionDropRef}
                 className={
                   isHomeEmpty
                     ? "relative flex min-h-0 flex-1 flex-col items-center overflow-y-auto px-6 pt-6 pb-12"
@@ -1531,6 +1552,13 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
               workspaceRoot={current?.info?.cwd ?? null}
               call={rpcCall}
               onClose={() => closeSubagentPanel()}
+              mainDropTargetRef={
+                conversation.kind === "main" && (Boolean(sess.currentId) || draftActive)
+                  ? fsDrag?.mainSessionDropRef
+                  : undefined
+              }
+              onMainSessionDragOverChange={fsDrag?.onMainSessionDragOverChange}
+              onDropToMainSession={fsDrag?.onDropToMainSession}
               sideChatEnabled={composerConversation.supported}
               onOpenSideChat={openSideFromTab}
               onCloseSideChat={closeSideFromTab}

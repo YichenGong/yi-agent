@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   classifyFileKind,
+  deleteThreadFsEntry,
   formatFileSize,
   highlightLanguageForPath,
   importExternalFiles,
@@ -528,5 +529,25 @@ describe("ThreadFsError parsing", () => {
     expect((err as ThreadFsError).code).toBe("file_too_large");
     expect((err as ThreadFsError).size).toBeUndefined();
     expect((err as ThreadFsError).maxBytes).toBeUndefined();
+  });
+});
+
+describe("deleteThreadFsEntry", () => {
+  it("sends thread/fs/delete with threadId and path and returns the result", async () => {
+    const payload = { deleted: true, path: "src/old.ts", isDir: false };
+    const call = vi.fn().mockResolvedValue(payload);
+
+    await expect(deleteThreadFsEntry(call, "t1", "src/old.ts")).resolves.toEqual(payload);
+    expect(call).toHaveBeenCalledWith("thread/fs/delete", {
+      threadId: "t1",
+      path: "src/old.ts",
+    });
+  });
+
+  it("wraps rejections into ThreadFsError", async () => {
+    const call = vi.fn().mockRejectedValue(new Error("boom"));
+    await expect(deleteThreadFsEntry(call, "t1", "src/old.ts")).rejects.toBeInstanceOf(
+      ThreadFsError,
+    );
   });
 });

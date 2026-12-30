@@ -6,6 +6,7 @@
  * `ThreadFsError`，并提供不依赖后端的文件类型/语言/体积分类。
  */
 import type { RpcCall } from "./rpcCall";
+import type { ThreadFsDeleteResult } from "./generated/ThreadFsDeleteResult";
 import type { ThreadFsImportResult } from "./generated/ThreadFsImportResult";
 import type { ThreadFsMoveResult } from "./generated/ThreadFsMoveResult";
 import type {
@@ -198,6 +199,21 @@ export async function moveThreadFsEntry(
     sourcePath,
     targetDir,
     overwrite,
+  });
+}
+
+/**
+ * 永久删除工作区条目；符号链接只删链接本身，目录递归删除。
+ * 无回收站——调用方必须先让用户确认。
+ */
+export async function deleteThreadFsEntry(
+  call: RpcCall,
+  threadId: string,
+  path: string,
+): Promise<ThreadFsDeleteResult> {
+  return callThreadFs<ThreadFsDeleteResult>(call, "thread/fs/delete", {
+    threadId,
+    path,
   });
 }
 

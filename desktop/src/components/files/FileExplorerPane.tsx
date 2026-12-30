@@ -11,10 +11,13 @@
  * - **排序**：目录优先、其余按名称不区分大小写升序——与后端 `list_dir_inner`
  *   同口径，但前端再排一次，响应顺序不参与决定展示顺序。
  * - **拖放**：内部条目搬动用 Pointer Events（`pointerdown` → window
- *   `pointermove`/`pointerup`，绝不挂 HTML5 `draggable`）；外部文件从系统文件
- *   管理器拖入走窗口级拖放路由（`useDragDropTarget`），本组件**不**自己订阅
+ *   `pointermove`/`pointerup`，绝不挂 HTML5 `draggable`）；拖到树外的主会话投放区
+ *   （`mainDropTargetRef`）时高亮并转为「附加到会话」回调而非搬动。外部文件从系统
+ *   文件管理器拖入走窗口级拖放路由（`useDragDropTarget`），本组件**不**自己订阅
  *   `onDragDropEvent`——全局只允许一次订阅，它在 `App` 的 `DragDropProvider`。
  *   落点冲突（`already_exists`）弹确认框，其余失败给可关闭的错误横幅。
+ * - **删除**：右键行弹出菜单，经确认弹窗后调 `thread/fs/delete`，本地剪枝缓存并
+ *   重拉父目录。
  * - **状态**：空目录、无关联工作区、列举失败（可重试）各有明确文案。
  *
  * 只消费 `RpcCall` 与 `threadFs` 的纯封装，不碰具体传输层；所有界面文案走 i18n。
@@ -27,8 +30,10 @@ import {
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
+  type RefObject,
 } from "react";
 import {
+  deleteThreadFsEntry,
   listThreadDir,
   formatFileSize,
   importExternalFiles,
@@ -38,12 +43,15 @@ import {
 import {
   isValidMoveTarget,
   parentDir,
+  pruneEntriesCache,
+  pruneExpandedDirs,
   remapEntriesCache,
   remapExpandedDirs,
   resolveDropTargetDir,
 } from "../../lib/fileTreeDnd";
 import { useDragDropTarget } from "../../contexts/DragDropContext";
 import { Modal } from "../../ui/Modal";
+import { Popover } from "../../ui/Popover";
 import { formatError } from "../../lib/errorMessage";
 import { useI18n } from "../../lib/i18n";
 import type { RpcCall } from "../../lib/rpcCall";
@@ -82,6 +90,14 @@ export interface FileExplorerPaneProps {
    * 留给筛选框与目录项。
    */
   compact?: boolean;
+  /** 条目删除成功后触发（参数是相对线程 cwd 的路径）。 */
+  onEntryDeleted?: (path: string, isDir: boolean) => void;
+  /** 主会话可投放区域的元素引用；内部拖拽落入其中时高亮并在松手时转为「附加到会话」。 */
+  mainDropTargetRef?: RefObject<HTMLElement | null>;
+  /** 内部拖拽是否正悬停于主会话投放区；只在值变化时回调。 */
+  onMainSessionDragOverChange?: (active: boolean) => void;
+  /** 拖到主会话投放区松手时触发；`rootPath` 是工作区绝对根路径。 */
+  onDropToMainSession?: (entry: ThreadFsEntry, rootPath: string) => void;
 }
 
 /** 起手判定阈值：手抖一两像素仍是点击，不算拖拽。 */
@@ -92,6 +108,9 @@ const AUTO_EXPAND_MS = 600;
 const CLICK_SUPPRESS_MS = 400;
 /** 冲突弹窗里直接列出的路径条数，其余折成「以及另外 N 项」（规格：前 5 项）。 */
 const CONFLICT_PREVIEW_LIMIT = 5;
+/** 右键菜单的估算尺寸，用于贴边时钳制坐标，避免菜单落出视口。 */
+const CONTEXT_MENU_WIDTH = 144;
+const CONTEXT_MENU_HEIGHT = 36;
 
 /** 排序口径：目录在前，再按小写名称升序（与后端同口径）。 */
 function sortEntries(entries: ThreadFsEntry[]): ThreadFsEntry[] {
@@ -218,6 +237,10 @@ export function FileExplorerPane({
   activeFilePath = null,
   onPinFile,
   compact = false,
+  onEntryDeleted,
+  mainDropTargetRef,
+  onMainSessionDragOverChange,
+  onDropToMainSession,
 }: FileExplorerPaneProps) {
   const { t } = useI18n();
 
@@ -274,10 +297,51 @@ export function FileExplorerPane({
   const suppressTimerRef = useRef<number | null>(null);
   /** 覆盖重试在途：挡住同一 tick 里的重复点击。 */
   const overwriteInFlightRef = useRef(false);
+  /** 右键菜单：条目 + 视口坐标。 */
+  const [contextMenu, setContextMenu] = useState<{
+    entry: ThreadFsEntry;
+    x: number;
+    y: number;
+  } | null>(null);
+  /** 待确认删除的条目。 */
+  const [pendingDelete, setPendingDelete] = useState<ThreadFsEntry | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  /** 删除请求在途：挡住同一 tick 里的重复确认。 */
+  const deleteInFlightRef = useRef(false);
+  /**
+   * 删除生命周期令牌：`runDelete` 起手自增一次，`refresh` / 会话重置再自增一次。
+   * 只有令牌仍相等的那一次删除才有资格清 `deleteInFlightRef` / `deleting`——
+   * 用代数守卫做不到这一点：`refresh()` 自增代数却不让重置 effect 跑，
+   * 旧删除的 `finally` 看到代数变了就永远不收尾，旗标会卡死。
+   */
+  const deleteRequestRef = useRef(0);
+  const deleteTitleId = useId();
+  const cancelDeleteRef = useRef<HTMLButtonElement | null>(null);
+  /** 内部拖拽是否悬停在主会话投放区（同步 ref 供窗口事件回调读取）。 */
+  const [mainDropHover, setMainDropHover] = useState(false);
+  const mainDropHoverRef = useRef(false);
+  /** 最新根路径与回调放 ref：窗口级拖拽监听只在起手时安装一次。 */
+  const rootPathRef = useRef<string | null>(null);
+  const onEntryDeletedRef = useRef(onEntryDeleted);
+  const onDropToMainSessionRef = useRef(onDropToMainSession);
+  const onMainSessionDragOverChangeRef = useRef(onMainSessionDragOverChange);
+  const mainDropTargetPropRef = useRef(mainDropTargetRef);
+  useEffect(() => {
+    rootPathRef.current = rootPath;
+    onEntryDeletedRef.current = onEntryDeleted;
+    onDropToMainSessionRef.current = onDropToMainSession;
+    onMainSessionDragOverChangeRef.current = onMainSessionDragOverChange;
+    mainDropTargetPropRef.current = mainDropTargetRef;
+  });
 
   useEffect(() => {
     return () => {
       if (suppressTimerRef.current !== null) window.clearTimeout(suppressTimerRef.current);
+      // 卸载时若还悬在主会话投放区，通知上层清掉高亮。
+      if (mainDropHoverRef.current) {
+        mainDropHoverRef.current = false;
+        onMainSessionDragOverChangeRef.current?.(false);
+      }
     };
   }, []);
 
@@ -286,13 +350,22 @@ export function FileExplorerPane({
     setDropTargetDir(dir);
   }, []);
 
+  /** 只在值变化时通知上层（避免每次 pointermove 都回调）。 */
+  const updateMainDropHover = useCallback((next: boolean) => {
+    if (mainDropHoverRef.current === next) return;
+    mainDropHoverRef.current = next;
+    setMainDropHover(next);
+    onMainSessionDragOverChangeRef.current?.(next);
+  }, []);
+
   const clearDrag = useCallback(() => {
     setPress(null);
     setDraggingEntry(null);
     setGhostPos(null);
     setDropTarget(null);
     setHoveredCollapsedDir(null);
-  }, [setDropTarget]);
+    updateMainDropHover(false);
+  }, [setDropTarget, updateMainDropHover]);
 
   const clearSuppress = useCallback(() => {
     suppressClickPathRef.current = null;
@@ -402,6 +475,11 @@ export function FileExplorerPane({
     setPendingConflict(null);
     setActionError(null);
     overwriteInFlightRef.current = false;
+    setContextMenu(null);
+    setPendingDelete(null);
+    deleteRequestRef.current += 1;
+    deleteInFlightRef.current = false;
+    setDeleting(false);
     clearDrag();
     clearSuppress();
     if (!threadId) {
@@ -416,6 +494,14 @@ export function FileExplorerPane({
    * 也用于错误态的 Retry。
    */
   const refresh = useCallback(() => {
+    setContextMenu(null);
+    // 刷新会作废整棵树（`beginReset` 自增代数），在途的删除结果一律丢弃；
+    // 同时作废它的令牌并清掉删除旗标/弹窗，否则旧删除的 `finally` 见代数
+    // 变了就不收尾，确认按钮会永远禁用、本会话后续删除静默失效。
+    deleteRequestRef.current += 1;
+    deleteInFlightRef.current = false;
+    setDeleting(false);
+    setPendingDelete(null);
     const generation = beginReset();
     if (!threadId) {
       setNoWorkspace(true);
@@ -556,6 +642,46 @@ export function FileExplorerPane({
     [threadId, loadDir, ensureExpanded],
   );
 
+  /** 删除条目：成功后本地剪枝、通知上层，并强制重拉父目录。 */
+  const runDelete = useCallback(
+    async (entry: ThreadFsEntry) => {
+      if (deleteInFlightRef.current) return;
+      deleteInFlightRef.current = true;
+      setDeleting(true);
+      setActionError(null);
+      const request = ++deleteRequestRef.current;
+      const generation = generationRef.current;
+      try {
+        const result = await deleteThreadFsEntry(callRef.current, threadId, entry.path);
+        // 在途期间换了线程 / 刷新过：这次结果属于旧树，一律丢弃。
+        if (generationRef.current !== generation) return;
+        setExpandedDirs((prev) => pruneExpandedDirs(prev, result.path, result.isDir));
+        setEntriesByDir((prev) => pruneEntriesCache(prev, result.path, result.isDir));
+        onEntryDeletedRef.current?.(result.path, result.isDir);
+        void loadDir(parentDir(result.path), generation, true);
+        setPendingDelete(null);
+      } catch (thrown) {
+        if (generationRef.current !== generation) return;
+        setActionError(formatError(thrown));
+        setPendingDelete(null);
+      } finally {
+        // 只有令牌仍属于这一次删除才收尾：刷新 / 换会话 / 新一次删除都会让
+        // 令牌前移，旧请求回来时不得清掉后来的「删除中」旗标。
+        if (deleteRequestRef.current === request) {
+          deleteInFlightRef.current = false;
+          setDeleting(false);
+        }
+      }
+    },
+    [threadId, loadDir],
+  );
+
+  // 破坏性确认：默认焦点落在「取消」（同 ModeChip 的先例），键盘上连按 Enter
+  // 不会误触永久删除。
+  useEffect(() => {
+    if (pendingDelete !== null) cancelDeleteRef.current?.focus();
+  }, [pendingDelete]);
+
   /** 内部拖拽的松手回调只在起手时装一次监听，故最新 `runMove` 经 ref 取。 */
   const runMoveRef = useRef(runMove);
   const runImportRef = useRef(runImport);
@@ -577,6 +703,7 @@ export function FileExplorerPane({
       // pointermove / pointerup 一个都不再派发到页面——拖拽永远走不到 4px 阈值。
       event.preventDefault();
       clearSuppress();
+      setContextMenu(null);
       setPress({
         entry,
         startX: event.clientX,
@@ -601,7 +728,25 @@ export function FileExplorerPane({
       }
       setGhostPos({ x: event.clientX, y: event.clientY });
       const hit = hitTestTreeAt(treeContainerRef.current, event.clientX, event.clientY);
-      const targetDir = hit.inside ? resolveDropTargetDir(hit.hitPath, hit.hitIsDir) : null;
+      if (!hit.inside) {
+        // 树外：先看是否落在主会话投放区（跨区拖拽为「附加到会话」）。
+        const mainEl = mainDropTargetPropRef.current?.current ?? null;
+        let overMain = false;
+        if (mainEl !== null) {
+          const rect = mainEl.getBoundingClientRect();
+          overMain =
+            event.clientX >= rect.left &&
+            event.clientX < rect.right &&
+            event.clientY >= rect.top &&
+            event.clientY < rect.bottom;
+        }
+        setDropTarget(null);
+        setHoveredCollapsedDir(null);
+        updateMainDropHover(overMain);
+        return;
+      }
+      updateMainDropHover(false);
+      const targetDir = resolveDropTargetDir(hit.hitPath, hit.hitIsDir);
       const valid = targetDir !== null && isValidMoveTarget(entry.path, entry.isDir, targetDir);
       setDropTarget(valid ? targetDir : null);
       setHoveredCollapsedDir(valid && hit.hitIsDir && hit.hitCollapsed ? hit.hitPath : null);
@@ -610,10 +755,16 @@ export function FileExplorerPane({
     const onUp = (event: PointerEvent) => {
       if (event.pointerId !== pointerId) return;
       const targetDir = dropTargetRef.current;
+      const mainHover = mainDropHoverRef.current;
+      const root = rootPathRef.current;
       const wasActive = active;
       clearDrag();
       if (!wasActive) return;
       suppressNextClick(entry.path);
+      if (mainHover && root !== null) {
+        onDropToMainSessionRef.current?.(entry, root);
+        return;
+      }
       if (targetDir !== null) {
         void runMoveRef.current(entry.path, entry.isDir, targetDir, false);
       }
@@ -641,7 +792,7 @@ export function FileExplorerPane({
       window.removeEventListener("pointercancel", onCancel);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [press, clearDrag, setDropTarget, suppressNextClick]);
+  }, [press, clearDrag, setDropTarget, suppressNextClick, updateMainDropHover]);
 
   // ---- 外部拖入（窗口级路由） -----------------------------------------------
 
@@ -889,6 +1040,11 @@ export function FileExplorerPane({
                   onPointerDown={(event) => handleRowPointerDown(entry, event)}
                   onClick={() => handleRowClick(entry)}
                   onDoubleClick={() => handleRowDoubleClick(entry)}
+                  onContextMenu={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setContextMenu({ entry, x: event.clientX, y: event.clientY });
+                  }}
                   style={{ paddingLeft: depth * 14 + 8 }}
                   className={`flex h-6 w-full items-center gap-1.5 pr-2 text-left text-xs text-fg-muted transition-colors duration-150 hover:bg-raised hover:text-fg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-fg-subtle motion-reduce:transition-none ${
                     isDropTarget
@@ -934,15 +1090,110 @@ export function FileExplorerPane({
           data-fs-drag-ghost="true"
           aria-hidden="true"
           style={{ left: ghostPos.x + 12, top: ghostPos.y + 12 }}
-          className="pointer-events-none fixed z-50 flex items-center gap-1 rounded border border-line-strong bg-panel px-1.5 py-0.5 text-[11px] text-fg shadow-lg"
+          className={`pointer-events-none fixed z-50 flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] shadow-lg ${
+            mainDropHover
+              ? "border-accent-border bg-accent-soft text-accent-fg"
+              : "border-line-strong bg-panel text-fg"
+          }`}
         >
           <FileIcon
             kind={draggingEntry.isDir ? "folder" : fileIconKindForPath(draggingEntry.path)}
             className="h-3 w-3 text-fg-subtle"
           />
           <span className="max-w-[12rem] truncate">{draggingEntry.name}</span>
+          {mainDropHover ? (
+            <span data-fs-attach-hint="true" className="shrink-0 text-[10px] text-accent-fg">
+              {t("app.files.dnd.attachHint")}
+            </span>
+          ) : null}
         </div>
       ) : null}
+
+      <Popover
+        open={contextMenu !== null}
+        onClose={() => setContextMenu(null)}
+        backdropProps={{
+          "data-fs-context-menu-overlay": "",
+          onClick: (event) => {
+            event.stopPropagation();
+            setContextMenu(null);
+          },
+          onContextMenu: (event) => {
+            // 菜单已开时右键空白/遮罩：只拦掉原生菜单，本菜单继续留在原地。
+            event.preventDefault();
+          },
+        }}
+      >
+        {contextMenu !== null ? (
+          <div
+            role="menu"
+            onClick={(event) => event.stopPropagation()}
+            style={{
+              left: Math.max(
+                0,
+                Math.min(contextMenu.x, window.innerWidth - CONTEXT_MENU_WIDTH),
+              ),
+              top: Math.max(
+                0,
+                Math.min(contextMenu.y, window.innerHeight - CONTEXT_MENU_HEIGHT),
+              ),
+            }}
+            className="fixed z-20 min-w-32 rounded-md border border-line-strong bg-raised py-1 shadow-xl"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setContextMenu(null);
+                setPendingDelete(contextMenu.entry);
+              }}
+              className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-trace-danger hover:bg-raised focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-fg-subtle"
+            >
+              {t("app.files.context.delete")}
+            </button>
+          </div>
+        ) : null}
+      </Popover>
+
+      <Modal
+        open={pendingDelete !== null}
+        onClose={() => setPendingDelete(null)}
+        overlayClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+        panelClassName="w-full max-w-sm rounded-xl border border-line-strong bg-surface p-4 shadow-2xl"
+        labelledBy={deleteTitleId}
+      >
+        <h2 id={deleteTitleId} className="text-sm font-semibold text-fg">
+          {t("app.files.delete.title")}
+        </h2>
+        <p className="mt-2 break-words text-xs leading-relaxed text-fg-muted">
+          {pendingDelete !== null
+            ? pendingDelete.isDir
+              ? t("app.files.delete.bodyDir", { path: pendingDelete.path })
+              : t("app.files.delete.bodyFile", { path: pendingDelete.path })
+            : ""}
+        </p>
+        <div className="mt-4 flex justify-end gap-2">
+          <button
+            ref={cancelDeleteRef}
+            type="button"
+            onClick={() => setPendingDelete(null)}
+            className="rounded border border-line bg-panel px-2.5 py-1 text-xs text-fg-muted hover:bg-raised hover:text-fg focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fg-subtle"
+          >
+            {t("app.files.delete.cancel")}
+          </button>
+          <button
+            type="button"
+            disabled={deleting}
+            onClick={() => {
+              if (pendingDelete === null) return;
+              void runDelete(pendingDelete);
+            }}
+            className="rounded border border-trace-danger/60 bg-trace-danger/10 px-2.5 py-1 text-xs text-trace-danger hover:bg-trace-danger/20 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fg-subtle disabled:cursor-default disabled:opacity-60"
+          >
+            {t("app.files.delete.confirm")}
+          </button>
+        </div>
+      </Modal>
 
       <Modal
         open={pendingConflict !== null}

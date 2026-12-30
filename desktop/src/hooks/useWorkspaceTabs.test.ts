@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import {
   activateTab,
+  closeFileTabsByPathInState,
   closeTab,
   createInitialWorkspaceState,
   openFileTab,
@@ -261,6 +262,95 @@ describe("remapFileTabPathsInState", () => {
 
     rerender({ threadId: "thread-remap-b" });
     expect(result.current.activeTab).toMatchObject({ kind: "file", path: "src/a.ts", title: "a.ts" });
+  });
+});
+
+describe("closeFileTabsByPathInState", () => {
+  it("closes only the exact file tab and preserves other file tabs", () => {
+    let state = createInitialWorkspaceState();
+    state = openFileTab(state, "src/a.ts");
+    state = openFileTab(state, "src/b.ts");
+    const kept = state.tabs.find((t) => t.kind === "file" && t.path === "src/b.ts")!;
+
+    const next = closeFileTabsByPathInState(state, "src/a.ts", false);
+    expect(next.tabs.filter((t) => t.kind === "file").map((t) => t.path)).toEqual(["src/b.ts"]);
+    expect(next.tabs.find((t) => t.kind === "file")).toBe(kept);
+  });
+
+  it("closes directory descendants by prefix including dirty tabs, but not sibling dirs", () => {
+    let state = createInitialWorkspaceState();
+    state = openFileTab(state, "src/a.ts");
+    state = openFileTab(state, "src/nested/b.ts");
+    state = openFileTab(state, "src2/c.ts");
+    const dirtyTab = state.tabs.find((t) => t.kind === "file" && t.path === "src/nested/b.ts")!;
+    state = setFileTabDirty(state, dirtyTab.id, true);
+
+    const next = closeFileTabsByPathInState(state, "src", true);
+    expect(next.tabs.filter((t) => t.kind === "file").map((t) => t.path)).toEqual(["src2/c.ts"]);
+  });
+
+  it("activates the right neighbor, else the left neighbor, when the active tab closes", () => {
+    let state = createInitialWorkspaceState();
+    state = openFileTab(state, "src/a.ts");
+    state = openFileTab(state, "src/b.ts");
+    state = openFileTab(state, "src/c.ts");
+    const tabs = state.tabs;
+    const middle = tabs.find((t) => t.kind === "file" && t.path === "src/b.ts")!;
+    const last = tabs.find((t) => t.kind === "file" && t.path === "src/c.ts")!;
+    state = activateTab(state, middle.id);
+
+    const closedMiddle = closeFileTabsByPathInState(state, "src/b.ts", false);
+    expect(activeTab(closedMiddle).id).toBe(last.id);
+
+    const closedLast = closeFileTabsByPathInState(closedMiddle, "src/c.ts", false);
+    expect(activeTab(closedLast)).toMatchObject({ kind: "file", path: "src/a.ts" });
+  });
+
+  it("falls back to a fresh new_tab when all tabs are closed", () => {
+    let state = createInitialWorkspaceState();
+    state = openFileTab(state, "src/a.ts");
+    state = openFileTab(state, "src/nested/b.ts");
+    // Start from a launcher-free state so the directory delete empties the tab bar.
+    state = { tabs: state.tabs.filter((t) => t.kind !== "new_tab"), activeTabId: state.activeTabId };
+
+    const next = closeFileTabsByPathInState(state, "src", true);
+    expect(kinds(next)).toEqual(["new_tab"]);
+    expect(next.activeTabId).toBe(next.tabs[0].id);
+  });
+
+  it("returns the same state reference when nothing matches", () => {
+    let state = createInitialWorkspaceState();
+    state = openFileTab(state, "src/a.ts");
+
+    expect(closeFileTabsByPathInState(state, "src/missing.ts", false)).toBe(state);
+    expect(closeFileTabsByPathInState(state, "other", true)).toBe(state);
+    // A directory delete must not match a file whose path is a prefix-without-slash.
+    expect(closeFileTabsByPathInState(state, "src", true)).not.toBe(state);
+    expect(closeFileTabsByPathInState(state, "src/a", true)).toBe(state);
+  });
+
+  it("hook action closes matching tabs in the passed threadId bucket only", () => {
+    const { result, rerender } = renderHook(
+      ({ threadId }: { threadId: string }) => useWorkspaceTabs(threadId),
+      { initialProps: { threadId: "thread-del-a" } },
+    );
+
+    act(() => result.current.openFileTab("src/a.ts"));
+    act(() => result.current.openFileTab("src/b.ts"));
+    rerender({ threadId: "thread-del-b" });
+    act(() => result.current.openFileTab("src/a.ts"));
+
+    act(() => result.current.closeFileTabsByPath("thread-del-a", "src/a.ts", false));
+
+    rerender({ threadId: "thread-del-a" });
+    expect(result.current.tabs.filter((t) => t.kind === "file").map((t) => t.path)).toEqual([
+      "src/b.ts",
+    ]);
+
+    rerender({ threadId: "thread-del-b" });
+    expect(result.current.tabs.filter((t) => t.kind === "file").map((t) => t.path)).toEqual([
+      "src/a.ts",
+    ]);
   });
 });
 

@@ -110,3 +110,68 @@ async fn an_admin_client_can_import_external_files() {
     );
     h.shutdown().await;
 }
+
+/// `thread/fs/delete` 端到端：删除文件与目录，响应字段为 camelCase
+/// `{ deleted, path, isDir }`，磁盘上确实消失。
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admin_client_can_delete_files_and_directories() {
+    let ws = tempfile::TempDir::new().unwrap();
+    std::fs::write(ws.path().join("old.txt"), "bye").unwrap();
+    std::fs::create_dir_all(ws.path().join("src/sub")).unwrap();
+    std::fs::write(ws.path().join("src/sub/a.ts"), "export {}").unwrap();
+
+    let mut cfg = test_config();
+    cfg.workdir = ws.path().to_path_buf();
+    let mut h = Harness::with_config(cfg, build_test_agent, PERMISSION_TIMEOUT);
+    let tid = start_thread(&mut h).await;
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "thread/fs/delete",
+            "params": { "threadId": tid, "path": "old.txt" }
+        })
+        .to_string(),
+    )
+    .await;
+    let v = read_response(&mut h, 11).await;
+    assert!(v.get("error").is_none(), "删除文件必须成功: {v}");
+    assert_eq!(
+        v["result"],
+        serde_json::json!({ "deleted": true, "path": "old.txt", "isDir": false })
+    );
+    assert!(!ws.path().join("old.txt").exists());
+
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "thread/fs/delete",
+            "params": { "threadId": tid, "path": "src" }
+        })
+        .to_string(),
+    )
+    .await;
+    let v = read_response(&mut h, 12).await;
+    assert!(v.get("error").is_none(), "删除目录必须成功: {v}");
+    assert_eq!(
+        v["result"],
+        serde_json::json!({ "deleted": true, "path": "src", "isDir": true })
+    );
+    assert!(!ws.path().join("src").exists());
+
+    // 目标不存在时返回 invalid 错误（-32602），不是静默成功。
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "thread/fs/delete",
+            "params": { "threadId": tid, "path": "missing.txt" }
+        })
+        .to_string(),
+    )
+    .await;
+    let v = read_response(&mut h, 13).await;
+    assert_eq!(v["error"]["code"], -32602, "缺失目标必须被拒: {v}");
+    h.shutdown().await;
+}
