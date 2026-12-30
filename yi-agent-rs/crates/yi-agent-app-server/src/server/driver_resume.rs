@@ -392,6 +392,10 @@ where
                 active_ledger: self.active_ledger.cloned(),
                 extra_session_env: env.clone(),
                 persistent_mode: driver_persistent_mode,
+                title_model_source: Some(crate::server::turn::TitleModelSource::new(
+                    self.models_path,
+                    self.cfg.clone(),
+                )),
             },
             runtime: DriverRuntime {
                 agent,

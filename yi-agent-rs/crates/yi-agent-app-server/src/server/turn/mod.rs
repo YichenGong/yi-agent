@@ -31,7 +31,7 @@ pub(crate) use replay::{
     finished_event, interrupt_and_wait_for_persist, interrupt_and_wait_for_persist_within,
     linked_extra_roots, route_client_response,
 };
-pub(crate) use title::generate_title_for_first_input;
+pub(crate) use title::{TitleModelSource, generate_title_for_first_input};
 
 /// `prepare_turn_core` 的失败。每一种都对应 `turn/start` 的一条固定错误响应,
 /// 由 `start_turn_core` 负责把它写出去(这样「校验」与「写响应」解耦,驱动器可以

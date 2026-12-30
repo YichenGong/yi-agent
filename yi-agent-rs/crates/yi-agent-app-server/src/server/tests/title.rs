@@ -817,3 +817,242 @@ async fn ces_demo_skips_first_turn_title_when_turn_is_interrupted() {
 
     h.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// 首轮标题默认走全局 `subagent_model`（models.json），清空后热回退到会话模型。
+// ---------------------------------------------------------------------------
+
+/// 一次性（可多连接）本地 OpenAI Chat Completions SSE 桩服务：
+/// 记录每次请求的原始 HTTP 请求体并返回固定标题文本。
+async fn spawn_mock_openai_title_server(
+    reply_title: &'static str,
+) -> (
+    String,
+    Arc<std::sync::Mutex<Vec<String>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let bodies_bg = Arc::clone(&bodies);
+
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let bodies = Arc::clone(&bodies_bg);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut content_length: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                loop {
+                    let n = match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_length = v.trim().parse::<usize>().ok();
+                            }
+                        }
+                    }
+                    if let (Some(end), Some(len)) = (header_end, content_length)
+                        && buf.len() >= end + len
+                    {
+                        break;
+                    }
+                    if header_end.is_some() && content_length.is_none() {
+                        break;
+                    }
+                }
+                if let Some(end) = header_end {
+                    let body = String::from_utf8_lossy(&buf[end..]).into_owned();
+                    bodies.lock().unwrap().push(body);
+                }
+                let sse = format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{reply_title}\"}}}}]}}\n\n\
+                     data: {{\"choices\":[{{\"finish_reason\":\"stop\"}}]}}\n\n\
+                     data: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    (format!("http://{addr}/v1"), bodies, handle)
+}
+
+/// 从捕获的请求体里挑出「标题请求」：`model/upsert` 会顺带触发后台能力探测，
+/// 探测请求也打到同一个桩服务，所以不能数总条数，只统计携带
+/// `TITLE_INSTRUCTIONS` 的标题请求（以「生成一个简短的标题」开头的那段提示词）。
+fn title_request_bodies(bodies: &Arc<std::sync::Mutex<Vec<String>>>) -> Vec<String> {
+    bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|b| b.contains("生成一个简短的标题"))
+        .cloned()
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn first_turn_title_uses_global_subagent_model_and_falls_back_when_cleared() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cfg = test_config();
+    cfg.workdir = dir.path().to_path_buf();
+
+    let (subagent_url, captured_bodies, server_handle) =
+        spawn_mock_openai_title_server("子代理生成的标题").await;
+
+    let session_title_calls = Arc::new(AtomicUsize::new(0));
+    let provider: Arc<dyn yi_agent_core::Provider> = Arc::new(CountingTitleProvider {
+        title_calls: Arc::clone(&session_title_calls),
+    });
+
+    let mut h = Harness::with_config(
+        cfg,
+        move |session, cwd, mode, ctx| {
+            build_test_agent_with_provider(provider.clone(), session, cwd, mode, ctx)
+        },
+        PERMISSION_TIMEOUT,
+    );
+    initialize(&mut h).await;
+
+    // 1. 注册一个轻量 OpenAI 条目并设为全局默认 subagent_model。
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":10,"method":"model/upsert","params":{{"name":"sub-fast","provider":"openai","api_url":"{subagent_url}","model":"sub-fast-model","api_key":"sk-sub","api_style":"chat"}}}}"#
+    ))
+    .await;
+    let upsert_resp = read_response(&mut h, 10).await;
+    assert!(
+        upsert_resp.get("error").is_none(),
+        "model/upsert must succeed: {upsert_resp}"
+    );
+
+    h.send(
+        r#"{"jsonrpc":"2.0","id":11,"method":"model/setSubagent","params":{"name":"sub-fast"}}"#,
+    )
+    .await;
+    let set_resp = read_response(&mut h, 11).await;
+    assert!(
+        set_resp.get("error").is_none(),
+        "model/setSubagent must succeed: {set_resp}"
+    );
+
+    // 2. 新会话首轮对话：标题请求必须发给 sub-fast，会话主 provider 零标题请求。
+    h.send(r#"{"jsonrpc":"2.0","id":12,"method":"thread/start","params":{}}"#)
+        .await;
+    let tid1 = read_thread_start_response(&mut h, 12).await;
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":13,"method":"turn/start","params":{{"threadId":"{tid1}","input":[{{"type":"text","text":"帮我排查登录页白屏问题"}}]}}}}"#
+    ))
+    .await;
+
+    let deadline = tokio::time::Instant::now() + EVENT_WAIT;
+    let mut title1 = None;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(loaded)) = crate::thread_store::ThreadStore::new(dir.path()).load(&tid1)
+            && loaded.meta.title.as_deref() == Some("子代理生成的标题")
+        {
+            title1 = loaded.meta.title;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(title1.as_deref(), Some("子代理生成的标题"));
+    assert_eq!(
+        session_title_calls.load(Ordering::SeqCst),
+        0,
+        "session main provider must not receive title requests when subagent_model is configured"
+    );
+    {
+        let bodies = title_request_bodies(&captured_bodies);
+        assert_eq!(
+            bodies.len(),
+            1,
+            "subagent endpoint must receive 1 title request, got {bodies:?}"
+        );
+        assert!(
+            bodies[0].contains("sub-fast-model"),
+            "title request must target subagent model: {}",
+            bodies[0]
+        );
+        assert!(
+            bodies[0].contains("生成一个简短的标题"),
+            "title request must carry TITLE_INSTRUCTIONS: {}",
+            bodies[0]
+        );
+    }
+
+    // 广播的 `thread/titleChanged` 必须携带 subagent 端点返回的标题。
+    //
+    // 必须先于 `model/setSubagent`（id 14）读这一帧：`read_response(14)` 背后的
+    // `read_matching` 会把扫过的通知直接丢掉，之后再读就拿不到这条了。
+    let changed = h
+        .read_matching(256, |v| {
+            v.get("method").and_then(|m| m.as_str()) == Some("thread/titleChanged")
+                && v["params"]["thread_id"] == tid1.as_str()
+        })
+        .await;
+    assert_eq!(
+        changed["params"]["title"], "子代理生成的标题",
+        "broadcast titleChanged must carry the subagent-generated title: {changed}"
+    );
+
+    // 3. 清空全局 subagent_model 后，下一个新会话自动回退到会话主 provider（热生效）。
+    h.send(r#"{"jsonrpc":"2.0","id":14,"method":"model/setSubagent","params":{"name":null}}"#)
+        .await;
+    let clear_resp = read_response(&mut h, 14).await;
+    assert!(
+        clear_resp.get("error").is_none(),
+        "clearing subagent_model must succeed: {clear_resp}"
+    );
+
+    h.send(r#"{"jsonrpc":"2.0","id":15,"method":"thread/start","params":{}}"#)
+        .await;
+    // 用有界的 `read_matching`（而不是只扫 8 帧的 `read_thread_start_response`）：
+    // tid1 那一轮收尾的通知与响应 13 可能仍排在前面，8 帧预算不够稳。
+    let start2 = h
+        .read_matching(256, |v| v.get("id") == Some(&serde_json::json!(15)))
+        .await;
+    let tid2 = start2["result"]["thread_id"]
+        .as_str()
+        .expect("thread/start response must carry thread_id")
+        .to_string();
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":16,"method":"turn/start","params":{{"threadId":"{tid2}","input":[{{"type":"text","text":"回退到当前会话模型生成标题"}}]}}}}"#
+    ))
+    .await;
+
+    let deadline = tokio::time::Instant::now() + EVENT_WAIT;
+    while session_title_calls.load(Ordering::SeqCst) < 1 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        session_title_calls.load(Ordering::SeqCst),
+        1,
+        "clearing subagent_model must immediately fall back to session provider for new threads"
+    );
+    assert_eq!(
+        title_request_bodies(&captured_bodies).len(),
+        1,
+        "cleared subagent endpoint must not receive further title requests"
+    );
+
+    server_handle.abort();
+    h.shutdown().await;
+}

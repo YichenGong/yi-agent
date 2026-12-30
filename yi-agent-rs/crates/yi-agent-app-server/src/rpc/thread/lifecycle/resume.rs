@@ -531,6 +531,10 @@ pub(crate) async fn handle(
                     active_ledger: Some(Arc::clone(state.active_ledger)),
                     extra_session_env: Vec::new(),
                     persistent_mode: driver_persistent_mode,
+                    title_model_source: Some(crate::server::turn::TitleModelSource::new(
+                        state.models_path,
+                        state.cfg.clone(),
+                    )),
                 },
                 runtime: DriverRuntime {
                     agent,

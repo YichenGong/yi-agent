@@ -8,6 +8,68 @@ use std::sync::Arc;
 use crate::protocol::Notification;
 use crate::server::{TITLE_TIMEOUT, write_notification};
 
+/// 后台标题生成解析全局默认 `subagent_model` 所需的上下文。
+#[derive(Clone)]
+pub(crate) struct TitleModelSource {
+    pub(crate) models_path: std::path::PathBuf,
+    pub(crate) base_cfg: yi_agent_runtime::config::RuntimeConfig,
+}
+
+impl TitleModelSource {
+    pub(crate) fn new(
+        models_path: impl Into<std::path::PathBuf>,
+        base_cfg: yi_agent_runtime::config::RuntimeConfig,
+    ) -> Self {
+        Self {
+            models_path: models_path.into(),
+            base_cfg,
+        }
+    }
+}
+
+/// 若全局默认 `subagent_model` 已配置且在 `catalog.models` 中存在，解析出其有效
+/// `RuntimeConfig` 与命中的条目名；否则返回 `None`（调用方回退到当前会话模型）。
+///
+/// 刻意只看全局 `subagent_model`，不读取 `subagent_role_models`。
+pub(crate) fn resolve_title_model_config(
+    base_cfg: &yi_agent_runtime::config::RuntimeConfig,
+    catalog: &yi_agent_runtime::models::ModelCatalog,
+) -> Option<(yi_agent_runtime::config::RuntimeConfig, String)> {
+    let name = catalog.subagent_model.as_deref()?;
+    catalog.models.iter().find(|m| m.name == name)?;
+    let effective = yi_agent_runtime::models::resolve_effective(base_cfg, catalog, Some(name));
+    Some((effective, name.to_string()))
+}
+
+fn resolve_title_provider_and_config(
+    source: Option<&TitleModelSource>,
+    fallback_provider: Arc<dyn yi_agent_core::Provider>,
+    fallback_config: yi_agent_core::AgentConfig,
+) -> (Arc<dyn yi_agent_core::Provider>, yi_agent_core::AgentConfig) {
+    let Some(source) = source else {
+        return (fallback_provider, fallback_config);
+    };
+    let catalog = yi_agent_runtime::models::load_catalog_from(&source.models_path);
+    let Some((effective, model_ref)) = resolve_title_model_config(&source.base_cfg, &catalog)
+    else {
+        return (fallback_provider, fallback_config);
+    };
+    match yi_agent_runtime::bootstrap::build_provider(&effective) {
+        Ok(provider) => {
+            let config = yi_agent_runtime::bootstrap::build_agent_config(&effective, None);
+            (provider, config)
+        }
+        Err(e) => {
+            tracing::warn!(
+                %e,
+                %model_ref,
+                "failed to build subagent provider for title generation; falling back to session model"
+            );
+            (fallback_provider, fallback_config)
+        }
+    }
+}
+
 /// 用户首次输入落地时立刻命名的入口。
 ///
 /// 旧的实现把标题生成放在 `persist_and_finish_turn`：用户要等整轮跑完（可能数十
@@ -25,12 +87,14 @@ use crate::server::{TITLE_TIMEOUT, write_notification};
 ///
 /// **不得阻塞 driver**：调用方负责 `tokio::spawn`，本函数只做生成 → 清洗 → CAS
 /// → 广播，任何失败都静默保留兜底标题（标题是锦上添花，绝不能影响 turn）。
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn generate_title_for_first_input(
     thread_id: String,
     prompt: String,
     fallback: String,
     provider: Arc<dyn yi_agent_core::Provider>,
     config: yi_agent_core::AgentConfig,
+    title_model_source: Option<TitleModelSource>,
     store: Arc<crate::thread_store::ThreadStore>,
     hub: Arc<crate::broadcast::Broadcaster>,
 ) {
@@ -40,6 +104,7 @@ pub(crate) async fn generate_title_for_first_input(
         fallback,
         provider,
         config,
+        title_model_source,
         store,
         hub,
         TITLE_TIMEOUT,
@@ -54,10 +119,13 @@ async fn generate_title_for_first_input_with_timeout(
     fallback: String,
     provider: Arc<dyn yi_agent_core::Provider>,
     config: yi_agent_core::AgentConfig,
+    title_model_source: Option<TitleModelSource>,
     store: Arc<crate::thread_store::ThreadStore>,
     hub: Arc<crate::broadcast::Broadcaster>,
     timeout: std::time::Duration,
 ) {
+    let (provider, config) =
+        resolve_title_provider_and_config(title_model_source.as_ref(), provider, config);
     // 材料只有用户输入：`None` 让 `build_title_material` 省略「助手回复：」段。
     let generated = tokio::time::timeout(
         timeout,
@@ -203,6 +271,7 @@ mod tests {
             fallback,
             provider,
             AgentConfig::default(),
+            None,
             Arc::clone(&store),
             Arc::clone(&hub),
             Duration::from_millis(300),
@@ -234,6 +303,7 @@ mod tests {
             fallback.clone(),
             provider,
             AgentConfig::default(),
+            None,
             Arc::clone(&store),
             Arc::clone(&hub),
             Duration::from_millis(30),
@@ -246,5 +316,115 @@ mod tests {
             rx.try_recv().is_err(),
             "timeout must not broadcast TitleChanged"
         );
+    }
+
+    fn sample_entry(name: &str, model: &str) -> yi_agent_runtime::models::ModelEntry {
+        yi_agent_runtime::models::ModelEntry {
+            name: name.to_string(),
+            provider: yi_agent_runtime::models::ModelProvider::Openai,
+            api_url: format!("https://{name}.example/v1"),
+            model: model.to_string(),
+            api_key: format!("sk-{name}"),
+            api_style: Some("chat".to_string()),
+            reasoning_effort: None,
+            reasoning_capabilities: None,
+            context_length: None,
+            limits: None,
+        }
+    }
+
+    #[test]
+    fn resolve_title_model_config_uses_global_subagent_model_when_present() {
+        let mut base = crate::test_support::test_config();
+        base.model = "session-heavy".to_string();
+        base.model_injected = true;
+        let catalog = yi_agent_runtime::models::ModelCatalog {
+            models: vec![
+                sample_entry("main", "heavy-model"),
+                sample_entry("sub-fast", "fast-mini"),
+            ],
+            default_model: Some("main".into()),
+            subagent_model: Some("sub-fast".into()),
+            subagent_role_models: std::collections::BTreeMap::from([(
+                yi_agent_core::subagent::SubagentRole::Explore,
+                "main".into(),
+            )]),
+        };
+
+        let (effective, hit) =
+            resolve_title_model_config(&base, &catalog).expect("must hit subagent_model");
+        assert_eq!(hit, "sub-fast");
+        assert_eq!(effective.model, "fast-mini");
+        assert_eq!(effective.provider, "openai");
+        assert_eq!(effective.api_url, "https://sub-fast.example/v1");
+        assert_eq!(effective.api_key, "sk-sub-fast");
+    }
+
+    #[test]
+    fn resolve_title_model_config_returns_none_when_unset_or_dangling() {
+        let base = crate::test_support::test_config();
+        let unset = yi_agent_runtime::models::ModelCatalog {
+            models: vec![sample_entry("main", "heavy-model")],
+            default_model: Some("main".into()),
+            subagent_model: None,
+            subagent_role_models: Default::default(),
+        };
+        assert!(resolve_title_model_config(&base, &unset).is_none());
+
+        let dangling = yi_agent_runtime::models::ModelCatalog {
+            models: vec![sample_entry("main", "heavy-model")],
+            default_model: Some("main".into()),
+            subagent_model: Some("deleted-sub".into()),
+            subagent_role_models: Default::default(),
+        };
+        assert!(resolve_title_model_config(&base, &dangling).is_none());
+    }
+
+    #[test]
+    fn resolve_title_provider_falls_back_when_source_missing_or_unset_or_unbuildable() {
+        let fallback_provider: Arc<dyn Provider> = Arc::new(DelayedTitleProvider {
+            delay: Duration::from_millis(1),
+            reply: "fallback".into(),
+        });
+        let fallback_cfg = AgentConfig {
+            model: "session-model".into(),
+            ..AgentConfig::default()
+        };
+
+        // 1. source = None
+        let (_p, cfg) = resolve_title_provider_and_config(
+            None,
+            Arc::clone(&fallback_provider),
+            fallback_cfg.clone(),
+        );
+        assert_eq!(cfg.model, "session-model");
+
+        // 2. source points to empty catalog (subagent_model = None)
+        let dir = tempfile::tempdir().expect("tempdir");
+        let models_path = dir.path().join("models.json");
+        let source = TitleModelSource::new(models_path.clone(), crate::test_support::test_config());
+        let (_p, cfg) = resolve_title_provider_and_config(
+            Some(&source),
+            Arc::clone(&fallback_provider),
+            fallback_cfg.clone(),
+        );
+        assert_eq!(cfg.model, "session-model");
+
+        // 3. subagent_model points to an entry whose model string is blank: the loader
+        //    filters blank-model entries so the catalog loads empty → unset → fallback
+        //    (not the build_provider Err branch).
+        let bad_catalog = yi_agent_runtime::models::ModelCatalog {
+            models: vec![sample_entry("bad-sub", "   ")],
+            default_model: None,
+            subagent_model: Some("bad-sub".into()),
+            subagent_role_models: Default::default(),
+        };
+        yi_agent_runtime::models::save_catalog_to(&models_path, &bad_catalog).unwrap();
+        let (_p, cfg) = resolve_title_provider_and_config(
+            Some(&source),
+            Arc::clone(&fallback_provider),
+            fallback_cfg,
+        );
+        assert_eq!(cfg.model, "session-model");
     }
 }

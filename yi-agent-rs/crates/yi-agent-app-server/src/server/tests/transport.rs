@@ -245,6 +245,7 @@ async fn driver_reports_finished_when_writer_fails() {
             active_ledger: None,
             extra_session_env: Vec::new(),
             persistent_mode: crate::session::empty_persistent_mode_controller(),
+            title_model_source: None,
         },
         runtime: DriverRuntime {
             agent: built.agent,
@@ -342,6 +343,7 @@ async fn idle_driver_serves_a_session_command_without_a_new_turn() {
             active_ledger: None,
             extra_session_env: Vec::new(),
             persistent_mode: crate::session::empty_persistent_mode_controller(),
+            title_model_source: None,
         },
         runtime: DriverRuntime {
             agent: built.agent,

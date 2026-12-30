@@ -652,6 +652,7 @@ async fn idle_driver_serves_a_set_model_command_without_a_new_turn() {
             active_ledger: None,
             extra_session_env: Vec::new(),
             persistent_mode: crate::session::empty_persistent_mode_controller(),
+            title_model_source: None,
         },
         runtime: DriverRuntime {
             agent: built.agent,
@@ -2895,6 +2896,7 @@ pub(crate) fn spawn_driver_with_images(
             active_ledger: None,
             extra_session_env: Vec::new(),
             persistent_mode: crate::session::empty_persistent_mode_controller(),
+            title_model_source: None,
         },
         runtime: DriverRuntime {
             agent,
@@ -3130,6 +3132,7 @@ async fn a_hot_image_limit_sent_mid_turn_lands_after_the_turn_ends() {
             active_ledger: None,
             extra_session_env: Vec::new(),
             persistent_mode: crate::session::empty_persistent_mode_controller(),
+            title_model_source: None,
         },
         runtime: DriverRuntime {
             agent,

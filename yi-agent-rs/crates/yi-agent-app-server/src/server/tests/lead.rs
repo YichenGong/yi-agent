@@ -3433,6 +3433,7 @@ where
             active_ledger: None,
             extra_session_env: Vec::new(),
             persistent_mode: crate::session::empty_persistent_mode_controller(),
+            title_model_source: None,
         },
         runtime: DriverRuntime {
             agent: built.agent,

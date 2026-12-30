@@ -433,6 +433,10 @@ pub(crate) async fn start_thread_core(
             active_ledger,
             extra_session_env: driver_extra_session_env,
             persistent_mode: driver_persistent_mode,
+            title_model_source: Some(crate::server::turn::TitleModelSource::new(
+                models_path,
+                cfg.clone(),
+            )),
         },
         runtime: DriverRuntime {
             agent,
