@@ -523,6 +523,51 @@ describe("SettingsKanbanTab", () => {
     expect(call).toHaveBeenCalledTimes(3);
   });
 
+  it("queues a revert to the saved default concurrency while a write is in flight", async () => {
+    let resolveFirstWrite: (value: KanbanConcurrencySettings) => void = () => {};
+    let resolveSecondWrite: (value: KanbanConcurrencySettings) => void = () => {};
+    const firstWrite = new Promise<KanbanConcurrencySettings>((resolve) => {
+      resolveFirstWrite = resolve;
+    });
+    const secondWrite = new Promise<KanbanConcurrencySettings>((resolve) => {
+      resolveSecondWrite = resolve;
+    });
+    const call = vi
+      .fn()
+      .mockResolvedValueOnce(makeSettings({ default_max_tasks: 3 }))
+      .mockReturnValueOnce(firstWrite)
+      .mockReturnValueOnce(secondWrite);
+
+    render(<SettingsKanbanTab call={call} />);
+    const defaultInput = (await screen.findByLabelText("默认并发数")) as HTMLInputElement;
+
+    fireEvent.change(defaultInput, { target: { value: "1" } });
+    fireEvent.blur(defaultInput);
+    await waitFor(() => {
+      expect(writeCalls(call)).toEqual([{ default_max_tasks: 1 }]);
+    });
+
+    // 第一次写还在路上（服务端确认值仍是 3）时用户改回 3：必须排队补一次写，
+    // 否则第一次写落地后服务端会停在 1，而输入框还显示 3。
+    fireEvent.change(defaultInput, { target: { value: "3" } });
+    fireEvent.blur(defaultInput);
+    expect(writeCalls(call)).toEqual([{ default_max_tasks: 1 }]);
+
+    resolveFirstWrite(makeSettings({ default_max_tasks: 1 }));
+    await waitFor(() => {
+      expect(writeCalls(call)).toEqual([
+        { default_max_tasks: 1 },
+        { default_max_tasks: 3 },
+      ]);
+    });
+
+    resolveSecondWrite(makeSettings({ default_max_tasks: 3 }));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(defaultInput.value).toBe("3");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(call).toHaveBeenCalledTimes(3);
+  });
+
   it("renders AutoMerge label in English locale", async () => {
     const call = vi.fn().mockResolvedValueOnce(makeSettings({ auto_merge: true, windows: [] }));
 

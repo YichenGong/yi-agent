@@ -236,10 +236,10 @@ export function SettingsKanbanTab({
       setDefaultError(problem);
       return;
     }
-    if (
-      parsed === savedDefaultRef.current ||
-      parsed === lastRequestedDefaultRef.current
-    ) {
+    // 与「最新意图值」比较，而不是服务端确认值：写入还在路上时用户改回旧值
+    // 仍需排队补一次写，否则回执落地后服务端与输入框会悄悄分叉。
+    const effectiveDefault = lastRequestedDefaultRef.current ?? savedDefaultRef.current;
+    if (parsed === effectiveDefault) {
       setDefaultError(null);
       return;
     }
