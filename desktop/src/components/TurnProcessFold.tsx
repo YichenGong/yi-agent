@@ -5,7 +5,7 @@ import { prefersReducedMotion } from "../lib/prefersReducedMotion";
 import type { TurnTiming } from "../lib/turnProcessGroup";
 
 /**
- * 一整个回合的「可折叠执行过程」容器（experimental `collapsible_turn_process`）。
+ * 一整个回合的「可折叠执行过程」容器。
  *
  * 设计见 spec §3.5：
  * - 进行中：标题栏是一个脉动指示点 + 实时递增计时（`setInterval` 每 1s 刷新，
@@ -164,12 +164,21 @@ export function TurnProcessFold({
         )}
         <span className="min-w-0 truncate">{title}</span>
         {showStepsMeta && (
-          <span
-            data-turn-process-steps=""
-            className="shrink-0 text-base text-fg-faint transition-colors group-hover:text-fg"
-          >
-            {stepsMeta}
-          </span>
+          <>
+            <span
+              aria-hidden="true"
+              data-turn-process-meta-sep=""
+              className="shrink-0 text-fg-faint"
+            >
+              ·
+            </span>
+            <span
+              data-turn-process-steps=""
+              className="shrink-0 text-base text-fg-faint transition-colors group-hover:text-fg"
+            >
+              {stepsMeta}
+            </span>
+          </>
         )}
         <FoldChevron
           direction="right"
