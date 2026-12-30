@@ -1213,6 +1213,16 @@ pub struct ThreadFsReadBinaryResult {
     pub eof: bool,
 }
 
+/// `thread/fs/delete` 的响应。
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ThreadFsDeleteResult {
+    pub deleted: bool,
+    pub path: String,
+    pub is_dir: bool,
+}
+
 /// `thread/fs/move` 的响应。
 #[derive(Debug, Clone, Serialize, TS)]
 #[serde(rename_all = "camelCase")]

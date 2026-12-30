@@ -1,4 +1,4 @@
-//! `thread` 域的 fs 组：`thread/fs/{list,readText,writeText,readBinary,move,importExternal}`。
+//! `thread` 域的 fs 组：`thread/fs/{list,readText,writeText,readBinary,move,delete,importExternal}`。
 //!
 //! 除 `thread/fs/importExternal` 外，各方法都是**以 thread 的 cwd 为根的沙箱文件
 //! 操作**：根只从 `threadId` 经 [`thread_cwd`] 解析，绝不信任客户端传入的根路径。
@@ -18,8 +18,9 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use crate::protocol::{
-    RequestEnvelope, RequestId, RpcError, ThreadFsEntry, ThreadFsImportResult, ThreadFsListResult,
-    ThreadFsMoveResult, ThreadFsReadBinaryResult, ThreadFsReadTextResult, ThreadFsWriteTextResult,
+    RequestEnvelope, RequestId, RpcError, ThreadFsDeleteResult, ThreadFsEntry,
+    ThreadFsImportResult, ThreadFsListResult, ThreadFsMoveResult, ThreadFsReadBinaryResult,
+    ThreadFsReadTextResult, ThreadFsWriteTextResult,
 };
 use crate::rpc::{AppState, Flow};
 use crate::server::thread_cwd;
@@ -228,6 +229,7 @@ pub(crate) fn owns(method: &str) -> bool {
             | "thread/fs/writeText"
             | "thread/fs/readBinary"
             | "thread/fs/move"
+            | "thread/fs/delete"
             | "thread/fs/importExternal"
     )
 }
@@ -256,6 +258,9 @@ pub(crate) enum FsOp {
         source_path: String,
         target_dir: String,
         overwrite: bool,
+    },
+    Delete {
+        rel: String,
     },
     ImportExternal {
         source_paths: Vec<String>,
@@ -371,6 +376,14 @@ pub(crate) fn parse_op(method: &str, params: &Value) -> Result<FsOp, RpcError> {
                 target_dir,
                 overwrite,
             })
+        }
+        "thread/fs/delete" => {
+            let rel = obj
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::invalid_params("path required"))?
+                .to_string();
+            Ok(FsOp::Delete { rel })
         }
         "thread/fs/importExternal" => {
             let raw_paths = obj
@@ -958,6 +971,35 @@ pub(crate) fn move_inner(
     })
 }
 
+/// 永久删除 `root` 内的一项（文件、符号链接或目录）。
+///
+/// 路径经 [`resolve_confined_leaf`] 校验（拒绝 NUL、绝对路径、Windows 前缀、
+/// `..`、根目录本身以及父目录经符号链接逃逸），**不解引用末段**：末段是符号
+/// 链接时只删链接本体（`remove_file`），绝不跟随链接删除外部目标；只有真实
+/// 目录才 `remove_dir_all`（本身也会移除目录内的符号链接而不解引用）。
+pub(crate) fn delete_entry_inner(
+    root: &Path,
+    rel: &str,
+) -> Result<ThreadFsDeleteResult, FsRpcError> {
+    let (_canonical_root, leaf_abs, normalized) = resolve_confined_leaf(root, rel)?;
+    let meta = std::fs::symlink_metadata(&leaf_abs)
+        .map_err(|e| FsRpcError::invalid(format!("cannot access `{normalized}`: {e}")))?;
+    let is_dir = if meta.file_type().is_symlink() || !meta.is_dir() {
+        std::fs::remove_file(&leaf_abs)
+            .map_err(|e| FsRpcError::invalid(format!("failed to delete `{normalized}`: {e}")))?;
+        false
+    } else {
+        std::fs::remove_dir_all(&leaf_abs)
+            .map_err(|e| FsRpcError::invalid(format!("failed to delete `{normalized}`: {e}")))?;
+        true
+    };
+    Ok(ThreadFsDeleteResult {
+        deleted: true,
+        path: normalized,
+        is_dir,
+    })
+}
+
 /// 校验并提取源路径的文件名。
 ///
 /// 用调用方给的路径本身（而不是 canonicalize 之后的目标）：符号链接保留拖入
@@ -1277,6 +1319,7 @@ fn run_op(root: &Path, op: &FsOp) -> Result<Value, FsRpcError> {
             target_dir,
             overwrite,
         } => serde_json::to_value(move_inner(root, source_path, target_dir, *overwrite)?),
+        FsOp::Delete { rel } => serde_json::to_value(delete_entry_inner(root, rel)?),
         FsOp::ImportExternal {
             source_paths,
             target_dir,
@@ -2025,6 +2068,14 @@ mod tests {
             )
             .is_err()
         );
+        assert_eq!(
+            parse_op("thread/fs/delete", &json!({"path": "src/old.ts"})).unwrap(),
+            FsOp::Delete {
+                rel: "src/old.ts".into(),
+            }
+        );
+        assert!(parse_op("thread/fs/delete", &json!({})).is_err());
+        assert!(parse_op("thread/fs/delete", &json!({"path": 1})).is_err());
     }
 
     #[test]
@@ -2113,6 +2164,15 @@ mod tests {
                 "unexpected snake_case key {key}"
             );
         }
+
+        // `thread/fs/delete` 响应：camelCase `deleted` / `path` / `isDir`。
+        let deleted =
+            serde_json::to_value(delete_entry_inner(dir.path(), "dst/e.txt").unwrap()).unwrap();
+        assert_eq!(
+            deleted,
+            json!({"deleted": true, "path": "dst/e.txt", "isDir": false})
+        );
+        assert!(deleted.get("is_dir").is_none(), "unexpected snake_case key");
     }
 
     #[test]
@@ -2374,6 +2434,7 @@ mod tests {
             "thread/fs/writeText",
             "thread/fs/readBinary",
             "thread/fs/move",
+            "thread/fs/delete",
         ] {
             assert!(owns(m), "{m} must be owned");
         }
@@ -2810,5 +2871,43 @@ mod tests {
             err.message
         );
         assert!(outside.path().join("x").exists());
+    }
+
+    #[test]
+    fn delete_entry_removes_file_and_dir_and_keeps_symlink_target() {
+        let ws = tempfile::TempDir::new().unwrap();
+        let outside = tempfile::TempDir::new().unwrap();
+        let outside_file = outside.path().join("keep.txt");
+        std::fs::write(&outside_file, "safe").unwrap();
+
+        std::fs::write(ws.path().join("a.txt"), "hi").unwrap();
+        std::fs::create_dir_all(ws.path().join("nested/sub")).unwrap();
+        std::fs::write(ws.path().join("nested/sub/b.txt"), "bye").unwrap();
+
+        let file_res = delete_entry_inner(ws.path(), "a.txt").unwrap();
+        assert!(file_res.deleted);
+        assert_eq!(file_res.path, "a.txt");
+        assert!(!file_res.is_dir);
+        assert!(!ws.path().join("a.txt").exists());
+
+        let dir_res = delete_entry_inner(ws.path(), "nested").unwrap();
+        assert!(dir_res.deleted);
+        assert_eq!(dir_res.path, "nested");
+        assert!(dir_res.is_dir);
+        assert!(!ws.path().join("nested").exists());
+
+        assert!(delete_entry_inner(ws.path(), "").is_err());
+        assert!(delete_entry_inner(ws.path(), "../escape").is_err());
+
+        #[cfg(unix)]
+        {
+            let link = ws.path().join("ext-link.txt");
+            std::os::unix::fs::symlink(&outside_file, &link).unwrap();
+            let link_res = delete_entry_inner(ws.path(), "ext-link.txt").unwrap();
+            assert!(link_res.deleted);
+            assert!(!link_res.is_dir);
+            assert!(std::fs::symlink_metadata(&link).is_err());
+            assert!(outside_file.exists());
+        }
     }
 }

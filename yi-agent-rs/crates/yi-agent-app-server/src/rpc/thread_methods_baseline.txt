@@ -3,6 +3,7 @@ thread/compact
 thread/context/read
 thread/delete
 thread/fork
+thread/fs/delete
 thread/fs/importExternal
 thread/fs/list
 thread/fs/move
