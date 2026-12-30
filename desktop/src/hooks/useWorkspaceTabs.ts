@@ -12,6 +12,9 @@
  *   `preview` / `side_chat`）打开时复用已有标签：当前是 `new_tab` 就原地
  *   替换，已有同名单例就激活它并顺手去掉当前这个冗余的 `new_tab`。
  * - 文件标签按 `path` 去重（同路径只聚焦、不重复开）；标题取路径的 basename。
+ * - 文件标签可带 `preview: true`（单击预览）：同一时刻最多一个干净预览标签，
+ *   下一次单击在其位置原地替换（新 `id`）；双击或编辑（dirty）时自动固定。
+ *   当前激活的是 `files` 时，打开文件会把它原地替换成 `file`。
  * - 关闭当前标签后激活右邻居，没有右邻居则激活左邻居；关掉最后一个标签时
  *   替换成一个全新的 `new_tab`，右栏永不塌成空白。
  */
@@ -28,7 +31,22 @@ export type SingletonTabKind =
 export type WorkspaceTab =
   | { id: string; kind: "new_tab" }
   | { id: string; kind: SingletonTabKind }
-  | { id: string; kind: "file"; path: string; title: string; dirty?: boolean };
+  | {
+      id: string;
+      kind: "file";
+      path: string;
+      title: string;
+      dirty?: boolean;
+      /** 临时预览标签（单击打开，最多一个，可被下一次单击原地替换）。 */
+      preview?: boolean;
+    };
+
+type FileTab = Extract<WorkspaceTab, { kind: "file" }>;
+
+/** 打开文件标签的选项：`preview: true` 为单击预览，默认 `false`（固定标签）。 */
+export interface OpenFileTabOptions {
+  preview?: boolean;
+}
 
 export interface ThreadWorkspaceState {
   tabs: WorkspaceTab[];
@@ -79,6 +97,23 @@ export function openSingletonTab(
   const existing = state.tabs.find((tab) => tab.kind === kind);
   const active = state.tabs.find((tab) => tab.id === state.activeTabId);
 
+  // 已有文件标签时，「文件」入口直接聚焦文件标签（分栏宿主常驻目录树，
+  // 不再需要单独的 `files` 标签）。优先当前激活的，否则取最后一个文件标签。
+  if (kind === "files") {
+    const fileTabs = state.tabs.filter((tab): tab is FileTab => tab.kind === "file");
+    if (fileTabs.length > 0) {
+      const target = active?.kind === "file" ? active : fileTabs[fileTabs.length - 1];
+      if (active?.kind === "new_tab") {
+        return {
+          tabs: state.tabs.filter((tab) => tab.id !== active.id),
+          activeTabId: target.id,
+        };
+      }
+      if (state.activeTabId === target.id) return state;
+      return { tabs: state.tabs, activeTabId: target.id };
+    }
+  }
+
   if (existing) {
     if (active?.kind === "new_tab") {
       return {
@@ -101,18 +136,32 @@ export function openSingletonTab(
 }
 
 /**
- * 打开文件标签：同路径已打开就聚焦已有标签，否则追加一个 `kind: "file"`
- * 标签（`title` 为 basename）并激活。
+ * 打开文件标签：
+ * - 同路径已打开：聚焦已有标签；`preview: false` 会把预览标签原地升级为固定，
+ *   已固定的标签不会被 `preview: true` 降级。
+ * - 当前激活的是 `files`：原地替换该标签（不留冗余的「文件」标签）。
+ * - 请求 `preview: true` 且存在干净（未 dirty）的预览标签：在其原数组位置原地
+ *   替换为新标签（分配新 `id`，让 React 干净卸载旧 `FileTabPane`）。
+ * - 其他情况：追加到末尾并激活。
  */
 export function openFileTab(
   state: ThreadWorkspaceState,
   path: string,
+  options?: OpenFileTabOptions,
 ): ThreadWorkspaceState {
+  const preview = Boolean(options?.preview);
   const existing = state.tabs.find(
-    (tab): tab is Extract<WorkspaceTab, { kind: "file" }> =>
-      tab.kind === "file" && tab.path === path,
+    (tab): tab is FileTab => tab.kind === "file" && tab.path === path,
   );
   if (existing) {
+    if (!preview && existing.preview) {
+      return {
+        tabs: state.tabs.map((tab) =>
+          tab.id === existing.id ? { ...existing, preview: false } : tab,
+        ),
+        activeTabId: existing.id,
+      };
+    }
     if (state.activeTabId === existing.id) return state;
     return { tabs: state.tabs, activeTabId: existing.id };
   }
@@ -122,8 +171,45 @@ export function openFileTab(
     kind: "file",
     path,
     title: basename(path),
+    preview,
   };
+  const active = state.tabs.find((tab) => tab.id === state.activeTabId);
+  if (active?.kind === "files") {
+    return {
+      tabs: state.tabs.map((tab) => (tab.id === active.id ? opened : tab)),
+      activeTabId: opened.id,
+    };
+  }
+  if (preview) {
+    const reusable = state.tabs.find(
+      (tab) => tab.kind === "file" && tab.preview === true && !tab.dirty,
+    );
+    if (reusable) {
+      return {
+        tabs: state.tabs.map((tab) => (tab.id === reusable.id ? opened : tab)),
+        activeTabId: opened.id,
+      };
+    }
+  }
   return { tabs: [...state.tabs, opened], activeTabId: opened.id };
+}
+
+/**
+ * 将预览标签固定（`preview: false`）；未知标签、非文件标签或已固定时
+ * 原样返回（同一引用）。
+ */
+export function pinFileTab(
+  state: ThreadWorkspaceState,
+  tabId: string,
+): ThreadWorkspaceState {
+  const target = state.tabs.find((tab) => tab.id === tabId);
+  if (!target || target.kind !== "file" || !target.preview) return state;
+  return {
+    tabs: state.tabs.map((tab) =>
+      tab.id === tabId ? { ...target, preview: false } : tab,
+    ),
+    activeTabId: state.activeTabId,
+  };
 }
 
 /** 激活指定标签；标签不存在或已经激活时原样返回。 */
@@ -207,10 +293,14 @@ export function setFileTabDirty(
 ): ThreadWorkspaceState {
   const target = state.tabs.find((tab) => tab.id === tabId);
   if (!target || target.kind !== "file") return state;
-  if (Boolean(target.dirty) === dirty) return state;
+  // dirty 时自动固定预览标签：预览槽位永不滞留未保存草稿。
+  const pin = dirty && Boolean(target.preview);
+  if (Boolean(target.dirty) === dirty && !pin) return state;
 
   return {
-    tabs: state.tabs.map((tab) => (tab.id === tabId ? { ...target, dirty } : tab)),
+    tabs: state.tabs.map((tab) =>
+      tab.id === tabId ? { ...target, dirty, ...(pin ? { preview: false } : {}) } : tab,
+    ),
     activeTabId: state.activeTabId,
   };
 }
@@ -283,7 +373,9 @@ export interface UseWorkspaceTabsResult {
   activeTab: WorkspaceTab;
   openNewTab: () => void;
   openSingletonTab: (kind: SingletonTabKind) => void;
-  openFileTab: (path: string) => void;
+  openFileTab: (path: string, options?: OpenFileTabOptions) => void;
+  /** 固定指定预览文件标签（`preview: false`）。 */
+  pinFileTab: (tabId: string) => void;
   activateTab: (tabId: string) => void;
   closeTab: (tabId: string) => void;
   setFileTabDirty: (tabId: string, dirty: boolean) => void;
@@ -340,7 +432,12 @@ export function useWorkspaceTabs(
     [apply],
   );
   const addFileTab = useCallback(
-    (path: string) => apply((current) => openFileTab(current, path)),
+    (path: string, options?: OpenFileTabOptions) =>
+      apply((current) => openFileTab(current, path, options)),
+    [apply],
+  );
+  const pinFile = useCallback(
+    (tabId: string) => apply((current) => pinFileTab(current, tabId)),
     [apply],
   );
   const focusTab = useCallback(
@@ -389,6 +486,7 @@ export function useWorkspaceTabs(
     openNewTab: addNewTab,
     openSingletonTab: addSingletonTab,
     openFileTab: addFileTab,
+    pinFileTab: pinFile,
     activateTab: focusTab,
     closeTab: removeTab,
     setFileTabDirty: markFileDirty,

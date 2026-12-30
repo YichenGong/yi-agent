@@ -60,6 +60,10 @@ export interface FileTabViewProps {
    * 标签条的「保存并关闭」先 `await` 它返回 `true` 再真正关闭标签。
    */
   registerSaveHandler?: (handler: FileSaveHandler | null) => void;
+  /** 分栏模式下右侧文件目录是否展开；仅影响工具栏切换按钮的按下态。 */
+  fileTreeOpen?: boolean;
+  /** 传入时在工具栏最右侧渲染文件目录切换按钮，点击时回调。 */
+  onToggleFileTree?: () => void;
 }
 
 const TOOLBAR_BUTTON =
@@ -213,6 +217,8 @@ export function FileTabView({
   call,
   onDirtyChange,
   registerSaveHandler,
+  fileTreeOpen,
+  onToggleFileTree,
 }: FileTabViewProps) {
   const { t } = useI18n();
   const kind: FileViewerKind = classifyFileKind(path);
@@ -726,6 +732,37 @@ export function FileTabView({
     <div data-file-tab="" data-kind={kind} className="flex min-h-0 flex-1 flex-col">
       <FileToolbar path={path} fileSize={toolbarFileSize}>
         {toolbarControls}
+        {onToggleFileTree && (
+          <button
+            type="button"
+            data-toggle-file-tree=""
+            aria-pressed={Boolean(fileTreeOpen)}
+            aria-label={t(
+              fileTreeOpen ? "app.files.toggleTree.hide" : "app.files.toggleTree.show",
+            )}
+            title={t(
+              fileTreeOpen ? "app.files.toggleTree.hide" : "app.files.toggleTree.show",
+            )}
+            className={
+              fileTreeOpen
+                ? "rounded px-1.5 py-0.5 bg-accent-soft text-accent-fg transition-colors hover:bg-raised disabled:cursor-not-allowed disabled:opacity-40 motion-reduce:transition-none"
+                : TOOLBAR_BUTTON
+            }
+            onClick={onToggleFileTree}
+          >
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              className="h-3.5 w-3.5"
+            >
+              <rect x="2" y="2.5" width="12" height="11" rx="1.5" />
+              <line x1="10" y1="2.5" x2="10" y2="13.5" />
+            </svg>
+          </button>
+        )}
       </FileToolbar>
 
       {confirmReload && dirty && (

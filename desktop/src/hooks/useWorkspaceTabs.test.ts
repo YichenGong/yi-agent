@@ -17,6 +17,7 @@ import {
   openFileTab,
   openNewTab,
   openSingletonTab,
+  pinFileTab,
   remapFileTabPathsInState,
   removeSingletonTab,
   removeSingletonTabEverywhere,
@@ -95,11 +96,20 @@ describe("openSingletonTab", () => {
     expect(refocused.activeTabId).toBe(filesId);
 
     // Active tab is not a launcher: focus the existing singleton without removing anything.
-    const withFile = openFileTab(filesState, "docs/README.md");
-    const fileId = withFile.activeTabId;
-    const focusedFiles = openSingletonTab(withFile, "files");
-    expect(focusedFiles.tabs.map((t) => t.id)).toEqual([filesId, fileId]);
+    const withSubagents = openSingletonTab(filesState, "subagents");
+    const focusedFiles = openSingletonTab(withSubagents, "files");
+    expect(focusedFiles.tabs.map((t) => t.id)).toEqual([
+      filesId,
+      withSubagents.tabs[1].id,
+    ]);
     expect(focusedFiles.activeTabId).toBe(filesId);
+
+    // A file tab exists: the files entry focuses that file tab instead of opening files.
+    const withFile = openNewTab(openFileTab(filesState, "docs/README.md"));
+    const fileId = withFile.tabs[0].id;
+    const focusedFile = openSingletonTab(withFile, "files");
+    expect(focusedFile.tabs.map((t) => t.kind)).toEqual(["file"]);
+    expect(focusedFile.activeTabId).toBe(fileId);
   });
 });
 
@@ -152,24 +162,24 @@ describe("activateTab", () => {
 
 describe("closeTab", () => {
   it("activates the right neighbor, else the left neighbor", () => {
-    const files = openSingletonTab(createInitialWorkspaceState(), "files");
-    const withA = openFileTab(files, "a.ts");
+    const base = openSingletonTab(createInitialWorkspaceState(), "subagents");
+    const withA = openFileTab(base, "a.ts");
     const withB = openFileTab(withA, "b.ts");
-    const [filesTab, aTab, bTab] = withB.tabs;
+    const [baseTab, aTab, bTab] = withB.tabs;
 
     // Close the active middle tab: right neighbor wins.
     const onA = activateTab(withB, aTab.id);
     const closedMiddle = closeTab(onA, aTab.id);
-    expect(closedMiddle.tabs.map((t) => t.id)).toEqual([filesTab.id, bTab.id]);
+    expect(closedMiddle.tabs.map((t) => t.id)).toEqual([baseTab.id, bTab.id]);
     expect(closedMiddle.activeTabId).toBe(bTab.id);
 
     // Close the active rightmost tab: falls back to the left neighbor.
     const closedRightmost = closeTab(withB, bTab.id);
-    expect(closedRightmost.tabs.map((t) => t.id)).toEqual([filesTab.id, aTab.id]);
+    expect(closedRightmost.tabs.map((t) => t.id)).toEqual([baseTab.id, aTab.id]);
     expect(closedRightmost.activeTabId).toBe(aTab.id);
 
     // Closing a non-active tab keeps the active tab unchanged.
-    const closedBackground = closeTab(withB, filesTab.id);
+    const closedBackground = closeTab(withB, baseTab.id);
     expect(closedBackground.tabs.map((t) => t.id)).toEqual([aTab.id, bTab.id]);
     expect(closedBackground.activeTabId).toBe(bTab.id);
 
@@ -256,8 +266,8 @@ describe("remapFileTabPathsInState", () => {
 
 describe("setFileTabDirty", () => {
   it("marks only the target file tab dirty without mutating other tabs", () => {
-    const files = openSingletonTab(createInitialWorkspaceState(), "files");
-    const withReadme = openFileTab(files, "docs/README.md");
+    const base = openSingletonTab(createInitialWorkspaceState(), "subagents");
+    const withReadme = openFileTab(base, "docs/README.md");
     const state = openFileTab(withReadme, "src/main.ts");
     const readme = state.tabs[1];
 
@@ -598,5 +608,118 @@ describe("side_chat singleton tab", () => {
     const cleaned = removeSingletonTabEverywhere(buckets, "side_chat");
     expect(cleaned.get("t1")?.tabs.some((t) => t.kind === "side_chat")).toBe(false);
     expect(cleaned.get("t2")?.tabs.some((t) => t.kind === "side_chat")).toBe(false);
+  });
+});
+
+describe("preview and pin file tabs", () => {
+  it("replaces active files tab in place on first file open", () => {
+    const withFiles = openSingletonTab(createInitialWorkspaceState(), "files");
+    const opened = openFileTab(withFiles, "src/a.ts", { preview: true });
+    expect(opened.tabs).toHaveLength(1);
+    expect(opened.tabs[0]).toMatchObject({
+      kind: "file",
+      path: "src/a.ts",
+      title: "a.ts",
+      preview: true,
+    });
+    expect(opened.activeTabId).toBe(opened.tabs[0].id);
+  });
+
+  it("reuses a clean preview tab in place with a fresh id", () => {
+    let state = openSingletonTab(createInitialWorkspaceState(), "subagents");
+    state = openFileTab(state, "src/a.ts", { preview: true });
+    const firstPreviewId = state.activeTabId;
+    state = openFileTab(state, "src/b.ts", { preview: false });
+    state = openFileTab(state, "src/c.ts", { preview: true });
+
+    expect(state.tabs.map((t) => (t.kind === "file" ? t.path : t.kind))).toEqual([
+      "subagents",
+      "src/c.ts",
+      "src/b.ts",
+    ]);
+    const replaced = state.tabs[1];
+    expect(replaced.kind === "file" && replaced.preview).toBe(true);
+    expect(replaced.id).not.toBe(firstPreviewId);
+    expect(state.activeTabId).toBe(replaced.id);
+  });
+
+  it("upgrades preview tab on double-click open and does not downgrade pinned tab", () => {
+    let state = openFileTab(createInitialWorkspaceState(), "src/a.ts", { preview: true });
+    const tabId = state.activeTabId;
+    state = openFileTab(state, "src/a.ts", { preview: false });
+    expect(state.activeTabId).toBe(tabId);
+    expect(state.tabs.find((t) => t.id === tabId)).toMatchObject({ preview: false });
+
+    const afterSingleClick = openFileTab(state, "src/a.ts", { preview: true });
+    expect(afterSingleClick).toBe(state);
+  });
+
+  it("pins a preview tab via pinFileTab and automatically on dirty", () => {
+    let state = openFileTab(createInitialWorkspaceState(), "src/a.ts", { preview: true });
+    const previewId = state.activeTabId;
+    const pinned = pinFileTab(state, previewId);
+    expect(pinned.tabs.find((t) => t.id === previewId)).toMatchObject({ preview: false });
+    expect(pinFileTab(pinned, previewId)).toBe(pinned);
+
+    const dirtyState = setFileTabDirty(state, previewId, true);
+    expect(dirtyState.tabs.find((t) => t.id === previewId)).toMatchObject({
+      dirty: true,
+      preview: false,
+    });
+    const nextPreview = openFileTab(dirtyState, "src/b.ts", { preview: true });
+    expect(nextPreview.tabs.filter((t) => t.kind === "file")).toHaveLength(2);
+  });
+
+  it("pinFileTab is a no-op for unknown and non-file tabs", () => {
+    const withSingleton = openSingletonTab(createInitialWorkspaceState(), "files");
+    expect(pinFileTab(withSingleton, withSingleton.activeTabId)).toBe(withSingleton);
+    expect(pinFileTab(withSingleton, "missing-tab")).toBe(withSingleton);
+  });
+
+  it("focuses existing file tab when opening files singleton from launcher", () => {
+    let state = openSingletonTab(createInitialWorkspaceState(), "files");
+    state = openFileTab(state, "src/a.ts", { preview: false });
+    const fileId = state.activeTabId;
+    state = openNewTab(state);
+    const next = openSingletonTab(state, "files");
+    expect(next.tabs.some((t) => t.kind === "files")).toBe(false);
+    expect(next.tabs.some((t) => t.kind === "new_tab")).toBe(false);
+    expect(next.activeTabId).toBe(fileId);
+  });
+
+  it("openSingletonTab files activates the last file tab when no file tab is active", () => {
+    let state = openSingletonTab(createInitialWorkspaceState(), "files");
+    state = openFileTab(state, "src/a.ts", { preview: false });
+    state = openFileTab(state, "src/b.ts", { preview: false });
+    const lastFileId = state.activeTabId;
+    state = openNewTab(state);
+    const next = openSingletonTab(state, "files");
+    expect(next.tabs.some((t) => t.kind === "files")).toBe(false);
+    expect(next.tabs.some((t) => t.kind === "new_tab")).toBe(false);
+    expect(next.activeTabId).toBe(lastFileId);
+  });
+
+  it("preserves preview flag during remapFileTabPathsInState", () => {
+    const state = openFileTab(createInitialWorkspaceState(), "src/a.ts", { preview: true });
+    const remapped = remapFileTabPathsInState(state, "src/a.ts", "lib/a.ts");
+    const fileTab = remapped.tabs.find((t) => t.kind === "file");
+    expect(fileTab).toMatchObject({ path: "lib/a.ts", title: "a.ts", preview: true });
+  });
+
+  it("exposes preview open and pin through the hook actions", () => {
+    const { result } = renderHook(() => useWorkspaceTabs("thread-preview-actions"));
+
+    act(() => result.current.openSingletonTab("files"));
+    act(() => result.current.openFileTab("src/a.ts", { preview: true }));
+    expect(result.current.tabs.map((t) => t.kind)).toEqual(["file"]);
+    expect(result.current.activeTab).toMatchObject({ kind: "file", preview: true });
+    const previewId = result.current.activeTab.id;
+
+    act(() => result.current.pinFileTab(previewId));
+    expect(result.current.activeTab).toMatchObject({ kind: "file", preview: false });
+
+    act(() => result.current.openFileTab("src/b.ts", { preview: true }));
+    expect(result.current.tabs.filter((t) => t.kind === "file")).toHaveLength(2);
+    expect(result.current.activeTab).toMatchObject({ kind: "file", path: "src/b.ts", preview: true });
   });
 });

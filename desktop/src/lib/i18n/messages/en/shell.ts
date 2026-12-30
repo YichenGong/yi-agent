@@ -179,6 +179,9 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "app.files.overwrite.confirm": "Replace",
   "app.files.overwrite.cancel": "Cancel",
   "app.files.dnd.errorDismiss": "Dismiss error",
+  "app.files.toggleTree.show": "Show file tree",
+  "app.files.toggleTree.hide": "Hide file tree",
+  "app.files.resizeTreeAria": "Resize file tree",
 
   // ══════════════════════════════════════════════════════════════════════════
   // app.preview.* — Live Stage (Settings → Features `live_stage_enabled`, off by default)

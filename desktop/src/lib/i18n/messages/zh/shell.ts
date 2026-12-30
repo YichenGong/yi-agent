@@ -197,6 +197,9 @@ export const zhShell = {
   "app.files.overwrite.confirm": "覆盖",
   "app.files.overwrite.cancel": "取消",
   "app.files.dnd.errorDismiss": "关闭错误提示",
+  "app.files.toggleTree.show": "显示文件目录",
+  "app.files.toggleTree.hide": "隐藏文件目录",
+  "app.files.resizeTreeAria": "调整文件目录宽度",
 
   // ══════════════════════════════════════════════════════════════════════════
   // app.preview.* —— 实时演播台（设置 → 特色功能 `live_stage_enabled`，默认关闭）

@@ -65,9 +65,13 @@ function renderPane(
     threadId: string;
     onOpenFile: (path: string) => void;
     onEntryMoved: (fromPath: string, toPath: string) => void;
+    activeFilePath: string | null;
+    onPinFile: (path: string) => void;
+    compact: boolean;
   }> = {},
 ) {
   const onOpenFile = overrides.onOpenFile ?? vi.fn();
+  const onPinFile = overrides.onPinFile ?? vi.fn();
   const view = render(
     <I18nProvider language="en">
       <FileExplorerPane
@@ -75,10 +79,13 @@ function renderPane(
         call={call}
         onOpenFile={onOpenFile}
         onEntryMoved={overrides.onEntryMoved}
+        activeFilePath={overrides.activeFilePath}
+        onPinFile={overrides.onPinFile ? onPinFile : undefined}
+        compact={overrides.compact}
       />
     </I18nProvider>,
   );
-  return { onOpenFile, container: view.container };
+  return { onOpenFile, onPinFile, container: view.container };
 }
 
 /** 树里按可访问名定位行按钮（按钮名含图标、文件名与体积）。 */
@@ -451,6 +458,86 @@ describe("FileExplorerPane", () => {
     renderPane(call);
     const nameNode = await screen.findByText("project");
     expect(nameNode.getAttribute("title")).toBe("/Users/me/project");
+  });
+
+  // ---- 高亮当前文件 / 双击固定 / 紧凑顶栏 ----------------------------------
+
+  it("marks only the activeFilePath file row with data-fs-active and aria-current, and pins on double click", async () => {
+    const { call } = makeBackend({
+      "": [entry("README.md", false), entry("zeta.txt", false), entry("src", true)],
+    });
+    const onOpenFile = vi.fn();
+    const onPinFile = vi.fn();
+    const { container } = renderPane(call, {
+      activeFilePath: "README.md",
+      onOpenFile,
+      onPinFile,
+    });
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(3));
+
+    const active = rowByPath(container, "README.md");
+    expect(active.getAttribute("data-fs-active")).toBe("true");
+    expect(active.getAttribute("aria-current")).toBe("true");
+    expect(active.className).toContain("bg-accent-soft");
+    expect(active.className).toContain("font-medium");
+    expect(active.className).toContain("text-accent-fg");
+
+    for (const path of ["zeta.txt", "src"]) {
+      const other = rowByPath(container, path);
+      expect(other.hasAttribute("data-fs-active")).toBe(false);
+      expect(other.hasAttribute("aria-current")).toBe(false);
+    }
+
+    fireEvent.doubleClick(active);
+    expect(onPinFile).toHaveBeenCalledTimes(1);
+    expect(onPinFile).toHaveBeenCalledWith("README.md");
+  });
+
+  it("does not flag a directory row active even when activeFilePath equals its path, nor pin on double click", async () => {
+    const { call } = makeBackend({ "": [entry("docs", true)] });
+    const onPinFile = vi.fn();
+    const { container } = renderPane(call, { activeFilePath: "docs", onPinFile });
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(1));
+
+    const dir = rowByPath(container, "docs");
+    expect(dir.hasAttribute("data-fs-active")).toBe(false);
+    expect(dir.hasAttribute("aria-current")).toBe(false);
+
+    fireEvent.doubleClick(dir);
+    expect(onPinFile).not.toHaveBeenCalled();
+  });
+
+  it("swallows a double click right after a drag on the same row", async () => {
+    const backend = makeDndBackend({
+      "": [entry("a.txt", false), entry("b.txt", false), entry("docs", true)],
+      docs: [],
+    });
+    const onPinFile = vi.fn();
+    const { container } = renderPane(backend.call, { onPinFile });
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(3));
+
+    // 拖到非法落点（自身所在目录）：越过阈值成拖，但不触发 move。
+    const layout = layoutTree(container);
+    const offset = layout.pointOn("a.txt");
+    dragTo(layout, "a.txt", { x: offset.x + 10, y: offset.y });
+    // 被拖行紧跟的 dblclick 被吞。
+    fireEvent.doubleClick(rowByPath(container, "a.txt"));
+    expect(onPinFile).not.toHaveBeenCalled();
+
+    // 抑制只针对被拖的那一行：另一行双击照常固定。
+    fireEvent.doubleClick(rowByPath(container, "b.txt"));
+    expect(onPinFile).toHaveBeenCalledTimes(1);
+    expect(onPinFile).toHaveBeenCalledWith("b.txt");
+  });
+
+  it("hides the root basename label in compact mode but keeps filter, hidden toggle and refresh", async () => {
+    const { call } = makeBackend({ "": [entry("README.md", false)] }, "/Users/me/project");
+    renderPane(call, { compact: true });
+    await waitFor(() => expect(screen.getByText("README.md")).toBeTruthy());
+    expect(screen.queryByText("project")).toBeNull();
+    expect(screen.getByRole("searchbox")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Show hidden files" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Refresh" })).toBeTruthy();
   });
 
   // ---- 拖放（Pointer Events 内部拖拽 + 窗口级外部拖入） ----------------------
