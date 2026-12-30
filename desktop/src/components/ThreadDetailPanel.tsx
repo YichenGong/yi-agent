@@ -33,7 +33,7 @@ import { SubagentStatusIcon } from "./SubagentStatusIcon";
 import { ProcessStatusIcon } from "./ProcessStatusIcon";
 import type { SubagentRow } from "../lib/subagents";
 import { activeProcessCount, aggregateProcessStatus } from "../lib/processes";
-import type { ProcessInfo } from "../lib/protocol";
+import type { ProcessInfo, ThreadFsEntry } from "../lib/protocol";
 import {
   clampPanelWidth,
   loadPanelWidth,
@@ -44,7 +44,7 @@ import {
   loadFileTreeWidth,
   saveFileTreeWidth,
 } from "../lib/fileTreeWidth";
-import type { ComponentProps } from "react";
+import type { ComponentProps, RefObject } from "react";
 import { useI18n, type MessageKey, type TranslateFn } from "../lib/i18n";
 import { InferencePanel } from "./InferencePanel";
 import type { ThreadTelemetrySnapshot } from "../lib/inferenceTelemetry";
@@ -209,6 +209,9 @@ export function ThreadDetailPanel({
   sideChatProps,
   onOpenSideChat,
   onCloseSideChat,
+  mainDropTargetRef,
+  onMainSessionDragOverChange,
+  onDropToMainSession,
 }: {
   workspaceTabs: UseWorkspaceTabsResult;
   /** 当前会话 id（`thread/fs/*` 以它的 cwd 为根）。 */
@@ -280,6 +283,12 @@ export function ThreadDetailPanel({
   onOpenSideChat?: () => void;
   /** 关闭 `side_chat` 标签时回调（宿主据此收掉旁支会话）。 */
   onCloseSideChat?: () => void;
+  /** 主会话可投放区域的元素引用；侧栏文件树拖入其中时高亮并松手转为附件。 */
+  mainDropTargetRef?: RefObject<HTMLElement | null>;
+  /** 文件树拖拽悬停主会话投放区时回调（用于联动输入框高亮）。 */
+  onMainSessionDragOverChange?: (active: boolean) => void;
+  /** 文件树条目拖到主会话投放区松手时回调；`rootPath` 是工作区绝对根路径。 */
+  onDropToMainSession?: (entry: ThreadFsEntry, rootPath: string) => void;
 }) {
   const { t } = useI18n();
   const {
@@ -884,6 +893,12 @@ export function ThreadDetailPanel({
                 onEntryMoved={(fromPath, toPath) =>
                   workspaceTabs.remapFileTabPaths(threadId, fromPath, toPath)
                 }
+                onEntryDeleted={(path, isDir) =>
+                  workspaceTabs.closeFileTabsByPath(threadId, path, isDir)
+                }
+                mainDropTargetRef={mainDropTargetRef}
+                onMainSessionDragOverChange={onMainSessionDragOverChange}
+                onDropToMainSession={onDropToMainSession}
               />
             </div>
           </div>
