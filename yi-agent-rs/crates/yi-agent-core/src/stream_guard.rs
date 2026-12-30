@@ -402,6 +402,19 @@ mod tests {
 
         // A 3-byte prefix shifts every window drain off a char boundary.
         assert_eq!(guard.observe(&text("中")), None);
+        let mut total_bytes = "中".len();
+
+        // Fill past repeat_window_bytes with non-repeating multibyte UTF-8 so
+        // the `buf.drain(..excess)` path provably runs on byte offsets that
+        // may split a codepoint, without tripping the guard.
+        let mut filler = 0usize;
+        while total_bytes <= cfg.repeat_window_bytes {
+            let chunk = format!("中文第{filler}行😀\n");
+            assert_eq!(guard.observe(&text(&chunk)), None);
+            total_bytes += chunk.len();
+            filler += 1;
+        }
+        assert!(total_bytes > cfg.repeat_window_bytes);
 
         let cycle = ["中文测试", "😀", "😀"];
         let cycle_bytes: usize = cycle.iter().map(|part| part.len()).sum();
@@ -416,8 +429,6 @@ mod tests {
                 }
             }
         }
-        // 300 cycles push the buffer past repeat_window_bytes, so the window
-        // truncation path runs on byte slices that may begin mid-codepoint.
         match trip.expect("repeating multibyte stream must trip") {
             StreamGuardTrip::RepetitionLoop {
                 channel,
