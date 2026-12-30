@@ -1173,7 +1173,12 @@ async fn cancel_card_interrupts_the_active_session_attached_to_the_card() {
         .to_string(),
     )
     .await;
-    let v = read_response(&mut h, 22).await;
+    // 用 `read_matching_keep` 而不是 `read_response`：handler 先 `try_send` 投
+    // 中断、再写 id 22 的应答，所以 `turn/completed` 可能先到；`read_response`
+    // 会把先到的通知丢掉，后面就永远等不到它。
+    let v = h
+        .read_matching_keep(256, |v| v.get("id") == Some(&serde_json::json!(22)))
+        .await;
     let _ = board.received();
 
     assert!(v.get("error").is_none(), "{v}");
