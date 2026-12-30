@@ -37,6 +37,18 @@ async fn call_delegation_tool(
     tool.call(args).await
 }
 
+/// Concatenated text blocks of a tool result, for assertions on its output.
+fn tool_result_text(result: &yi_agent_core::ToolResult) -> String {
+    result
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            yi_agent_core::ContentBlock::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The five tools a root agent needs to delegate.
 const DELEGATION_TOOLS: [&str; 5] = [
     "spawn_agent",
@@ -298,7 +310,11 @@ async fn a_non_git_cwd_attaches_in_place_with_the_delegation_tools() {
 
     let attached = Arc::new(outcome.expect("a plain directory attaches as an in-place root"));
     assert_eq!(
-        attached.workspace_root, attached.project_root,
+        attached.workspace_root,
+        attached
+            .project_root
+            .canonicalize()
+            .expect("the project path canonicalizes"),
         "a non-git project has no checkout to move the root into"
     );
     let binding = RuntimeBinding::managed(
@@ -337,7 +353,11 @@ async fn a_non_git_cwd_attaches_in_place_with_the_delegation_tools() {
     }
 
     assert_eq!(
-        attached.workspace_root, attached.project_root,
+        attached.workspace_root,
+        attached
+            .project_root
+            .canonicalize()
+            .expect("the project path canonicalizes"),
         "an in-place root is the project directory itself"
     );
     // Activation must still work: this is what the thread's first turn does,
@@ -388,6 +408,187 @@ async fn a_non_git_cwd_attaches_in_place_with_the_delegation_tools() {
     assert!(
         refusal.contains("coding_requires_git"),
         "the refusal must be actionable, got {refusal:?}"
+    );
+}
+
+/// A conversation whose cwd is a git subdirectory must anchor its builtin
+/// tools on that subdirectory, not on the outer repository root.
+#[tokio::test(flavor = "multi_thread")]
+async fn runtime_tooling_in_a_git_subdirectory_anchors_tools_to_the_subdirectory() {
+    let repo = tempfile::TempDir::new().unwrap();
+    let runtime = tempfile::TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    let subdir = repo.path().join("nested").join("ws_case");
+    std::fs::create_dir_all(&subdir).unwrap();
+
+    let mut cfg = test_config();
+    cfg.workdir = subdir.clone();
+
+    let attached = Arc::new(
+        yi_agent_subagent::attach::attach_project_runtime(
+            &cfg,
+            runtime.path().to_path_buf(),
+            &isolated_models_path(runtime.path()),
+        )
+        .expect("a git subdirectory must attach"),
+    );
+    let expected_repo = repo.path().canonicalize().unwrap();
+    let expected_subdir = subdir.canonicalize().unwrap();
+    assert_eq!(
+        attached.attached_root.workspace.repository_root, expected_repo,
+        "repository_root must still identify the outer git repository"
+    );
+    assert_eq!(
+        attached.workspace_root, expected_subdir,
+        "workspace_root must stay at the attached subdirectory"
+    );
+
+    let binding = RuntimeBinding::managed(
+        &cfg,
+        runtime.path().to_path_buf(),
+        isolated_models_path(runtime.path()),
+        Arc::clone(&attached),
+    );
+    let root = ThreadRoot::from_handle(binding, attached.attached_root.clone());
+    let tooling = build_runtime_tooling(
+        &cfg,
+        &root,
+        "thread-subdir",
+        yi_agent_core::autonomy::YoloSwitch::new(false),
+        test_theme(),
+        &crate::server::SessionAssembleContext::default(),
+        "proj-subdir".to_string(),
+        crate::lead::LeadInbox::new(),
+        crate::lead::LeadActionInbox::new(),
+        &crate::test_support::empty_workspace_index(),
+        Some(&crate::feature_gates::constant(false)),
+        Vec::new(),
+        crate::peer_messaging::PeerInbox::new(),
+        None,
+        None,
+    )
+    .expect("tooling");
+
+    let write_tool = tooling.registry.get("write").expect("write tool");
+    let write_res = write_tool
+        .call(serde_json::json!({
+            "path": "artifact.txt",
+            "content": "subdir-only\n"
+        }))
+        .await;
+    let write_text = tool_result_text(&write_res);
+    assert!(!write_res.is_error, "write failed: {write_text}");
+    assert!(
+        subdir.join("artifact.txt").is_file(),
+        "relative write must land inside the subdirectory"
+    );
+    assert!(
+        !repo.path().join("artifact.txt").exists(),
+        "relative write must NOT escape to the outer git repository root"
+    );
+
+    let bash_tool = tooling.registry.get("bash").expect("bash tool");
+    let bash_res = bash_tool
+        .call(serde_json::json!({ "command": "pwd" }))
+        .await;
+    let bash_text = tool_result_text(&bash_res);
+    assert!(!bash_res.is_error, "bash failed: {bash_text}");
+    let expected_subdir_str = expected_subdir.to_string_lossy();
+    assert!(
+        bash_text.contains(expected_subdir_str.as_ref()),
+        "bash initial cwd must be the subdirectory ({expected_subdir_str}), got:\n{bash_text}"
+    );
+}
+
+/// `build_runtime_tooling` anchors on `cfg.workdir` even when the resettled
+/// root handle reports a different `workspace_root`.
+///
+/// Task 1 already makes the ordinary subdirectory attach report the canonical
+/// subdirectory, so the end-to-end test above passes both before and after
+/// this rule. This test pins the rule itself by reproducing the split the
+/// production bug had: the root is attached at the repository toplevel while
+/// the session's own cwd (`cfg.workdir`) is a subdirectory.
+#[tokio::test(flavor = "multi_thread")]
+async fn runtime_tooling_anchors_on_the_session_workdir_not_the_handle_workspace_root() {
+    let repo = tempfile::TempDir::new().unwrap();
+    let runtime = tempfile::TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    let subdir = repo.path().join("nested").join("ws_case");
+    std::fs::create_dir_all(&subdir).unwrap();
+
+    let mut attached_cfg = test_config();
+    attached_cfg.workdir = repo.path().to_path_buf();
+    let attached = Arc::new(
+        yi_agent_subagent::attach::attach_project_runtime(
+            &attached_cfg,
+            runtime.path().to_path_buf(),
+            &isolated_models_path(runtime.path()),
+        )
+        .expect("a git repo must attach"),
+    );
+    let expected_repo = repo.path().canonicalize().unwrap();
+    assert_eq!(
+        attached.workspace_root, expected_repo,
+        "precondition: the root handle reports the repository toplevel"
+    );
+
+    let expected_subdir = subdir.canonicalize().unwrap();
+    let mut cfg = attached_cfg;
+    cfg.workdir = subdir.clone();
+    let binding = RuntimeBinding::managed(
+        &cfg,
+        runtime.path().to_path_buf(),
+        isolated_models_path(runtime.path()),
+        Arc::clone(&attached),
+    );
+    let root = ThreadRoot::from_handle(binding, attached.attached_root.clone());
+    let tooling = build_runtime_tooling(
+        &cfg,
+        &root,
+        "thread-subdir-split",
+        yi_agent_core::autonomy::YoloSwitch::new(false),
+        test_theme(),
+        &crate::server::SessionAssembleContext::default(),
+        "proj-subdir".to_string(),
+        crate::lead::LeadInbox::new(),
+        crate::lead::LeadActionInbox::new(),
+        &crate::test_support::empty_workspace_index(),
+        Some(&crate::feature_gates::constant(false)),
+        Vec::new(),
+        crate::peer_messaging::PeerInbox::new(),
+        None,
+        None,
+    )
+    .expect("tooling");
+
+    let write_tool = tooling.registry.get("write").expect("write tool");
+    let write_res = write_tool
+        .call(serde_json::json!({
+            "path": "artifact.txt",
+            "content": "subdir-only\n"
+        }))
+        .await;
+    let write_text = tool_result_text(&write_res);
+    assert!(!write_res.is_error, "write failed: {write_text}");
+    assert!(
+        subdir.join("artifact.txt").is_file(),
+        "relative write must land inside the session workdir"
+    );
+    assert!(
+        !repo.path().join("artifact.txt").exists(),
+        "relative write must NOT escape to the handle's workspace_root"
+    );
+
+    let bash_tool = tooling.registry.get("bash").expect("bash tool");
+    let bash_res = bash_tool
+        .call(serde_json::json!({ "command": "pwd" }))
+        .await;
+    let bash_text = tool_result_text(&bash_res);
+    assert!(!bash_res.is_error, "bash failed: {bash_text}");
+    let expected_subdir_str = expected_subdir.to_string_lossy();
+    assert!(
+        bash_text.contains(expected_subdir_str.as_ref()),
+        "bash initial cwd must be the session workdir ({expected_subdir_str}), got:\n{bash_text}"
     );
 }
 
