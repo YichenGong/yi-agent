@@ -317,6 +317,61 @@ describe("FileExplorerPane", () => {
     }
   });
 
+  it("keeps data-fs-hidden on an active dot-prefixed file without dimming it", async () => {
+    const { call } = makeBackend({
+      "": [entry(".env", false, 64), entry("src", true)],
+    });
+    const { container } = renderPane(call, { activeFilePath: ".env" });
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(2));
+
+    const activeDot = rowByPath(container, ".env");
+    expect(activeDot.getAttribute("data-fs-hidden")).toBe("true");
+    expect(activeDot.getAttribute("data-fs-active")).toBe("true");
+    expect(activeDot.className).toContain("bg-accent-soft");
+    expect(activeDot.className).not.toContain("opacity-75");
+  });
+
+  it("renders a dragged dot-prefixed row at opacity-50 without also applying opacity-75", async () => {
+    const backend = makeDndBackend({
+      "": [entry(".env", false, 64), entry("docs", true)],
+      docs: [],
+    });
+    const { container } = renderPane(backend.call);
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(2));
+
+    const layout = layoutTree(container);
+    beginDrag(layout, ".env", layout.pointOn("docs"));
+
+    const dragged = rowByPath(container, ".env");
+    expect(dragged.getAttribute("data-fs-dragging")).toBe("true");
+    expect(dragged.className).toContain("opacity-50");
+    expect(dragged.className).not.toContain("opacity-75");
+    dropDrag();
+  });
+
+  it("still toggles hidden files when localStorage.setItem throws", async () => {
+    const { call, calls } = makeBackend({
+      "": [entry("src", true), entry("README.md", false)],
+    });
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("storage unavailable");
+    });
+    try {
+      const { container } = renderPane(call);
+      await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(2));
+
+      const toggle = screen.getByRole("button", { name: "Show hidden files" });
+      expect(toggle.getAttribute("aria-pressed")).toBe("true");
+      fireEvent.click(toggle);
+
+      await waitFor(() => expect(toggle.getAttribute("aria-pressed")).toBe("false"));
+      await waitFor(() => expect(calls).toHaveLength(2));
+      expect(calls[1].params).toMatchObject({ path: "", includeHidden: false });
+    } finally {
+      setItem.mockRestore();
+    }
+  });
+
   it("reloads from the server when Refresh is pressed", async () => {
     localStorage.setItem("yi-agent.files.showHidden", "false");
     const dirs: Record<string, ThreadFsEntry[]> = {

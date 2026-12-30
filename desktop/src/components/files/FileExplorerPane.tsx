@@ -1085,8 +1085,12 @@ export function FileExplorerPane({
                       : isActiveFile
                         ? "bg-accent-soft font-medium text-accent-fg"
                         : ""
-                  } ${isDragged ? "opacity-50" : ""} ${
-                    isDotEntry && !isActiveFile && !isDropTarget ? "opacity-75" : ""
+                  } ${
+                    isDragged
+                      ? "opacity-50"
+                      : isDotEntry && !isActiveFile && !isDropTarget
+                        ? "opacity-75"
+                        : ""
                   }`}
                 >
                   {entry.isDir ? (
