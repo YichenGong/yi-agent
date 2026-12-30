@@ -125,7 +125,7 @@ export function WorkspaceBubble({
                     strokeLinecap="round"
                     strokeLinejoin="round"
                     aria-hidden="true"
-                    className="h-3 w-3 shrink-0 text-accent"
+                    className="h-3 w-3 shrink-0 text-accent-fg"
                   >
                     <path d="m3.5 8.5 3 3 6-7" />
                   </svg>

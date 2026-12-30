@@ -165,7 +165,7 @@ export function SettingsWebSearchTab({ call }: { call: WebSearchCall }) {
           value={apiKey}
           placeholder={keyMask || t("settings.webSearch.apiKeyPlaceholder")}
           onChange={(e) => setApiKey(e.target.value)}
-          className="mt-1 w-full rounded border border-line bg-base px-3 py-1.5 text-sm"
+          className="mt-1 w-full rounded border border-line bg-surface px-3 py-1.5 text-sm text-fg placeholder:text-fg-faint"
         />
 
         <label className="mt-4 block text-xs text-fg-muted" htmlFor="ws-base-url">
@@ -176,7 +176,7 @@ export function SettingsWebSearchTab({ call }: { call: WebSearchCall }) {
           aria-label={t("settings.webSearch.baseUrl")}
           value={baseUrl}
           onChange={(e) => setBaseUrl(e.target.value)}
-          className="mt-1 w-full rounded border border-line bg-base px-3 py-1.5 text-sm"
+          className="mt-1 w-full rounded border border-line bg-surface px-3 py-1.5 text-sm text-fg placeholder:text-fg-faint"
         />
 
         <label className="mt-4 block text-xs text-fg-muted" htmlFor="ws-count">
@@ -190,7 +190,7 @@ export function SettingsWebSearchTab({ call }: { call: WebSearchCall }) {
           aria-label={t("settings.webSearch.count")}
           value={count}
           onChange={(e) => setCount(Number(e.target.value))}
-          className="mt-1 w-32 rounded border border-line bg-base px-3 py-1.5 text-sm"
+          className="mt-1 w-32 rounded border border-line bg-surface px-3 py-1.5 text-sm text-fg"
         />
 
         <label className="mt-4 block text-xs text-fg-muted" htmlFor="ws-freshness">
@@ -201,7 +201,7 @@ export function SettingsWebSearchTab({ call }: { call: WebSearchCall }) {
           aria-label={t("settings.webSearch.freshness")}
           value={freshness}
           onChange={(e) => setFreshness(e.target.value as Freshness)}
-          className="mt-1 w-48 rounded border border-line bg-base px-3 py-1.5 text-sm"
+          className="mt-1 w-48 rounded border border-line bg-surface px-3 py-1.5 text-sm text-fg"
         >
           {FRESHNESS_KEYS.map((c) => (
             <option key={c.value} value={c.value}>
@@ -211,7 +211,7 @@ export function SettingsWebSearchTab({ call }: { call: WebSearchCall }) {
         </select>
 
         {!hasKey && !apiKey.trim() && (
-          <p role="alert" className="mt-4 text-xs text-amber-500">
+          <p role="alert" className="mt-4 text-xs text-trace-warning">
             {t("settings.webSearch.missingKey")}
           </p>
         )}
@@ -222,7 +222,7 @@ export function SettingsWebSearchTab({ call }: { call: WebSearchCall }) {
           type="button"
           onClick={() => void save()}
           disabled={saving}
-          className="rounded bg-accent px-4 py-1.5 text-sm text-white disabled:opacity-50"
+          className="rounded-md bg-fg px-4 py-1.5 text-sm font-medium text-surface transition-opacity hover:opacity-90 disabled:opacity-50"
         >
           {saving ? t("settings.webSearch.saving") : t("settings.webSearch.save")}
         </button>
@@ -230,7 +230,7 @@ export function SettingsWebSearchTab({ call }: { call: WebSearchCall }) {
           type="button"
           onClick={() => void runTest()}
           disabled={testing}
-          className="rounded border border-line px-4 py-1.5 text-sm disabled:opacity-50"
+          className="rounded-md border border-line-strong px-4 py-1.5 text-sm text-fg hover:bg-raised disabled:opacity-50"
         >
           {testing ? t("settings.webSearch.testing") : t("settings.webSearch.test")}
         </button>
@@ -239,7 +239,7 @@ export function SettingsWebSearchTab({ call }: { call: WebSearchCall }) {
       {notice && (
         <p
           role={notice.ok ? "status" : "alert"}
-          className={`mt-3 text-xs ${notice.ok ? "text-accent" : "text-amber-500"}`}
+          className={`mt-3 text-xs ${notice.ok ? "text-accent-fg" : "text-trace-warning"}`}
         >
           {notice.text}
         </p>

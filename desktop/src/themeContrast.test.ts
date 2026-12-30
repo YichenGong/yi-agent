@@ -384,3 +384,70 @@ describe("accent semantic contrast", () => {
     });
   }
 });
+
+/**
+ * 组件里引用的语义色工具类必须真实声明在 `index.css` 的 `@theme inline` 中。
+ *
+ * 曾经组件误写了 `bg-accent`、`text-accent`、`bg-base`——Tailwind v4 对未声明的
+ * 自定义色类静默跳过，不生成任何 CSS 规则，导致「保存」按钮变成透明底 + `text-white`
+ *（浅色主题下文字完全看不见）。这里直接扫描源码并比对 `@theme inline`，
+ * 把未定义的语义色类拦在单测阶段。
+ */
+describe("semantic color utility classes exist in @theme inline", () => {
+  const SEMANTIC_PREFIXES = [
+    "surface",
+    "panel",
+    "raised",
+    "accent",
+    "line",
+    "fg",
+    "trace",
+    "inference",
+    "yolo",
+    "stop",
+    "attach",
+    "incoming",
+    "quote",
+    "base",
+  ];
+
+  // Tailwind 内置的非颜色工具类，恰好与 `base` 前缀同名。
+  const BUILTIN_NON_COLOR = new Set(["text-base"]);
+
+  it("defines every semantic-prefix color utility used in desktop/src", () => {
+    const themeBlock = blockAfter(css, "@theme inline");
+    const defined = new Set(
+      [...themeBlock.matchAll(/--color-([a-z0-9-]+)\s*:/g)].map((m) => m[1]),
+    );
+    expect(defined.size, "failed to parse --color-* tokens from @theme inline").toBeGreaterThan(0);
+
+    const utilityRe = new RegExp(
+      `(?<![a-zA-Z0-9_-])(?:bg|text|border|ring|outline|fill|stroke|divide|from|to|via)-((?:${SEMANTIC_PREFIXES.join("|")})(?:-[a-z0-9-]+)?)(?![a-zA-Z0-9_-])`,
+      "g",
+    );
+
+    const files = readdirSync(dir, { recursive: true })
+      .map(String)
+      .filter((file) => /\.(?:ts|tsx)$/.test(file) && !/\.test\.(?:ts|tsx)$/.test(file));
+
+    const unknown: string[] = [];
+    for (const file of files) {
+      const lines = readFileSync(`${dir}/${file}`, "utf8").split("\n");
+      lines.forEach((line, index) => {
+        for (const match of line.matchAll(utilityRe)) {
+          const full = match[0];
+          const token = match[1];
+          if (BUILTIN_NON_COLOR.has(full)) continue;
+          if (!defined.has(token)) {
+            unknown.push(`${file}:${index + 1}: ${full}`);
+          }
+        }
+      });
+    }
+
+    expect(
+      unknown,
+      `Found undefined semantic color utility classes (not in @theme inline):\n${unknown.join("\n")}`,
+    ).toEqual([]);
+  });
+});

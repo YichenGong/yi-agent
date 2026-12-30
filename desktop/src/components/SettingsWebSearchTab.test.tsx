@@ -90,4 +90,32 @@ describe("SettingsWebSearchTab", () => {
     render(<SettingsWebSearchTab call={call} />);
     expect(await screen.findByText(/未配置 API Key/)).toBeTruthy();
   });
+
+  it("uses defined high-contrast semantic tokens for Save button, inputs, and status notice", async () => {
+    const call = vi.fn(async (m: string) =>
+      m === "websearch/get" ? baseView : { ok: true },
+    );
+    render(<SettingsWebSearchTab call={call} />);
+
+    const keyInput = await screen.findByLabelText("API Key");
+    const baseUrlInput = screen.getByLabelText("Base URL");
+    const countInput = screen.getByLabelText("结果条数");
+    const freshnessSelect = screen.getByLabelText("时效范围");
+    for (const control of [keyInput, baseUrlInput, countInput, freshnessSelect]) {
+      expect(control.className).toContain("bg-surface");
+      expect(control.className).not.toContain("bg-base");
+    }
+
+    const saveBtn = screen.getByRole("button", { name: "保存" });
+    expect(saveBtn.className).toContain("bg-fg");
+    expect(saveBtn.className).toContain("text-surface");
+    expect(saveBtn.className).not.toContain("bg-accent");
+    expect(saveBtn.className).not.toContain("text-white");
+
+    // 触发一次无改动保存以渲染 ok=true 的状态提示，验证不依赖未定义的 text-accent。
+    fireEvent.click(saveBtn);
+    const status = await screen.findByRole("status");
+    expect(status.className).toContain("text-accent-fg");
+    expect(status.className).not.toMatch(/(?<![a-z-])text-accent(?![a-z-])/);
+  });
 });
