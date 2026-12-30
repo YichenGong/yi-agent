@@ -60,3 +60,9 @@
 设计见 [Windows 全仓审计缺陷修复设计](../superpowers/specs/2026-12-27-windows-audit-bugfixes-design.md) M7，计划见[同名 plan](../superpowers/plans/2026-12-27-windows-audit-bugfixes.md) Task 10。
 
 - [x] **headless 控制台事件等待 teardown** — `src/main.rs:2377` 的 `handle_headless_event` 对 `index >= event_index(CTRL_CLOSE_EVENT)`（`:2361` 的 `event_index`）在通知后调 `:2352` 的 `wait_for_teardown(remaining)`（上限 `HANDLER_BUDGET`）；`:2329` 的 `signal_teardown_done` 由 `:2342` 的 `TeardownSignal` drop guard（安装点 `:2558`）在 headless 主流程任何返回路径触发。判据：`cargo test -p yi-agent --bin yi-agent console_ctrl`（`headless_close_event_waits_for_teardown_within_handler_budget` `:2474`）
+
+## Git 子目录会话工作区主根保真：headless / TUI 工具与权限根锚定 `config.workdir`（spec 2026-12-31-subdir-workspace-root-preservation-design）
+
+设计见 [Git 子目录会话工作区主根保真修复设计](../superpowers/specs/2026-12-31-subdir-workspace-root-preservation-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-31-subdir-workspace-root-preservation.md)。
+
+- [x] **headless / TUI 根工具与权限检查器改以 `config.workdir` 为主根** — `crates/yi-agent/src/main.rs:1064` `build_headless_root_tools` 传 `config.workdir`；`:1232`/`:1251` `build_tui_root_tools` 的 `mcp_reload` 与内置工具根改 `config.workdir`；`:2707` `run_headless` 的 `load_permission_checker` 与 `:3705` TUI attach 后的 `runtime_workdir` 取 `config.workdir`（不再取 `attached_root.workspace.path`）。判据：`cd yi-agent-rs && cargo nextest run --all-features -p yi-agent -E 'test(headless_and_tui_root_tools_anchor_to_config_workdir_not_attached_workspace_path) | test(headless_root_tools_include_delegation_only_when_attached)'`（2 passed）— [spec](../superpowers/specs/2026-12-31-subdir-workspace-root-preservation-design.md) §3.3 · [plan](../superpowers/plans/2026-12-31-subdir-workspace-root-preservation.md) Task 3

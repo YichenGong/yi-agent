@@ -178,3 +178,9 @@ non_git_read_only_child` / `non_git_coding_child_is_refused_without_a_queued_row
 设计见 [子进程生命周期与孤儿回收设计](../superpowers/specs/2026-12-29-subprocess-lifecycle-reaping-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-29-subprocess-lifecycle-reaping.md) Task 4。
 
 - [x] **Supervisor 插件子进程进程组隔离与整树回收（Task 4）** — `crates/yi-agent-supervisors/src/supervisor.rs` 在 spawn 时 Unix `setpgid(0, 0)`（Linux 加 `PR_SET_PDEATHSIG(SIGKILL)`），`stop()` 与 `Drop` 对 `-pgid` 发 `SIGKILL` 并 `wait()`，插件派生的孙进程一并回收（`daemon.rs` 的 detached daemon 不受影响）。判据：`cargo nextest run --all-features -p yi-agent-supervisors -E 'test(stop_reaps_plugin_grandchildren)'`
+
+## Git 子目录会话工作区主根保真：`DaemonWorkspaceService` 保留 `workspace_path`（spec 2026-12-31-subdir-workspace-root-preservation-design）
+
+设计见 [Git 子目录会话工作区主根保真修复设计](../superpowers/specs/2026-12-31-subdir-workspace-root-preservation-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-31-subdir-workspace-root-preservation.md)。宿主角（app-server / CLI）见 [yi-agent-app-server](./yi-agent-app-server.md) 与 [yi-agent-cli](./yi-agent-cli.md) 同一 spec 条目。
+
+- [x] **子目录会话的原地 / 只读工作区 `path` 保持会话目录** — `DaemonWorkspaceService` 新增 `workspace_path: PathBuf`（`crates/yi-agent-subagent/src/lib.rs:660`，取 `canonical_or_self(&workspace)`；`repository_root` 仍取 `git rev-parse --show-toplevel`，非 git 时回退 `workspace_path`）；`in_place_workspace`（`:786`）与无 parent 的 `read_only_workspace`（`:768`）返回 `path = workspace_path`、`repository_root = 仓库根`，不再把 `path` 抬升到外层 git toplevel。判据：`cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-subagent -E 'test(in_place_and_read_only_workspaces_preserve_git_subdirectory) | test(a_workdir_outside_any_repository_is_still_accepted)'`（2 passed）— [spec](../superpowers/specs/2026-12-31-subdir-workspace-root-preservation-design.md) §3.1 · [plan](../superpowers/plans/2026-12-31-subdir-workspace-root-preservation.md) Task 1
