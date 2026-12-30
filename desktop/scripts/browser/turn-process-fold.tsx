@@ -17,6 +17,9 @@ function Fixture() {
       <div className="min-h-screen bg-surface px-4 py-6 text-fg">
         <div className="mx-auto flex w-full max-w-3xl flex-col gap-4">
           <section className="flex flex-col">
+            <div className="my-1 max-w-[80%] self-end rounded-lg bg-blue-600 px-3 py-2 text-sm whitespace-pre-wrap text-white">
+              帮我定位一下折叠条的样式定义
+            </div>
             <TurnProcessFold
               groupKey="turn-collapsed"
               isActive={false}
@@ -32,6 +35,9 @@ function Fixture() {
           </section>
 
           <section className="flex flex-col">
+            <div className="my-1 max-w-[80%] self-end rounded-lg bg-blue-600 px-3 py-2 text-sm whitespace-pre-wrap text-white">
+              展开态和下方正文的层次也一起检查一下
+            </div>
             <TurnProcessFold
               groupKey="turn-expanded"
               isActive={false}
@@ -48,6 +54,9 @@ function Fixture() {
           </section>
 
           <section className="flex flex-col">
+            <div className="my-1 max-w-[80%] self-end rounded-lg bg-blue-600 px-3 py-2 text-sm whitespace-pre-wrap text-white">
+              跑一下完整测试并确认桌面端渲染效果
+            </div>
             <TurnProcessFold
               groupKey="turn-active"
               isActive={true}

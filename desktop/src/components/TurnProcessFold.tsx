@@ -141,7 +141,7 @@ export function TurnProcessFold({
     <div
       data-turn-process-fold={groupKey}
       data-collapsed={expanded ? "false" : "true"}
-      className="my-1 self-start"
+      className="mt-6 mb-1 self-start"
     >
       <button
         type="button"

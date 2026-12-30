@@ -2,6 +2,13 @@
 
 > 2026-12-13 起 `mcp_rpc` / `websearch_rpc` / `kanban_rpc` 等顶层域已收编进 `yi-agent-app-server` 的 `src/rpc/`（`src/rpc/<domain>.rs` 或 `src/rpc/<domain>/{mod,ops}.rs`），下文出现的 `*_rpc.rs` 路径均为收编前位置。
 
+## 回合执行过程折叠条上方留白（spec 2026-12-30-turn-process-fold-top-spacing-design）
+
+设计见 [回合执行过程折叠条上方留白设计](../superpowers/specs/2026-12-30-turn-process-fold-top-spacing-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-30-turn-process-fold-top-spacing.md)。在开启 `collapsible_turn_process` 的对话视图中，`TurnProcessFold` 外壳上边距由 `my-1` 改为 `mt-6 mb-1`（`mt-6` = `24px`，叠加上方用户气泡 `mb-1` `4px` 后视觉间距为 `28px`，与普通 `AgentMessage` 首段上方的视觉间距一致），保持下边距 `mb-1` 不变；同步在浏览器截图夹具的三个演示回合上方补入用户消息气泡以便浅色/深色主题截图验收。不改动 `ChatView.tsx`、用户/助手气泡组件、分组逻辑、i18n 文案与任何 DOM/a11y 契约。
+
+- [x] **TurnProcessFold 外壳上边距 `mt-6 mb-1 self-start` 与回归单测** — `desktop/src/components/TurnProcessFold.tsx:144` 外壳 `[data-turn-process-fold]` 类名由 `my-1 self-start` 改为 `mt-6 mb-1 self-start`（其余 props、DOM 属性、i18n 文案、左侧竖线与底部收起按钮不变）；`desktop/src/components/TurnProcessFold.test.tsx:385-413` 新增回归测试（进行中/展开态与已完成/折叠态均断言 `mt-6` 与 `mb-1` 存在、`my-1` 不存在）。判据：`cd desktop && npx vitest run src/components/TurnProcessFold.test.tsx src/components/ChatView.test.tsx`（2 文件 / 133 passed）、`cd desktop && npx tsc --noEmit` exit 0。 — [spec](../superpowers/specs/2026-12-30-turn-process-fold-top-spacing-design.md) §3.1 · [plan](../superpowers/plans/2026-12-30-turn-process-fold-top-spacing.md) Task 1
+- [x] **截图夹具补入用户气泡与浅/深色截图验收** — `desktop/scripts/browser/turn-process-fold.tsx` 三个 `<section>` 中各自 `<TurnProcessFold>` 上方补入 `my-1 max-w-[80%] self-end rounded-lg bg-blue-600 px-3 py-2 text-sm whitespace-pre-wrap text-white` 用户气泡；判据：`cd desktop && npm run build` exit 0，`cd desktop && npm run shot -- --page turn-process-fold --theme light --viewport 1000x800` 与 `--theme dark` 同命令 exit 0，产物 `.artifacts/shots/turn-process-fold-{light,dark}-1000x800.png` 经 `view_image` 核对：三个回合用户气泡与折叠条之间均有一行空白，折叠条与下方 `AgentMessage` 间距无异常，浅/深色主题可读无裁切。 — [spec](../superpowers/specs/2026-12-30-turn-process-fold-top-spacing-design.md) §3.2 / §5 · [plan](../superpowers/plans/2026-12-30-turn-process-fold-top-spacing.md) Task 2
+
 ## `/persistent` 斜杠命令缺陷修复：草稿态、旁支隔离与远端冷会话（spec 2026-12-30-persistent-slash-bugs-design）
 
 设计见 [`/persistent` 斜杠命令缺陷修复设计](../superpowers/specs/2026-12-30-persistent-slash-bugs-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-30-persistent-slash-bugs.md)（Task 1）。桌面端草稿态（尚未建会话）输入 `/persistent` 及任意斜杠命令不再无响应；右侧栏旁支面板不再误拦主输入框的 `/persistent`；远端冷会话先激活 runtime 再切换持久模式。
