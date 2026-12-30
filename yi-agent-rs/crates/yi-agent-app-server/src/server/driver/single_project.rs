@@ -135,6 +135,10 @@ pub async fn serve_single_project_driver(
     let mut drivers: HashMap<(PathBuf, String), crate::session_driver::DriverState> =
         HashMap::new();
     let mut driver_locks: HashMap<PathBuf, yi_agent_store::flock::FileLock> = HashMap::new();
+    // 整机活动表的一行归宿主进程所有（不是每个项目一份），跨拍复用同一个 owner。
+    // 让位/退出时必须立刻放弃它（`drop(host_activity.take())` 释放 flock），
+    // 见下方生命周期分支。
+    let mut host_activity: Option<yi_agent_store::activity::LocalActivity> = None;
     let mut threads: HashMap<String, crate::session::ThreadSession> = HashMap::new();
     let mut pending_activation: HashMap<String, Option<Arc<ThreadRoot>>> = HashMap::new();
     let mut process_watches: HashMap<String, ProcessWatch> = HashMap::new();
@@ -256,6 +260,9 @@ pub async fn serve_single_project_driver(
                     }
                     LifecycleDecision::DrainForDesktop { first_transition } => {
                         draining = true;
+                        // 桌面端接管在即：立刻放弃本宿主的整机活动登记（drop 即释放
+                        // flock），避免交接期桌面端与本宿主同时各计一份。
+                        drop(host_activity.take());
                         if first_transition
                             && !resident_registered
                             && let Err(error) = yi_agent_store::resident::require(
@@ -296,6 +303,8 @@ pub async fn serve_single_project_driver(
                         // 先交锁再取消会话:锁一放,桌面端下一拍就能接手;会话取消是
                         // 本进程内的收尾,不该拖住交接。
                         driver_locks.clear();
+                        // 同上:退出时立刻释放活动登记。
+                        drop(host_activity.take());
                         // 取消所有仍在跑的活跃 turn。`turn/interrupt` 的语义就是
                         // 「按 turn id 投递中断信号」,这里复用同一条通道;没有活跃
                         // turn 的会话无事可做。用 `try_send` 避免在满队列上阻塞退出。
@@ -313,7 +322,9 @@ pub async fn serve_single_project_driver(
                 if !draining {
                     crate::server::driver::tick::driver_tick_for_projects(
                         std::slice::from_ref(&project),
+                        &config.instance_home,
                         &mut driver_locks,
+                        &mut host_activity,
                         &mut drivers,
                         &mut threads,
                         &mut pending_activation,

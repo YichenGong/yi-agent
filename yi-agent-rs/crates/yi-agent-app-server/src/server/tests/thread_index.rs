@@ -317,6 +317,7 @@ async fn eof_exits_gracefully() {
             // 二进制当 daemon、并白等 10s)。
             lead_inbox: crate::lead::LeadInbox::new(),
             lead_action_inbox: crate::lead::LeadActionInbox::new(),
+            kanban_wake_override: None,
         },
         build_test_agent,
     ));
@@ -404,6 +405,7 @@ async fn oversized_frame_returns_err() {
             // 二进制当 daemon、并白等 10s)。
             lead_inbox: crate::lead::LeadInbox::new(),
             lead_action_inbox: crate::lead::LeadActionInbox::new(),
+            kanban_wake_override: None,
         },
         build_test_agent,
     ));

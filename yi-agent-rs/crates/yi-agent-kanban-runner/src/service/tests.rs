@@ -5846,8 +5846,7 @@ fn bare_service(dir: &std::path::Path) -> BoardService {
         .with_instance_home(Some(instance_home))
 }
 
-/// 锁纪律回归：`next_launch` 卡在 `board.lock` 上时，`Inner` 与活动登记必须
-/// 仍然可用。
+/// 锁纪律回归：`next_launch` 卡在 `board.lock` 上时，`Inner` 必须仍然可用。
 ///
 /// 这是两阶段认领的核心不变量：若 `next_launch` 在持 `board.lock` 期间去抢
 /// `Inner`（或反过来），CLI 的每一次写入都会把整个 daemon 拖住一拍。
@@ -5871,47 +5870,19 @@ fn next_launch_waiting_on_board_lock_does_not_block_inner() {
         "next_launch must still be waiting on board.lock"
     );
 
-    // 主线程此时调用依赖 Inner 和 activity 的方法，必须在短时间内完成。
+    // 主线程此时调用依赖 Inner 的方法，必须在短时间内完成。
     let start = std::time::Instant::now();
     let id1 = service.mint_action_id();
     let id2 = service.mint_action_id();
     assert_ne!(id1, id2);
-    service.publish_activity(1);
     assert!(
         start.elapsed() < std::time::Duration::from_millis(500),
-        "Inner / activity must not stall while next_launch waits on board.lock"
+        "Inner must not stall while next_launch waits on board.lock"
     );
 
     drop(board_lock);
     let outcome = launch_thread.join().unwrap().unwrap();
     assert!(outcome.is_none(), "empty board should return Ok(None)");
-}
-
-/// 锁纪律回归：活动登记与 `Inner` 是两把互不嵌套的叶子锁，两位写者并发
-/// 各推 30 轮不得死锁、不得互相拖住。
-#[test]
-fn publish_activity_and_inner_operations_run_concurrently_without_deadlock() {
-    let dir = tempfile::tempdir().unwrap();
-    let service = std::sync::Arc::new(bare_service(dir.path()));
-
-    let s1 = std::sync::Arc::clone(&service);
-    let t1 = std::thread::spawn(move || {
-        for i in 0..30 {
-            s1.publish_activity(i % 4);
-        }
-    });
-    let s2 = std::sync::Arc::clone(&service);
-    let t2 = std::thread::spawn(move || {
-        for i in 0..30 {
-            let action_id = s2.mint_action_id();
-            let card_id = CardId::new(format!("card-{i}"));
-            s2.remember_pending(&action_id, &card_id, PendingKind::Launch);
-            assert!(s2.take_pending(&action_id).is_some());
-        }
-    });
-
-    t1.join().unwrap();
-    t2.join().unwrap();
 }
 
 /// 两阶段回滚回归：阶段 2（建 worktree）失败后，卡片必须落盘为 `Failed`、

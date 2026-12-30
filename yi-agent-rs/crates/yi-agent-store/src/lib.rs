@@ -6,6 +6,7 @@
 //! 对话/线程历史持久化（`threads.db`、`<id>.meta.json`、`<id>.partial.json`、`<id>.lock`）
 //! 属于正交业务域，位于 `yi-agent-app-server::thread_store`。
 
+pub mod activity;
 pub mod deadline;
 pub mod flock;
 pub mod ipc;

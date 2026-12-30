@@ -78,31 +78,53 @@ pub(crate) async fn handle(
             };
             match install_project(Path::new(project), &bin) {
                 Ok(()) => {
+                    // 先登记常驻，再拉起 daemon：宿主驱动循环以 `resident-daemons.json`
+                    // 为唯一轮询源，漏登记的项目卡片永远卡在 queued。登记失败不得
+                    // 静默回 ok:true，否则用户看到的成功与事实相反。
+                    let key = resident_key(Path::new(project));
+                    if let Err(error) = yi_agent_store::resident::require(
+                        state.resident_dir,
+                        &key,
+                        crate::legacy_compat::SUPERPOWERS_KANBAN_REQUESTER,
+                    ) {
+                        tracing::warn!(
+                            project,
+                            error = %error,
+                            "failed to register resident project after kanban/add"
+                        );
+                        state
+                            .err(
+                                id,
+                                crate::protocol::RpcError::internal(format!(
+                                    "看板已装配但常驻登记失败：{error}"
+                                )),
+                            )
+                            .await?;
+                        return Ok(Flow::Continue);
+                    }
                     // 重新装配看板后清除旧的唤醒冷却，避免用户刚修好还要等退避窗口。
                     state.kanban_wakes.reset(Path::new(project));
                     // 装配成功后再拉 daemon：只有清单真的落地了，才值得为它起进程。
                     // 放 `spawn_blocking`：同步等待 daemon 就绪，不能阻塞主 RPC 循环。
                     let project_owned = PathBuf::from(project);
                     let wakes = state.kanban_wakes.clone();
-                    tokio::task::spawn_blocking(move || {
-                        match wake_project_daemon(&project_owned) {
-                            Ok(started) => {
-                                wakes.finish_ok(&project_owned);
-                                tracing::info!(
-                                    project = %project_owned.display(),
-                                    started,
-                                    "kanban daemon woken"
-                                );
-                            }
-                            Err(error) => {
-                                wakes.finish_err(&project_owned, error.clone());
-                                tracing::warn!(
-                                    project = %project_owned.display(),
-                                    %error,
-                                    "kanban manifest written but the project daemon did not start; \
-                                     the board will come up the next time this project is opened"
-                                );
-                            }
+                    tokio::task::spawn_blocking(move || match wakes.wake(&project_owned) {
+                        Ok(started) => {
+                            wakes.finish_ok(&project_owned);
+                            tracing::info!(
+                                project = %project_owned.display(),
+                                started,
+                                "kanban daemon woken"
+                            );
+                        }
+                        Err(error) => {
+                            wakes.finish_err(&project_owned, error.clone());
+                            tracing::warn!(
+                                project = %project_owned.display(),
+                                %error,
+                                "kanban manifest written but the project daemon did not start; \
+                                 the board will come up the next time this project is opened"
+                            );
                         }
                     });
                     state.ok(id, serde_json::json!({ "ok": true })).await?
@@ -156,7 +178,28 @@ pub(crate) async fn handle(
                 }
             };
             match uninstall_project(Path::new(project), board.as_ref()) {
-                Ok(()) => state.ok(id, serde_json::json!({ "ok": true })).await?,
+                Ok(()) => {
+                    // 对称释放常驻登记：规范键 +（若不同）原始路径，覆盖历史上经
+                    // 非规范路径或 symlink 写入的旧登记。失败只 warn：清单与
+                    // `added.json` 已删，不翻转既成的移除结果。
+                    let raw = Path::new(project);
+                    let key = resident_key(raw);
+                    for target in std::iter::once(key.as_path()).chain((key != raw).then_some(raw))
+                    {
+                        if let Err(error) = yi_agent_store::resident::release(
+                            state.resident_dir,
+                            target,
+                            crate::legacy_compat::SUPERPOWERS_KANBAN_REQUESTER,
+                        ) {
+                            tracing::warn!(
+                                project = %target.display(),
+                                error = %error,
+                                "failed to release resident project after kanban/remove"
+                            );
+                        }
+                    }
+                    state.ok(id, serde_json::json!({ "ok": true })).await?
+                }
                 Err(error) => {
                     state
                         .err(id, crate::protocol::RpcError::internal(error))
@@ -498,7 +541,7 @@ pub(crate) async fn handle(
                                 let project_owned = proj.to_path_buf();
                                 let wakes = state.kanban_wakes.clone();
                                 tokio::task::spawn_blocking(move || {
-                                    match wake_project_daemon(&project_owned) {
+                                    match wakes.wake(&project_owned) {
                                         Ok(started) => {
                                             wakes.finish_ok(&project_owned);
                                             tracing::info!(
@@ -657,6 +700,57 @@ pub fn install_project(project: &Path, kanban_bin: &Path) -> Result<(), String> 
     }
     ops::ensure_supervisor_manifest(project, kanban_bin)?;
     crate::kanban_install::mark_added(project, kanban_switch_on())
+}
+
+/// 常驻登记用的项目键：规范路径（与 TUI 侧 `kanban_client` 同口径）。
+///
+/// 登记表里的 key 与 TUI 写进去的必须一致，否则同一项目会变成两行。
+pub(crate) fn resident_key(project: &Path) -> PathBuf {
+    project
+        .canonicalize()
+        .unwrap_or_else(|_| project.to_path_buf())
+}
+
+/// 启动期自愈：给「已有 `added.json` 却漏登 `resident-daemons.json`」的历史项目补登记。
+///
+/// 只对 `is_added(project)` 为真的项目动手；先读一遍当前登记表，已有
+/// `superpowers-kanban` 归属的项目跳过（不无谓写盘）。单项目失败只记 warn，
+/// 不阻断启动。返回本次补登记的项目数。
+pub(crate) fn reconcile_added_resident_registrations(
+    projects: &[PathBuf],
+    resident_dir: &Path,
+) -> usize {
+    let existing = yi_agent_store::resident::entries(resident_dir);
+    let mut repaired = 0;
+    for project in projects {
+        if !crate::kanban_install::is_added(project) {
+            continue;
+        }
+        let key = resident_key(project);
+        let already_registered = existing.iter().any(|entry| {
+            (entry.project == key || entry.project == *project)
+                && entry
+                    .required_by
+                    .iter()
+                    .any(|req| req == crate::legacy_compat::SUPERPOWERS_KANBAN_REQUESTER)
+        });
+        if already_registered {
+            continue;
+        }
+        match yi_agent_store::resident::require(
+            resident_dir,
+            &key,
+            crate::legacy_compat::SUPERPOWERS_KANBAN_REQUESTER,
+        ) {
+            Ok(()) => repaired += 1,
+            Err(error) => tracing::warn!(
+                project = %project.display(),
+                error = %error,
+                "failed to backfill resident registration for added kanban project"
+            ),
+        }
+    }
+    repaired
 }
 
 /// 项目 daemon 拉起入口：同时服务 `kanban/add` 与 `kanban/board` 按需自愈。
@@ -1924,5 +2018,41 @@ mod tests {
         );
         assert!(!best_effort_interrupt_thread(&runtimes, &threads, "thr-idle").await);
         assert!(idle_rx.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+mod resident_tests {
+    use super::*;
+
+    /// 启动期自愈：只补「已添加看板却漏登记」的项目，已有登记不重复写，普通项目不碰。
+    #[test]
+    fn reconcile_added_resident_registrations_heals_missing_added_projects_only() {
+        let resident_dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let added_proj = root.path().join("added");
+        let plain_proj = root.path().join("plain");
+        std::fs::create_dir_all(&added_proj).unwrap();
+        std::fs::create_dir_all(&plain_proj).unwrap();
+        crate::kanban_install::mark_added(&added_proj, true).unwrap();
+
+        let repaired = reconcile_added_resident_registrations(
+            &[added_proj.clone(), plain_proj.clone()],
+            resident_dir.path(),
+        );
+        assert_eq!(repaired, 1, "only the added project must be backfilled");
+        let listed = yi_agent_store::resident::list(resident_dir.path());
+        assert!(
+            listed.contains(&resident_key(&added_proj)),
+            "added project must be registered: {listed:?}"
+        );
+        assert!(
+            !listed.contains(&plain_proj) && !listed.contains(&resident_key(&plain_proj)),
+            "plain project must not be registered: {listed:?}"
+        );
+
+        let repaired_again =
+            reconcile_added_resident_registrations(&[added_proj, plain_proj], resident_dir.path());
+        assert_eq!(repaired_again, 0, "second pass must be a no-op");
     }
 }

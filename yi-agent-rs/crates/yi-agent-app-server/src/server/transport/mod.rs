@@ -197,6 +197,8 @@ where
         // 重启自动续跑实验开关。每请求现读的闭包；运行期账本写盘与
         // `initialize` 能力位都经它。
         auto_resume_gate,
+        // 测试注入的看板唤醒钩子：`Some` 时后台拉起不 spawn 真实 daemon。
+        kanban_wake_override,
     } = attachments;
     // 活跃父来源表:一个进程一份。driver 在会话 attach / 每轮刷新后把发布器放进
     // 这里,resolver 优先读它;只有父不在本进程驱动时才冷读磁盘。
@@ -247,6 +249,9 @@ where
     // 每个项目一把 `session-driver.lock`，跨拍缓存：同一项目同一时刻至多一个宿主
     // 问 `driver/next`。与 `drivers` 一样只被主循环的 tick 分支读写。
     let mut driver_locks: HashMap<PathBuf, yi_agent_store::flock::FileLock> = HashMap::new();
+    // 整机活动表的一行归宿主进程所有（不是每个项目一份）：探测期间随 `driver_locks`
+    // 一起搬进阻塞线程，结果回来时放回。`None` = 尚未发布（或没有任何常驻项目）。
+    let mut host_activity: Option<yi_agent_store::activity::LocalActivity> = None;
     // 旁支桥接:一个进程一份。注入的那份(测试)已经带好替身 resolver;生产在这里
     // 自建,resolver 走「活父优先,否则按 threadId 定位 store 后严格冷读」。
     let side_bridge = side_bridge.unwrap_or_else(|| {
@@ -301,7 +306,8 @@ where
     // 进程级探测去重表：整个主循环共用一份，`model/probe` 与 `model/upsert`
     // 的后台探测都从这里 `try_begin`。只活在内存里，重启即清空。
     let probes = crate::rpc::model::ProbeRegistry::default();
-    let kanban_wakes = crate::kanban_wake::KanbanWakeRegistry::new();
+    let kanban_wakes =
+        crate::kanban_wake::KanbanWakeRegistry::with_wake_override(kanban_wake_override);
     // driver task 会 clone 该 sender 上报 turn 完成事件;主循环持有它,
     // 保证 `turn_rx` 不会提前关闭。
     let (turn_tx, mut turn_rx) = mpsc::channel::<TurnEvent>(64);
@@ -540,6 +546,17 @@ where
                 "upgraded kanban supervisor manifests to the built-in cli"
             );
         }
+    }
+
+    // 存量自愈：已有 `added.json` 但历史上漏登 `resident-daemons.json` 的项目，
+    // 在这里补登记，用户升级后无需手工改 JSON。幂等、失败不阻断启动。
+    let repaired =
+        crate::rpc::kanban::reconcile_added_resident_registrations(&orphan_projects, &resident_dir);
+    if repaired > 0 {
+        tracing::info!(
+            count = repaired,
+            "backfilled missing resident registrations for added kanban projects"
+        );
     }
 
     // 启动自动续跑（Spec §3.3.1）：在所有共享状态就绪后、进入 `select!` 主循环与
@@ -1173,6 +1190,7 @@ where
                         None,
                         &resident_dir,
                         &mut driver_locks,
+                        &mut host_activity,
                         &mut drivers,
                         &threads,
                     );
@@ -1213,11 +1231,13 @@ where
             Some(outcome) = driver_poll_rx.recv() => {
                 let DriverPollOutcome {
                     driver_locks: restored_locks,
+                    host_activity: restored_host_activity,
                     results,
                     loaded_threads,
                     sessions_running,
                 } = outcome;
                 driver_locks = restored_locks;
+                host_activity = restored_host_activity;
                 apply_driver_poll_results(
                     results,
                     &loaded_threads,

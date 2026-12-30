@@ -114,6 +114,7 @@ async fn agent_factory_failure_returns_internal_error() {
             // 二进制当 daemon、并白等 10s)。
             lead_inbox: crate::lead::LeadInbox::new(),
             lead_action_inbox: crate::lead::LeadActionInbox::new(),
+            kanban_wake_override: None,
         },
         |_s: Option<yi_agent_core::Session>,
          _cwd: &std::path::Path,

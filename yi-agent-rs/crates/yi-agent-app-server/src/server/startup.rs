@@ -87,6 +87,7 @@ pub(crate) fn production_attachments(
         // 进程一条组长信箱,由 `serve` 的主循环消费。
         lead_inbox: crate::lead::LeadInbox::new(),
         lead_action_inbox: crate::lead::LeadActionInbox::new(),
+        kanban_wake_override: None,
     }
 }
 

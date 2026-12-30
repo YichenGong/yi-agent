@@ -1199,3 +1199,75 @@ async fn cancel_card_interrupts_the_active_session_attached_to_the_card() {
     let _ = read_response(&mut h, 21).await;
     h.shutdown().await;
 }
+
+/// `kanban/add` 必须把项目写进 `resident-daemons.json`，否则宿主驱动循环
+/// （以 `resident::list` 为唯一轮询源）永远不会向它发 `driver/next`，卡片
+/// 永久卡在 `queued`。`kanban/remove` 必须对称释放这条登记。
+///
+/// 走真实 RPC 臂：装配（`install_project`）、常驻登记、释放全在同一条路径上。
+/// Harness 注入的是「唤醒即报错」钩子，因此不 spawn 任何进程；`kanban/add`
+/// 仍应返回 `ok: true`（装配与登记已成，唤醒失败只记 warn）。
+#[tokio::test(flavor = "multi_thread")]
+async fn kanban_add_registers_resident_and_kanban_remove_releases_it() {
+    let project = tempfile::tempdir().unwrap();
+    let project_dir = project.path().canonicalize().unwrap();
+    let project_str = project_dir.to_string_lossy().to_string();
+
+    let mut h = control_harness_with_project(&project_dir, true).await;
+
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "kanban/add",
+            "params": { "project": project_str },
+        })
+        .to_string(),
+    )
+    .await;
+    let added = read_response(&mut h, 2).await;
+    assert!(
+        added.get("error").is_none(),
+        "kanban/add must succeed: {added}"
+    );
+    assert_eq!(added["result"], serde_json::json!({ "ok": true }));
+
+    let key = crate::rpc::kanban::resident_key(&project_dir);
+    let entries = yi_agent_store::resident::entries(h.resident_dir.path());
+    let entry = entries
+        .iter()
+        .find(|entry| entry.project == key)
+        .unwrap_or_else(|| {
+            panic!("kanban/add must register the project in resident-daemons.json, got {entries:?}")
+        });
+    assert!(
+        entry
+            .required_by
+            .iter()
+            .any(|req| req == crate::legacy_compat::SUPERPOWERS_KANBAN_REQUESTER),
+        "required_by must contain `superpowers-kanban`: {entry:?}"
+    );
+
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "kanban/remove",
+            "params": { "project": project_str },
+        })
+        .to_string(),
+    )
+    .await;
+    let removed = read_response(&mut h, 3).await;
+    assert!(
+        removed.get("error").is_none(),
+        "kanban/remove must succeed: {removed}"
+    );
+    assert_eq!(removed["result"], serde_json::json!({ "ok": true }));
+    assert!(
+        !yi_agent_store::resident::list(h.resident_dir.path()).contains(&key),
+        "kanban/remove must release the resident registration"
+    );
+
+    h.shutdown().await;
+}

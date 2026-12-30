@@ -40,6 +40,11 @@ pub(crate) enum ClaimOutcome {
     CoolingDown { last_error: Option<String> },
 }
 
+/// 进程内拉起看板 daemon 的钩子。生产走 [`crate::rpc::kanban::wake_project_daemon`]；
+/// 测试注入一个不 spawn 进程的替身，避免拿 libtest 二进制当 daemon 起出去。
+pub(crate) type KanbanWakeHook =
+    std::sync::Arc<dyn Fn(&Path) -> Result<bool, String> + Send + Sync>;
+
 /// 进程内按项目键控的看板自愈登记表。
 ///
 /// 内部包一层 `Arc<Mutex<...>>`，克隆后可直接移入 `tokio::task::spawn_blocking`
@@ -47,11 +52,30 @@ pub(crate) enum ClaimOutcome {
 #[derive(Clone, Default)]
 pub(crate) struct KanbanWakeRegistry {
     inner: Arc<Mutex<HashMap<PathBuf, WakeState>>>,
+    wake_override: Option<KanbanWakeHook>,
 }
 
 impl KanbanWakeRegistry {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// 带可注入唤醒钩子的构造：`Some` 时 [`Self::wake`] 走它而不是真的
+    /// `spawn_detached` 拉起 daemon。生产传 `None`。
+    pub(crate) fn with_wake_override(wake_override: Option<KanbanWakeHook>) -> Self {
+        Self {
+            wake_override,
+            ..Self::default()
+        }
+    }
+
+    /// 真正执行一次项目 daemon 拉起：优先用注入的钩子，否则走生产入口。
+    pub(crate) fn wake(&self, project: &Path) -> Result<bool, String> {
+        match &self.wake_override {
+            Some(hook) => hook(project),
+            None => crate::rpc::kanban::wake_project_daemon(project),
+        }
     }
 
     /// 尝试认领 `project` 的一次拉起。`force_retry = true` 可绕过冷却，但不能绕过 `in_flight`。
