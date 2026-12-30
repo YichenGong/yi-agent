@@ -108,9 +108,6 @@ const { clients, state, dragDrop, runtimeNative, tauriEvents } = vi.hoisted(() =
     // 目录与补全弹窗）测的都是「完整目录」，缺省成关会让它们变成在测被滤过的
     // 另一条分支。要看关着时的行为，用例自己把它设为 false。
     persistentModeFlag: true,
-    // `flags/list` 里 `collapsible_turn_process` 的值。默认**关**：这是可选实验
-    // 开关（折叠执行过程），关着时主对话流保持原来的平铺渲染，既有用例不受影响。
-    collapsibleFlagEnabled: false,
     // `ui/settings/read` 里 `inference_telemetry_enabled` 的值。默认**关**：这是
     // 可选特色功能，关着时状态栏徽章与「推理速度」Tab 都不该出现。它已从实验
     // 开关毕业成 preferences 里的普通偏好，故不再由 `flags/list` 承载。
@@ -465,13 +462,6 @@ vi.mock("./lib/rpc", () => ({
               expires_on: "2027-01-31",
               source: state.persistentModeFlag ? "file" : "default",
             },
-            {
-              name: "collapsible_turn_process",
-              summary: "折叠执行过程：把一轮里的思考、工具调用等过程项折叠起来",
-              enabled: state.collapsibleFlagEnabled,
-              expires_on: "2027-06-30",
-              source: state.collapsibleFlagEnabled ? "file" : "default",
-            },
           ],
         };
       }
@@ -481,7 +471,6 @@ vi.mock("./lib/rpc", () => ({
         const { name, enabled } = params as { name: string; enabled: boolean };
         if (name === "lead_agent") state.leadFlagEnabled = enabled;
         if (name === "persistent_mode") state.persistentModeFlag = enabled;
-        if (name === "collapsible_turn_process") state.collapsibleFlagEnabled = enabled;
         return { name, enabled };
       }
       if (method === "thread/lead") {
@@ -691,7 +680,6 @@ beforeEach(() => {
   state.leadAttempts = [];
   state.leadFlagEnabled = true;
   state.persistentModeFlag = true;
-  state.collapsibleFlagEnabled = false;
   state.inferenceTelemetryPreference = false;
   state.liveStagePreference = false;
   state.cesDemoPreference = false;
@@ -2084,7 +2072,15 @@ describe("App slash commands", () => {
 
     fireEvent.change(textarea, { target: { value: "/clear" } });
     fireEvent.keyDown(textarea, { key: "Enter" });
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/clear")).toBe(true),
+    );
 
+    // 主对话流默认折叠已完结回合的过程项，命令回执 notice 也在折叠区内；先展开折叠条再看回执。
+    const toggle = document.querySelector(
+      "[data-turn-process-top-toggle]",
+    ) as HTMLButtonElement;
+    fireEvent.click(toggle);
     await screen.findByText(/清空失败|-32012/);
     expect(screen.getByText("hello")).toBeTruthy();
   });
@@ -6989,8 +6985,15 @@ describe("App reasoning rendering", () => {
     notify({ method: "item/started", params: { thread_id: "t1", item: { type: "agentMessage", id: "a2", text: "" } } });
     notify({ method: "item/delta", params: { thread_id: "t1", item_id: "a2", delta: "answer-two" } });
 
+    // 主对话流默认折叠已完结回合的过程项：两轮的 CoT 块各自收进自己的折叠区，先点开。
+    const toggles = Array.from(
+      document.querySelectorAll("[data-turn-process-top-toggle]"),
+    ) as HTMLButtonElement[];
+    expect(toggles).toHaveLength(2);
+    for (const t of toggles) fireEvent.click(t);
+
     // 两轮的 CoT 各自成块，不是尾部一个合并块。
-    const blocks = screen.getAllByTestId("reasoning-block");
+    const blocks = await screen.findAllByTestId("reasoning-block");
     expect(blocks).toHaveLength(2);
     const q1 = screen.getByText("q1");
     const a1 = screen.getByText("answer-one");
@@ -11955,7 +11958,6 @@ describe("App foreground wake probe", () => {
 
   it("adopts turnTimings from the silent foreground readItems refresh", async () => {
     asRemote();
-    state.collapsibleFlagEnabled = true;
     state.pingAnswers = ["ok"];
     let reads = 0;
     state.dataSources["thread/readItems"] = () => {
@@ -13300,21 +13302,18 @@ describe("App CES Demo 模式开关", () => {
   });
 });
 
-describe("App collapsible_turn_process 实验开关", () => {
-  /** 默认线程 t1 已选中并 resume（与文件里其它用例同一判据）。 */
+describe("App 可折叠执行过程默认开启", () => {
   async function settle() {
     await waitFor(() =>
       expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
     );
   }
 
-  /** 把一条通知派发给当前所有已注册的脚本回调（与既有用例同一写法）。 */
   const notify = (n: unknown) =>
     act(() => {
       for (const cb of state.notifHandlers) cb(n);
     });
 
-  /** 往 t1 注入一轮带过程项的历史：用户请求 + 思考 + 工具调用 + 最终报告。 */
   function seedProcessTurn() {
     notify({
       method: "items/completed",
@@ -13338,62 +13337,35 @@ describe("App collapsible_turn_process 实验开关", () => {
     });
   }
 
-  /** 打开设置并进入「实验功能」页，返回 collapsible_turn_process 那个开关。 */
-  async function openCollapsibleToggle() {
-    fireEvent.click(screen.getByRole("button", { name: "设置" }));
-    fireEvent.click(await screen.findByRole("tab", { name: "实验功能" }));
-    return (await screen.findByRole("checkbox", {
-      name: "collapsible_turn_process 开关",
-    })) as HTMLInputElement;
-  }
-
   const foldCount = () => document.querySelectorAll("[data-turn-process-fold]").length;
 
-  it("默认关：主对话流平铺渲染，没有任何折叠节点", async () => {
+  it("无需实验开关：主对话流默认折叠已完成回合的过程项，点击可展开，设置实验功能页不再展示该开关", async () => {
     render(<App />);
     await settle();
     seedProcessTurn();
     await waitFor(() => expect(screen.getByText("最终报告：全部完成")).toBeTruthy());
-    // flag 默认关：过程项平铺（不折叠）。
-    expect(foldCount()).toBe(0);
-    expect(document.querySelector('[data-item-id="th1"]')).not.toBeNull();
-    expect(document.querySelector('[data-item-id="tc1"]')).not.toBeNull();
-  });
-
-  it("在设置里打开 collapsible_turn_process：主对话流立即热切换进入折叠，无需重启；关掉即退回平铺", async () => {
-    render(<App />);
-    await settle();
-    seedProcessTurn();
-    await waitFor(() => expect(screen.getByText("最终报告：全部完成")).toBeTruthy());
-    expect(foldCount()).toBe(0);
-
-    // 拨开开关：走真实 flags/set -> 重读 flags/list -> state 回灌。
-    const toggle = await openCollapsibleToggle();
-    expect(toggle.checked).toBe(false);
-    fireEvent.click(toggle);
-    await waitFor(() =>
-      expect(clients[0].requests).toContainEqual({
-        method: "flags/set",
-        params: { name: "collapsible_turn_process", enabled: true },
-      }),
-    );
-    // 主对话流立刻出现折叠区（掉出折叠区的是过程项，最终报告仍在）。
-    await waitFor(() => expect(foldCount()).toBe(1));
+    // 默认折叠：存在折叠区，过程项未挂载，最终报告可见。
+    expect(foldCount()).toBe(1);
+    expect(document.querySelector('[data-item-id="th1"]')).toBeNull();
+    expect(document.querySelector('[data-item-id="tc1"]')).toBeNull();
     expect(document.querySelector('[data-item-id="final1"]')).not.toBeNull();
 
-    // 再关掉：折叠节点消失，过程项回到平铺。
-    const off = (await screen.findByRole("checkbox", {
-      name: "collapsible_turn_process 开关",
-    })) as HTMLInputElement;
-    fireEvent.click(off);
-    await waitFor(() =>
-      expect(clients[0].requests).toContainEqual({
-        method: "flags/set",
-        params: { name: "collapsible_turn_process", enabled: false },
-      }),
-    );
-    await waitFor(() => expect(foldCount()).toBe(0));
-    expect(document.querySelector('[data-item-id="th1"]')).not.toBeNull();
+    // 点击折叠条展开：过程项出现。
+    const toggle = document.querySelector(
+      "[data-turn-process-top-toggle]",
+    ) as HTMLButtonElement;
+    fireEvent.click(toggle);
+    await waitFor(() => {
+      expect(document.querySelector('[data-item-id="th1"]')).not.toBeNull();
+      expect(document.querySelector('[data-item-id="tc1"]')).not.toBeNull();
+    });
+
+    // 设置 -> 实验功能中不再出现 collapsible_turn_process 开关。
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "实验功能" }));
+    expect(
+      screen.queryByRole("checkbox", { name: "collapsible_turn_process 开关" }),
+    ).toBeNull();
   });
 });
 
