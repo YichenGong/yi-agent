@@ -3206,6 +3206,14 @@ describe("ThreadSidebar 行内浮层 containment 豁免标记", () => {
       /@supports not selector\(::-webkit-scrollbar\)\s*\{[\s\S]*html:not\(\[data-mobile="true"\]\)\s+\.subtle-scrollbar\s*\{[^}]*scrollbar-width:\s*thin\s*;[^}]*scrollbar-color:\s*var\(--scrollbar-thumb\)\s+transparent\s*;/,
     );
   });
+
+  it("侧栏会话列表滚动容器带有 data-sidebar-scroller 与 subtle-scrollbar 类名", () => {
+    const { container } = render(<ThreadSidebar {...sidebarProps()} />);
+    const scroller = container.querySelector("[data-sidebar-scroller]");
+    expect(scroller).not.toBeNull();
+    expect(scroller?.className).toContain("subtle-scrollbar");
+    expect(scroller?.className).toContain("overflow-y-auto");
+  });
 });
 
 describe("ThreadSidebar Workspaces 区域与图标", () => {
