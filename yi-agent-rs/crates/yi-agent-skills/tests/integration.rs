@@ -115,3 +115,19 @@ fn render_catalog_truncates_excessively_large_catalog() {
         "skill-29 should be truncated but was found"
     );
 }
+
+#[test]
+fn superpowers_kanban_skill_requires_merged_spec_and_plan_before_enqueue() {
+    let tmp = TempDir::new().unwrap();
+    let system_root = tmp.path().join(".system");
+    install_system_skills(&system_root).unwrap();
+    let content = fs::read_to_string(system_root.join("superpowers-kanban/SKILL.md")).unwrap();
+    assert!(
+        content.contains("git cat-file -e main:"),
+        "superpowers-kanban SKILL.md should document verifying spec/plan are merged into main"
+    );
+    assert!(
+        content.contains("合入 `main`"),
+        "superpowers-kanban SKILL.md should require merging spec/plan into main before enqueue"
+    );
+}

@@ -32,7 +32,7 @@ description: "Use when driving the Superpowers kanban board CLI: enqueue spec+pl
 ## 前提：正式入队要 spec 和 plan；没写就先预排队
 
 看板是 Superpowers SDD 流程的**下游**。上游是 `brainstorming` → 写 spec →
-`writing-plans` 写 plan。正式入队（`add`）要求两份文件**都已经存在**。
+`writing-plans` 写 plan。正式入队（`add`）或预排队提升（`promote`）要求两份文件**都已经存在，且已提交并合入 `main`**。看板启动卡片时会执行 `git worktree add` 从 `HEAD` 建独立 worktree，主检出中未跟踪或未合入 `main` 的 spec/plan 不会出现在卡片 worktree 里，会导致会话报错无法读取。
 
 需求已经定了、但 spec/plan 还没写时，**不要**把用户干等在外面，也不要凭空替它写
 spec——先 `add-prequeued` 记一张预排队卡持续追踪，等文件齐了再 `promote` 提升。
@@ -96,9 +96,9 @@ spec——先 `add-prequeued` 记一张预排队卡持续追踪，等文件齐�
 
 | 动词 | 作用 | 何时用 |
 |---|---|---|
-| `yi-agent kanban add <spec> <plan> [--depends-on <id>]...` | 投递一张正式排队卡 | 两份文件已存在 |
+| `yi-agent kanban add <spec> <plan> [--depends-on <id>]...` | 投递一张正式排队卡 | 两份文件已存在且已合入 main |
 | `yi-agent kanban add-prequeued <title>` | 投递一张预排队卡 | 需求定了、文件没写 |
-| `yi-agent kanban promote <id> <spec> <plan> [--title <t>] [--depends-on <id>]...` | 预排队卡提升为正式排队 | 文件补齐后 |
+| `yi-agent kanban promote <id> <spec> <plan> [--title <t>] [--depends-on <id>]...` | 预排队卡提升为正式排队 | 文件补齐并已合入 main 后 |
 | `yi-agent kanban add-merge <source> [--base <ref>]` | 为**没有实现卡**的分支投一张合并卡 | 手工建的分支要合 |
 | `yi-agent kanban state <id> <state> [--detail <t>]` | **声明卡片状态**（见 §4） | 结束回合 / 等人决策 / 完成时 |
 | `yi-agent kanban state --self <state> [--detail <t>]` | 同上，卡号取环境变量 | 卡片会话里最常用 |
@@ -157,16 +157,20 @@ spec——先 `add-prequeued` 记一张预排队卡持续追踪，等文件齐�
 yi-agent kanban workdir --state-dir <dir>
 ```
 
-### 1. 确认两份文件
+### 1. 确认两份文件已存在且已合入 main
 
-`<spec>` 和 `<plan>` 是**文件路径**，不是内容。动手前先确认两者都真实存在：
+`<spec>` 和 `<plan>` 是**文件路径**，不是内容。动手前先确认两者都真实存在、**已提交并合入 `main`**，且主检出中没有对它们的未提交改动：
 
 ```bash
-test -f <spec> && test -f <plan> && echo ok
+test -f <spec> && test -f <plan> \
+  && git cat-file -e main:<spec> && git cat-file -e main:<plan> \
+  && git diff --quiet main -- <spec> <plan> \
+  && echo ok
 ```
 
-缺失任一份就停下来问用户，不要猜路径、不要新建占位文件。
-两份必须是不同文件（同一份 spec+plan 不成对）。
+- 缺失任一份就停下来问用户，不要猜路径、不要新建占位文件。
+- 两份必须是不同文件（同一份 spec+plan 不成对）。
+- 若文件仅以未跟踪状态停留在主检出、或仅提交在其他分支尚未合入 `main`，**不要**先投入看板；先按仓库的分支/worktree 规范将 spec 与 plan 提交并合入 `main`（或提示用户先合入），再执行 `add` / `promote`。
 
 ### 2. 入队
 
@@ -209,7 +213,7 @@ yi-agent kanban add-prequeued "<需求标题>"
 在会话里投递时，插件会自动把**当前会话**记为这张卡的来源（宿主经
 `YI_AGENT_THREAD_ID` 注入），无需额外参数；桌面看板上可点击跳回那次讨论。
 
-之后设计写完、`<spec>` 与 `<plan>` 落盘，再提升为正式排队卡：
+之后设计写完、`<spec>` 与 `<plan>` 落盘并**合入 `main`**，再提升为正式排队卡：
 
 ```bash
 yi-agent kanban promote <card-id> <spec> <plan> [--title "<新标题>"]
