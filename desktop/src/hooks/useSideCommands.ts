@@ -17,8 +17,13 @@ export interface UseSideCommandsDeps {
   setSideNotice: (text: string | null) => void;
   setCurrentError: (message: string) => void;
   tr: TranslateFn;
-  /** 打开旁支时收起右侧详情栏（右侧分栏互斥，spec §2.5）。 */
-  closeDetailPanel?: () => void;
+  /**
+   * 打开/聚焦右侧工作区的 `side_chat` 标签（并展开右侧栏）。
+   *
+   * 桌面端侧边聊天不再与详情栏互斥（标签即会话）：`/side`、划词提问与启动器
+   * 卡片都把右栏拨到 `side_chat` 标签上，已有旁问时再次 `/side` 也走这里。
+   */
+  openSideTab?: () => void;
 }
 
 export interface SideCommandApi {
@@ -30,12 +35,12 @@ export function useSideCommands({
   setSideNotice,
   setCurrentError,
   tr,
-  closeDetailPanel,
+  openSideTab,
 }: UseSideCommandsDeps): SideCommandApi {
   // 每帧取最新实现，避免下面的闭包冻结在首帧（与 `App` 原写法同构：它们每次
   // 渲染都重建，被调用时读到的就是当帧的 ref）。
-  const depsRef = useRef({ setSideNotice, setCurrentError, tr, closeDetailPanel });
-  depsRef.current = { setSideNotice, setCurrentError, tr, closeDetailPanel };
+  const depsRef = useRef({ setSideNotice, setCurrentError, tr, openSideTab });
+  depsRef.current = { setSideNotice, setCurrentError, tr, openSideTab };
 
   /**
    * 旁支作用域内的状态命令。
@@ -100,8 +105,9 @@ export function useSideCommands({
    * 所以这里不需要再定格一次。
    */
   const openSide = async (question: string): Promise<boolean> => {
-    // 打开侧边聊天前收起详情栏（右侧分栏互斥）。
-    depsRef.current.closeDetailPanel?.();
+    // 展开右侧栏并把标签拨到 `side_chat`（标签即会话）——侧边聊天不再与
+    // 详情栏互斥，这里只负责让用户看到它。
+    depsRef.current.openSideTab?.();
     // open 阶段失败时 hook 把原因记在自己的 `error` 上，它在渲染期即被读到；
     // 无需额外的全局 tick。
     return await sideSessionRef.current.open(question);
@@ -139,6 +145,11 @@ export function useSideCommands({
         beginSideClose();
         return true;
       case "open":
+        // 旁问已存在时再次 `/side`（无首问）：`open` 本身是幂等空操作，但右栏
+        // 可能被收着或停在别的标签上——把用户带回 `side_chat` 标签。
+        if (sideSessionRef.current.active !== null) {
+          depsRef.current.openSideTab?.();
+        }
         return await openSide(command.question);
     }
   };
