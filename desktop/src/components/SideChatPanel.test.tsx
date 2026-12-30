@@ -36,9 +36,9 @@ function renderPanel(overrides: {
   side?: SideSession | null;
   phase?: "idle" | "opening" | "open";
   pendingSideQuote?: PendingSideQuote | null;
+  active?: boolean;
   onSubmit?: (text: string) => Promise<boolean | void> | boolean | void;
   onClearQuote?: () => void;
-  onClose?: () => void;
   onStop?: () => void | Promise<void>;
   onSideCommand?: (command: SideCommand) => Promise<boolean> | boolean;
   supported?: boolean;
@@ -48,7 +48,6 @@ function renderPanel(overrides: {
 } = {}) {
   const onSubmit = overrides.onSubmit ?? vi.fn().mockResolvedValue(true);
   const onClearQuote = overrides.onClearQuote ?? vi.fn();
-  const onClose = overrides.onClose ?? vi.fn();
   const onStop = overrides.onStop ?? vi.fn();
   const onDraftChange = overrides.onDraftChange ?? vi.fn();
   const onSideCommand =
@@ -58,13 +57,13 @@ function renderPanel(overrides: {
       side={"side" in overrides ? (overrides.side ?? null) : makeSide()}
       phase={overrides.phase ?? "open"}
       pendingSideQuote={overrides.pendingSideQuote ?? null}
+      active={overrides.active ?? true}
       onClearQuote={onClearQuote}
       onSubmit={onSubmit}
       onSideCommand={onSideCommand}
       supported={overrides.supported ?? true}
       canControl={overrides.canControl ?? true}
       onStop={onStop}
-      onClose={onClose}
       draft={overrides.draft ?? ""}
       onDraftChange={onDraftChange}
     />,
@@ -73,7 +72,6 @@ function renderPanel(overrides: {
     ...utils,
     onSubmit,
     onClearQuote,
-    onClose,
     onStop,
     onDraftChange,
     onSideCommand,
@@ -81,16 +79,49 @@ function renderPanel(overrides: {
 }
 
 describe("SideChatPanel", () => {
-  it("renders the header with title, /side badge and close button", () => {
-    const { onClose } = renderPanel();
+  it("renders as an embedded tab pane without an internal header or fixed width", () => {
+    renderPanel();
     const panel = screen.getByTestId("side-chat-panel");
-    expect(panel.className).toContain("w-[400px]");
-    expect(panel.className).toContain("max-w-[45vw]");
-    expect(panel.className).toContain("border-l");
-    expect(screen.getByText("侧边聊天")).toBeTruthy();
-    expect(screen.getByText("/side")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "关闭侧边聊天" }));
-    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(panel.tagName).toBe("DIV");
+    expect(panel.className).toContain("flex-1");
+    expect(panel.className).not.toContain("w-[400px]");
+    expect(panel.className).not.toContain("border-l");
+    expect(screen.queryByRole("heading", { name: "侧边聊天" })).toBeNull();
+    expect(screen.queryByText("/side")).toBeNull();
+    expect(screen.queryByRole("button", { name: "关闭侧边聊天" })).toBeNull();
+  });
+
+  it("only focuses the input when active is true", () => {
+    const { rerender } = render(
+      <SideChatPanel
+        side={makeSide()}
+        phase="open"
+        active={false}
+        pendingSideQuote={null}
+        onClearQuote={vi.fn()}
+        onSubmit={vi.fn()}
+        onStop={vi.fn()}
+        draft=""
+        onDraftChange={vi.fn()}
+      />,
+    );
+    const input = screen.getByTestId("side-chat-input") as HTMLTextAreaElement;
+    expect(document.activeElement).not.toBe(input);
+
+    rerender(
+      <SideChatPanel
+        side={makeSide()}
+        phase="open"
+        active={true}
+        pendingSideQuote={null}
+        onClearQuote={vi.fn()}
+        onSubmit={vi.fn()}
+        onStop={vi.fn()}
+        draft=""
+        onDraftChange={vi.fn()}
+      />,
+    );
+    expect(document.activeElement).toBe(input);
   });
 
   it("renders the pending side quote card above the composer and dismisses it", () => {
@@ -194,7 +225,6 @@ describe("SideChatPanel", () => {
         onClearQuote={vi.fn()}
         onSubmit={vi.fn()}
         onStop={vi.fn()}
-        onClose={vi.fn()}
         onDismissError={onDismissError}
         draft=""
         onDraftChange={vi.fn()}
@@ -334,7 +364,6 @@ describe("SideChatPanel", () => {
         supported
         canControl
         onStop={vi.fn()}
-        onClose={vi.fn()}
         draft=""
         onDraftChange={vi.fn()}
       />
@@ -377,7 +406,6 @@ describe("SideChatPanel", () => {
         supported
         canControl
         onStop={vi.fn()}
-        onClose={vi.fn()}
         draft=""
         onDraftChange={vi.fn()}
       />
@@ -416,7 +444,6 @@ describe("SideChatPanel", () => {
         supported
         canControl
         onStop={vi.fn()}
-        onClose={vi.fn()}
         draft=""
         onDraftChange={vi.fn()}
       />

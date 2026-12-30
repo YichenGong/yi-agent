@@ -1,9 +1,9 @@
 /**
  * 桌面端右侧并排侧边聊天面板（spec §2.5）。
  *
- * 与 `ThreadDetailPanel` 共享主区右侧分栏槽位：只在桌面端（`!isMobile`）由
- * `MainLayout` 渲染，移动端维持整页 `SideBackBar` 切换。面板自包含：顶栏（标题 /
- * `/side` 徽标 / 关闭）、旁支 `ChatView` 正文、待发引用卡片与旁支输入区。
+ * 嵌入式标签视图：由右侧工作区以标签页形式渲染（无内部顶栏、无固定宽度）。
+ * 面板自包含：旁支 `ChatView` 正文、待发引用卡片与旁支输入区；标签的标题与
+ * 关闭动作由宿主标签栏提供。仅在 `active` 为真时把光标交给输入框。
  *
  * 正文只读快照（`sideItemsForChat` 剥掉媒体），`enableTextSelection={false}`：
  * 侧边聊天内不提供再次划词引用。
@@ -31,6 +31,8 @@ export interface SideChatPanelProps {
   /** 当前旁支会话；`null` 表示 `side/open` 尚在途（`phase === "opening"`）。 */
   side: SideSession | null;
   phase: "idle" | "opening" | "open";
+  /** 是否为当前激活的标签页；非激活时不抢占输入框焦点。默认 `true`。 */
+  active?: boolean;
   /** 打开阶段的失败原因（还没建成旁支会话时由 hook 记下）。 */
   openError?: string | null;
   /** 旁支中性提示（例如 `/usage` 输出）。 */
@@ -61,7 +63,6 @@ export interface SideChatPanelProps {
   /** 本设备能不能下发 Control 类操作（Observe 只能看）。 */
   canControl?: boolean;
   onStop: () => void | Promise<void>;
-  onClose: () => void;
   onDismissError?: () => void;
   draft: string;
   onDraftChange: (text: string) => void;
@@ -72,6 +73,7 @@ export interface SideChatPanelProps {
 export function SideChatPanel({
   side,
   phase,
+  active = true,
   openError = null,
   notice = null,
   pendingSideQuote,
@@ -82,7 +84,6 @@ export function SideChatPanel({
   supported = true,
   canControl = true,
   onStop,
-  onClose,
   onDismissError,
   draft,
   onDraftChange,
@@ -109,10 +110,11 @@ export function SideChatPanel({
     setText(draft);
   }, [draft, side?.sideId]);
 
-  // 面板打开、切换到另一条旁支、或收到新的待发引用时把光标交给输入框。
+  // 标签激活、切换到另一条旁支、或收到新的待发引用时把光标交给输入框。
   useEffect(() => {
+    if (!active) return;
     inputRef.current?.focus();
-  }, [side?.sideId, pendingSideQuote, quoteRevision]);
+  }, [active, side?.sideId, pendingSideQuote, quoteRevision]);
 
   const running = side?.running ?? false;
   const stopping = side?.stopping ?? false;
@@ -214,37 +216,11 @@ export function SideChatPanel({
   };
 
   return (
-    <aside
+    <div
       data-testid="side-chat-panel"
       aria-label={t("chat.quote.sideTitle")}
-      className="flex min-h-0 w-[400px] max-w-[45vw] shrink-0 flex-col border-l border-line bg-surface"
+      className="flex min-h-0 flex-1 flex-col bg-surface"
     >
-      <header className="flex shrink-0 items-center gap-2 border-b border-line px-3 py-2">
-        <h2 className="text-sm font-medium text-fg">{t("chat.quote.sideTitle")}</h2>
-        <span className="rounded bg-raised px-1.5 py-0.5 font-mono text-[11px] text-fg-subtle">
-          /side
-        </span>
-        <button
-          type="button"
-          aria-label={t("chat.quote.sideClose")}
-          title={t("chat.quote.sideClose")}
-          onClick={onClose}
-          className="ml-auto inline-flex h-7 w-7 items-center justify-center rounded-lg text-fg-subtle hover:bg-raised/70 hover:text-fg"
-        >
-          <svg
-            viewBox="0 0 16 16"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth={1.5}
-            strokeLinecap="round"
-            aria-hidden="true"
-            className="h-4 w-4"
-          >
-            <path d="M4 4l8 8M12 4l-8 8" />
-          </svg>
-        </button>
-      </header>
-
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
         <ChatView
           items={items}
@@ -376,6 +352,6 @@ export function SideChatPanel({
           </div>
         </div>
       </div>
-    </aside>
+    </div>
   );
 }

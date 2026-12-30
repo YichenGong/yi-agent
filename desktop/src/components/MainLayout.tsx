@@ -1558,10 +1558,6 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
               supported={composerConversation.supported}
               canControl={sideCanControl}
               onStop={() => void sideSessionRef.current.stop()}
-              onClose={() => {
-                sideSessionRef.current.closeSide("panel-close");
-                onClearSideQuote();
-              }}
               onDismissError={() => sideSessionRef.current.dismissError()}
               draft={activeSide?.draft ?? ""}
               onDraftChange={(text) => sideSessionRef.current.setDraft(text)}
