@@ -27,6 +27,8 @@ export interface RemoteServerView {
   port?: number | null;
   remote_arch?: string | null;
   binary_version?: string | null;
+  /** 该服务器已添加的远程工作区绝对路径（`remote.json` 的 `workspaces`）。 */
+  workspaces?: string[];
 }
 
 /** 用户可编辑的字段。新增时 `id` 缺省（由宿主生成），编辑时带上原 `id` 以便原位更新。 */

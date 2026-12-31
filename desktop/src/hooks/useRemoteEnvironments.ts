@@ -56,6 +56,21 @@ function sameStatuses(
   return keys.every((k) => a[k] === b[k]);
 }
 
+/**
+ * 一台服务器的状态行：`remote_status` 与 `app-server://status/<id>` 事件共同
+ * 描述的形状（`status` 是连接档，`stage` 仅安装中有意义，`errorCode` 是可机读
+ * 的失败分类）。
+ *
+ * 导出给 `unifiedWorkspace` 等消费方共用；`useRemoteEnvironments` 当前仍以
+ * 状态串保存（统一工作区落地时再改为本结构）。
+ */
+export interface StatusRow {
+  status: string;
+  stage?: string | null;
+  lastError?: string | null;
+  errorCode?: string | null;
+}
+
 export interface RemoteEnvironmentsState {
   /** 运行环境总闸；`null` = 还没读到。 */
   enabled: boolean | null;
