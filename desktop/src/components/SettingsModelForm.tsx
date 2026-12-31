@@ -12,6 +12,8 @@ export const UNSET = "";
 /** 编辑中的草稿。`original === null` 表示新增，否则是「编辑旧名 original」。 */
 export type ModelDraft = {
   original: string | null;
+  /** 新增模式下「从已有模型复制配置」选中的源条目名；未复制为 `null`。 */
+  copiedFrom: string | null;
   name: string;
   provider: "anthropic" | "openai";
   api_url: string;
@@ -33,6 +35,12 @@ export type ModelDraft = {
 export type SettingsModelFormProps = {
   draft: ModelDraft;
   existingEntry?: ModelEntryView;
+  /** 新增模式下可选的复制来源清单；空或缺省时不渲染选择器。 */
+  copyableModels?: readonly ModelEntryView[];
+  /** 复制来源条目（用于展示密钥沿用提示）。 */
+  copySourceEntry?: ModelEntryView;
+  /** 切换复制来源；`null` = 不复制（重置为空白新增）。 */
+  onCopyFrom?: (sourceName: string | null) => void;
   effortTiers: readonly string[];
   advancedOpen: boolean;
   busy: boolean;
@@ -63,6 +71,9 @@ export const ALERT_ERROR_CLASS =
 export function SettingsModelForm({
   draft,
   existingEntry,
+  copyableModels,
+  copySourceEntry,
+  onCopyFrom,
   effortTiers,
   advancedOpen,
   busy,
@@ -102,6 +113,25 @@ export function SettingsModelForm({
         <p role="alert" className={ALERT_ERROR_CLASS}>
           {actionError}
         </p>
+      )}
+
+      {draft.original === null && copyableModels && copyableModels.length > 0 && onCopyFrom && (
+        <label className="flex flex-col gap-1.5 text-xs text-fg-muted">
+          {t("settings.models.form.copyFrom")}
+          <select
+            value={draft.copiedFrom ?? ""}
+            onChange={(e) => onCopyFrom(e.target.value === "" ? null : e.target.value)}
+            disabled={disabled}
+            className={CONTROL_CLASS}
+          >
+            <option value="">{t("settings.models.form.copyFromNone")}</option>
+            {copyableModels.map((entry) => (
+              <option key={entry.name} value={entry.name}>
+                {entry.name === entry.model ? entry.name : `${entry.name} (${entry.model})`}
+              </option>
+            ))}
+          </select>
+        </label>
       )}
 
       {/* 分组 1：基础信息 */}
@@ -168,22 +198,36 @@ export function SettingsModelForm({
               <label htmlFor="model-form-api-key" className="text-fg-muted">
                 {t("settings.models.form.apiKey")}
               </label>
-              {draft.original !== null && existingEntry && (
+              {draft.original !== null && existingEntry ? (
                 <span className="font-mono text-fg-subtle">
                   {existingEntry.has_key
                     ? t("settings.models.form.keySaved", { masked: existingEntry.api_key_masked })
                     : t("settings.models.form.keyNotSet")}
                 </span>
-              )}
+              ) : draft.original === null &&
+                draft.copiedFrom !== null &&
+                !draft.keyEdited &&
+                copySourceEntry ? (
+                <span className="font-mono text-fg-subtle">
+                  {copySourceEntry.has_key
+                    ? t("settings.models.form.keyCopied", {
+                        name: copySourceEntry.name,
+                        masked: copySourceEntry.api_key_masked,
+                      })
+                    : t("settings.models.form.keyCopiedUnset", { name: copySourceEntry.name })}
+                </span>
+              ) : null}
             </div>
             <input
               id="model-form-api-key"
               type="password"
               value={draft.api_key}
               placeholder={
-                draft.original === null
-                  ? t("settings.models.form.keyPlaceholderAdd")
-                  : t("settings.models.form.keyPlaceholderEdit")
+                draft.original !== null
+                  ? t("settings.models.form.keyPlaceholderEdit")
+                  : draft.copiedFrom !== null
+                    ? t("settings.models.form.keyPlaceholderCopy")
+                    : t("settings.models.form.keyPlaceholderAdd")
               }
               onChange={(e) => onPatch({ api_key: e.target.value, keyEdited: true })}
               disabled={disabled}

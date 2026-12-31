@@ -10,6 +10,7 @@ import {
   setSubagentModel,
   setSubagentRoleModel,
   probeModel,
+  suggestCopyName,
   testModel,
   upsertModel,
   type EffectiveModel,
@@ -53,6 +54,23 @@ const FOLLOW_GLOBAL = "";
 
 const SELECT_CLASS =
   "w-full rounded border border-line-strong bg-raised px-2.5 py-1.5 text-xs text-fg outline-none focus:border-fg-subtle disabled:opacity-50";
+
+/** 空白的新增草稿（未选择复制来源）。 */
+function emptyAddDraft(): ModelDraft {
+  return {
+    original: null,
+    copiedFrom: null,
+    name: "",
+    provider: "anthropic",
+    api_url: "",
+    model: "",
+    api_key: "",
+    keyEdited: false,
+    api_style: UNSET,
+    reasoning_effort: UNSET,
+    context_length: "",
+  };
+}
 
 /** 把写失败翻成一句给人看的话；「模型不存在」单列，因为它对应的是「被删了」。 */
 function saveErrorText(error: unknown, locale = getActiveLocale()): string {
@@ -209,18 +227,7 @@ export function SettingsModelsTab({
 
   const startAdd = () => {
     setActionError(null);
-    setDraft({
-      original: null,
-      name: "",
-      provider: "anthropic",
-      api_url: "",
-      model: "",
-      api_key: "",
-      keyEdited: false,
-      api_style: UNSET,
-      reasoning_effort: UNSET,
-      context_length: "",
-    });
+    setDraft(emptyAddDraft());
     setAdvancedOpen(false);
     setTestResult(null);
   };
@@ -229,6 +236,7 @@ export function SettingsModelsTab({
     setActionError(null);
     setDraft({
       original: entry.name,
+      copiedFrom: null,
       name: entry.name,
       provider: entry.provider,
       api_url: entry.api_url,
@@ -243,6 +251,35 @@ export function SettingsModelsTab({
     setTestResult(null);
   };
 
+  const applyCopyFrom = (sourceName: string | null) => {
+    setActionError(null);
+    setTestResult(null);
+    if (sourceName === null) {
+      setDraft(emptyAddDraft());
+      setAdvancedOpen(false);
+      return;
+    }
+    const source = catalog.models.find((m) => m.name === sourceName);
+    if (!source) return;
+    setDraft({
+      original: null,
+      copiedFrom: source.name,
+      name: suggestCopyName(
+        source.name,
+        catalog.models.map((m) => m.name),
+      ),
+      provider: source.provider,
+      api_url: source.api_url,
+      model: source.model,
+      api_key: "",
+      keyEdited: false,
+      api_style: source.api_style ?? UNSET,
+      reasoning_effort: source.reasoning_effort ?? UNSET,
+      context_length: source.context_length != null ? String(source.context_length) : "",
+    });
+    setAdvancedOpen(false);
+  };
+
   const cancelDraft = () => {
     setDraft(null);
     setActionError(null);
@@ -251,6 +288,14 @@ export function SettingsModelsTab({
 
   const saveDraft = async () => {
     if (!rpc || !draft) return;
+    // 新增模式下先在本地拦住与已有条目重名：后端也会拒，但内联提示更快、更清楚。
+    if (draft.original === null) {
+      const trimmedName = draft.name.trim();
+      if (trimmedName !== "" && catalog.models.some((m) => m.name === trimmedName)) {
+        setActionError(t("settings.models.form.nameExists", { name: trimmedName }));
+        return;
+      }
+    }
     // 先在本地校验上下文长度：越界或非整数注定会被宿主拒掉，没必要发一次 RPC。
     // 空串是合法值，语义为「明确清空」（发 null），不是「保留」。
     const rawContextLength = draft.context_length.trim();
@@ -282,7 +327,11 @@ export function SettingsModelsTab({
       if (draft.original !== null && draft.original !== draft.name) {
         input.original_name = draft.original;
       }
-      if (draft.keyEdited) input.api_key = draft.api_key;
+      if (draft.keyEdited) {
+        input.api_key = draft.api_key;
+      } else if (draft.original === null && draft.copiedFrom !== null) {
+        input.copy_key_from = draft.copiedFrom;
+      }
       if (draft.api_style !== UNSET) input.api_style = draft.api_style;
       if (draft.reasoning_effort !== UNSET) input.reasoning_effort = draft.reasoning_effort;
       await upsertModel(rpc, input);
@@ -309,7 +358,9 @@ export function SettingsModelsTab({
           ? { api_key: draft.api_key }
           : draft.original !== null
             ? { name: draft.original }
-            : { api_key: draft.api_key }),
+            : draft.copiedFrom !== null
+              ? { name: draft.copiedFrom }
+              : { api_key: draft.api_key }),
       });
       setTestResult(result);
     } catch (error) {
@@ -417,6 +468,11 @@ export function SettingsModelsTab({
       ? catalog.models.find((m) => m.name === draft.original)
       : undefined;
 
+  const copySourceEntry =
+    draft && draft.original === null && draft.copiedFrom !== null
+      ? catalog.models.find((m) => m.name === draft.copiedFrom)
+      : undefined;
+
   const draftEffortTiers: readonly string[] = (() => {
     if (!draft || !existingEntry) return REASONING_EFFORTS;
     const supported = supportedEffortsOf({
@@ -432,6 +488,9 @@ export function SettingsModelsTab({
       <SettingsModelForm
         draft={draft}
         existingEntry={existingEntry}
+        copyableModels={catalog.models}
+        copySourceEntry={copySourceEntry}
+        onCopyFrom={applyCopyFrom}
         effortTiers={draftEffortTiers}
         advancedOpen={advancedOpen}
         busy={busy}

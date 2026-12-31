@@ -935,6 +935,130 @@ describe("SettingsModelsTab context length", () => {
   });
 });
 
+describe("SettingsModelsTab copy from existing", () => {
+  it("copies an existing model config in add mode, reuses key on test/save, and resets when cleared", async () => {
+    const richEntry: ModelEntryView = {
+      name: "Primary",
+      provider: "openai",
+      api_url: "https://gw.example/v1",
+      model: "gpt-5",
+      reasoning_effort: "high",
+      context_length: 128000,
+      api_style: "responses",
+      has_key: true,
+      api_key_masked: "••••9999",
+    };
+    const call = vi.fn(async (method: string, _params: unknown) => {
+      if (method === "model/list") return payload({ models: [richEntry], default_model: "Primary" });
+      if (method === "model/test") return { ok: true, reason: null };
+      return { ok: true };
+    });
+    render(<SettingsModelsTab call={call} />);
+    await screen.findByText("gpt-5");
+
+    fireEvent.click(screen.getByRole("button", { name: "添加模型" }));
+    const copySelect = screen.getByLabelText("从已有模型复制配置") as HTMLSelectElement;
+    fireEvent.change(copySelect, { target: { value: "Primary" } });
+
+    expect((screen.getByLabelText("名称") as HTMLInputElement).value).toBe("Primary-copy");
+    expect((screen.getByLabelText("模型标识") as HTMLInputElement).value).toBe("gpt-5");
+    expect((screen.getByLabelText("API 地址") as HTMLInputElement).value).toBe("https://gw.example/v1");
+    expect((screen.getByLabelText("推理档位") as HTMLSelectElement).value).toBe("high");
+    expect((screen.getByLabelText("最大上下文长度（tokens）") as HTMLInputElement).value).toBe("128000");
+    expect(screen.getByText("将沿用 Primary 的密钥（••••9999）")).toBeTruthy();
+
+    // Test connection without editing key sends source entry name
+    fireEvent.change(screen.getByLabelText("模型标识"), { target: { value: "gpt-5-mini" } });
+    fireEvent.click(screen.getByRole("button", { name: "测试" }));
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("model/test", {
+        provider: "openai",
+        model: "gpt-5-mini",
+        api_url: "https://gw.example/v1",
+        name: "Primary",
+      }),
+    );
+
+    // Save without editing key sends copy_key_from and omits api_key
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith(
+        "model/upsert",
+        expect.objectContaining({
+          name: "Primary-copy",
+          copy_key_from: "Primary",
+          model: "gpt-5-mini",
+          provider: "openai",
+          api_url: "https://gw.example/v1",
+          api_style: "responses",
+          reasoning_effort: "high",
+          context_length: 128000,
+        }),
+      ),
+    );
+    expect(callsTo(call, "model/upsert")[0][1]).not.toHaveProperty("api_key");
+  });
+
+  it("resets the add form to blank when the copy selection is cleared", async () => {
+    const call = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list" ? payload() : { ok: true },
+    );
+    render(<SettingsModelsTab call={call} />);
+    await screen.findByText("m");
+
+    fireEvent.click(screen.getByRole("button", { name: "添加模型" }));
+    fireEvent.change(screen.getByLabelText("从已有模型复制配置"), { target: { value: "A" } });
+    expect((screen.getByLabelText("名称") as HTMLInputElement).value).toBe("A-copy");
+    expect((screen.getByLabelText("模型标识") as HTMLInputElement).value).toBe("m");
+    expect(screen.getByText("将沿用 A 的密钥（••••1234）")).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("从已有模型复制配置"), { target: { value: "" } });
+
+    expect((screen.getByLabelText("名称") as HTMLInputElement).value).toBe("");
+    expect((screen.getByLabelText("模型标识") as HTMLInputElement).value).toBe("");
+    expect((screen.getByLabelText("API 地址") as HTMLInputElement).value).toBe("");
+    expect(screen.queryByText("将沿用 A 的密钥（••••1234）")).toBeNull();
+  });
+
+  it("omits copy_key_from when the user enters a new api_key after copying", async () => {
+    const call = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list" ? payload() : { ok: true },
+    );
+    render(<SettingsModelsTab call={call} />);
+    await screen.findByText("m");
+
+    fireEvent.click(screen.getByRole("button", { name: "添加模型" }));
+    fireEvent.change(screen.getByLabelText("从已有模型复制配置"), { target: { value: "A" } });
+    fireEvent.change(screen.getByLabelText("API 密钥"), { target: { value: "sk-brand-new" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith(
+        "model/upsert",
+        expect.objectContaining({ name: "A-copy", api_key: "sk-brand-new" }),
+      ),
+    );
+    expect(callsTo(call, "model/upsert")[0][1]).not.toHaveProperty("copy_key_from");
+  });
+
+  it("blocks saving a duplicate name in add mode before calling model/upsert", async () => {
+    const call = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list" ? payload() : { ok: true },
+    );
+    render(<SettingsModelsTab call={call} />);
+    await screen.findByText("m");
+
+    fireEvent.click(screen.getByRole("button", { name: "添加模型" }));
+    fireEvent.change(screen.getByLabelText("从已有模型复制配置"), { target: { value: "A" } });
+    fireEvent.change(screen.getByLabelText("名称"), { target: { value: "A" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("模型「A」已存在");
+    expect(callsTo(call, "model/upsert")).toHaveLength(0);
+  });
+});
+
 describe("SettingsModelsTab (en)", () => {
   it("renders headings and section labels in English", async () => {
     const call = vi.fn(async (method: string) => {

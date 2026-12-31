@@ -9,6 +9,7 @@ afterEach(cleanup);
 function makeDraft(overrides: Partial<ModelDraft> = {}): ModelDraft {
   return {
     original: "Claude",
+    copiedFrom: null,
     name: "Claude",
     provider: "anthropic",
     api_url: "https://api.anthropic.com",
@@ -201,5 +202,165 @@ describe("SettingsModelForm", () => {
 
     fireEvent.change(input, { target: { value: "64000" } });
     expect(onPatch).toHaveBeenCalledWith({ context_length: "64000" });
+  });
+
+  it("renders the copy-from selector only in add mode when existing models are provided", () => {
+    const onCopyFrom = vi.fn();
+    const { rerender } = render(
+      <SettingsModelForm
+        draft={makeDraft({ original: null, name: "", model: "", api_url: "" })}
+        copyableModels={[EXISTING]}
+        effortTiers={["low", "high"]}
+        advancedOpen={false}
+        busy={false}
+        testing={false}
+        disabled={false}
+        actionError={null}
+        testResult={null}
+        isMobile={false}
+        onPatch={vi.fn()}
+        onCopyFrom={onCopyFrom}
+        onToggleAdvanced={vi.fn()}
+        onTest={vi.fn()}
+        onSave={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+
+    const select = screen.getByLabelText("从已有模型复制配置") as HTMLSelectElement;
+    expect(select.value).toBe("");
+    fireEvent.change(select, { target: { value: "Claude" } });
+    expect(onCopyFrom).toHaveBeenCalledWith("Claude");
+
+    // Edit mode hides the selector
+    rerender(
+      <SettingsModelForm
+        draft={makeDraft({ original: "Claude" })}
+        existingEntry={EXISTING}
+        copyableModels={[EXISTING]}
+        effortTiers={["low", "high"]}
+        advancedOpen={false}
+        busy={false}
+        testing={false}
+        disabled={false}
+        actionError={null}
+        testResult={null}
+        isMobile={false}
+        onPatch={vi.fn()}
+        onCopyFrom={onCopyFrom}
+        onToggleAdvanced={vi.fn()}
+        onTest={vi.fn()}
+        onSave={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+    expect(screen.queryByLabelText("从已有模型复制配置")).toBeNull();
+  });
+
+  it("hides the copy-from selector when there are no copyable models", () => {
+    render(
+      <SettingsModelForm
+        draft={makeDraft({ original: null, name: "", model: "", api_url: "" })}
+        copyableModels={[]}
+        effortTiers={["low", "high"]}
+        advancedOpen={false}
+        busy={false}
+        testing={false}
+        disabled={false}
+        actionError={null}
+        testResult={null}
+        isMobile={false}
+        onPatch={vi.fn()}
+        onCopyFrom={vi.fn()}
+        onToggleAdvanced={vi.fn()}
+        onTest={vi.fn()}
+        onSave={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+    expect(screen.queryByLabelText("从已有模型复制配置")).toBeNull();
+  });
+
+  it("shows inherited key hint in copy mode until the user edits the key field", () => {
+    const { rerender } = render(
+      <SettingsModelForm
+        draft={makeDraft({ original: null, copiedFrom: "Claude", name: "Claude-copy" })}
+        copyableModels={[EXISTING]}
+        copySourceEntry={EXISTING}
+        effortTiers={["low", "high"]}
+        advancedOpen={false}
+        busy={false}
+        testing={false}
+        disabled={false}
+        actionError={null}
+        testResult={null}
+        isMobile={false}
+        onPatch={vi.fn()}
+        onToggleAdvanced={vi.fn()}
+        onTest={vi.fn()}
+        onSave={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("将沿用 Claude 的密钥（••••1234）")).toBeTruthy();
+    const keyInput = screen.getByLabelText("API 密钥") as HTMLInputElement;
+    expect(keyInput.placeholder).toBe("留空则沿用原密钥");
+
+    rerender(
+      <SettingsModelForm
+        draft={makeDraft({
+          original: null,
+          copiedFrom: "Claude",
+          name: "Claude-copy",
+          api_key: "sk-new",
+          keyEdited: true,
+        })}
+        copyableModels={[EXISTING]}
+        copySourceEntry={EXISTING}
+        effortTiers={["low", "high"]}
+        advancedOpen={false}
+        busy={false}
+        testing={false}
+        disabled={false}
+        actionError={null}
+        testResult={null}
+        isMobile={false}
+        onPatch={vi.fn()}
+        onToggleAdvanced={vi.fn()}
+        onTest={vi.fn()}
+        onSave={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+    expect(screen.queryByText("将沿用 Claude 的密钥（••••1234）")).toBeNull();
+  });
+
+  it("shows an unset-key hint in copy mode when the source entry has no key", () => {
+    render(
+      <SettingsModelForm
+        draft={makeDraft({ original: null, copiedFrom: "Claude", name: "Claude-copy" })}
+        copyableModels={[EXISTING]}
+        copySourceEntry={{ ...EXISTING, has_key: false, api_key_masked: "" }}
+        effortTiers={["low", "high"]}
+        advancedOpen={false}
+        busy={false}
+        testing={false}
+        disabled={false}
+        actionError={null}
+        testResult={null}
+        isMobile={false}
+        onPatch={vi.fn()}
+        onToggleAdvanced={vi.fn()}
+        onTest={vi.fn()}
+        onSave={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("Claude 未设置密钥")).toBeTruthy();
+    expect(screen.getByLabelText("API 密钥").getAttribute("placeholder")).toBe(
+      "留空则沿用原密钥",
+    );
   });
 });

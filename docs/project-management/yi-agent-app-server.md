@@ -1,5 +1,11 @@
 # yi-agent-app-server（GUI app-server）
 
+## `model/upsert` 支持 `copy_key_from` 复制已有条目明文密钥（spec 2026-12-31-model-copy-config-design）
+
+设计见 [添加模型时复制已有模型配置设计](../superpowers/specs/2026-12-31-model-copy-config-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-31-model-copy-config.md)。`model/upsert` 新增可选 `copy_key_from?: string`：与 `original_name` 互斥；目标名已存在或由 `magpie.models.json` 管理时拒绝且零写盘；`api_key` 缺省时在文件锁内从主清单或叠加层源条目复制明文 key（找不到返回 `model_not_found`），显式 `api_key` 优先；新条目能力缓存/`limits`/`max_tokens` 均为 `None`。桌面端见 [desktop](./desktop.md)。
+
+- [x] **`upsert` 解析 `copy_key_from`、互斥与目标校验、锁内密钥继承及 6 个单测** — `yi-agent-rs/crates/yi-agent-app-server/src/rpc/model/ops.rs:281-287` 解析 `copy_key_from`（缺省/null/空白视为 `None`）并与 `original_name` 互斥（同传返回 `invalid_model` 且零写盘）；`:316-325` 锁内拒绝已存在目标名（`AlreadyExists`）与叠加层管理目标（`ManagedExternally`）且零写盘；`:334-363` `KeyInput::Keep` 时从主清单或 `load_overlay_models_for` 叠加层源条目继承明文 key（源不存在返回 `NotFound` → `model_not_found`），显式 `api_key` 优先；`:367-442` 新条目能力缓存/`limits`/`max_tokens` 为 `None`、`default_model` 仅在原为 `None` 时设置；未传 `copy_key_from` 时旧语义不变。单测 `ops.rs:2758` `upsert_with_copy_key_from_copies_key_and_keeps_source_intact`、`:2796` `upsert_with_copy_key_from_copies_key_from_overlay_entry`、`:2836` `upsert_with_copy_key_from_allows_explicit_api_key_override`、`:2861` `upsert_with_copy_key_from_rejects_missing_source`、`:2886` `upsert_with_copy_key_from_rejects_duplicate_target_name`、`:2913` `upsert_rejects_copy_key_from_combined_with_original_name`。判据：`cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-app-server -E 'test(copy_key_from)'`（6 passed）；`test(rpc::model::ops)`（76 passed）。 — [spec](../superpowers/specs/2026-12-31-model-copy-config-design.md) §3.1-3.2 · [plan](../superpowers/plans/2026-12-31-model-copy-config.md) Task 1
+
 ## 后端服务与存储层收敛（spec 2026-12-28-batch2-backend-storage-convergence）
 
 设计见 [后端服务与存储层收敛设计](../superpowers/specs/2026-12-28-batch2-backend-storage-convergence-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-28-batch2-backend-storage-convergence.md)。3 条生产启动入口（`scoped::run`、`scoped::serve_stdio_with_relay`、`ws::serve_ws`）共用一份启动期工作与运行期装配；`ws`/`scoped` 多层透传包装压平；不改外部磁盘/RPC 契约，测试接缝仍不触发启动工作。
