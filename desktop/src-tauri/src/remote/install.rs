@@ -160,8 +160,6 @@ const MUX_SOCKET_PATH_LIMIT: usize = 95;
 /// 路径确定性地由 `(host, port)` 派生：同一台机器上的多次 ssh 必须算出**同一个**
 /// socket 才能复用同一条连接。目录用 0700——socket 可被同机其他用户连上就等于
 /// 借用已认证会话。
-// Task 6（bridge 连接层）会把它接进真实连接路径；在那之前只有单测调用它。
-#[allow(dead_code)]
 pub fn mux_socket_path(home: &Path, host: &str, port: Option<u16>) -> Option<PathBuf> {
     mux_socket_path_for(cfg!(windows), home, host, port)
 }

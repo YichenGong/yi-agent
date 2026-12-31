@@ -49,6 +49,102 @@ pub fn classify(value: &Value) -> Frame {
     }
 }
 
+/// 安装/传输进度（`app-server://status/<slot>` 的 `progress` 字段）。
+///
+/// 所有可选字段在缺失时不序列化：前端用「有没有这个键」判断能不能画进度条，
+/// 不应该同时处理 `undefined` 与 `null` 两种「没有」。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallProgress {
+    pub transferred_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_per_sec: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resumed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+/// 进度节流：高频字节回调会以每块 64 KiB 的频率触发，逐条 `set_state` + emit
+/// 会把 IPC 淹没。规则：
+/// - 阶段切换总是放行并重置计时；
+/// - 无进度数字（`progress: None`）时同阶段只放行一次；
+/// - 有进度时按「首帧 / 满 150ms / 百分比前进 >= 1 点 / 传输完成」放行。
+#[derive(Debug, Default)]
+pub struct ProgressThrottle {
+    last_emit: Option<Instant>,
+    last_stage: Option<String>,
+    last_percent: Option<u64>,
+}
+
+const PROGRESS_THROTTLE_INTERVAL: Duration = Duration::from_millis(150);
+
+impl ProgressThrottle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 可注入 `now` 的纯计时版本：单测不需要真的 sleep 150ms。
+    pub fn should_emit_at(
+        &mut self,
+        now: Instant,
+        stage: &str,
+        progress: Option<&InstallProgress>,
+    ) -> bool {
+        if self.last_stage.as_deref() != Some(stage) {
+            self.last_stage = Some(stage.to_string());
+            self.last_emit = Some(now);
+            self.last_percent = progress.and_then(progress_percent);
+            return true;
+        }
+
+        let Some(progress) = progress else {
+            return false;
+        };
+
+        let percent = progress_percent(progress);
+        let completed = progress
+            .total_bytes
+            .is_some_and(|total| progress.transferred_bytes == total);
+        let elapsed = self
+            .last_emit
+            .is_none_or(|last| now.saturating_duration_since(last) >= PROGRESS_THROTTLE_INTERVAL);
+        let advanced = match (self.last_percent, percent) {
+            (Some(last), Some(current)) => current >= last.saturating_add(1),
+            (None, Some(_)) => true,
+            _ => false,
+        };
+
+        if completed || elapsed || advanced {
+            self.last_emit = Some(now);
+            self.last_percent = percent;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn should_emit(&mut self, stage: &str, progress: Option<&InstallProgress>) -> bool {
+        self.should_emit_at(Instant::now(), stage, progress)
+    }
+}
+
+fn progress_percent(progress: &InstallProgress) -> Option<u64> {
+    match progress.total_bytes {
+        Some(total) if total > 0 => Some(
+            progress
+                .transferred_bytes
+                .saturating_mul(100)
+                .checked_div(total)
+                .unwrap_or(0)
+                .min(100),
+        ),
+        _ => None,
+    }
+}
+
 /// 一个槽位的真实连接状态。
 ///
 /// 以前这里只有一个「单元格里有没有子进程」的粗判据，于是「ssh 已起、还没收到
@@ -61,6 +157,7 @@ pub enum SlotState {
     /// 安装中。`stage` 是 `probing` / `downloading` / `uploading` / `unpacking`。
     Installing {
         stage: String,
+        progress: Option<InstallProgress>,
     },
     /// 进程已起，尚未收到任何协议帧。
     Connecting,
@@ -81,7 +178,14 @@ impl SlotState {
 
     fn stage(&self) -> Option<&str> {
         match self {
-            SlotState::Installing { stage } => Some(stage.as_str()),
+            SlotState::Installing { stage, .. } => Some(stage.as_str()),
+            _ => None,
+        }
+    }
+
+    fn progress(&self) -> Option<&InstallProgress> {
+        match self {
+            SlotState::Installing { progress, .. } => progress.as_ref(),
             _ => None,
         }
     }
@@ -98,6 +202,8 @@ struct StatusPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     stage: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    progress: Option<InstallProgress>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error_code: Option<String>,
@@ -112,6 +218,7 @@ fn status_payload(
     StatusPayload {
         state: state.as_str(),
         stage: state.stage().map(str::to_string),
+        progress: state.progress().cloned(),
         reason,
         error_code,
     }
@@ -1391,6 +1498,7 @@ async fn connect_remote(
         &key,
         SlotState::Installing {
             stage: "probing".to_string(),
+            progress: None,
         },
         None,
         None,
@@ -1401,16 +1509,62 @@ async fn connect_remote(
     let task_server = server.clone();
     let task_config = config_path.clone();
     let outcome = tauri::async_runtime::spawn_blocking(move || {
-        let progress = |stage: &str| {
-            handle.state::<Sidecar>().set_state(
-                &handle,
-                &task_key,
-                SlotState::Installing {
-                    stage: stage.to_string(),
-                },
-                None,
-                None,
-            );
+        let current_stage = Mutex::new("probing".to_string());
+        let throttle = Mutex::new(ProgressThrottle::new());
+        let progress = |event: crate::remote::install::InstallEvent| {
+            use crate::remote::install::InstallEvent;
+            match event {
+                InstallEvent::Stage(stage) => {
+                    *current_stage
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = stage.to_string();
+                    // 阶段切换总是落状态并重置节流窗口。
+                    throttle
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .should_emit(stage, None);
+                    handle.state::<Sidecar>().set_state(
+                        &handle,
+                        &task_key,
+                        SlotState::Installing {
+                            stage: stage.to_string(),
+                            progress: None,
+                        },
+                        None,
+                        None,
+                    );
+                }
+                InstallEvent::Progress(transfer) => {
+                    let progress = InstallProgress {
+                        transferred_bytes: transfer.transferred_bytes,
+                        total_bytes: transfer.total_bytes,
+                        bytes_per_sec: transfer.bytes_per_sec,
+                        resumed: Some(transfer.resumed),
+                        mode: Some(transfer.mode.to_string()),
+                    };
+                    let stage = current_stage
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone();
+                    let emit = throttle
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .should_emit(&stage, Some(&progress));
+                    // 持锁只做判定，`set_state`（emit 到前端）在锁外执行。
+                    if emit {
+                        handle.state::<Sidecar>().set_state(
+                            &handle,
+                            &task_key,
+                            SlotState::Installing {
+                                stage,
+                                progress: Some(progress),
+                            },
+                            None,
+                            None,
+                        );
+                    }
+                }
+            }
         };
         let outcome = ensure_installed(
             &task_server,
@@ -1476,33 +1630,111 @@ fn persist_remote_arch(config_path: &Path, server_id: &str, target: &str) {
     }
 }
 
+/// 跑一次合并探测命令；给了 mux 就走 ControlMaster 复用，否则走普通 ssh。
+fn run_probe_command(
+    server: &RemoteServer,
+    version: &str,
+    mux: Option<&Path>,
+) -> Result<String, String> {
+    let command = crate::remote::probe::probe_command(version);
+    match mux {
+        Some(mux) => crate::remote::install::run_remote_with_mux(
+            server.host.as_str(),
+            server.port,
+            Some(mux),
+            &command,
+        ),
+        None => run_remote(server.host.as_str(), server.port, &command),
+    }
+}
+
 /// 远端已经有匹配版本的二进制就跳过，否则按两条路径之一装一次。
 ///
-/// 返回 `Some(target)` 表示这次真的探测过架构（调用方据此回写
-/// `remote_arch`）；`None` 表示命中了「远端已装好」的短路，没探测。
+/// 返回 `Some(target)` 表示这次探测过架构（调用方据此回写 `remote_arch`）；
+/// `None` 只在不需要探测的旧语义下出现。
 ///
-/// 「先查后装」而不是「每次连接都装」：`--version` 一次 ssh 往返，比再传一次
-/// 十几 MB 便宜一个数量级，而且重连是常态（断线重连、切回前台）。
+/// 「先查后装」而不是「每次连接都装」：合并后的单次探测比再传一次十几 MB
+/// 便宜一个数量级，而且重连是常态（断线重连、切回前台）。当远端架构已知时，
+/// 探测与本机下载并行跑——首次连接最常见的等待是「探测 1 次 ssh + 下载 10MB」
+/// 串联，并行后总耗时约等于两者较大者。
 fn ensure_installed(
     server: &RemoteServer,
     home: &Path,
     version: &str,
     from: Option<&Path>,
-    progress: &dyn Fn(&str),
+    progress: &dyn Fn(crate::remote::install::InstallEvent),
 ) -> Result<Option<String>, String> {
+    use crate::remote::install::InstallEvent;
+    use crate::remote::probe::parse_probe;
+
     // 用户显式给了文件就是显式动作：不能被「远端已经有一份」短路掉。他之所以
     // 自带文件，往往正是因为远端那份跑不起来，保留它等于把问题留在原地。
-    if from.is_none() && server.remote_arch.is_some() && remote_reports_version(server, version) {
-        return Ok(None);
-    }
+    let mux = crate::remote::install::mux_socket_path(home, server.host.as_str(), server.port);
+    progress(InstallEvent::Stage("probing"));
 
-    progress("probing");
-    let output = run_remote(
-        server.host.as_str(),
-        server.port,
-        &crate::remote::probe::probe_command(version),
-    )?;
-    let target = crate::remote::probe::parse_arch(&output)?;
+    let (output, prepared_sidecar) = if from.is_none() && server.remote_arch.is_some() {
+        let target = server.remote_arch.as_deref().unwrap_or_default();
+        let mux_ref = mux.as_deref();
+        let (tx, rx) = std::sync::mpsc::channel::<InstallEvent>();
+        let (probe_result, prep_result) = std::thread::scope(|scope| {
+            let probe_handle = scope.spawn(move || run_probe_command(server, version, mux_ref));
+            let prep_handle = scope.spawn(move || -> Result<Option<PathBuf>, String> {
+                // 同架构、同版本的本机 sidecar 直接复用：免下载、免网络。
+                if let Some(path) = local_sidecar_candidate(target, version) {
+                    return Ok(Some(path));
+                }
+                let cached = crate::remote::cache::cache_path(home, version, target);
+                if cached.exists() {
+                    // 缓存已就绪：装的时候 install_for_server 会直接用它，不必重下。
+                    return Ok(None);
+                }
+                let _ = tx.send(InstallEvent::Stage("downloading"));
+                let on_progress = |down: crate::remote::fetch::DownloadProgress| {
+                    let _ = tx.send(InstallEvent::Progress(
+                        crate::remote::transfer::TransferProgress {
+                            transferred_bytes: down.transferred_bytes,
+                            total_bytes: down.total_bytes,
+                            bytes_per_sec: None,
+                            resumed: down.resumed,
+                            mode: crate::remote::transfer::DOWNLOAD_MODE,
+                        },
+                    ));
+                };
+                crate::remote::fetch::download_verified_with_progress(
+                    &crate::remote::fetch::HttpFetcher::default(),
+                    &crate::remote::fetch::resolve_release_base(),
+                    target,
+                    version,
+                    &cached,
+                    Some(&on_progress),
+                )?;
+                Ok(None)
+            });
+
+            // 进度回调（`&dyn Fn`，不要求 Send/Sync）只在主线程调用；下载线程
+            // 通过 channel 把事件送过来，这里边收边转发，直到 channel 关闭。
+            for event in rx {
+                progress(event);
+            }
+            let probe_result = probe_handle
+                .join()
+                .unwrap_or_else(|_| Err("remote probe thread panicked".to_string()));
+            let prep_result = prep_handle
+                .join()
+                .unwrap_or_else(|_| Err("local download thread panicked".to_string()));
+            (probe_result, prep_result)
+        });
+        // 探测错误优先：主机指纹未信任这类问题必须原样浮出，不能被下载错误盖住。
+        let output = probe_result?;
+        let prepared_sidecar = prep_result?;
+        (output, prepared_sidecar)
+    } else {
+        let output = run_probe_command(server, version, mux.as_deref())?;
+        (output, None)
+    };
+
+    let probe = parse_probe(&output)?;
+    let target = probe.target;
 
     if let Some(configured) = &server.remote_arch {
         if configured != target {
@@ -1514,9 +1746,15 @@ fn ensure_installed(
         }
     }
 
-    if from.is_none() && remote_reports_version(server, version) {
+    if from.is_none() && probe.version_installed {
         return Ok(Some(target.to_string()));
     }
+
+    let local_sidecar = if from.is_none() {
+        prepared_sidecar.or_else(|| local_sidecar_candidate(target, version))
+    } else {
+        None
+    };
 
     let fetcher = crate::remote::fetch::HttpFetcher::default();
     crate::remote::install::install_for_server(
@@ -1526,29 +1764,12 @@ fn ensure_installed(
         version,
         target,
         from,
-        None,
-        None,
-        None,
-        Some(&|event| {
-            if let crate::remote::install::InstallEvent::Stage(stage) = event {
-                progress(stage);
-            }
-        }),
+        mux.as_deref(),
+        Some(&probe),
+        local_sidecar.as_deref(),
+        Some(progress),
     )?;
     Ok(Some(target.to_string()))
-}
-
-/// 远端 `<binary> --version` 里是否出现了 `version`。
-///
-/// 任何失败（连不上、二进制不存在、输出里没有版本号）都返回 `false`——「查不到
-/// 就装一次」是安全的方向，反过来会把没装的机器当成装好了。
-fn remote_reports_version(server: &RemoteServer, version: &str) -> bool {
-    let binary = format!("\"{}\"", crate::remote::argv::remote_binary_expr(version));
-    let probe = format!("if [ -x {binary} ]; then {binary} --version; fi");
-    match run_remote(&server.host, server.port, &probe) {
-        Ok(output) => output.contains(version),
-        Err(_) => false,
-    }
 }
 
 /// 用户主动断开：撤销「希望连着」再杀进程。
@@ -1590,6 +1811,10 @@ fn remote_status_impl(_gate: RemoteGateToken, app: AppHandle) -> Result<serde_js
         let mut entry = serde_json::json!({ "status": slot_state.as_str() });
         if let Some(stage) = slot_state.stage() {
             entry["stage"] = serde_json::Value::String(stage.to_string());
+        }
+        if let Some(progress) = slot_state.progress() {
+            entry["progress"] = serde_json::to_value(progress)
+                .map_err(|error| format!("could not serialize progress: {error}"))?;
         }
         if let Some(error) = state.last_error(&key) {
             entry["lastError"] = serde_json::Value::String(error);
@@ -1825,6 +2050,61 @@ fn resolve_sidecar_path(name: &str) -> std::io::Result<PathBuf> {
         }
     }
     Ok(path)
+}
+
+/// 当前桌面进程自身运行的目标三元组（仅发布矩阵内的三个）。
+///
+/// 只有远端架构与本机一致且版本相同，本机 sidecar 才能直接复用：否则会把
+/// 错架构或错版本的二进制传到远端。
+pub(crate) fn current_host_target() -> Option<&'static str> {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some("aarch64-apple-darwin")
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        Some("x86_64-apple-darwin")
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Some("x86_64-unknown-linux-gnu")
+    } else {
+        None
+    }
+}
+
+/// 能否复用本机 sidecar 的纯判据：目标架构一致且版本就是本 App 的版本。
+fn local_sidecar_reuse_allowed(
+    host_target: Option<&str>,
+    app_version: &str,
+    target: &str,
+    version: &str,
+) -> bool {
+    host_target.is_some_and(|host| host == target) && app_version == version
+}
+
+/// 纯可测版本：注入 host target / app version / 候选路径解析与存在性判断，
+/// 单测不必依赖真实的 sidecar 文件。
+fn local_sidecar_candidate_for(
+    host_target: Option<&str>,
+    app_version: &str,
+    target: &str,
+    version: &str,
+    is_file: impl FnOnce(&Path) -> bool,
+    resolve: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if !local_sidecar_reuse_allowed(host_target, app_version, target, version) {
+        return None;
+    }
+    let path = resolve()?;
+    is_file(&path).then_some(path)
+}
+
+/// 本机同架构、同版本的 sidecar 二进制路径（文件存在才返回）。
+pub(crate) fn local_sidecar_candidate(target: &str, version: &str) -> Option<PathBuf> {
+    local_sidecar_candidate_for(
+        current_host_target(),
+        env!("CARGO_PKG_VERSION"),
+        target,
+        version,
+        |path| path.is_file(),
+        || resolve_sidecar_path("yi-agent").ok(),
+    )
 }
 
 #[cfg(windows)]
@@ -2283,8 +2563,13 @@ fn spawn_remote_once(
     server: &RemoteServer,
 ) -> Result<tauri::async_runtime::Receiver<CommandEvent>, String> {
     let version = resolve_binary_version(server.binary_version.as_deref());
-    let argv =
-        crate::remote::argv::remote_argv(server, &version).map_err(|error| error.to_string())?;
+    // 与安装阶段共享同一条 ControlMaster 连接：安装刚起的 master 还在
+    // ControlPersist 窗口内，app-server 这条 ssh 可以直接复用它，省一次握手。
+    let mux = instance_home().and_then(|home| {
+        crate::remote::install::mux_socket_path(&home, server.host.as_str(), server.port)
+    });
+    let argv = crate::remote::argv::remote_argv_with_mux(server, &version, mux.as_deref())
+        .map_err(|error| error.to_string())?;
 
     let mut cmd = std::process::Command::new("ssh");
     cmd.args(argv);
@@ -3551,7 +3836,8 @@ mod tests {
         assert_eq!(SlotState::Connected.as_str(), "connected");
         assert_eq!(
             SlotState::Installing {
-                stage: "downloading".into()
+                stage: "downloading".into(),
+                progress: None,
             }
             .as_str(),
             "installing"
@@ -3565,6 +3851,7 @@ mod tests {
             let payload = status_payload(
                 &SlotState::Installing {
                     stage: stage.to_string(),
+                    progress: None,
                 },
                 None,
                 None,
@@ -3588,6 +3875,7 @@ mod tests {
         let payload = status_payload(
             &SlotState::Installing {
                 stage: "uploading".to_string(),
+                progress: None,
             },
             Some("boom".to_string()),
             Some("host_key_untrusted".to_string()),
@@ -3608,6 +3896,220 @@ mod tests {
         assert_eq!(value, serde_json::json!({"state": "connected"}));
     }
 
+    /// 进度字段是可选契约：None 时整键缺席，Some 时 camelCase 且数值字段齐备。
+    #[test]
+    fn status_payload_omits_progress_when_none_and_serializes_camel_case_when_some() {
+        let without = status_payload(
+            &SlotState::Installing {
+                stage: "uploading".to_string(),
+                progress: None,
+            },
+            None,
+            None,
+        );
+        let value = serde_json::to_value(&without).unwrap();
+        assert_eq!(value["state"], "installing");
+        assert_eq!(value["stage"], "uploading");
+        assert!(value.get("progress").is_none(), "{value}");
+
+        let progress = InstallProgress {
+            transferred_bytes: 512,
+            total_bytes: Some(2048),
+            bytes_per_sec: Some(1024),
+            resumed: Some(true),
+            mode: Some("delta-zstd".to_string()),
+        };
+        let with = status_payload(
+            &SlotState::Installing {
+                stage: "uploading".to_string(),
+                progress: Some(progress.clone()),
+            },
+            None,
+            None,
+        );
+        let value = serde_json::to_value(&with).unwrap();
+        assert_eq!(value["state"], "installing");
+        assert_eq!(value["stage"], "uploading");
+        assert_eq!(
+            value["progress"],
+            serde_json::json!({
+                "transferredBytes": 512,
+                "totalBytes": 2048,
+                "bytesPerSec": 1024,
+                "resumed": true,
+                "mode": "delta-zstd",
+            })
+        );
+        assert_eq!(with.progress, Some(progress));
+
+        // Optional inner fields are omitted, never `null`.
+        let minimal = InstallProgress {
+            transferred_bytes: 0,
+            total_bytes: None,
+            bytes_per_sec: None,
+            resumed: None,
+            mode: None,
+        };
+        let value = serde_json::to_value(&minimal).unwrap();
+        assert_eq!(value, serde_json::json!({ "transferredBytes": 0 }));
+    }
+
+    fn throttle_progress(transferred: u64, total: Option<u64>) -> InstallProgress {
+        InstallProgress {
+            transferred_bytes: transferred,
+            total_bytes: total,
+            bytes_per_sec: None,
+            resumed: Some(false),
+            mode: Some("zstd".to_string()),
+        }
+    }
+
+    /// 高频 10ms 回调被合并；150ms、>=1% 与完成（transferred == total）都会放行，
+    /// 阶段切换总是放行并重置节流状态。
+    #[test]
+    fn progress_throttle_coalesces_high_frequency_updates_and_flushes_completion() {
+        let start = Instant::now();
+        let mut throttle = ProgressThrottle::new();
+
+        // 1% 恒定，10ms 一次：只有首帧（t=0）与满 150ms（t=150）放行。
+        let mut emitted = 0;
+        for step in 0..16u64 {
+            let now = start + Duration::from_millis(step * 10);
+            if throttle.should_emit_at(now, "downloading", Some(&throttle_progress(10, Some(1000))))
+            {
+                emitted += 1;
+            }
+        }
+        assert_eq!(emitted, 2, "high-frequency same-percent updates coalesce");
+
+        // 百分比前进 >= 1（1% -> 2%）立刻放行，即便只过了 10ms。
+        assert!(throttle.should_emit_at(
+            start + Duration::from_millis(160),
+            "downloading",
+            Some(&throttle_progress(20, Some(1000)))
+        ));
+        // 同一百分比 10ms 后继续被抑制。
+        assert!(!throttle.should_emit_at(
+            start + Duration::from_millis(170),
+            "downloading",
+            Some(&throttle_progress(29, Some(1000)))
+        ));
+
+        // 完成（transferred == total）在 150ms 窗口内也强制放行。
+        assert!(throttle.should_emit_at(
+            start + Duration::from_millis(180),
+            "downloading",
+            Some(&throttle_progress(1000, Some(1000)))
+        ));
+
+        // 阶段切换必放行（即便 progress 为 None），同阶段重复的 None 被抑制。
+        assert!(throttle.should_emit_at(start + Duration::from_millis(185), "uploading", None));
+        assert!(!throttle.should_emit_at(start + Duration::from_millis(500), "uploading", None));
+
+        // 新阶段第一帧进度立即放行。
+        assert!(throttle.should_emit_at(
+            start + Duration::from_millis(195),
+            "uploading",
+            Some(&throttle_progress(0, Some(100)))
+        ));
+
+        // 总数未知时按时间节流。
+        let mut unknown_total = ProgressThrottle::new();
+        assert!(unknown_total.should_emit_at(
+            start,
+            "downloading",
+            Some(&throttle_progress(10, None))
+        ));
+        assert!(!unknown_total.should_emit_at(
+            start + Duration::from_millis(10),
+            "downloading",
+            Some(&throttle_progress(20, None))
+        ));
+        assert!(unknown_total.should_emit_at(
+            start + Duration::from_millis(150),
+            "downloading",
+            Some(&throttle_progress(30, None))
+        ));
+
+        // 完成条件单独生效：同阶段、同百分比、1ms 内也要放行。
+        let mut completion = ProgressThrottle::new();
+        completion.last_stage = Some("uploading".to_string());
+        completion.last_emit = Some(start);
+        completion.last_percent = Some(100);
+        assert!(completion.should_emit_at(
+            start + Duration::from_millis(1),
+            "uploading",
+            Some(&throttle_progress(1000, Some(1000)))
+        ));
+    }
+
+    /// 同架构本地复用必须同时满足「远端 target == 本机 target」与「版本就是本 App 版本」。
+    #[test]
+    fn local_sidecar_reuse_requires_matching_host_target_and_version() {
+        assert!(local_sidecar_reuse_allowed(
+            Some("aarch64-apple-darwin"),
+            "0.1.19",
+            "aarch64-apple-darwin",
+            "0.1.19"
+        ));
+        assert!(!local_sidecar_reuse_allowed(
+            Some("aarch64-apple-darwin"),
+            "0.1.19",
+            "x86_64-unknown-linux-gnu",
+            "0.1.19"
+        ));
+        assert!(!local_sidecar_reuse_allowed(
+            Some("aarch64-apple-darwin"),
+            "0.1.19",
+            "aarch64-apple-darwin",
+            "0.1.18"
+        ));
+        assert!(!local_sidecar_reuse_allowed(
+            None,
+            "0.1.19",
+            "aarch64-apple-darwin",
+            "0.1.19"
+        ));
+
+        // 只有候选文件真实存在（is_file）时才返回路径；门禁不通过时连解析都不做。
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("yi-agent");
+        std::fs::write(&file, b"bin").unwrap();
+        assert_eq!(
+            local_sidecar_candidate_for(
+                Some("aarch64-apple-darwin"),
+                "0.1.19",
+                "aarch64-apple-darwin",
+                "0.1.19",
+                |path| path.is_file(),
+                || Some(file.clone()),
+            ),
+            Some(file.clone())
+        );
+        assert_eq!(
+            local_sidecar_candidate_for(
+                Some("aarch64-apple-darwin"),
+                "0.1.19",
+                "aarch64-apple-darwin",
+                "0.1.19",
+                |path| path.is_file(),
+                || Some(dir.path().join("missing")),
+            ),
+            None
+        );
+        assert_eq!(
+            local_sidecar_candidate_for(
+                Some("aarch64-apple-darwin"),
+                "0.1.19",
+                "x86_64-unknown-linux-gnu",
+                "0.1.19",
+                |_| true,
+                || Some(file.clone()),
+            ),
+            None
+        );
+    }
+
     /// 状态表是 `remote_status` 的唯一真源：未登记的槽位默认 `Disconnected`。
     #[test]
     fn an_unrecorded_slot_is_disconnected() {
@@ -3625,6 +4127,7 @@ mod tests {
             &key,
             SlotState::Installing {
                 stage: "probing".into(),
+                progress: None,
             },
         );
         assert_eq!(state.state_of(&key).stage(), Some("probing"));
