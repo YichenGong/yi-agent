@@ -1174,6 +1174,13 @@ describe("SettingsDialog redesigned shell", () => {
     const header = document.querySelector(".settings-header");
     expect(header?.textContent).toContain("远程访问");
 
+    // 根标签不许被长分类名挤压换行：`shrink-0` 让它保持单行，由分类名自己截断。
+    const rootLabel = Array.from(header?.querySelectorAll("span") ?? []).find(
+      (node) => node.textContent === "设置",
+    );
+    expect(rootLabel).toBeTruthy();
+    expect(rootLabel!.className.split(/\s+/)).toContain("shrink-0");
+
     // 「远程访问」页的两块内容（远端服务器 + 中继配对）统一收进共享页面容器。
     const remotePage = document.querySelector('[data-settings-page="remote"]');
     expect(remotePage).toBeTruthy();

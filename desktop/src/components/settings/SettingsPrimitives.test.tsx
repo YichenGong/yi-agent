@@ -44,6 +44,22 @@ describe("SettingsPrimitives", () => {
     expect(screen.getByText("Theme")).toBeTruthy();
   });
 
+  it("clips the SettingsSection card body so flush children cannot square off its corners", () => {
+    // 卡片里的满宽子块（如 RemoteSettings 的 ServerForm）自带底色与边线；卡片不裁
+    // 溢出的话，子块会把圆角「填成直角」，顶边也会和卡片描边叠成双线。
+    const { container } = render(
+      <SettingsSection title="Servers" dataSection="servers">
+        <div>row</div>
+      </SettingsSection>,
+    );
+
+    const body = container.querySelector('[data-settings-section] > div:nth-child(2)');
+    const classes = (body?.getAttribute("class") ?? "").split(/\s+/);
+    expect(classes).toEqual(
+      expect.arrayContaining(["rounded-xl", "border", "border-line", "bg-surface/55", "overflow-hidden"]),
+    );
+  });
+
   it("toggles aria-pressed and invokes onChange in SettingsSegmentedControl", () => {
     const onChange = vi.fn();
     render(

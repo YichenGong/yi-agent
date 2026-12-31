@@ -1,4 +1,5 @@
 import { useI18n } from "../lib/i18n";
+import { SETTINGS_SELECT_CLASS } from "./settings/SettingsPrimitives";
 
 /**
  * 设置页各 Tab 共用的「在配置哪个项目」选择器。
@@ -24,20 +25,27 @@ export function SettingsProjectPicker({
   const { t } = useI18n();
   if (options.length === 0) return null;
   return (
-    <label className="flex items-center gap-3 border-b border-line p-4 text-sm">
-      <span>{t("settings.projectPicker.label")}</span>
-      <select
-        aria-label={ariaLabel}
-        className="min-w-0 flex-1 rounded border border-line bg-surface px-2 py-1 font-mono text-xs"
-        value={selected}
-        onChange={(e) => onSelect(e.target.value)}
-      >
-        {options.map((project) => (
-          <option key={project} value={project}>
-            {project}
-          </option>
-        ))}
-      </select>
+    // 卡片与下方 `SettingsSection` 同构（同圆角/描边/半透明底座）：宿主页已经套了
+    // `SettingsPageContainer`（p-6），原来那套「整幅页头」的 `border-b` 只剩一条
+    // 悬在页面中间的横线，内边距也和下面的卡片对不齐。
+    <label className="flex items-center gap-3 rounded-xl border border-line bg-surface/55 px-4 py-3 text-sm">
+      <span className="shrink-0">{t("settings.projectPicker.label")}</span>
+      {/* 共享 select token 自带 `w-full`，故宽度由这一层 `flex-1` 决定——
+          不在 select 上再叠一个同属性的 `flex-1`。 */}
+      <div className="min-w-0 flex-1">
+        <select
+          aria-label={ariaLabel}
+          className={`${SETTINGS_SELECT_CLASS} font-mono`}
+          value={selected}
+          onChange={(e) => onSelect(e.target.value)}
+        >
+          {options.map((project) => (
+            <option key={project} value={project}>
+              {project}
+            </option>
+          ))}
+        </select>
+      </div>
     </label>
   );
 }

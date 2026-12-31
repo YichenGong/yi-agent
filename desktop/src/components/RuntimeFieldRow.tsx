@@ -63,7 +63,7 @@ export function RuntimeFieldRow({
         )}
 
         {isDirty ? (
-          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-trace-warning">
+          <span className="rounded bg-trace-warning/15 px-1.5 py-0.5 text-[11px] font-medium text-trace-warning">
             {t("settings.runtime.field.unsaved")}
           </span>
         ) : null}

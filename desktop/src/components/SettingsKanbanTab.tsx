@@ -558,7 +558,7 @@ export function SettingsKanbanTab({
                     aria-label={tr("settings.kanban.window.moveUp", { n })}
                     disabled={index === 0}
                     onClick={() => moveWindow(index, -1)}
-                    className={`${SETTINGS_BTN_SECONDARY} disabled:opacity-40 ${touch}`}
+                    className={`${SETTINGS_BTN_SECONDARY} ${touch}`}
                   >
                     {tr("settings.kanban.moveUp")}
                   </button>
@@ -567,7 +567,7 @@ export function SettingsKanbanTab({
                     aria-label={tr("settings.kanban.window.moveDown", { n })}
                     disabled={index === windowsDraft.length - 1}
                     onClick={() => moveWindow(index, 1)}
-                    className={`${SETTINGS_BTN_SECONDARY} disabled:opacity-40 ${touch}`}
+                    className={`${SETTINGS_BTN_SECONDARY} ${touch}`}
                   >
                     {tr("settings.kanban.moveDown")}
                   </button>
