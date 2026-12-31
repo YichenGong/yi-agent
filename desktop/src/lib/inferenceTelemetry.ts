@@ -152,7 +152,8 @@ export const MAX_WATERFALL_LINES = 120;
 export const MAX_WATERFALL_BYTES = 16 * 1024;
 export const MAX_SAMPLES = 60;
 export const MAX_CALLS = 50;
-export const LIVE_WINDOW_MS = 1000;
+export const LIVE_WINDOW_MS = 5000;
+export const MIN_LIVE_WINDOW_MS = 500;
 export const LIVE_RATE_REFRESH_INTERVAL_MS = 1000;
 export const SAMPLE_INTERVAL_MS = 500;
 export const MAX_LIVE_DELTA_TOKENS = 128;
@@ -239,6 +240,8 @@ interface ThreadState {
   openLines: Partial<Record<WaterfallChannel, number>>;
   formatter: DecodeStreamFormatter;
   arrivals: Arrival[];
+  /** 本次调用首个正常（非突包）delta 的时刻；`< MIN_LIVE_WINDOW_MS` 的预热期内不出实时速率。 */
+  decodeStartedAt: number | null;
   /**
    * 展示用的实时速率与上次刷新时刻。
    *
@@ -297,6 +300,7 @@ function createThreadState(now: number): ThreadState {
     openLines: {},
     formatter: createDecodeStreamFormatter(),
     arrivals: [],
+    decodeStartedAt: null,
     displayedLiveTokPerSec: null,
     lastLiveRateUpdateTs: null,
     lastSampleTs: now,
@@ -373,6 +377,7 @@ export class InferenceTelemetryStore {
     // 效果）。这只影响阶段字段，不动任何已保留的读数。
     state.phase = "idle";
     state.arrivals = [];
+    state.decodeStartedAt = null;
     state.displayedLiveTokPerSec = null;
     state.lastLiveRateUpdateTs = null;
     state.openLines = {};
@@ -388,6 +393,7 @@ export class InferenceTelemetryStore {
     state.callMaxDeltaTokens = 0;
     state.phase = "idle";
     state.arrivals = [];
+    state.decodeStartedAt = null;
     state.displayedLiveTokPerSec = null;
     state.lastLiveRateUpdateTs = null;
     this.notify();
@@ -405,6 +411,7 @@ export class InferenceTelemetryStore {
     state.formatter.reset();
     state.openLines = {};
     state.arrivals = [];
+    state.decodeStartedAt = null;
     state.displayedLiveTokPerSec = null;
     state.lastLiveRateUpdateTs = null;
     state.lastSampleTs = now;
@@ -433,6 +440,9 @@ export class InferenceTelemetryStore {
 
     const isBurstDelta = tokens > MAX_LIVE_DELTA_TOKENS;
     if (!isBurstDelta) {
+      if (state.decodeStartedAt === null) {
+        state.decodeStartedAt = now;
+      }
       state.arrivals.push({ ts: now, tokens });
     }
     this.pruneArrivals(state, now);
@@ -564,6 +574,7 @@ export class InferenceTelemetryStore {
     // Clear live window and throttled display rate so the UI switches immediately
     // to the settled turnAvg/peak rate without waiting out the 1s display cadence.
     state.arrivals = [];
+    state.decodeStartedAt = null;
     state.displayedLiveTokPerSec = null;
     state.lastLiveRateUpdateTs = null;
 
@@ -674,8 +685,8 @@ export class InferenceTelemetryStore {
   }
 
   /**
-   * 即时速率 → 展示速率。首次拿到有效值立即显示（避免第 1 秒干等空读数），
-   * 之后每 `LIVE_RATE_REFRESH_INTERVAL_MS` 才换一次数字；
+   * 即时速率 → 展示速率。首次拿到有效值立即显示（500ms 预热后立刻有读数，
+   * 不用再等一拍节流），之后每 `LIVE_RATE_REFRESH_INTERVAL_MS` 才换一次数字；
    * 窗口过期（`raw === null`）则立刻清零，不残留过期的实时读数。
    *
    * 每次展示值真的刷新时同步记进 `lastDecodeTokPerSec`：解码中短暂停顿超过
@@ -701,13 +712,24 @@ export class InferenceTelemetryStore {
     return state.displayedLiveTokPerSec;
   }
 
+  /**
+   * 5 秒自适应滑动窗口的即时速率。
+   *
+   * 分母取 `min(解码已进行时长, LIVE_WINDOW_MS)`：解码刚开始时用短窗口快速收敛
+   * （500ms 预热后立即有读数），之后随解码时长平滑拉长到 5 秒，避免读数抖动。
+   * 冷却期（首个正常 delta 起 `< MIN_LIVE_WINDOW_MS`）与无新 delta 超过
+   * `LIVE_WINDOW_MS` 时一律返回 `null`。
+   */
   private computeLiveRate(state: ThreadState, now: number): number | null {
-    if (state.arrivals.length === 0) return null;
+    if (state.arrivals.length === 0 || state.decodeStartedAt === null) return null;
     const last = state.arrivals[state.arrivals.length - 1];
     if (now - last.ts > LIVE_WINDOW_MS) return null;
+    const elapsedMs = now - state.decodeStartedAt;
+    if (elapsedMs < MIN_LIVE_WINDOW_MS) return null;
+    const windowMs = Math.min(elapsedMs, LIVE_WINDOW_MS);
     let tokens = 0;
     for (const arrival of state.arrivals) tokens += arrival.tokens;
-    const rate = tokens / (LIVE_WINDOW_MS / 1000);
+    const rate = tokens / (windowMs / 1000);
     return Number.isFinite(rate) ? rate : null;
   }
 
@@ -793,7 +815,8 @@ export class InferenceTelemetryStore {
 
   private pushSampleIfDue(state: ThreadState, now: number, settled: boolean): void {
     if (now - state.lastSampleTs < SAMPLE_INTERVAL_MS) return;
-    const live = this.computeLiveRate(state, now) ?? 0;
+    const live = this.computeLiveRate(state, now);
+    if (live == null) return;
     this.pushSample(state, now, live, settled);
   }
 
