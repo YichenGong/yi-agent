@@ -6,6 +6,14 @@ import type { Scope } from "../lib/generated/Scope";
 import { QrScanner } from "./QrScanner";
 import type { ScanResultHandler } from "../lib/qrScanner";
 import { ErrorBoundary } from "../ui/ErrorBoundary";
+import { LinkIcon } from "./settings/SettingsIcons";
+import {
+  SETTINGS_BTN_GHOST,
+  SETTINGS_BTN_PRIMARY,
+  SETTINGS_BTN_SECONDARY,
+  SETTINGS_INPUT_CLASS,
+  SettingsBanner,
+} from "./settings/SettingsPrimitives";
 import { isIos, isTauriRuntime } from "../lib/platform";
 import { inferWebDeviceName, sameOriginWsUrl } from "../lib/pairingUrl";
 import {
@@ -305,21 +313,32 @@ export function PairingScreen({
       <form
         aria-label={t("pairing.form")}
         onSubmit={submit}
-        className="w-full max-w-sm rounded-lg border border-line bg-panel p-5"
+        className="w-full max-w-md rounded-2xl border border-line bg-panel p-6 shadow-xl"
       >
-        <h1 className="text-sm font-medium text-fg">{t("pairing.title")}</h1>
-        <p className="mt-2 text-xs text-fg-subtle">
+        <div
+          aria-hidden="true"
+          className="mb-4 flex h-10 w-10 items-center justify-center rounded-xl border border-line bg-surface text-fg"
+        >
+          <LinkIcon />
+        </div>
+        <h1 className="text-base font-semibold text-fg">{t("pairing.title")}</h1>
+        <p className="mt-1 text-xs leading-relaxed text-fg-subtle">
           {t("pairing.intro")}
         </p>
 
         {notice !== undefined && (
-          <p role="status" className="mt-2 text-xs text-amber-400">
+          <SettingsBanner tone="warning" role="status" className="mt-4">
             {notice}
-          </p>
+          </SettingsBanner>
         )}
 
-        <label className="mt-4 block text-xs text-fg-muted" htmlFor="pairing-url">
-          {t("pairing.url")}
+        <div className="mt-4">
+          <label
+            htmlFor="pairing-url"
+            className="block text-xs font-medium text-fg-muted"
+          >
+            {t("pairing.url")}
+          </label>
           <input
             id="pairing-url"
             type="text"
@@ -333,12 +352,17 @@ export function PairingScreen({
             onChange={(e) => {
               if (mounted.current && !attempt.current) setUrl(e.target.value);
             }}
-            className="mt-1 w-full rounded-md border border-line-strong bg-surface px-3 py-2 text-sm text-fg placeholder:text-fg-faint focus:outline-none disabled:opacity-50"
+            className={`${SETTINGS_INPUT_CLASS} mt-1.5`}
           />
-        </label>
+        </div>
 
-        <label className="mt-3 block text-xs text-fg-muted" htmlFor="pairing-code">
-          {t("pairing.code")}
+        <div className="mt-3">
+          <label
+            htmlFor="pairing-code"
+            className="block text-xs font-medium text-fg-muted"
+          >
+            {t("pairing.code")}
+          </label>
           <input
             id="pairing-code"
             type="text"
@@ -351,12 +375,17 @@ export function PairingScreen({
             onChange={(e) => {
               if (mounted.current && !attempt.current) setCode(e.target.value);
             }}
-            className="mt-1 w-full rounded-md border border-line-strong bg-surface px-3 py-2 text-sm tracking-widest text-fg placeholder:text-fg-faint focus:outline-none disabled:opacity-50"
+            className={`${SETTINGS_INPUT_CLASS} mt-1.5 py-2.5 text-center font-mono text-xl font-semibold tracking-[0.3em]`}
           />
-        </label>
+        </div>
 
-        <label className="mt-3 block text-xs text-fg-muted" htmlFor="pairing-name">
-          {t("pairing.deviceName")}
+        <div className="mt-3">
+          <label
+            htmlFor="pairing-name"
+            className="block text-xs font-medium text-fg-muted"
+          >
+            {t("pairing.deviceName")}
+          </label>
           <input
             id="pairing-name"
             type="text"
@@ -367,14 +396,14 @@ export function PairingScreen({
                 setDeviceName(e.target.value);
               }
             }}
-            className="mt-1 w-full rounded-md border border-line-strong bg-surface px-3 py-2 text-sm text-fg placeholder:text-fg-faint focus:outline-none disabled:opacity-50"
+            className={`${SETTINGS_INPUT_CLASS} mt-1.5`}
           />
-        </label>
+        </div>
 
         {error !== null && !scanning && (
-          <p role="alert" className="mt-3 text-xs text-red-400">
+          <SettingsBanner tone="danger" role="alert" className="mt-3">
             {error}
-          </p>
+          </SettingsBanner>
         )}
 
         {busy && (
@@ -390,7 +419,7 @@ export function PairingScreen({
         <button
           type="submit"
           disabled={!canSubmit}
-          className="mt-4 w-full rounded-md border border-line-strong px-3 py-2 text-sm text-fg-muted hover:text-fg disabled:opacity-50"
+          className={`${SETTINGS_BTN_PRIMARY} mt-4 w-full py-2.5 text-sm`}
         >
           {busy ? t("pairing.pairing") : t("pairing.submit")}
         </button>
@@ -405,7 +434,7 @@ export function PairingScreen({
           <button
             type="button"
             onClick={cancel}
-            className="mt-3 w-full rounded-md border border-line-strong px-3 py-2 text-sm text-fg-muted hover:text-fg"
+            className={`${SETTINGS_BTN_GHOST} mt-2 w-full py-2 text-sm`}
           >
             {t("pairing.back")}
           </button>
@@ -420,7 +449,7 @@ export function PairingScreen({
               setError(null);
               setScanning(true);
             }}
-            className="mt-3 w-full rounded-md border border-line-strong px-3 py-2 text-sm text-fg-muted hover:text-fg"
+            className={`${SETTINGS_BTN_SECONDARY} mt-3 w-full py-2 text-sm`}
           >
             {t("pairing.scan")}
           </button>
@@ -464,9 +493,12 @@ export function PairingScreen({
                 )}
               </ErrorBoundary>
               {error !== null && (
+                // 覆盖层压在实时相机画面上（纯黑底），不跟主题走：语义 danger 色在
+                // 浅色主题下（--trace-danger 是深红）落在黑底上对比度不足，故这里
+                // 沿用覆盖层既有的「黑底白字」约定，只保留定位与安全区类。
                 <p
                   role="alert"
-                  className="scan-overlay-alert absolute inset-x-0 mx-auto w-fit rounded bg-black/70 px-3 py-1 text-xs text-red-300"
+                  className="scan-overlay-alert absolute inset-x-0 mx-auto w-fit rounded bg-black/80 px-3 py-1 text-xs text-white"
                 >
                   {error}
                 </p>

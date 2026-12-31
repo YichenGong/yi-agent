@@ -305,4 +305,52 @@ describe("SettingsRemoteTab", () => {
     await screen.findByText("ABCD-EFGH");
     expect(screen.queryByLabelText("配对二维码")).toBeNull();
   });
+
+  it("renders the QR code image inside a white quiet-zone frame", async () => {
+    // 深色主题下二维码直接裸在暗底上识别率差：白色静区外框（`bg-white`）是
+    // 扫码对比度的硬要求，因此它是唯一被允许的字面颜色类。
+    const call = rpcStub({
+      "device/list": () => ({ devices: [] }),
+      "pair/create": () => ({ code: "ABCD-EFGH", expires_in: 300 }),
+    });
+    const { container } = render(
+      <SettingsRemoteTab
+        call={call}
+        initialRelayUrl="wss://relay.example.com/connect?session=abc"
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "生成配对码" }));
+
+    const qrImg = await screen.findByRole("img");
+    expect(qrImg.parentElement?.className).toContain("bg-white");
+    expect(container.innerHTML).not.toMatch(/(bg|text|border)-(emerald|red|amber)-/);
+  });
+
+  it("renders error feedback with semantic tokens, not literal color scales", async () => {
+    const call = rpcStub({
+      "device/list": () => ({ devices: [] }),
+      "pair/create": () => {
+        throw { code: -32603, message: "internal error" };
+      },
+    });
+    const saveRelayUrl = vi.fn(async () => {
+      throw new Error("disk full");
+    });
+    const { container } = render(
+      <SettingsRemoteTab call={call} saveRelayUrl={saveRelayUrl} />,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "生成配对码" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("internal error");
+
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() =>
+      expect(screen.getAllByRole("alert").map((node) => node.textContent)).toContain(
+        "disk full",
+      ),
+    );
+
+    expect(container.innerHTML).not.toMatch(/(bg|text|border)-(emerald|red|amber)-/);
+  });
 });
