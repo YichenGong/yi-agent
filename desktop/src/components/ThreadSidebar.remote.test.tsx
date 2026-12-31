@@ -410,6 +410,155 @@ describe("ThreadSidebar remote workspaces", () => {
   });
 });
 
+describe("ThreadSidebar remote kanban", () => {
+  const REMOTE_APP_KEY = "remote:gpu-1:/srv/app";
+
+  function remoteWorkspaceAt(
+    path: string,
+    overrides: Partial<UnifiedWorkspace> = {},
+  ): UnifiedWorkspace {
+    return remoteWorkspace({
+      key: `remote:gpu-1:${path}`,
+      path,
+      ...overrides,
+    });
+  }
+
+  it("hides kanban menu items for a disconnected remote workspace", () => {
+    const { container } = renderSidebar({
+      remoteEnabled: true,
+      unifiedWorkspaces: [remoteWorkspace({ connectionState: "disconnected" })],
+      environmentServers: [SERVER],
+      kanbanAddedBySlot: { "gpu-1": ["/srv/remote"] },
+      onAddKanban: vi.fn(),
+      onOpenKanban: vi.fn(),
+      onRemoveKanban: vi.fn(),
+    });
+
+    fireEvent.contextMenu(
+      container.querySelector(`[data-remote-workspace="${REMOTE_KEY}"]`)!,
+    );
+    expect(container.querySelector("[data-remote-menu-add-kanban]")).toBeNull();
+    expect(container.querySelector("[data-remote-menu-open-kanban]")).toBeNull();
+    expect(container.querySelector("[data-remote-menu-remove-kanban]")).toBeNull();
+  });
+
+  it("hides kanban menu items for a missing connected remote workspace", () => {
+    const { container } = renderSidebar({
+      remoteEnabled: true,
+      unifiedWorkspaces: [
+        remoteWorkspace({ connectionState: "connected", exists: false }),
+      ],
+      environmentServers: [SERVER],
+      kanbanAddedBySlot: { "gpu-1": ["/srv/remote"] },
+      onAddKanban: vi.fn(),
+      onOpenKanban: vi.fn(),
+      onRemoveKanban: vi.fn(),
+    });
+
+    fireEvent.contextMenu(
+      container.querySelector(`[data-remote-workspace="${REMOTE_KEY}"]`)!,
+    );
+    expect(container.querySelector("[data-remote-menu-add-kanban]")).toBeNull();
+    expect(container.querySelector("[data-remote-menu-open-kanban]")).toBeNull();
+    expect(container.querySelector("[data-remote-menu-remove-kanban]")).toBeNull();
+  });
+
+  it("adds kanban for a connected existing remote workspace", () => {
+    const onAddKanban = vi.fn();
+    const { container } = renderSidebar({
+      remoteEnabled: true,
+      unifiedWorkspaces: [remoteWorkspace({ connectionState: "connected" })],
+      environmentServers: [SERVER],
+      kanbanAddedBySlot: { "gpu-1": [] },
+      onAddKanban,
+    });
+
+    fireEvent.contextMenu(
+      container.querySelector(`[data-remote-workspace="${REMOTE_KEY}"]`)!,
+    );
+    const addItem = container.querySelector("[data-remote-menu-add-kanban]");
+    expect(addItem).not.toBeNull();
+    expect(container.querySelector("[data-remote-menu-open-kanban]")).toBeNull();
+    expect(container.querySelector("[data-remote-menu-remove-kanban]")).toBeNull();
+
+    fireEvent.click(addItem!);
+    expect(onAddKanban).toHaveBeenCalledWith("/srv/remote", "gpu-1");
+  });
+
+  it("opens and removes kanban from the remote context menu", () => {
+    const onOpenKanban = vi.fn();
+    const onRemoveKanban = vi.fn();
+    const { container } = renderSidebar({
+      remoteEnabled: true,
+      unifiedWorkspaces: [remoteWorkspace({ connectionState: "connected" })],
+      environmentServers: [SERVER],
+      kanbanAddedBySlot: { "gpu-1": ["/srv/remote"] },
+      onOpenKanban,
+      onRemoveKanban,
+    });
+    const header = container.querySelector(`[data-remote-workspace="${REMOTE_KEY}"]`)!;
+
+    fireEvent.contextMenu(header);
+    expect(container.querySelector("[data-remote-menu-add-kanban]")).toBeNull();
+    fireEvent.click(container.querySelector("[data-remote-menu-open-kanban]")!);
+    expect(onOpenKanban).toHaveBeenCalledWith("/srv/remote", "gpu-1");
+
+    fireEvent.contextMenu(header);
+    fireEvent.click(container.querySelector("[data-remote-menu-remove-kanban]")!);
+    expect(onRemoveKanban).toHaveBeenCalledWith("/srv/remote", "gpu-1");
+  });
+
+  it("renders the persistent kanban row above remote threads and opens it with the remote slot", () => {
+    const onOpenKanban = vi.fn();
+    const { container } = renderSidebar(
+      {
+        remoteEnabled: true,
+        unifiedWorkspaces: [remoteWorkspace({ connectionState: "connected" })],
+        environmentServers: [SERVER],
+        groupsBySlot: remoteGroups,
+        kanbanAddedBySlot: { "gpu-1": ["/srv/remote"] },
+        onOpenKanban,
+      },
+      true,
+    );
+
+    const row = container.querySelector(`[data-kanban-row="${REMOTE_KEY}"]`);
+    expect(row).not.toBeNull();
+    const threadRow = container.querySelector('[data-thread-row="r1"]');
+    expect(threadRow).not.toBeNull();
+    expect(
+      row!.compareDocumentPosition(threadRow!) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    fireEvent.click(row!);
+    expect(onOpenKanban).toHaveBeenCalledWith("/srv/remote", "gpu-1");
+  });
+
+  it("highlights only the remote kanban row when the same path is added locally and remotely", () => {
+    saveExpandedWorkspaces(new Set([REMOTE_APP_KEY, "/srv/app"]));
+    const { container } = renderSidebar({
+      remoteEnabled: true,
+      unifiedWorkspaces: [
+        remoteWorkspaceAt("/srv/app", { connectionState: "connected" }),
+      ],
+      environmentServers: [SERVER],
+      groups: [{ workspace: "/srv/app", exists: true, threads: [] }],
+      workspaces: [{ path: "/srv/app", exists: true }],
+      kanbanAddedBySlot: { local: ["/srv/app"], "gpu-1": ["/srv/app"] },
+      activeKanban: { slot: "gpu-1", project: "/srv/app" },
+    });
+
+    const remoteRow = container.querySelector(`[data-kanban-row="${REMOTE_APP_KEY}"]`);
+    expect(remoteRow).not.toBeNull();
+    expect(remoteRow!.getAttribute("aria-current")).toBe("page");
+
+    const localRow = container.querySelector('[data-kanban-row="/srv/app"]');
+    expect(localRow).not.toBeNull();
+    expect(localRow!.getAttribute("aria-current")).toBeNull();
+  });
+});
+
 describe("ThreadSidebar add menu", () => {
   it("opens add menu when remoteEnabled and dispatches local/remote/manage actions", () => {
     const onBrowse = vi.fn();

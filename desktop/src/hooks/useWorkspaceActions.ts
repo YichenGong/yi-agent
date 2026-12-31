@@ -17,6 +17,7 @@
  */
 import { useMemo, useRef } from "react";
 
+import { LOCAL_SLOT, type Slot } from "../lib/slots";
 import type { WorkspaceActions } from "../contexts/WorkspaceActionsContext";
 import type { useSessionState } from "./useSessionState";
 import type { useThreadMutations } from "./useThreadMutations";
@@ -64,13 +65,13 @@ export interface UseWorkspaceActionsDeps {
   selection: SelectionActions;
   prefs: SettingsActions;
   setCurrentError: (message: string) => void;
-  setKanbanProject: (cwd: string | null) => void;
+  setKanbanProject: (cwd: string | null, slot?: Slot) => void;
   setKanbanGuideOpen: (open: boolean) => void;
   /** 该看板是否已引导过（首次打开要弹一次）。 */
   hasSeenKanbanGuide: () => boolean;
   /** 把项目加入看板列表 / 从列表移除。 */
-  addKanban: (cwd: string) => void;
-  removeKanban: (cwd: string) => void;
+  addKanban: (cwd: string, slot?: Slot) => void;
+  removeKanban: (cwd: string, slot?: Slot) => void;
   isMobile: boolean;
 }
 
@@ -137,13 +138,14 @@ export function useWorkspaceActions({
     onBrowse,
     // 右键项目 →「打开看板」：看板是项目级特性，入口就该在项目上。首次打开也
     // 要弹一次引导：用户可能先「添加看板」但没当场看，也可能是从旧版本升上来。
-    onOpenKanban: (cwd: string) => {
-      setKanbanProject(cwd);
+    onOpenKanban: (cwd: string, slot?: Slot) => {
+      setKanbanProject(cwd, slot ?? LOCAL_SLOT);
       if (isMobile) sess.setSidebarOpen(false);
       if (!hasSeenKanbanGuide()) setKanbanGuideOpen(true);
     },
-    onAddKanban: addKanban,
-    onRemoveKanban: removeKanban,
+    onAddKanban: (cwd: string, slot?: Slot) => addKanban(cwd, slot ?? LOCAL_SLOT),
+    onRemoveKanban: (cwd: string, slot?: Slot) =>
+      removeKanban(cwd, slot ?? LOCAL_SLOT),
     onOpenSettings: () => prefs.setSettingsOpen(true),
     onLinkFolder: linkFolder,
     onUnlinkFolder: unlinkFolder,
@@ -192,9 +194,9 @@ export function useWorkspaceActions({
           : implRef.current.onNew(cwd, slot),
       onRemoveWorkspace: (cwd, slot) => implRef.current.onRemoveWorkspace(cwd, slot),
       onBrowse: () => implRef.current.onBrowse(),
-      onOpenKanban: (cwd) => implRef.current.onOpenKanban?.(cwd),
-      onAddKanban: (cwd) => implRef.current.onAddKanban?.(cwd),
-      onRemoveKanban: (cwd) => implRef.current.onRemoveKanban?.(cwd),
+      onOpenKanban: (cwd, slot) => implRef.current.onOpenKanban?.(cwd, slot),
+      onAddKanban: (cwd, slot) => implRef.current.onAddKanban?.(cwd, slot),
+      onRemoveKanban: (cwd, slot) => implRef.current.onRemoveKanban?.(cwd, slot),
       onOpenSettings: () => implRef.current.onOpenSettings(),
       onLinkFolder: (primary, slot) => implRef.current.onLinkFolder(primary, slot),
       onUnlinkFolder: (child, slot) => implRef.current.onUnlinkFolder(child, slot),
