@@ -137,6 +137,42 @@ describe("KanbanCardDrawer", () => {
     expect(screen.queryByRole("button", { name: /取消/ })).toBeNull();
   });
 
+  it("shows 置顶 in the drawer for queued #2 and hides it for #1", () => {
+    const onMergePrioritize = vi.fn();
+    const [second, first] = toCards({
+      cards: [
+        { id: "q2", title: "Second", state: "merge_queued", merge_queue_position: 2 },
+        { id: "q1", title: "First", state: "merge_queued", merge_queue_position: 1 },
+      ],
+    });
+
+    const { rerender } = render(
+      <KanbanCardDrawer
+        card={second}
+        mergeBusy
+        onClose={vi.fn()}
+        onMergeRequest={vi.fn()}
+        onMergeCancel={vi.fn()}
+        onMergePrioritize={onMergePrioritize}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "置顶" }));
+    expect(onMergePrioritize).toHaveBeenCalledWith("q2");
+
+    rerender(
+      <KanbanCardDrawer
+        card={first}
+        mergeBusy
+        onClose={vi.fn()}
+        onMergeRequest={vi.fn()}
+        onMergeCancel={vi.fn()}
+        onMergePrioritize={onMergePrioritize}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "置顶" })).toBeNull();
+    expect(screen.getByRole("button", { name: "取消排队" })).toBeTruthy();
+  });
+
   it("closes when the backdrop is clicked and on the close button", () => {
     const onClose = vi.fn();
     const [card] = toCards({ cards: [{ id: "c1", title: "Backdrop card", state: "queued" }] });

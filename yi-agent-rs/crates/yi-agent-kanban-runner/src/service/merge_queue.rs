@@ -63,14 +63,28 @@ fn merge_attempt_belongs_to(record: &MergeAttemptRecord, merge: &PendingMergeAct
         }
 }
 
-/// 合并队列的先后判据：FIFO 只看入队时刻；同一时刻（旧数据没有时间戳）按
-/// `order` 再按 `id` 兜底，保证每次挑中的都是同一张。
+/// 合并队列的先后判据：置顶优先级优先（有优先级的排在无优先级之前，数值小的
+/// 更靠前）；同一优先级档位内再按入队时刻 FIFO；同一时刻（旧数据没有时间戳）
+/// 按 `order` 再按 `id` 兜底，保证每次挑中的都是同一张。
 ///
 /// 这份比较**必须只有一处**：`promote_merge_queue` 用它挑队首，`list` 用它算
 /// 页面上的名次，`merge_request` 用它算回报的 `position`。各写一份，页面上写着
 /// 「第 1 位」的卡和真正被推进的卡就会分家。
 pub(super) fn cmp_merge_queue_order(a: &Card, b: &Card) -> std::cmp::Ordering {
-    (a.merge_queued_at, a.order, &a.id).cmp(&(b.merge_queued_at, b.order, &b.id))
+    (
+        a.merge_priority.is_none(),
+        a.merge_priority,
+        a.merge_queued_at,
+        a.order,
+        &a.id,
+    )
+        .cmp(&(
+            b.merge_priority.is_none(),
+            b.merge_priority,
+            b.merge_queued_at,
+            b.order,
+            &b.id,
+        ))
 }
 
 /// `target` 前面还排着多少张 `MergeQueued` 卡（严格按 `cmp_merge_queue_order`）。
@@ -382,11 +396,8 @@ impl BoardService {
                 .transition(&id, CardState::MergeQueued)
                 .map_err(|error| error.to_string())?;
             if let Some(live) = board.get_mut(&id) {
-                // 原时刻：重排的卡不该因为等过一次就掉到队尾。
-                match ledger.merge_queued_at {
-                    Some(at) => live.mark_merge_queued(at),
-                    None => live.clear_merge_queued(),
-                }
+                // 原时刻与原置顶优先级：重排的卡不该因为等过一次就掉到队尾。
+                live.restore_merge_queued(ledger.merge_queued_at, ledger.merge_priority);
             }
             Ok(true)
         })?;
@@ -750,6 +761,7 @@ impl BoardService {
                 thread_id: thread_id.clone(),
                 expected_workdir: workdir.clone(),
                 merge_queued_at: None,
+                merge_priority: None,
             };
             // a) 会话名额。已在飞的重复请求不领第二份；已经在跑的卡（观测仍说它
             //    占着槽）`reconcile_leases` 已经给它记过一份。拿不到名额就整拍
@@ -890,6 +902,7 @@ impl BoardService {
             thread_id,
             expected_workdir: workdir,
             merge_queued_at: card.merge_queued_at,
+            merge_priority: card.merge_priority,
         })
     }
 
@@ -948,6 +961,7 @@ impl BoardService {
                 action_id: action_id.to_string(),
                 card_id: card.id.0.clone(),
                 merge_queued_at: ledger.merge_queued_at,
+                merge_priority: ledger.merge_priority,
                 // 实现卡安全记录的 workdir 快照是**原开发树**（`ResumeAppend` 的
                 // 定位目录）；目标树只进 objective。放门判据拿它比对卡片绑定。
                 expected_workdir: ledger.expected_workdir.clone(),
@@ -958,6 +972,7 @@ impl BoardService {
                 action_id: action_id.to_string(),
                 card_id: card.id.0.clone(),
                 merge_queued_at: card.merge_queued_at,
+                merge_priority: card.merge_priority,
                 expected_workdir: target.clone(),
                 thread_id: card.thread_id.clone(),
                 mode: mode.clone(),
@@ -971,6 +986,7 @@ impl BoardService {
             expected_workdir: merge.expected_workdir.clone(),
             phase: MergePhase::Pending,
             merge_queued_at: merge.merge_queued_at,
+            merge_priority: merge.merge_priority,
             reason: None,
         };
         let card_id = card.id.clone();
@@ -1235,6 +1251,39 @@ impl BoardService {
                 card.auto_merge_opt_out = true;
             }
             Ok(())
+        })
+    }
+
+    /// 将一张处于 `MergeQueued` 的卡片置顶到合并队列首位（成为下一个合并的卡片）。
+    ///
+    /// 只修改 `merge_priority`，不篡改真实入队时间 `merge_queued_at`。
+    /// 已是队首时幂等返回 `Ok(0)`。
+    pub fn merge_prioritize(&self, card_id: &str) -> Result<usize, String> {
+        let id = CardId::new(card_id);
+        persist::with_board(&self.state_dir, |board| {
+            let Some(card) = board.get(&id).cloned() else {
+                return Err(format!("unknown card: {card_id}"));
+            };
+            if card.state != CardState::MergeQueued {
+                return Err(format!(
+                    "card {card_id} is {:?}, not merge_queued; only queued merges can be prioritized",
+                    card.state
+                ));
+            }
+            if merge_queue_ahead(board, &card) == 0 {
+                return Ok(0);
+            }
+            let min_priority = board
+                .cards()
+                .iter()
+                .filter(|other| other.state == CardState::MergeQueued)
+                .filter_map(|other| other.merge_priority)
+                .min()
+                .unwrap_or(0);
+            if let Some(target) = board.get_mut(&id) {
+                target.merge_priority = Some(min_priority.saturating_sub(1));
+            }
+            Ok(0)
         })
     }
 

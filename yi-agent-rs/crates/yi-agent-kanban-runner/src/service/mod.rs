@@ -355,6 +355,7 @@ pub(crate) struct ResumeLedger {
     thread_id: String,
     expected_workdir: PathBuf,
     merge_queued_at: Option<DateTime<Local>>,
+    merge_priority: Option<i64>,
 }
 
 /// 一次合并派发的**模式**：两条合并路径真正的差异只有这一处。
@@ -381,6 +382,8 @@ pub(crate) struct PendingMergeAction {
     pub card_id: String,
     /// 派发前卡片的入队时刻（写进安全记录；`busy` 退队时用它保留顺位）。
     pub merge_queued_at: Option<DateTime<Local>>,
+    /// 派发前卡片的置顶优先级（`busy` 退队时与入队时刻一并保留顺位）。
+    pub merge_priority: Option<i64>,
     /// 派发时写进安全记录的 workdir 快照（`Resume` 是原开发树，
     /// `Standalone` 是目标树）。
     pub expected_workdir: PathBuf,
@@ -393,6 +396,11 @@ pub(crate) struct PendingMergeAction {
 /// 动作种类。回报的处置因种类而异：`launch` 靠 `thread_id` 让卡进入 `running`；
 /// `merge` 是两种合并派发（独立合并卡开新会话 / 实现卡回到原会话续跑），
 /// 统一由 [`BoardService::settle_merge_dispatch`] 按 [`MergeMode`] 结算。
+///
+/// `Merge` 携带完整的派发身份（含 `merge_priority`），体积超过 clippy 的
+/// `large_enum_variant` 阈值；改成 `Box` 会改动全部派发/结算调用点与测试夹具，
+/// 而这里每条合并动作本就至多一条、拷贝成本可忽略，故显式保留内联布局。
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PendingKind {
     Launch,

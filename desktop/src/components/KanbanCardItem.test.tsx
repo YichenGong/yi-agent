@@ -224,6 +224,87 @@ describe("KanbanCardItem", () => {
     expect(screen.queryByRole("button", { name: "打开会话" })).toBeNull();
     expect(screen.getByText("排队中")).toBeTruthy();
   });
+  it("shows 置顶 for merge_queued cards beyond #1 and calls onMergePrioritize", () => {
+    const onMergePrioritize = vi.fn();
+    const [card] = toCards({
+      cards: [{ id: "q2", title: "Queued", state: "merge_queued", merge_queue_position: 2 }],
+    });
+
+    render(
+      <ul>
+        <KanbanCardItem
+          card={card}
+          selected={false}
+          mergeBusy
+          onSelect={vi.fn()}
+          onMergeRequest={vi.fn()}
+          onMergeCancel={vi.fn()}
+          onMergePrioritize={onMergePrioritize}
+        />
+      </ul>,
+    );
+
+    expect(screen.getByRole("button", { name: "取消排队" })).toBeTruthy();
+    const pin = screen.getByRole("button", { name: "置顶" });
+    expect(pin.hasAttribute("disabled")).toBe(false);
+    fireEvent.click(pin);
+    expect(onMergePrioritize).toHaveBeenCalledWith("q2");
+  });
+
+  it("hides 置顶 for the merge queue head (#1)", () => {
+    const [card] = toCards({
+      cards: [{ id: "q1", title: "Head", state: "merge_queued", merge_queue_position: 1 }],
+    });
+
+    render(
+      <ul>
+        <KanbanCardItem
+          card={card}
+          selected={false}
+          mergeBusy
+          onSelect={vi.fn()}
+          onMergeRequest={vi.fn()}
+          onMergeCancel={vi.fn()}
+          onMergePrioritize={vi.fn()}
+        />
+      </ul>,
+    );
+
+    expect(screen.queryByRole("button", { name: "置顶" })).toBeNull();
+    expect(screen.getByRole("button", { name: "取消排队" })).toBeTruthy();
+  });
+
+  it("shows 置顶中… and disables both merge queue buttons while prioritizing", () => {
+    const onMergeCancel = vi.fn();
+    const onMergePrioritize = vi.fn();
+    const [card] = toCards({
+      cards: [{ id: "q2", title: "Queued", state: "merge_queued", merge_queue_position: 2 }],
+    });
+
+    render(
+      <ul>
+        <KanbanCardItem
+          card={card}
+          selected={false}
+          pendingAction="prioritize"
+          mergeBusy
+          onSelect={vi.fn()}
+          onMergeRequest={vi.fn()}
+          onMergeCancel={onMergeCancel}
+          onMergePrioritize={onMergePrioritize}
+        />
+      </ul>,
+    );
+
+    const prioritizing = screen.getByRole("button", { name: "置顶中…" });
+    const cancel = screen.getByRole("button", { name: "取消排队" });
+    expect(prioritizing.hasAttribute("disabled")).toBe(true);
+    expect(cancel.hasAttribute("disabled")).toBe(true);
+    fireEvent.click(prioritizing);
+    fireEvent.click(cancel);
+    expect(onMergePrioritize).not.toHaveBeenCalled();
+    expect(onMergeCancel).not.toHaveBeenCalled();
+  });
 });
 
 describe("KanbanCardItem dependency visuals", () => {

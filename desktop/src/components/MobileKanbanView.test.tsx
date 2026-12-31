@@ -88,6 +88,21 @@ describe("MobileKanbanView", () => {
     expect(cardsVisibleWhenScrolled).toBe(true);
   });
 
+  it("shows 置顶 on mobile for queued #2 and hides it for #1", () => {
+    const onMergePrioritize = vi.fn();
+    renderView(
+      [
+        { id: "q2", title: "排队第二张", state: "merge_queued", merge_queue_position: 2 },
+        { id: "q1", title: "排队第一张", state: "merge_queued", merge_queue_position: 1 },
+      ],
+      { onMergePrioritize },
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "置顶" }));
+    expect(onMergePrioritize).toHaveBeenCalledWith("q2");
+    expect(screen.getAllByRole("button", { name: "取消排队" })).toHaveLength(2);
+  });
+
   it("全宽卡片标题允许换行不截断，显示状态副标签与独立操作按钮", () => {
     const onOpenThread = vi.fn();
     const onMergeRequest = vi.fn();

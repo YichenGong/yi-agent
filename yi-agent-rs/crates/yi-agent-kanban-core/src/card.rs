@@ -128,6 +128,10 @@ pub struct Card {
     /// 旧状态文件没有此字段 → `None`。
     #[serde(default)]
     pub merge_queued_at: Option<DateTime<Local>>,
+    /// 手动置顶合并队列的优先级：越小越靠前（可为负），`None` 表示未置顶。
+    /// 退队或重新入队时清空；旧版 board.json 缺失此字段时默认 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_priority: Option<i64>,
     /// 本卡启动前必须已进入 `Done`（开发完成并合入）的同项目前置卡片 ID 列表。
     ///
     /// 顺序稳定且无重复；阻塞态一律从它**实时派生**，不新增 `CardState` 枚举值——
@@ -149,14 +153,22 @@ fn is_false(value: &bool) -> bool {
 }
 
 impl Card {
-    /// 入队：记下时刻，FIFO 靠它排序。
+    /// 入队：记下时刻，FIFO 靠它排序；新入队清除任何旧的手动置顶优先级。
     pub fn mark_merge_queued(&mut self, at: DateTime<Local>) {
         self.merge_queued_at = Some(at);
+        self.merge_priority = None;
     }
 
-    /// 退队：时刻一并清掉，免得退队后又被当成「排了很久」的候选。
+    /// 退队：时刻与置顶优先级一并清掉，免得退队后又被当成高优先候选。
     pub fn clear_merge_queued(&mut self) {
         self.merge_queued_at = None;
+        self.merge_priority = None;
+    }
+
+    /// 退回队列时原样恢复入队时刻与置顶优先级（例如 busy 退队不掉顺位）。
+    pub fn restore_merge_queued(&mut self, at: Option<DateTime<Local>>, priority: Option<i64>) {
+        self.merge_queued_at = at;
+        self.merge_priority = priority;
     }
 }
 
@@ -371,5 +383,39 @@ mod tests {
         assert!(serialized_true.contains(r#""auto_merge_opt_out":true"#));
         let roundtripped: Card = serde_json::from_str(&serialized_true).unwrap();
         assert!(roundtripped.auto_merge_opt_out);
+    }
+
+    #[test]
+    fn merge_priority_defaults_to_none_and_omits_when_unset() {
+        let json = r#"{"id":"a","spec_path":"a.spec.md","plan_path":"a.plan.md","state":"merge_queued","enqueued_at":"2026-10-01T00:00:00+08:00","order":0}"#;
+        let card: Card = serde_json::from_str(json).unwrap();
+        assert_eq!(card.merge_priority, None);
+        let serialized = serde_json::to_string(&card).unwrap();
+        assert!(
+            !serialized.contains("merge_priority"),
+            "None merge_priority must not be serialized: {serialized}"
+        );
+    }
+
+    #[test]
+    fn merge_priority_round_trips_and_clears_with_queue_helpers() {
+        let json = r#"{"id":"a","spec_path":"a.spec.md","plan_path":"a.plan.md","state":"merge_queued","enqueued_at":"2026-10-01T00:00:00+08:00","order":0,"merge_priority":-2}"#;
+        let mut card: Card = serde_json::from_str(json).unwrap();
+        assert_eq!(card.merge_priority, Some(-2));
+        let back: Card = serde_json::from_str(&serde_json::to_string(&card).unwrap()).unwrap();
+        assert_eq!(back.merge_priority, Some(-2));
+
+        let now = chrono::Local::now();
+        card.mark_merge_queued(now);
+        assert_eq!(card.merge_queued_at, Some(now));
+        assert_eq!(card.merge_priority, None);
+
+        card.restore_merge_queued(Some(now), Some(-3));
+        assert_eq!(card.merge_queued_at, Some(now));
+        assert_eq!(card.merge_priority, Some(-3));
+
+        card.clear_merge_queued();
+        assert_eq!(card.merge_queued_at, None);
+        assert_eq!(card.merge_priority, None);
     }
 }

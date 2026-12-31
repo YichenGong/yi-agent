@@ -13,8 +13,9 @@
  *
  * 1. `board`   — a full board: every column populated, one failing card (`失败`),
  *                one `awaiting_merge` (合并 action), one `merging` (合并中),
- *                one `needs_you` (需要处理) and a done card. This is the state
- *                that shows status tones, quick actions and the done collapse.
+ *                two `merge_queued` (#1 / #2, 置顶 only on #2), one `needs_you`
+ *                (需要处理) and a done card. This is the state that shows status
+ *                tones, quick actions, merge-queue ordering and the done collapse.
  * 2. `empty`   — a ready but empty board: four column frames, each 暂无任务.
  * 3. `merge`   — an `uncertain` merge attempt, which must render the system
  *                banner with the two-choice safety gate.
@@ -72,6 +73,15 @@ const CARD = {
     merging: true,
     enqueued_at: ago(26),
   },
+  mergeQueuedFirst: {
+    id: "token-budget",
+    title: "会话 token 预算提示",
+    state: "merge_queued",
+    thread_id: "thread-budget",
+    merge_queue_position: 1,
+    merge_queued_at: ago(7),
+    enqueued_at: ago(23),
+  },
   mergeQueued: {
     id: "desktop-memory",
     title: "桌面内存优化",
@@ -126,9 +136,12 @@ const BOARD = {
   cards: [
     CARD.queuedOne,
     CARD.queuedTwo,
+    // `doing` 卡故意乱序给出：稳定排序必须把它排成 普通执行中 → 合并中 →
+    // 合并队列 #1 → #2，截图同时证明排序与「置顶」只出现在 #2 上。
+    CARD.mergeQueued,
     CARD.running,
     CARD.merging,
-    CARD.mergeQueued,
+    CARD.mergeQueuedFirst,
     CARD.needsYou,
     CARD.awaitingMerge,
     CARD.failed,
@@ -227,6 +240,9 @@ function Fixture() {
   const call = (method: string): Promise<unknown> => {
     if (method === "kanban/board") {
       return Promise.resolve({ state: "ok", board: BOARDS[state.scenario] });
+    }
+    if (method === "kanban/mergePrioritize") {
+      return Promise.resolve({ status: "prioritized", position: 0 });
     }
     return Promise.resolve({ status: "ok" });
   };

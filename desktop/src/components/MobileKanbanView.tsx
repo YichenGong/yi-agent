@@ -19,13 +19,15 @@ import {
 export interface MobileKanbanViewProps {
   project: string;
   columns: Record<KanbanColumn, KanbanCard[]>;
-  pendingCards: Record<string, "request" | "cancel">;
+  pendingCards: Record<string, "request" | "cancel" | "prioritize">;
   mergeBusy: boolean;
   doneExpanded: boolean;
   onToggleDoneExpanded: () => void;
   onOpenThread?: (threadId: string) => void;
   onMergeRequest: (cardId: string) => void;
   onMergeCancel: (cardId: string) => void;
+  /** 把排队中的卡置顶到合并队列最前；不传时不渲染「置顶」。 */
+  onMergePrioritize?: (cardId: string) => void;
   /** 顶部区域（系统横幅），由 ProjectKanban 传入并放在滚动区最上方。 */
   topNotices?: ReactNode;
   /** 当前在详情抽屉里打开的卡 id；`null` 表示抽屉关闭。 */
@@ -130,6 +132,7 @@ export function MobileKanbanView({
   onOpenThread,
   onMergeRequest,
   onMergeCancel,
+  onMergePrioritize,
   topNotices,
   selectedCardId = null,
   onSelectCard,
@@ -187,11 +190,26 @@ export function MobileKanbanView({
     if (card.merging) return null;
 
     if (card.state === "merge_queued") {
+      // 队首（#1）已经在最前，置顶是空操作，不渲染按钮。
+      const canPrioritize = card.mergeQueuePosition !== 1 && Boolean(onMergePrioritize);
+      const busy = pending === "cancel" || pending === "prioritize";
       return (
-        <div className="mt-2 flex items-center justify-end border-t border-line/60 pt-2">
+        <div className="mt-2 flex items-center justify-end gap-2 border-t border-line/60 pt-2">
+          {canPrioritize && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => onMergePrioritize?.(card.id)}
+              className="min-h-9 rounded border border-line-strong bg-raised px-3 py-1.5 text-xs font-medium text-fg hover:bg-panel disabled:cursor-default disabled:opacity-60"
+            >
+              {pending === "prioritize"
+                ? t("kanban.merge.prioritizing")
+                : t("kanban.merge.prioritize")}
+            </button>
+          )}
           <button
             type="button"
-            disabled={pending === "cancel"}
+            disabled={busy}
             onClick={() => onMergeCancel(card.id)}
             className="min-h-9 rounded border border-line px-3 py-1.5 text-xs text-fg hover:bg-raised disabled:cursor-default disabled:opacity-60"
           >

@@ -258,6 +258,11 @@ enum Subcommand {
         state_dir: PathBuf,
         card_id: String,
     },
+    /// 把合并队列里的指定卡片置顶到队首（下一个合并）。
+    MergePrioritize {
+        state_dir: PathBuf,
+        card_id: String,
+    },
     Archive {
         state_dir: PathBuf,
         card_id: Option<String>,
@@ -276,7 +281,7 @@ enum Subcommand {
 }
 
 const USAGE: &str =
-    "usage: yi-agent kanban <run|add|add-prequeued|promote|add-merge|merge-request|merge-finish|merge-cancel|done|state|deps|archive|purge|list|on|off|workdir|manifest> [...]
+    "usage: yi-agent kanban <run|add|add-prequeued|promote|add-merge|merge-request|merge-finish|merge-cancel|merge-prioritize|done|state|deps|archive|purge|list|on|off|workdir|manifest> [...]
   run            --runtime-dir <d> --state-dir <d> [--project-root <d>] [--interval-secs N]
   add            <spec> <plan> [--depends-on <id>]... [--state-dir <d>]
   add-prequeued  <title> [--state-dir <d>]
@@ -286,6 +291,7 @@ const USAGE: &str =
   merge-finish  <card-id> [--state-dir <d>]
   merge-finish  <card-id> --recover --attempt <action-id> [--ack-stopped] [--state done|needs_you] [--state-dir <d>]
   merge-cancel  <card-id> [--state-dir <d>]
+  merge-prioritize <card-id> [--state-dir <d>]
   done          <card-id> [--state-dir <d>]
   state         <card-id> <state> [--detail <t>] | --self <state> [--detail <t>] [--state-dir <d>]
   deps          <card-id> [--add <id>...|--remove <id>...|--set <id>...|--clear] [--state-dir <d>]
@@ -387,6 +393,8 @@ enum KanbanVerb {
     },
     /// 退出合并队列（只在 `merge_queued` 上成立）。
     MergeCancel { card_id: String },
+    /// 把合并队列里的指定卡片置顶到队首（只在 `merge_queued` 上成立）。
+    MergePrioritize { card_id: String },
     /// 标记一张卡完成并核对分支是否已合并。
     Done { card_id: String },
     /// 模型声明一张卡的状态：`<card-id> <state>` 或 `--self <state>`。
@@ -609,6 +617,10 @@ where
             })
         }
         KanbanVerb::MergeCancel { card_id } => Ok(Subcommand::MergeCancel {
+            state_dir: state_dir()?,
+            card_id,
+        }),
+        KanbanVerb::MergePrioritize { card_id } => Ok(Subcommand::MergePrioritize {
             state_dir: state_dir()?,
             card_id,
         }),
@@ -1485,6 +1497,22 @@ fn command_merge_cancel(state_dir: &std::path::Path, card_id: &str) -> Result<St
     }
 }
 
+/// `merge-prioritize`：将合并队列里的一张卡置顶到队首（下一个合并）。
+fn command_merge_prioritize(state_dir: &std::path::Path, card_id: &str) -> Result<String, String> {
+    let value = crate::dispatch::dispatch(
+        state_dir,
+        "merge_prioritize",
+        &serde_json::json!({ "card_id": card_id }),
+    )
+    .map_err(|error| error.to_string())?;
+    match value.get("status").and_then(serde_json::Value::as_str) {
+        Some("prioritized") => Ok(format!(
+            "prioritized\n{card_id} is now #1 in the merge queue"
+        )),
+        other => Err(format!("unexpected merge_prioritize result: {other:?}")),
+    }
+}
+
 /// `done`：把一张 `awaiting_merge` 的卡结算为 `done`。分支核对结果如实打印，
 /// 但**不**据此阻断——合并权归人，这里只登记「已合并」这一事实。
 fn command_done(
@@ -1670,6 +1698,9 @@ pub fn run_from_args(args: Vec<String>) -> i32 {
         },
         Subcommand::MergeCancel { state_dir, card_id } => {
             command_merge_cancel(&state_dir, &card_id)
+        }
+        Subcommand::MergePrioritize { state_dir, card_id } => {
+            command_merge_prioritize(&state_dir, &card_id)
         }
         Subcommand::Archive {
             state_dir,
@@ -2310,6 +2341,7 @@ mod tests {
                 expected_workdir: std::path::PathBuf::from("/w/card-1"),
                 phase: MergePhase::Uncertain,
                 merge_queued_at: None,
+                merge_priority: None,
                 reason: None,
             },
         )
@@ -2536,6 +2568,16 @@ mod tests {
             Ok(Subcommand::MergeCancel { .. })
         ));
         assert!(parse(&["merge-cancel"]).is_err(), "缺 card id");
+    }
+
+    #[test]
+    fn merge_prioritize_parses_one_card_id() {
+        let _lock = ENV_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(matches!(
+            parse(&["merge-prioritize", "card-b"]),
+            Ok(Subcommand::MergePrioritize { card_id, .. }) if card_id == "card-b"
+        ));
+        assert!(parse(&["merge-prioritize"]).is_err(), "缺 card id");
     }
 
     #[test]

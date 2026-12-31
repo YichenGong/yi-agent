@@ -3,7 +3,7 @@
   "_comment": "看板插件的受管命令契约（G3 冻结）。把现有 CLI 动词与 IPC 方法逐个映射到 G1 §5.1 的 effect。缺一条映射即视为未分类，checker 拒绝。`run` 与 `manifest` 只允许 Maintenance：它们是宿主拉起后端与安装插件用的，不是用户业务入口。",
   "plugin": "superpowers-kanban",
   "cli": {
-    "_comment": "来源：crates/yi-agent-kanban-runner/src/cli.rs 的 USAGE 常量（第 250 行起）。18 个动词。",
+    "_comment": "来源：crates/yi-agent-kanban-runner/src/cli.rs 的 USAGE 常量（第 250 行起）。19 个动词。",
     "run": {
       "effect": "Maintenance",
       "why": "宿主 supervisor 用清单里的 args 拉起后端；不是用户业务入口",
@@ -56,6 +56,12 @@
       "why": "退出合并队列；仅在 merge_queued 上成立",
       "requiresProject": true,
       "idempotent": false
+    },
+    "merge-prioritize": {
+      "effect": "Write",
+      "why": "将合并队列中的指定卡片置顶到队首（下一个合并）；仅在 merge_queued 上成立",
+      "requiresProject": true,
+      "idempotent": true
     },
     "done": {
       "effect": "Write",
@@ -117,7 +123,7 @@
     }
   },
   "ipc": {
-    "_comment": "来源：crates/yi-agent-kanban-runner/src/dispatch.rs 的 dispatch_in 方法表。23 个方法。",
+    "_comment": "来源：crates/yi-agent-kanban-runner/src/dispatch.rs 的 dispatch_in 方法表。24 个方法。",
     "list": {
       "effect": "Read",
       "idempotent": true
@@ -178,6 +184,10 @@
     "merge_cancel": {
       "effect": "Write",
       "idempotent": false
+    },
+    "merge_prioritize": {
+      "effect": "Write",
+      "idempotent": true
     },
     "resume_stale": {
       "effect": "Write",
