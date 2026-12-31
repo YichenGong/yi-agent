@@ -936,4 +936,172 @@ describe("useDraftThreadLifecycle", () => {
       expect(readDefaults()).toMatchObject({ cwd: "/chosen" });
     });
   });
+
+  describe("adoptBrowsedWorkspace", () => {
+    it("fills cwd on an active workspace-less draft while preserving text, links, options, attachments and quotes", () => {
+      const sampleQuote: PendingQuote = {
+        id: "q1",
+        itemId: "i1",
+        text: "quoted snippet",
+        textOffset: 0,
+      };
+      const sampleLink = {
+        id: "l1",
+        start: 0,
+        end: 5,
+        label: "docs",
+        url: "https://example.com/docs",
+      };
+      const h = makeHarness({
+        workspaces: [{ path: "/picked", exists: true }],
+        initialDraft: {
+          cwd: null,
+          mode: "yolo",
+          modelRef: "model-b",
+          reasoningEffort: "high",
+          text: "@docs very long first-time instruction",
+          links: [sampleLink],
+          persistentMode: true,
+        },
+        initialPending: {
+          [DRAFT_ATTACHMENT_KEY]: [attachment({ path: "/spec.pdf" })],
+        },
+        initialPendingQuotes: {
+          [DRAFT_ATTACHMENT_KEY]: [sampleQuote],
+        },
+      });
+      const { result } = renderHook(() => useDraftThreadLifecycle(h.deps));
+
+      act(() => result.current.adoptBrowsedWorkspace("/picked"));
+
+      expect(h.draftThreadRef.current).toEqual({
+        cwd: "/picked",
+        mode: "yolo",
+        modelRef: "model-b",
+        reasoningEffort: "high",
+        text: "@docs very long first-time instruction",
+        links: [sampleLink],
+        persistentMode: true,
+      });
+      expect(h.pending.current[DRAFT_ATTACHMENT_KEY]).toEqual([
+        attachment({ path: "/spec.pdf" }),
+      ]);
+      expect(h.pendingQuotes.current[DRAFT_ATTACHMENT_KEY]).toEqual([sampleQuote]);
+      expect(h.setDraftError).toHaveBeenLastCalledWith(null);
+      expect(readDefaults(LOCAL_SLOT).cwd).toBe("/picked");
+    });
+
+    it("switches cwd on an active draft that already has a workspace without clearing its content", () => {
+      const h = makeHarness({
+        workspaces: [
+          { path: "/old", exists: true },
+          { path: "/new", exists: true },
+        ],
+        initialDraft: {
+          cwd: "/old",
+          mode: "normal",
+          modelRef: null,
+          reasoningEffort: null,
+          text: "keep my prompt",
+          links: [],
+        },
+        initialPending: {
+          [DRAFT_ATTACHMENT_KEY]: [attachment({ path: "/a.pdf" })],
+        },
+      });
+      const { result } = renderHook(() => useDraftThreadLifecycle(h.deps));
+
+      act(() => result.current.adoptBrowsedWorkspace("/new"));
+
+      expect(h.draftThreadRef.current?.cwd).toBe("/new");
+      expect(h.draftThreadRef.current?.text).toBe("keep my prompt");
+      expect(h.pending.current[DRAFT_ATTACHMENT_KEY]).toEqual([
+        attachment({ path: "/a.pdf" }),
+      ]);
+      expect(readDefaults(LOCAL_SLOT).cwd).toBe("/new");
+    });
+
+    it("restores a stashed workspace-less draft and binds the browsed cwd", () => {
+      const h = makeHarness({
+        workspaces: [{ path: "/picked", exists: true }],
+        initialDraft: {
+          cwd: null,
+          mode: "yolo",
+          modelRef: "m1",
+          reasoningEffort: "low",
+          text: "stashed without cwd",
+          links: [],
+          persistentMode: true,
+        },
+        initialPending: {
+          [DRAFT_ATTACHMENT_KEY]: [attachment({ path: "/stash.pdf" })],
+        },
+      });
+      const { result } = renderHook(() => useDraftThreadLifecycle(h.deps));
+
+      act(() => result.current.leaveDraftThread());
+      expect(h.draftThreadRef.current).toBeNull();
+
+      act(() => result.current.adoptBrowsedWorkspace("/picked"));
+
+      expect(h.draftThreadRef.current).toEqual({
+        cwd: "/picked",
+        mode: "yolo",
+        modelRef: "m1",
+        reasoningEffort: "low",
+        text: "stashed without cwd",
+        links: [],
+        persistentMode: true,
+      });
+      expect(h.pending.current[DRAFT_ATTACHMENT_KEY]).toEqual([
+        attachment({ path: "/stash.pdf" }),
+      ]);
+      expect(readDefaults(LOCAL_SLOT).cwd).toBe("/picked");
+    });
+
+    it("does not carry a stashed draft bound to another workspace into a newly browsed workspace", () => {
+      const h = makeHarness({
+        workspaces: [
+          { path: "/w", exists: true },
+          { path: "/other", exists: true },
+        ],
+        initialDraft: {
+          cwd: "/w",
+          mode: "normal",
+          modelRef: null,
+          reasoningEffort: null,
+          text: "belongs to /w",
+          links: [],
+        },
+        initialPending: {
+          [DRAFT_ATTACHMENT_KEY]: [attachment({ path: "/w.pdf" })],
+        },
+      });
+      const { result } = renderHook(() => useDraftThreadLifecycle(h.deps));
+
+      act(() => result.current.leaveDraftThread());
+      act(() => result.current.adoptBrowsedWorkspace("/other"));
+
+      expect(h.draftThreadRef.current?.cwd).toBe("/other");
+      expect(h.draftThreadRef.current?.text).toBe("");
+      expect(h.pending.current[DRAFT_ATTACHMENT_KEY]).toEqual([]);
+      expect(readDefaults(LOCAL_SLOT).cwd).toBe("/other");
+    });
+
+    it("opens a fresh draft and remembers cwd when no active or stashed draft exists", () => {
+      const h = makeHarness({
+        workspaces: [{ path: "/picked", exists: true }],
+      });
+      const { result } = renderHook(() => useDraftThreadLifecycle(h.deps));
+
+      act(() => result.current.adoptBrowsedWorkspace("/picked"));
+
+      expect(h.draftThreadRef.current).toMatchObject({
+        cwd: "/picked",
+        text: "",
+        links: [],
+      });
+      expect(readDefaults(LOCAL_SLOT).cwd).toBe("/picked");
+    });
+  });
 });

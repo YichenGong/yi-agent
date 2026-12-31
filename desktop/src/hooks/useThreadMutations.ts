@@ -111,6 +111,13 @@ export interface ThreadMutationsDeps
    * （立即 `newThread`），便于只测本 hook 的旧用例继续成立。
    */
   onEnterDraft?: (preferredCwd?: string | null) => void;
+  /**
+   * 「添加工作区 / 打开目录」选定路径后的落位回调（`App` 的 `adoptBrowsedWorkspace`）。
+   *
+   * 与 `onEnterDraft`（明确新建空白草稿）分离：若当前处于草稿态（尤其是未选工作区时
+   * 已输入长文本/附件），应原地补填 `cwd` 而不清空草稿。未注入时回退到 `onEnterDraft`。
+   */
+  onWorkspaceBrowsed?: (cwd: string) => void;
 }
 
 export interface ThreadMutations {
@@ -199,6 +206,7 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     warm,
     serverBindingGeneration,
     onEnterDraft,
+    onWorkspaceBrowsed,
   } = deps;
   // 「关联文件夹」先弹远端目录选择器时要记住主根，等选择器回调里再发
   // `workspace/link`；选择器关掉或普通浏览时清空，避免串到下一次浏览。
@@ -406,6 +414,11 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     const dir = await pickLocalDirAndAdd();
     if (!dir) return;
     // 有草稿入口：只进草稿并预选目录，发首条消息时才建会话（spec §3.1）。
+    // 优先走「添加工作区」落位回调：草稿态原地补填 cwd，不清空已输入内容。
+    if (onWorkspaceBrowsed) {
+      onWorkspaceBrowsed(dir);
+      return;
+    }
     if (onEnterDraft) {
       onEnterDraft(dir);
       return;
@@ -495,6 +508,10 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     if (resolver) {
       pendingDirPickRef.current = null;
       resolver(path);
+      return;
+    }
+    if (onWorkspaceBrowsed) {
+      onWorkspaceBrowsed(path);
       return;
     }
     if (onEnterDraft) {
