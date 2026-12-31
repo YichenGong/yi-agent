@@ -2018,7 +2018,12 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
         // 检测 superpowers 时问的是「这个项目下装了哪些 skill」：项目级与用户级
         // 根都要算，所以带上当前看板项目（没有看板时回落到当前会话的 cwd）。
         project={kanbanTarget?.project ?? current?.info?.cwd ?? null}
-        rpcCall={rpcCall}
+        // 检测必须问**看板目标所属槽位**那台机器：`rpcCall` 走的是活动槽位，远端
+        // 板上的项目路径在本机并不存在（反之亦然），问错机器会把「装了」判成
+        // 「没装」，引导于是永远弹给已经装好的用户。没有看板目标（引导讲的是通用
+        // 用法，跟着当前会话走）时仍用 `rpcCall`——`kanbanCall` 在没有目标时会直接
+        // 抛「已断开」，不能用。
+        rpcCall={kanbanTarget ? kanbanCall : rpcCall}
         onClose={closeKanbanGuide}
         onInstallSuperpowers={installSuperpowers}
       />
