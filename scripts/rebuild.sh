@@ -41,6 +41,9 @@
 # `yi-agent kanban run`。两种都要停得掉：升级前机器上可能还在跑旧的独立二进制，
 # 停在旧 daemon 名下（见 is_target_command）。
 #
+# 若本次 stop_dependents 实际停掉了桌面 App（/Applications/yi-agent.app/Contents/MacOS/desktop），
+# `all` / `cli` / `desktop` 在构建成功后会自动通过 `open -g` 后台重新打开它；`stop` 只停不重开。
+#
 set -euo pipefail
 
 # --- 0. 定位仓库根（脚本自身位置反推） -----------------------------------
@@ -743,7 +746,7 @@ summary() {
 skill 由该二进制在启动时释放到 ~/.yi-agent/skills/.system/superpowers-kanban/。
 
 注意：已运行的进程不会自动换用新二进制，需重启才生效：
-  - 桌面 App（app-server / daemon serve / boards watch 都由 App bundle 拉起）
+  - 桌面 App（若本次重建停掉了桌面 App，编完已自动后台重新打开；否则需手动启动）
   - 终端里的 yi-agent / TUI
   - 看板（daemon 按 supervisor 清单重新拉起 `yi-agent kanban run`；
     清单 command 仍指向旧独立二进制的项目，需重装/升级 App 让清单自动改写）
