@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../lib/i18n";
 import { Checkbox } from "../ui/Checkbox";
+import { LOCAL_SLOT, type Slot } from "../lib/slots";
+import type { EnvironmentServer } from "../hooks/useRemoteEnvironments";
+import type { RpcClient } from "../lib/rpc";
 import {
   WEEKDAYS,
   parseDays,
@@ -85,10 +88,48 @@ function toWindowPayloads(windows: readonly EditableWindow[]): KanbanConcurrency
 export function SettingsKanbanTab({
   call,
   isMobile = false,
+  remoteEnabled = false,
+  remoteServers = [],
+  initialTargetSlot = null,
+  getClientForSlot,
+  onConnectServer,
+  onTargetChange,
 }: {
   call: KanbanSettingsCall;
   isMobile?: boolean;
+  /** 远端环境闸门：关闭时不渲染目标选择器。 */
+  remoteEnabled?: boolean;
+  /** 已配置的远程服务器；`remoteEnabled && remoteServers.length > 0` 才出选择器。 */
+  remoteServers?: EnvironmentServer[];
+  /** 打开时预选的目标槽位（`"local"` 或 server id）。 */
+  initialTargetSlot?: Slot | null;
+  /** 按槽位取已连接的客户端（未连接返回 null）。 */
+  getClientForSlot?: (slot: Slot) => RpcClient | null;
+  /** 目标未连接时的一键连接接缝：成功返回新客户端，失败返回 null。 */
+  onConnectServer?: (slot: Slot) => Promise<RpcClient | null>;
+  /** 用户切换目标时通知宿主，便于再次进入本页时保持选择。 */
+  onTargetChange?: (slot: Slot) => void;
 }) {
+  /**
+   * 目标选择器只在远端环境开着且确实有服务器时出现。否则维持旧行为：整页是
+   * 本机设置，不渲染任何选择器控件。
+   */
+  const selectorActive = remoteEnabled && remoteServers.length > 0;
+  const [targetSlot, setTargetSlot] = useState<Slot>(() =>
+    selectorActive ? (initialTargetSlot ?? LOCAL_SLOT) : LOCAL_SLOT,
+  );
+  // 一站式连接返回的客户端：注册表可能尚未被宿主同步，直接持有返回值最稳。
+  const [connectedClient, setConnectedClient] = useState<{
+    slot: Slot;
+    client: RpcClient;
+  } | null>(null);
+  const [connecting, setConnecting] = useState(false);
+  const [connectError, setConnectError] = useState<string | null>(null);
+  // 连接请求序号：切换目标/重开连接时递增，过期的连接回包一律丢弃。
+  const connectSeqRef = useRef(0);
+  // 目标世代号：切换目标时递增，在途的旧目标读取与写入回执一律丢弃。
+  const targetSeqRef = useRef(0);
+
   // 负载
   const [live, setLive] = useState<LiveLoad>({ effective_limit: 0, running_sessions: 0 });
   const [refreshing, setRefreshing] = useState(false);
@@ -139,6 +180,113 @@ export function SettingsKanbanTab({
     };
   }, []);
 
+  // 宿主请求切换目标槽位（例如从远程工作区直接打开看板设置）。
+  useEffect(() => {
+    setTargetSlot(selectorActive ? (initialTargetSlot ?? LOCAL_SLOT) : LOCAL_SLOT);
+  }, [initialTargetSlot, selectorActive]);
+
+  // 服务器被删掉后选择器里不再有该目标：回落到本机，别停在虚空目标上。
+  useEffect(() => {
+    if (!selectorActive) return;
+    if (targetSlot !== LOCAL_SLOT && !remoteServers.some((s) => s.id === targetSlot)) {
+      setTargetSlot(LOCAL_SLOT);
+      onTargetChange?.(LOCAL_SLOT);
+    }
+  }, [selectorActive, remoteServers, targetSlot, onTargetChange]);
+
+  // 换目标时清掉编辑态与一次性连接态：草稿只能写回它打开时的那台机器。
+  // 世代号在这里递增，使旧目标在途的读取 / 写入回执全部失效。
+  useEffect(() => {
+    targetSeqRef.current += 1;
+    connectSeqRef.current += 1;
+    defaultLatestRef.current += 1;
+    autoMergeLatestRef.current += 1;
+    setConnecting(false);
+    setConnectError(null);
+    setConnectedClient(null);
+    setDefaultError(null);
+    setAutoMergeError(null);
+    setWindowsError(null);
+    setWindowsToast(null);
+    setRefreshError(null);
+    setRefreshing(false);
+    setDefaultSaving(false);
+    defaultPendingRef.current = 0;
+    setAutoMergeSaving(false);
+    autoMergePendingRef.current = 0;
+    setWindowsSaving(false);
+    setLoading(true);
+    setLoadFailed(false);
+    setLoadError(null);
+    lastRequestedDefaultRef.current = null;
+  }, [targetSlot]);
+
+  const selectedRemote =
+    selectorActive && targetSlot !== LOCAL_SLOT
+      ? (remoteServers.find((s) => s.id === targetSlot) ?? null)
+      : null;
+  const selectedRemoteInfo = selectedRemote
+    ? {
+        label: selectedRemote.label?.trim() || selectedRemote.host || selectedRemote.id,
+        host: selectedRemote.host,
+      }
+    : null;
+
+  const activeClient: RpcClient | null = !selectorActive
+    ? null
+    : targetSlot === LOCAL_SLOT
+      ? (getClientForSlot?.(LOCAL_SLOT) ?? null)
+      : ((connectedClient && connectedClient.slot === targetSlot ? connectedClient.client : null) ??
+        getClientForSlot?.(targetSlot) ??
+        null);
+
+  /**
+   * 当前目标实际使用的调用接缝：
+   * - 选择器未激活：沿用宿主传入的 `call`（旧行为逐字不变）；
+   * - 有已连接客户端：请求走那台机器的 client；
+   * - 本机：回落到 `call`；
+   * - 远端但未连接：`null`，表示不加载、只渲染未连接占位卡片。
+   */
+  const effectiveCall = useMemo<KanbanSettingsCall | null>(() => {
+    if (!selectorActive) return call;
+    if (activeClient) {
+      return (method, params) => activeClient.request(method, params);
+    }
+    return targetSlot === LOCAL_SLOT ? call : null;
+  }, [selectorActive, activeClient, targetSlot, call]);
+
+  const changeTarget = (slot: Slot) => {
+    setTargetSlot(slot);
+    onTargetChange?.(slot);
+  };
+
+  const connectTarget = async () => {
+    if (targetSlot === LOCAL_SLOT || !onConnectServer) return;
+    const slot = targetSlot;
+    const seq = ++connectSeqRef.current;
+    setConnecting(true);
+    setConnectError(null);
+    try {
+      const client = await onConnectServer(slot);
+      if (connectSeqRef.current !== seq) return;
+      if (client) {
+        setConnectedClient({ slot, client });
+      } else {
+        setConnectError(tr("settings.kanban.remoteConnectFailed"));
+      }
+    } catch (error) {
+      if (connectSeqRef.current !== seq) return;
+      const message = (error as { message?: unknown } | null)?.message;
+      setConnectError(
+        typeof message === "string" && message.length > 0
+          ? message
+          : tr("settings.kanban.remoteConnectFailed"),
+      );
+    } finally {
+      if (connectSeqRef.current === seq) setConnecting(false);
+    }
+  };
+
   /** 串行执行写入：单个任务失败只影响自己，不阻塞后续排队的写入。 */
   const enqueueWrite = useCallback((run: () => Promise<void>) => {
     const next = writeQueueRef.current.then(run, run).catch(() => {
@@ -174,50 +322,61 @@ export function SettingsKanbanTab({
 
   const load = useCallback(
     async (isCancelled?: () => boolean) => {
+      const targetCall = effectiveCall;
+      if (!targetCall) return;
+      const targetSeq = targetSeqRef.current;
       setLoading(true);
       setLoadFailed(false);
       setLoadError(null);
       try {
-        const settings = await readKanbanSettings(call);
+        const settings = await readKanbanSettings(targetCall);
+        if (targetSeq !== targetSeqRef.current) return;
         if (isCancelled?.()) return;
         applyFullSettings(settings);
       } catch (e) {
+        if (targetSeq !== targetSeqRef.current) return;
         if (isCancelled?.()) return;
         // 读不到服务端设置时绝不能退化成可编辑的空表单：那会让一次保存把真实
         // 时段规则整片抹掉。改为阻断表单，只给重新读取。
         setLoadError(tr("settings.kanban.loadFailed", { message: errText(e) }));
         setLoadFailed(true);
       } finally {
-        if (!isCancelled?.()) setLoading(false);
+        if (targetSeq === targetSeqRef.current && !isCancelled?.()) setLoading(false);
       }
     },
-    [applyFullSettings, call],
+    // `tr` 在无 Provider 时每次渲染都是新函数，放进来会让加载 effect 自激循环。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [applyFullSettings, effectiveCall],
   );
 
   useEffect(() => {
+    if (!effectiveCall) return;
     let cancelled = false;
     void load(() => cancelled);
     return () => {
       cancelled = true;
     };
-  }, [load]);
+  }, [load, effectiveCall]);
 
   /** 刷新只更新负载数字；用户还没保存的编辑保持原样。 */
   const refresh = async () => {
+    const targetCall = effectiveCall;
+    if (!targetCall) return;
+    const targetSeq = targetSeqRef.current;
     setRefreshing(true);
     setRefreshError(null);
     try {
-      const settings = await readKanbanSettings(call);
-      if (!mountedRef.current) return;
+      const settings = await readKanbanSettings(targetCall);
+      if (!mountedRef.current || targetSeq !== targetSeqRef.current) return;
       setLive({
         effective_limit: settings.effective_limit,
         running_sessions: settings.running_sessions,
       });
     } catch (e) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || targetSeq !== targetSeqRef.current) return;
       setRefreshError(tr("settings.kanban.refreshFailed", { message: errText(e) }));
     } finally {
-      if (mountedRef.current) setRefreshing(false);
+      if (mountedRef.current && targetSeq === targetSeqRef.current) setRefreshing(false);
     }
   };
 
@@ -230,6 +389,9 @@ export function SettingsKanbanTab({
 
   /** 默认并发数：失焦 / 回车时校验并只提交 `{ default_max_tasks }`。 */
   const commitDefaultMaxTasks = () => {
+    const targetCall = effectiveCall;
+    if (!targetCall) return;
+    const targetSeq = targetSeqRef.current;
     const parsed = toCount(defaultMaxTasksDraft);
     const problem = validateDefaultMaxTasks(parsed);
     if (problem) {
@@ -251,10 +413,10 @@ export function SettingsKanbanTab({
     setDefaultSaving(true);
     void enqueueWrite(async () => {
       try {
-        const settings = await writeKanbanSettingsPatch(call, {
+        const settings = await writeKanbanSettingsPatch(targetCall, {
           default_max_tasks: parsed,
         });
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || targetSeq !== targetSeqRef.current) return;
         savedDefaultRef.current = settings.default_max_tasks;
         if (lastRequestedDefaultRef.current === parsed) lastRequestedDefaultRef.current = null;
         if (ticket === defaultLatestRef.current) {
@@ -268,21 +430,26 @@ export function SettingsKanbanTab({
         }
         applyLive(settings);
       } catch (e) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || targetSeq !== targetSeqRef.current) return;
         // 失败保留用户输入，并把去重标记复位，允许原值重试。
         if (lastRequestedDefaultRef.current === parsed) lastRequestedDefaultRef.current = null;
         if (ticket === defaultLatestRef.current) {
           setDefaultError(tr("settings.kanban.saveFailed", { message: errText(e) }));
         }
       } finally {
-        defaultPendingRef.current -= 1;
-        if (mountedRef.current) setDefaultSaving(defaultPendingRef.current > 0);
+        if (targetSeq === targetSeqRef.current) {
+          defaultPendingRef.current -= 1;
+          if (mountedRef.current) setDefaultSaving(defaultPendingRef.current > 0);
+        }
       }
     });
   };
 
   /** 自动合并：点击立即只提交 `{ auto_merge }`，失败回滚到服务端确认值。 */
   const toggleAutoMerge = (next: boolean) => {
+    const targetCall = effectiveCall;
+    if (!targetCall) return;
+    const targetSeq = targetSeqRef.current;
     setAutoMerge(next);
     setAutoMergeError(null);
     autoMergePendingRef.current += 1;
@@ -291,8 +458,8 @@ export function SettingsKanbanTab({
     setAutoMergeSaving(true);
     void enqueueWrite(async () => {
       try {
-        const settings = await writeKanbanSettingsPatch(call, { auto_merge: next });
-        if (!mountedRef.current) return;
+        const settings = await writeKanbanSettingsPatch(targetCall, { auto_merge: next });
+        if (!mountedRef.current || targetSeq !== targetSeqRef.current) return;
         savedAutoMergeRef.current = settings.auto_merge;
         if (ticket === autoMergeLatestRef.current) {
           setAutoMerge(settings.auto_merge);
@@ -300,15 +467,17 @@ export function SettingsKanbanTab({
         }
         applyLive(settings);
       } catch (e) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || targetSeq !== targetSeqRef.current) return;
         // 只有最新一次点击的回滚与报错才会落屏，避免旧失败盖掉新状态。
         if (ticket === autoMergeLatestRef.current) {
           setAutoMerge(savedAutoMergeRef.current);
           setAutoMergeError(tr("settings.kanban.saveFailed", { message: errText(e) }));
         }
       } finally {
-        autoMergePendingRef.current -= 1;
-        if (mountedRef.current) setAutoMergeSaving(autoMergePendingRef.current > 0);
+        if (targetSeq === targetSeqRef.current) {
+          autoMergePendingRef.current -= 1;
+          if (mountedRef.current) setAutoMergeSaving(autoMergePendingRef.current > 0);
+        }
       }
     });
   };
@@ -362,6 +531,9 @@ export function SettingsKanbanTab({
   };
 
   const saveWindows = () => {
+    const targetCall = effectiveCall;
+    if (!targetCall) return;
+    const targetSeq = targetSeqRef.current;
     const payload = toWindowPayloads(windowsDraft);
     const problem = validateKanbanWindows(payload);
     if (problem) {
@@ -375,51 +547,164 @@ export function SettingsKanbanTab({
     setWindowsSaving(true);
     void enqueueWrite(async () => {
       try {
-        const settings = await writeKanbanSettingsPatch(call, { windows: payload });
-        if (!mountedRef.current) return;
+        const settings = await writeKanbanSettingsPatch(targetCall, { windows: payload });
+        if (!mountedRef.current || targetSeq !== targetSeqRef.current) return;
         const next = toEditableWindows(settings.windows);
         setSavedWindows(next);
         setWindowsDraft(next);
         applyLive(settings);
         setWindowsToast(tr("settings.kanban.saved"));
       } catch (e) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || targetSeq !== targetSeqRef.current) return;
         // 失败时不动草稿：用户刚填的值必须留在屏幕上。
         setWindowsError(tr("settings.kanban.saveFailed", { message: errText(e) }));
       } finally {
-        if (mountedRef.current) setWindowsSaving(false);
+        if (mountedRef.current && targetSeq === targetSeqRef.current) setWindowsSaving(false);
       }
     });
   };
 
-  if (loading)
-    return (
-      <section className="p-5 text-sm text-fg-muted">
-        {tr("settings.kanban.loading")}
-      </section>
-    );
+  /** 远端目标的横幅只在真的连着、用着那台服务器的 client 时出现。 */
+  const bannerTarget =
+    selectorActive && activeClient !== null ? selectedRemoteInfo : null;
 
-  if (loadFailed) {
+  const targetSelector = selectorActive ? (
+    <div
+      data-kanban-settings-target=""
+      role="group"
+      aria-label={tr("settings.kanban.target.label")}
+      className="mb-4 flex flex-wrap gap-2"
+    >
+      <button
+        type="button"
+        aria-pressed={targetSlot === LOCAL_SLOT}
+        onClick={() => changeTarget(LOCAL_SLOT)}
+        className={`rounded-md border px-3 py-1.5 text-xs ${
+          targetSlot === LOCAL_SLOT
+            ? "border-line-strong text-fg"
+            : "border-line text-fg-muted hover:text-fg"
+        } ${touch}`}
+      >
+        {tr("settings.models.target.local")}
+      </button>
+      {remoteServers.map((server) => {
+        const label = server.label?.trim() || server.host || server.id;
+        return (
+          <button
+            key={server.id}
+            type="button"
+            aria-pressed={targetSlot === server.id}
+            onClick={() => changeTarget(server.id)}
+            className={`rounded-md border px-3 py-1.5 text-xs ${
+              targetSlot === server.id
+                ? "border-line-strong text-fg"
+                : "border-line text-fg-muted hover:text-fg"
+            } ${touch}`}
+          >
+            {label}
+          </button>
+        );
+      })}
+    </div>
+  ) : null;
+
+  const targetBanner =
+    bannerTarget !== null ? (
+      <div
+        data-kanban-target-banner=""
+        className="mb-4 rounded-lg border border-line-strong bg-raised px-3 py-2 text-xs text-fg-muted"
+      >
+        {tr("settings.kanban.targetBanner", {
+          label: bannerTarget.label,
+          host: bannerTarget.host,
+        })}
+      </div>
+    ) : null;
+
+  if (effectiveCall === null) {
+    const label = selectedRemoteInfo?.label ?? targetSlot;
+    const host = selectedRemoteInfo?.host ?? "";
     return (
       <section className="p-5">
-        <div className="rounded-md border border-line bg-panel p-4">
-          <p role="alert" className="text-sm text-fg">
-            {loadError ?? tr("settings.kanban.loadFailedFallback")}
+        {targetSelector}
+        <div
+          data-kanban-remote-disconnected=""
+          role="status"
+          className="flex flex-col gap-3 rounded-md border border-line bg-raised/40 px-3.5 py-3 text-xs"
+        >
+          <p className="text-sm text-fg">
+            {tr("settings.kanban.remoteDisconnected", { label, host })}
           </p>
-          <button
-            type="button"
-            onClick={() => void load()}
-            className={`mt-3 rounded border border-line-strong px-4 py-1.5 text-sm text-fg ${touch}`}
-          >
-            {tr("settings.kanban.reload")}
-          </button>
+          {connectError !== null && (
+            <p role="alert" className="text-xs text-fg">
+              {connectError}
+            </p>
+          )}
+          <div>
+            <button
+              type="button"
+              onClick={() => void connectTarget()}
+              disabled={connecting || !onConnectServer}
+              className={`rounded-md border border-line-strong px-3 py-1.5 text-xs text-fg-muted hover:text-fg disabled:opacity-50 ${touch}`}
+            >
+              {connecting
+                ? tr("settings.kanban.remoteConnecting")
+                : tr("settings.kanban.remoteConnectAction")}
+            </button>
+          </div>
         </div>
+      </section>
+    );
+  }
+
+  if (loading) {
+    if (!selectorActive) {
+      return (
+        <section className="p-5 text-sm text-fg-muted">
+          {tr("settings.kanban.loading")}
+        </section>
+      );
+    }
+    return (
+      <section className="p-5">
+        {targetSelector}
+        {targetBanner}
+        <p className="text-sm text-fg-muted">{tr("settings.kanban.loading")}</p>
+      </section>
+    );
+  }
+
+  if (loadFailed) {
+    const failureCard = (
+      <div className="rounded-md border border-line bg-panel p-4">
+        <p role="alert" className="text-sm text-fg">
+          {loadError ?? tr("settings.kanban.loadFailedFallback")}
+        </p>
+        <button
+          type="button"
+          onClick={() => void load()}
+          className={`mt-3 rounded border border-line-strong px-4 py-1.5 text-sm text-fg ${touch}`}
+        >
+          {tr("settings.kanban.reload")}
+        </button>
+      </div>
+    );
+    if (!selectorActive) {
+      return <section className="p-5">{failureCard}</section>;
+    }
+    return (
+      <section className="p-5">
+        {targetSelector}
+        {targetBanner}
+        {failureCard}
       </section>
     );
   }
 
   return (
     <section className="p-5">
+      {targetSelector}
+      {targetBanner}
       <h2 className="text-sm font-medium text-fg">{tr("settings.kanban.live.title")}</h2>
       <div className="mt-3 rounded-md border border-line bg-panel p-4">
         <div className="flex flex-wrap gap-x-8 gap-y-3">
