@@ -1,6 +1,12 @@
 import { useI18n } from "../lib/i18n";
 import { isWindows } from "../lib/platform";
 import { Checkbox } from "../ui/Checkbox";
+import {
+  SettingsEmptyState,
+  SettingsPageContainer,
+  SettingsRow,
+  SettingsSection,
+} from "./settings/SettingsPrimitives";
 
 /**
  * 「特色功能」页：内建在正式版里的可选功能，目前有灵动岛与推理速度可视化两项。
@@ -54,9 +60,9 @@ export function SettingsFeaturesTab({
   // 手机端没有可用的特色功能；即使宿主误传了开关状态也不渲染。
   if (isMobile) {
     return (
-      <section className="p-5">
-        <p className="text-sm text-fg-muted">{t("settings.features.mobileEmpty")}</p>
-      </section>
+      <SettingsPageContainer dataPage="features">
+        <SettingsEmptyState title={t("settings.features.mobileEmpty")} />
+      </SettingsPageContainer>
     );
   }
   const showIsland =
@@ -70,68 +76,73 @@ export function SettingsFeaturesTab({
     liveStageEnabled !== undefined && onToggleLiveStage !== undefined;
   const showCesDemo =
     cesDemoEnabled !== undefined && onToggleCesDemo !== undefined;
+  // 宿主一个开关都没提供时不留一张空卡片。
+  const anyVisible = showIsland || showInference || showLiveStage || showCesDemo;
   return (
-    <section className="flex flex-col gap-5 p-5">
-      {showIsland && (
-        <div>
-          <label className="flex cursor-pointer select-none items-center gap-3 text-sm">
-            <Checkbox
-              aria-label={t("settings.features.dynamicIslandToggle")}
-              checked={dynamicIslandEnabled}
-              onChange={onToggleDynamicIsland}
-            />
-            <span>{t("settings.features.dynamicIsland")}</span>
-          </label>
-          <p className="mt-1 text-xs text-fg-subtle">
-            {t("settings.features.dynamicIslandHint")}
-          </p>
-        </div>
+    <SettingsPageContainer dataPage="features">
+      {anyVisible && (
+        <SettingsSection
+          title={t("settings.tabs.features")}
+          bodyClassName="divide-y divide-line"
+        >
+          {showIsland && (
+            <SettingsRow
+              label={t("settings.features.dynamicIsland")}
+              htmlFor="feature-dynamic-island"
+              description={t("settings.features.dynamicIslandHint")}
+            >
+              <Checkbox
+                id="feature-dynamic-island"
+                aria-label={t("settings.features.dynamicIslandToggle")}
+                checked={dynamicIslandEnabled}
+                onChange={onToggleDynamicIsland}
+              />
+            </SettingsRow>
+          )}
+          {showInference && (
+            <SettingsRow
+              label={t("settings.features.inferenceTelemetry")}
+              htmlFor="feature-inference-telemetry"
+              description={t("settings.features.inferenceTelemetryHint")}
+            >
+              <Checkbox
+                id="feature-inference-telemetry"
+                aria-label={t("settings.features.inferenceTelemetryToggle")}
+                checked={inferenceTelemetryEnabled}
+                onChange={onToggleInferenceTelemetry}
+              />
+            </SettingsRow>
+          )}
+          {showLiveStage && (
+            <SettingsRow
+              label={t("settings.features.liveStage")}
+              htmlFor="feature-live-stage"
+              description={t("settings.features.liveStageHint")}
+            >
+              <Checkbox
+                id="feature-live-stage"
+                aria-label={t("settings.features.liveStageToggle")}
+                checked={liveStageEnabled}
+                onChange={onToggleLiveStage}
+              />
+            </SettingsRow>
+          )}
+          {showCesDemo && (
+            <SettingsRow
+              label={t("settings.features.cesDemo")}
+              htmlFor="feature-ces-demo"
+              description={t("settings.features.cesDemoHint")}
+            >
+              <Checkbox
+                id="feature-ces-demo"
+                aria-label={t("settings.features.cesDemoToggle")}
+                checked={cesDemoEnabled}
+                onChange={onToggleCesDemo}
+              />
+            </SettingsRow>
+          )}
+        </SettingsSection>
       )}
-      {showInference && (
-        <div>
-          <label className="flex cursor-pointer select-none items-center gap-3 text-sm">
-            <Checkbox
-              aria-label={t("settings.features.inferenceTelemetryToggle")}
-              checked={inferenceTelemetryEnabled}
-              onChange={onToggleInferenceTelemetry}
-            />
-            <span>{t("settings.features.inferenceTelemetry")}</span>
-          </label>
-          <p className="mt-1 text-xs text-fg-subtle">
-            {t("settings.features.inferenceTelemetryHint")}
-          </p>
-        </div>
-      )}
-      {showLiveStage && (
-        <div>
-          <label className="flex cursor-pointer select-none items-center gap-3 text-sm">
-            <Checkbox
-              aria-label={t("settings.features.liveStageToggle")}
-              checked={liveStageEnabled}
-              onChange={onToggleLiveStage}
-            />
-            <span>{t("settings.features.liveStage")}</span>
-          </label>
-          <p className="mt-1 text-xs text-fg-subtle">
-            {t("settings.features.liveStageHint")}
-          </p>
-        </div>
-      )}
-      {showCesDemo && (
-        <div>
-          <label className="flex cursor-pointer select-none items-center gap-3 text-sm">
-            <Checkbox
-              aria-label={t("settings.features.cesDemoToggle")}
-              checked={cesDemoEnabled}
-              onChange={onToggleCesDemo}
-            />
-            <span>{t("settings.features.cesDemo")}</span>
-          </label>
-          <p className="mt-1 text-xs text-fg-subtle">
-            {t("settings.features.cesDemoHint")}
-          </p>
-        </div>
-      )}
-    </section>
+    </SettingsPageContainer>
   );
 }
