@@ -2,6 +2,16 @@
 
 > 2026-12-13 起 `mcp_rpc` / `websearch_rpc` / `kanban_rpc` 等顶层域已收编进 `yi-agent-app-server` 的 `src/rpc/`（`src/rpc/<domain>.rs` 或 `src/rpc/<domain>/{mod,ops}.rs`），下文出现的 `*_rpc.rs` 路径均为收编前位置。
 
+## 多槽位切换后会话滞留运行态修复（spec 2027-01-01-multi-slot-stale-running-status-fix-design）
+
+设计见 [多槽位切换后会话滞留运行态修复设计](../superpowers/specs/2027-01-01-multi-slot-stale-running-status-fix-design.md)，计划见[同名 plan](../superpowers/plans/2027-01-01-multi-slot-stale-running-status-fix.md)。远端多槽位下会话在非活动槽位后台跑完并翻回 `idle` 后，切回仍显示运行态（Stop 常驻、侧栏运行中、过程折叠组不可收起）；四处联动缺陷一次修复，只改桌面端前端与测试，不动服务端协议、不加依赖。
+
+- [x] **通知路由任一 `thread/status/updated` 都刷新来源槽位列表** — `desktop/src/hooks/notificationRouter.ts:455-471` 去掉 `status === "running"` 前置条件，`running` / `awaiting_approval` / `idle` 都在 `ownsThreadView` 之前调用 `sess.refreshThreads(slot)`；`ownsThreadView` 拦截规则不变（非活动槽位仍不写 `store.applyNotification`）。单测 `desktop/src/hooks/notificationRouter.test.ts`。判据：`cd desktop && npx vitest run src/hooks/notificationRouter.test.ts`。
+- [x] **`ThreadStore.seed` 快照翻回 `idle` 时清休眠徽章** — `desktop/src/lib/threadStore.ts:618-625` 在 `fromSnapshot` 分支覆写 `v.status` 后若为 `idle` 则 `v.sleeping = null`（与 `thread/status/updated(idle)` `:719-722` 同口径）。单测 `desktop/src/lib/threadStore.test.ts`。判据：`cd desktop && npx vitest run src/lib/threadStore.test.ts`。
+- [x] **活动槽位 `refreshThreads` 命中 ETag 未变时仍播种 `ThreadStore`** — `desktop/src/hooks/useSessionState.ts:526-546` 在 `r.unchanged === true` 分支里，若 `targetSlot === resolveActiveSlot()` 则以缓存的 `groupsBySlotRef.current[targetSlot]` 调用 `store.seed(...)`（已有 `"live"` 状态锁的条目由 `seed` 内部守卫不回滚；非活动槽位不播种）。单测 `desktop/src/hooks/useSessionState.test.tsx`（其中 304 时 `seedSpy` 调用次数断言按本设计更新为 2 次）。判据：`cd desktop && npx vitest run src/hooks/useSessionState.test.tsx`。
+- [x] **切槽位清陈旧 `live` 锁/热会话集并同步重播种 + 异步兜底刷新** — `desktop/src/hooks/useSlotSwitching.ts:248-262` 新增 `resetSlotViewState(target)`：清 `residencyRef` / `evictedTranscripts` / `warm`、`store.forgetPushStatuses()`、并用目标槽位缓存 `store.seed(...)`；`:285`（`focusSlot` 在 `popPendingApproval` 之前）与 `:368`（`switchSlot` 在恢复选中项之前）调用；`focusSlot` `:302` 追加 `void sess.refreshThreads(slot)` 兜底；`App.tsx:3474` 向 `useSlotSwitching` 传入 `warm: selectionLedger.warm`。单测 `desktop/src/hooks/useSlotSwitching.test.tsx`。判据：`cd desktop && npx vitest run src/hooks/useSlotSwitching.test.tsx`。
+- [x] **整体验证** — 判据：`cd desktop && npx tsc --noEmit` exit 0；`cd desktop && npx vitest run src/hooks/notificationRouter.test.ts src/lib/threadStore.test.ts src/hooks/useSessionState.test.tsx src/hooks/useSlotSwitching.test.tsx`（4 文件 / 165 passed）。全量 `cd desktop && npx vitest run` 在本机高负载下有个别既有重渲染用例 5s 超时，已在基线提交 `27ed0d48c` 的独立 worktree 复跑同批文件复现同样超时，非本次改动引入。
+
 ## 远程工作区看板支持（spec 2026-12-31-remote-workspace-kanban-design）
 
 设计见 [远端服务器工作区支持看板设计](../superpowers/specs/2026-12-31-remote-workspace-kanban-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-31-remote-workspace-kanban.md)。看板目标从「项目路径」升级为 `{ slot, project }`（同一路径可能同时装在本机与多台 SSH 服务器上，旧形态会跨机器串台）：看板 RPC（`kanban/installed` / `kanban/board` / `kanban/settingsRead` / `kanban/add` / `kanban/remove`）按槽位路由到对应 client；远端工作区行右键可装配/打开/移除看板并在展开时渲染常驻行；看板顶栏标出所属服务器名；顶栏「并发设置」一步跳到 设置 → 看板 并预选该服务器；断开服务器、删除服务器、移除远程工作区、关闭远端开关时按槽位清理已装列表与看板目标。
