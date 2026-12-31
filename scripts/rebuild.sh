@@ -55,7 +55,8 @@ export PATH="/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:/us
 # --- 常量 ----------------------------------------------------------------
 RS_DIR="$ROOT/yi-agent-rs"
 DESKTOP_DIR="$ROOT/desktop"
-APP_DEST="/Applications/yi-agent.app"
+APP_DEST="${REBUILD_APP_DEST:-/Applications/yi-agent.app}"
+OPEN_CMD="${REBUILD_OPEN_CMD:-open}"
 
 # 改造前的两处遗留（看板曾是独立二进制 + 手工拷贝的 skill）。新布局只剩单二进制
 # 与内置 skill，这两个路径用于一次性清理；除它们之外不碰任何路径。
@@ -76,6 +77,7 @@ FORCE=0
 # --profile stable，否则一次随手重编就会把「稳定版」定义污染成某个下午的 main。
 PROFILE="${PROFILE:-dev}"
 CMD="all"
+KILLED_DESKTOP_APP=0
 
 # 版本对齐 yi-agent-rs 的 workspace 版本（App bundle 与 CLI 都用它）
 VERSION="$(grep '^version' "$RS_DIR/Cargo.toml" | head -1 | awk -F'"' '{print $2}')"
@@ -143,7 +145,7 @@ LEGACY_WATCHMAN_LABEL="ai.yi-agent.board-watchman"
 is_target_command() {
   local command="$1" exe base
   case "$command" in
-    *"/Applications/yi-agent.app/Contents/"*) return 0 ;;
+    *"${APP_DEST}/Contents/"*) return 0 ;;
   esac
   exe="${command%% *}"
   base="${exe##*/}"
@@ -156,6 +158,17 @@ is_target_command() {
     yi-agent|yi-agent-dev|superpowers-kanban) return 0 ;;
   esac
   return 1
+}
+
+# 判定一行进程 command 是否为桌面壳 GUI 主进程（不含 bundle 内的 sidecar/helper）。
+#
+# 只认 argv[0] 精确等于 "${APP_DEST}/Contents/MacOS/desktop"：若用户已关闭桌面窗口、
+# 后台只留 setsid 脱离的 sidecar（.../Contents/MacOS/yi-agent），不应视为「杀掉了
+# Desktop App」，避免编完后凭空弹出 GUI 窗口。
+is_desktop_app_command() {
+  local command="$1" exe
+  exe="${command%% *}"
+  [ "$exe" = "${APP_DEST}/Contents/MacOS/desktop" ]
 }
 
 # 收集应停止的 pid（不含 protected 名单），一行一个。
@@ -354,6 +367,7 @@ stop_test_helpers() {
 # <子命令名> 用于事件日志与汇总文案；`stop` 只停不编。
 stop_dependents() {
   local cmd="${1:-all}"
+  KILLED_DESKTOP_APP=0
   log "停止依附旧二进制的进程"
 
   stop_test_helpers
@@ -395,10 +409,13 @@ stop_dependents() {
   if [ -z "$entries" ]; then
     echo "没有需要停止的进程。"
   else
-    local pids=""
+    local pids="" killed_desktop=0
     while IFS= read -r line; do
       [ -n "$line" ] || continue
       pids="$pids ${line%% *}"
+      if is_desktop_app_command "${line#* }"; then
+        killed_desktop=1
+      fi
       echo "  停止 -> $(printf '%s' "$line" | cut -c1-140)"
     done <<< "$entries"
 
@@ -422,6 +439,7 @@ stop_dependents() {
       # shellcheck disable=SC2086
       wait_gone 2 $pids || die "仍有进程停不下来，中止（不会去动 /Applications）"
     fi
+    KILLED_DESKTOP_APP="$killed_desktop"
   fi
 
   if [ -n "$skipped" ]; then
@@ -447,6 +465,24 @@ stop_dependents() {
 # bundle 里是否还有进程在跑。用 ps 而非 `pgrep -f`（后者不匹配 argv）。
 app_is_running() {
   ps -axo command= 2>/dev/null | grep -v grep | grep -qF "yi-agent.app"
+}
+
+# 若本次 stop_dependents 实际停掉了桌面 App，则在编完后后台重新拉起（不抢焦点）。
+#
+# 失败降级为 warn 而非 die：构建与安装已经成功落地，拉起失败不应把整次构建
+# 判成失败；用户按提示手动打开即可。
+reopen_desktop_app_if_killed() {
+  [ "${KILLED_DESKTOP_APP:-0}" = 1 ] || return 0
+  if [ ! -d "$APP_DEST" ]; then
+    warn "未能自动重新打开桌面 App：${APP_DEST} 不存在"
+    return 0
+  fi
+  if "$OPEN_CMD" -g "$APP_DEST"; then
+    echo "已重新打开 -> $APP_DEST（后台启动）"
+  else
+    warn "自动重新打开桌面 App 失败，请手动执行：open -g \"$APP_DEST\""
+  fi
+  return 0
 }
 
 # --- A. CLI ---------------------------------------------------------------
@@ -770,9 +806,9 @@ main() {
   # 不在这里清（它可能只是同一台机器上重打 App）。
   case "$CMD" in
     stop)      preflight; stop_dependents stop; summary ;;
-    cli)       preflight; stop_dependents cli; build_cli; cleanup_legacy_kanban; summary ;;
-    desktop)   preflight; stop_dependents desktop; build_desktop; summary ;;
-    all)       preflight; stop_dependents all; build_cli; build_desktop; cleanup_legacy_kanban; summary ;;
+    cli)       preflight; stop_dependents cli; build_cli; cleanup_legacy_kanban; reopen_desktop_app_if_killed; summary ;;
+    desktop)   preflight; stop_dependents desktop; build_desktop; reopen_desktop_app_if_killed; summary ;;
+    all)       preflight; stop_dependents all; build_cli; build_desktop; cleanup_legacy_kanban; reopen_desktop_app_if_killed; summary ;;
   esac
 }
 

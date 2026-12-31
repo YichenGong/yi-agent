@@ -383,6 +383,161 @@ check "desktop_build_kind: stable profile maps to release" 0 $?
 )
 check "desktop_build_kind: explicit env override wins over PROFILE" 0 $?
 
+# --- 用例 11：Desktop App 停止判定与编完自动后台重开 ------------------------
+reopen_dir="$root/reopen"
+fake_app="$reopen_dir/yi-agent.app"
+fake_open="$reopen_dir/fake-open.sh"
+open_log="$reopen_dir/open.log"
+mkdir -p "$fake_app/Contents/MacOS"
+cat > "$fake_open" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$open_log"
+EOF
+chmod 0755 "$fake_open"
+
+export REBUILD_APP_DEST="$fake_app"
+export REBUILD_OPEN_CMD="$fake_open"
+load_script dev
+
+# 11a) is_desktop_app_command：只认桌面壳主进程，不认 sidecar / CLI / 误匹配参数
+if is_desktop_app_command "$fake_app/Contents/MacOS/desktop"; then
+  ok "is_desktop_app_command: matches bare desktop executable"
+else
+  bad "is_desktop_app_command: failed to match bare desktop executable"
+fi
+
+if is_desktop_app_command "$fake_app/Contents/MacOS/desktop --arg 1"; then
+  ok "is_desktop_app_command: matches desktop executable with args"
+else
+  bad "is_desktop_app_command: failed to match desktop executable with args"
+fi
+
+if is_desktop_app_command "$fake_app/Contents/MacOS/yi-agent daemon serve"; then
+  bad "is_desktop_app_command: must not match bundle sidecar"
+else
+  ok "is_desktop_app_command: ignores bundle sidecar"
+fi
+
+if is_desktop_app_command "/opt/homebrew/bin/yi-agent"; then
+  bad "is_desktop_app_command: must not match CLI binary"
+else
+  ok "is_desktop_app_command: ignores CLI binary"
+fi
+
+if is_desktop_app_command "vi $fake_app/Contents/MacOS/desktop"; then
+  bad "is_desktop_app_command: must not match unrelated command referencing path"
+else
+  ok "is_desktop_app_command: ignores path in argv[1+]"
+fi
+
+# 11b) reopen_desktop_app_if_killed：KILLED_DESKTOP_APP=1 时后台拉起（open -g）
+rm -f "$open_log"
+KILLED_DESKTOP_APP=1
+( reopen_desktop_app_if_killed ) >/dev/null 2>&1
+expect_exit "reopen: exits 0 when KILLED_DESKTOP_APP=1" 0 $?
+if [ -f "$open_log" ] && [ "$(cat "$open_log")" = "-g $fake_app" ]; then
+  ok "reopen: invokes open -g <APP_DEST>"
+else
+  bad "reopen: expected '-g $fake_app' in log, got '$(cat "$open_log" 2>/dev/null)'"
+fi
+
+# 11c) KILLED_DESKTOP_APP=0 时不调用 open
+rm -f "$open_log"
+KILLED_DESKTOP_APP=0
+( reopen_desktop_app_if_killed ) >/dev/null 2>&1
+expect_exit "reopen: exits 0 when KILLED_DESKTOP_APP=0" 0 $?
+assert_absent "reopen: does not invoke open when KILLED_DESKTOP_APP=0" "$open_log"
+
+# 11d) bundle 缺失时降级为 warn 且返回 0（不打断成功构建）
+rm -f "$open_log"
+(
+  APP_DEST="$reopen_dir/nonexistent.app"
+  KILLED_DESKTOP_APP=1
+  reopen_desktop_app_if_killed
+) >/dev/null 2>&1
+expect_exit "reopen: missing app bundle still exits 0" 0 $?
+assert_absent "reopen: does not invoke open when app bundle is missing" "$open_log"
+
+# 11e) open 返回非零时仍返回 0（不把已成功的构建报成失败）
+failing_open="$reopen_dir/failing-open.sh"
+printf '#!/bin/sh\nexit 1\n' > "$failing_open"
+chmod 0755 "$failing_open"
+(
+  OPEN_CMD="$failing_open"
+  KILLED_DESKTOP_APP=1
+  reopen_desktop_app_if_killed
+) >/dev/null 2>&1
+expect_exit "reopen: failing open command still exits 0" 0 $?
+
+# 11f) stop_dependents 状态流转：仅当实际停掉桌面壳时置 KILLED_DESKTOP_APP=1
+(
+  stop_test_helpers() { :; }
+  stop_orphaned_test_binaries() { :; }
+  ancestor_pids() { printf ''; }
+  launchctl() { return 1; }
+  sleep 30 &
+  victim=$!
+  target_pids() { printf '%s %s/Contents/MacOS/desktop\n' "$victim" "$APP_DEST"; }
+  stop_dependents all >/dev/null 2>&1
+  [ "$KILLED_DESKTOP_APP" = 1 ]
+)
+check "stop_dependents: sets KILLED_DESKTOP_APP=1 after stopping desktop app" 0 $?
+
+(
+  stop_test_helpers() { :; }
+  stop_orphaned_test_binaries() { :; }
+  ancestor_pids() { printf ''; }
+  launchctl() { return 1; }
+  sleep 30 &
+  victim=$!
+  target_pids() { printf '%s %s/Contents/MacOS/yi-agent daemon serve\n' "$victim" "$APP_DEST"; }
+  stop_dependents all >/dev/null 2>&1
+  [ "$KILLED_DESKTOP_APP" = 0 ]
+)
+check "stop_dependents: keeps KILLED_DESKTOP_APP=0 when only sidecar stopped" 0 $?
+
+(
+  stop_test_helpers() { :; }
+  stop_orphaned_test_binaries() { :; }
+  ancestor_pids() { printf ''; }
+  launchctl() { return 1; }
+  target_pids() { :; }
+  KILLED_DESKTOP_APP=1
+  stop_dependents all >/dev/null 2>&1
+  [ "$KILLED_DESKTOP_APP" = 0 ]
+)
+check "stop_dependents: resets KILLED_DESKTOP_APP=0 when nothing stopped" 0 $?
+
+# 11g) main 编排：stop 不拉起；cli / desktop / all 均在编完后拉起
+for subcmd in stop cli desktop all; do
+  rm -f "$open_log"
+  (
+    preflight() { :; }
+    stop_dependents() { KILLED_DESKTOP_APP=1; }
+    build_cli() { :; }
+    build_desktop() { :; }
+    cleanup_legacy_kanban() { :; }
+    summary() { :; }
+    main "$subcmd" >/dev/null 2>&1
+  )
+  rc=$?
+  if [ "$subcmd" = "stop" ]; then
+    if [ "$rc" = 0 ] && [ ! -e "$open_log" ]; then
+      ok "main stop: does not reopen desktop app"
+    else
+      bad "main stop: expected rc=0 and no open call (rc=$rc)"
+    fi
+  else
+    if [ "$rc" = 0 ] && [ -f "$open_log" ] && [ "$(cat "$open_log")" = "-g $fake_app" ]; then
+      ok "main $subcmd: reopens desktop app in background after build"
+    else
+      bad "main $subcmd: expected rc=0 and '-g $fake_app' (rc=$rc, log='$(cat "$open_log" 2>/dev/null)')"
+    fi
+  fi
+done
+
+unset REBUILD_APP_DEST REBUILD_OPEN_CMD
+
 echo
 if [ "$failn" -ne 0 ]; then echo "$failn failed, $pass passed"; exit 1; fi
 echo "$pass passed"
