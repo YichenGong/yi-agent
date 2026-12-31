@@ -278,3 +278,103 @@ describe("ReasoningBlock", () => {
     expect(body!.className).toContain("[overflow-wrap:anywhere]");
   });
 });
+
+describe("ReasoningBlock 搜索高亮与命中自动展开", () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("折叠态静态预览与展开态全文均按 query 渲染 mark.search-hit", () => {
+    const { container } = render(
+      <ReasoningBlock text="先检查 needle 关键词，再验证结果" query="needle" />,
+    );
+    // 折叠态 3 行静态预览包含高亮
+    const previewMarks = container.querySelectorAll("mark.search-hit");
+    expect(previewMarks.length).toBe(1);
+    expect(previewMarks[0]?.textContent).toBe("needle");
+
+    // 展开态全文同样包含高亮
+    fireEvent.click(container.querySelector("button")!);
+    const expandedMarks = container.querySelectorAll("mark.search-hit");
+    expect(expandedMarks.length).toBe(1);
+    expect(expandedMarks[0]?.textContent).toBe("needle");
+  });
+
+  it("searchRevealKey 变化时自动展开，允许用户手动收起且不反弹", () => {
+    const { container, rerender } = render(
+      <ReasoningBlock
+        text={"第一行\n第二行\n第三行\n第四行含 needle"}
+        query="needle"
+        searchRevealKey={null}
+      />,
+    );
+    const btn = container.querySelector("button")!;
+    expect(btn.getAttribute("aria-expanded")).toBe("false");
+
+    // 命中指向本思考块 -> 同步自动展开
+    rerender(
+      <ReasoningBlock
+        text={"第一行\n第二行\n第三行\n第四行含 needle"}
+        query="needle"
+        searchRevealKey="t1:r1:0"
+      />,
+    );
+    expect(btn.getAttribute("aria-expanded")).toBe("true");
+    expect(container.querySelectorAll("mark.search-hit").length).toBe(1);
+
+    // 用户手动收起后，同 key 重渲染不会被再次顶开
+    fireEvent.click(btn);
+    expect(btn.getAttribute("aria-expanded")).toBe("false");
+    rerender(
+      <ReasoningBlock
+        text={"第一行\n第二行\n第三行\n第四行含 needle"}
+        query="needle"
+        searchRevealKey="t1:r1:0"
+      />,
+    );
+    expect(btn.getAttribute("aria-expanded")).toBe("false");
+
+    // 切到下一个命中（新 key）-> 再次自动展开
+    rerender(
+      <ReasoningBlock
+        text={"第一行\n第二行\n第三行\n第四行含 needle"}
+        query="needle"
+        searchRevealKey="t1:r1:1"
+      />,
+    );
+    expect(btn.getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("searchRevealKey 回到 null 后同一个 key 再次命中会重新自动展开", () => {
+    const text = "第一行\n第二行\n第三行\n第四行含 needle";
+    const { container, rerender } = render(
+      <ReasoningBlock text={text} query="needle" searchRevealKey={null} />,
+    );
+    const btn = container.querySelector("button")!;
+    expect(btn.getAttribute("aria-expanded")).toBe("false");
+
+    // 命中指向本思考块 -> 同步自动展开
+    rerender(<ReasoningBlock text={text} query="needle" searchRevealKey="t1:r1:0" />);
+    expect(btn.getAttribute("aria-expanded")).toBe("true");
+
+    // 用户手动收起
+    fireEvent.click(btn);
+    expect(btn.getAttribute("aria-expanded")).toBe("false");
+
+    // 命中离开本块（如换 query 后本块不再命中）：保持收起，但要清掉「已展示过」的记忆
+    rerender(<ReasoningBlock text={text} query="needle" searchRevealKey={null} />);
+    expect(btn.getAttribute("aria-expanded")).toBe("false");
+
+    // 同一 key 再次命中（如换 query 后 offset 仍为 0）-> 重新自动展开
+    rerender(<ReasoningBlock text={text} query="needle" searchRevealKey="t1:r1:0" />);
+    expect(btn.getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("query 为空时不渲染任何 mark", () => {
+    const { container } = render(
+      <ReasoningBlock text="包含 needle 的思考" query="" />,
+    );
+    expect(container.querySelectorAll("mark.search-hit").length).toBe(0);
+  });
+});

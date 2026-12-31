@@ -43,6 +43,8 @@ import { UserMessageText } from "./UserMessageText";
 import { IncomingSessionBubble } from "./IncomingSessionBubble";
 import { parseIncomingSessionMessage } from "../lib/incomingSessionMessage";
 import { SEARCH_HIT_SELECTOR } from "../hooks/useTranscriptSearch";
+import { HighlightText } from "./HighlightText";
+import { computeMarkRestoreOffset, resolveActiveSearchMark } from "../lib/searchViewport";
 import { TranscriptPlaceholder } from "./TranscriptPlaceholder";
 import { useI18n } from "../lib/i18n";
 import { ReasoningBlock } from "./ReasoningBlock";
@@ -104,6 +106,12 @@ const ToolCallRow = memo(ToolCallCard);
 const NO_CALL: ImageReadCall = () => Promise.reject(new Error("image/read unavailable"));
 
 /**
+ * 当前搜索命中落在一个思考块上时，把它转成 `ChatItem.searchRevealKey` 的载荷。
+ * `key` 里带命中 offset：同一条思考块内切换到另一个命中时也要重新展开一次。
+ */
+type ActiveReasoningReveal = { itemId: string; key: string } | null;
+
+/**
  * One transcript item.
  *
  * `text` is passed as its own primitive prop on purpose. `item/delta` mutates
@@ -139,6 +147,7 @@ const ChatItem = memo(
     onRetryCompact,
     compactRetryDisabled = false,
     streaming = false,
+    searchRevealKey = null,
     onQuoteSelect,
   }: {
     item: Item | NoticeItem | ReasoningItem;
@@ -173,6 +182,11 @@ const ChatItem = memo(
      * 的那一条为 `true`；历史块与已结束的块恒为 `false`，因此不产生任何动画。
      */
     streaming?: boolean;
+    /**
+     * 该思考块被「当前搜索命中」指向时，透传给 `ReasoningBlock` 的展开键；
+     * 其余情况为 `null`。`ReasoningBlock` 据此同步展开并滚动到命中。
+     */
+    searchRevealKey?: string | null;
   }) {
     // 阅读锚点必须挂在实际生成布局盒的节点上：`display: contents` 的矩形恒为
     // 零，采集会把所有消息视为同一位置并错误选中最后一条。用纵向 flex 容器
@@ -219,14 +233,29 @@ const ChatItem = memo(
                   : "my-1 max-w-full self-center rounded-md bg-raised/60 px-3 py-1 text-xs break-words text-fg-muted"
               }
             >
-              {item.text}
+              <HighlightText text={item.text} query={query} />
             </div>
           );
         }
       case "reasoning":
-        return <ReasoningBlock text={text} streaming={streaming} />;
+        return (
+          <ReasoningBlock
+            text={text}
+            streaming={streaming}
+            query={query}
+            searchRevealKey={searchRevealKey}
+          />
+        );
       case "thinking":
-        return <ReasoningBlock text={text} redacted={item.redacted} streaming={streaming} />;
+        return (
+          <ReasoningBlock
+            text={text}
+            redacted={item.redacted}
+            streaming={streaming}
+            query={query}
+            searchRevealKey={searchRevealKey}
+          />
+        );
       case "userMessage": {
         const incoming = parseIncomingSessionMessage(item.text);
         if (incoming) {
@@ -246,7 +275,10 @@ const ChatItem = memo(
           );
         }
         return (
-          <div className="my-1 min-w-0 max-w-[80%] self-end rounded-lg bg-blue-600 px-3 py-2 text-sm whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-white">
+          <div
+            data-user-bubble="true"
+            className="my-1 min-w-0 max-w-[80%] self-end rounded-lg bg-blue-600 px-3 py-2 text-sm whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-white"
+          >
             {item.quotes && item.quotes.length > 0 && (
               <UserMessageQuotes quotes={item.quotes} onSelect={(q) => onQuoteSelect?.(q)} />
             )}
@@ -345,7 +377,9 @@ const ChatItem = memo(
     prev.onQuoteSelect === next.onQuoteSelect &&
     // `streaming` 必须比较：`turn/completed` 只把它从 true 翻成 false、文本不变，
     // 不比较的话尾部思考块不会重绘，走马灯就永远收不拢。
-    prev.streaming === next.streaming,
+    prev.streaming === next.streaming &&
+    // 搜索命中指向思考块时的展开键：变了才需要重新走一遍「展开并滚动到命中」。
+    prev.searchRevealKey === next.searchRevealKey,
 );
 
 /**
@@ -384,6 +418,7 @@ function LiveTail({
   onRetryCompact,
   compactRetryDisabled,
   activeReasoningId = null,
+  activeReasoningReveal = null,
   onQuoteSelect,
 }: {
   item: Item | NoticeItem | ReasoningItem;
@@ -398,6 +433,8 @@ function LiveTail({
   compactRetryDisabled?: boolean;
   /** 当前仍在流式接收 delta 的思考块 id；只有它渲染走马灯。 */
   activeReasoningId?: string | null;
+  /** 当前搜索命中落在思考块上时的展开键（`null` 表示命中不在思考块上）。 */
+  activeReasoningReveal?: ActiveReasoningReveal;
   onQuoteSelect?: (quote: TextQuote) => void;
 }) {
   const streamingAgent = item.type === "agentMessage";
@@ -416,6 +453,11 @@ function LiveTail({
       onRetryCompact={onRetryCompact}
       compactRetryDisabled={compactRetryDisabled}
       streaming={activeReasoningId !== null && item.id === activeReasoningId}
+      searchRevealKey={
+        activeReasoningReveal && item.id === activeReasoningReveal.itemId
+          ? activeReasoningReveal.key
+          : null
+      }
       onQuoteSelect={onQuoteSelect}
     />
   );
@@ -458,6 +500,7 @@ const HistoryWindow = memo(
     query,
     onRetryCompact,
     compactRetryDisabled,
+    activeReasoningReveal = null,
     onQuoteSelect,
   }: {
     items: (Item | NoticeItem | ReasoningItem)[];
@@ -481,6 +524,8 @@ const HistoryWindow = memo(
     query: string;
     onRetryCompact?: (noticeId: string) => void;
     compactRetryDisabled?: boolean;
+    /** 当前搜索命中落在思考块上时的展开键（`null` 表示命中不在思考块上）。 */
+    activeReasoningReveal?: ActiveReasoningReveal;
     onQuoteSelect?: (quote: TextQuote) => void;
   }) {
     // `end` 是逻辑终点，**含**尾部那条；尾部恒由 `LiveTail` 单独渲染，
@@ -508,6 +553,11 @@ const HistoryWindow = memo(
           region="history"
           onRetryCompact={onRetryCompact}
           compactRetryDisabled={compactRetryDisabled}
+          searchRevealKey={
+            activeReasoningReveal && it.id === activeReasoningReveal.itemId
+              ? activeReasoningReveal.key
+              : null
+          }
           onQuoteSelect={onQuoteSelect}
         />,
       );
@@ -528,6 +578,8 @@ const HistoryWindow = memo(
     prev.query === next.query &&
     prev.onRetryCompact === next.onRetryCompact &&
     prev.compactRetryDisabled === next.compactRetryDisabled &&
+    prev.activeReasoningReveal?.itemId === next.activeReasoningReveal?.itemId &&
+    prev.activeReasoningReveal?.key === next.activeReasoningReveal?.key &&
     prev.onQuoteSelect === next.onQuoteSelect,
 );
 
@@ -563,6 +615,7 @@ function GroupedHistoryWindow({
   onRetryCompact,
   compactRetryDisabled,
   activeReasoningId,
+  activeReasoningReveal = null,
   onQuoteSelect,
 }: {
   items: (Item | NoticeItem | ReasoningItem)[];
@@ -581,6 +634,8 @@ function GroupedHistoryWindow({
   onRetryCompact?: (noticeId: string) => void;
   compactRetryDisabled?: boolean;
   activeReasoningId?: string | null;
+  /** 当前搜索命中落在思考块上时的展开键（`null` 表示命中不在思考块上）。 */
+  activeReasoningReveal?: ActiveReasoningReveal;
   onQuoteSelect?: (quote: TextQuote) => void;
 }) {
   // 折叠模式下窗口化工作在**可见条目坐标**上（`visibleRawIndices` 的位置），
@@ -614,6 +669,7 @@ function GroupedHistoryWindow({
           onRetryCompact={onRetryCompact}
           compactRetryDisabled={compactRetryDisabled}
           activeReasoningId={activeReasoningId}
+          activeReasoningReveal={activeReasoningReveal}
           onQuoteSelect={onQuoteSelect}
         />
       );
@@ -632,6 +688,11 @@ function GroupedHistoryWindow({
         region="history"
         onRetryCompact={onRetryCompact}
         compactRetryDisabled={compactRetryDisabled}
+        searchRevealKey={
+          activeReasoningReveal && it.id === activeReasoningReveal.itemId
+            ? activeReasoningReveal.key
+            : null
+        }
         onQuoteSelect={onQuoteSelect}
       />
     );
@@ -1266,6 +1327,24 @@ export function ChatView({
     items.length,
   ]);
 
+  // 当前命中若落在思考块上，把它转成 `ChatItem.searchRevealKey` 的载荷：`ReasoningBlock`
+  // 收到新键就在同一次提交里同步展开并滚动到命中，后续 `useLayoutEffect` 才有 `<mark>`
+  // 可对位。`items.length` 而非 `items`：数组原地变更，身份不变。
+  const activeReasoningReveal = useMemo<ActiveReasoningReveal>(() => {
+    if (!activeHit) return null;
+    const target = items.find((it) => it.id === activeHit.itemId);
+    if (!target || (target.type !== "reasoning" && target.type !== "thinking")) {
+      return null;
+    }
+    return {
+      itemId: activeHit.itemId,
+      // key 里带 `query`：换关键词后新命中可能落在同一 `(itemId, offset)`（例如都从
+      // offset 0 起），不带 query 会漏掉这次重新展开。
+      key: `${threadId ?? ""}:${query}:${activeHit.itemId}:${activeHit.offset}`,
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeHit, items.length, threadId, query]);
+
   // 搜索命中 / 锚点恢复落在某折叠回合的 `processIndices` 内：自动展开该回合。
   // 只展开「当前折叠」的回合；展开判断与渲染公式一致（manualOverrides 优先，
   // 默认取块的 isActive）。
@@ -1494,27 +1573,91 @@ export function ChatView({
     return () => el.removeEventListener("scroll", maybeLoadOlder);
   }, []);
 
-  // 给「当前命中」的那一个 `mark` 打标，CSS 靠它把当前命中画得比其余更实。
-  // 必须在渲染落地后做：`mark` 由 rehype 插件产出，随 query 变化被整体替换，
-  // 存在 state 里的节点引用必然失效，所以每轮都重新找。
-  useEffect(() => {
+  // 记录最近一次已完成视口对位的搜索命中键，避免窗口微调或流式更新把用户手动滚走的视口拽回。
+  const alignedHitKeyRef = useRef<string | null>(null);
+
+  // 给「当前命中」打标并在其落出视口安全区时经由单一写入路径滚入画面。
+  //
+  // 用 `useLayoutEffect` 在绘制前同步落地：
+  // 1. `ReasoningBlock` 在同一次渲染中已因 `searchRevealKey` 同步展开，此刻 DOM 已有全部 `<mark>`；
+  // 2. 长消息中后段命中或同一条消息内切换多个命中时，不必多等一帧即可将 `<mark>` 对进视口。
+  //
+  // `manualOverrides`：折叠回合被执行过程内的命中自动展开时，目标 `ChatItem` 在这一提交才
+  // 挂载；窗口区间没变，只依赖它会漏掉这次打标。
+  // `mark` 由 rehype 插件产出，随 query 变化被整体替换，存在 state 里的节点引用必然失效，
+  // 所以每轮都重新找。
+  useLayoutEffect(() => {
     const el = elRef.current;
     if (!el) return;
-    const previous = Array.from(el.querySelectorAll<HTMLElement>("[data-search-active]"));
-    for (const node of previous) node.removeAttribute("data-search-active");
-    if (!activeHit) return;
-    // 只在该条已挂载时才有节点。条内第 offset 个命中 = 该行里的第 offset 个 mark。
-    // 不用属性选择器：id 来自服务端，引号/逗号会破坏语法，且 `CSS.escape`
-    // 在 jsdom 下不存在。扫描一遍更稳（与锚点恢复的做法一致）。
-    const row = Array.from(el.querySelectorAll<HTMLElement>("[data-item-id]")).find(
-      (n) => n.dataset.itemId === activeHit.itemId,
-    );
+    for (const node of el.querySelectorAll<HTMLElement>("[data-search-active]")) {
+      node.removeAttribute("data-search-active");
+    }
+    for (const node of el.querySelectorAll<HTMLElement>("[data-search-active-row]")) {
+      node.removeAttribute("data-search-active-row");
+    }
+    if (!activeHit) {
+      alignedHitKeyRef.current = null;
+      return;
+    }
+
+    const row = findMountedItem(el, activeHit.itemId);
     if (!row) return;
-    const marks = row.querySelectorAll<HTMLElement>(SEARCH_HIT_SELECTOR);
-    marks[activeHit.offset]?.setAttribute("data-search-active", "true");
-    // `manualOverrides`：折叠回合被执行过程内的命中自动展开时，目标 `ChatItem`
-    // 在这一提交才挂载；窗口区间没变，只依赖它会漏掉这次打标。
-  }, [activeHit, query, win.start, win.end, manualOverrides]);
+
+    const mark = resolveActiveSearchMark(row, activeHit.offset, SEARCH_HIT_SELECTOR);
+    if (mark) {
+      mark.setAttribute("data-search-active", "true");
+    } else {
+      row.setAttribute("data-search-active-row", "true");
+    }
+
+    // 视口尚未布局（高度 <= 0）不做对位，且**不能**把它记成「已对齐」——
+    // 否则布局落定后不会再重试。打标已在上方完成，这里直接早退。
+    const viewportRect = el.getBoundingClientRect();
+    const viewportHeight = el.clientHeight || viewportRect.height;
+    if (viewportHeight <= 0) return;
+
+    // key 里带 `query`：换关键词后新命中可能落在同一 `(itemId, offset)`，
+    // 不带 query 会误判成「已对齐」而跳过视口定位。
+    const hitKey = `${threadId ?? ""}:${query}:${activeHit.itemId}:${activeHit.offset}`;
+    if (alignedHitKeyRef.current === hitKey) return;
+    alignedHitKeyRef.current = hitKey;
+
+    if (mark) {
+      const rowRect = row.getBoundingClientRect();
+      const markRect = mark.getBoundingClientRect();
+      const offset = computeMarkRestoreOffset({
+        markTop: markRect.top,
+        markBottom: markRect.bottom,
+        rowTop: rowRect.top,
+        viewportTop: viewportRect.top,
+        viewportHeight,
+      });
+      if (offset !== null) {
+        releaseFollow();
+        requestRestore({ itemId: activeHit.itemId, offset }, { clamp: true });
+        planLayout();
+      }
+      return;
+    }
+
+    // 无 `<mark>` 兜底（如 redacted 思考块或仅匹配 Markdown 语法字符）：若行顶不在视口内，对到行顶。
+    const rowRelTop = row.getBoundingClientRect().top - viewportRect.top;
+    if (rowRelTop < 0 || rowRelTop > viewportHeight - FOCUS_JUMP_OFFSET_PX) {
+      releaseFollow();
+      requestRestore({ itemId: activeHit.itemId, offset: FOCUS_JUMP_OFFSET_PX }, { clamp: true });
+      planLayout();
+    }
+  }, [
+    activeHit,
+    query,
+    win.start,
+    win.end,
+    manualOverrides,
+    threadId,
+    releaseFollow,
+    requestRestore,
+    planLayout,
+  ]);
 
   // 窗口变化会改变内容高度，而 WKWebView **不实现 scroll anchoring**：视口上方多挂
   // 200 条，用户看到的内容就整体位移；从下方卸载则让 `scrollHeight` 变小、
@@ -2440,6 +2583,7 @@ export function ChatView({
               onRetryCompact={onRetryCompact}
               compactRetryDisabled={compactRetryDisabled}
               activeReasoningId={activeReasoningId}
+              activeReasoningReveal={activeReasoningReveal}
               onQuoteSelect={handleQuoteSelect}
             />
           ) : (
@@ -2457,6 +2601,7 @@ export function ChatView({
                 query={query}
                 onRetryCompact={onRetryCompact}
                 compactRetryDisabled={compactRetryDisabled}
+                activeReasoningReveal={activeReasoningReveal}
                 onQuoteSelect={handleQuoteSelect}
               />
               {tail && (
@@ -2472,6 +2617,7 @@ export function ChatView({
                   onRetryCompact={onRetryCompact}
                   compactRetryDisabled={compactRetryDisabled}
                   activeReasoningId={activeReasoningId}
+                  activeReasoningReveal={activeReasoningReveal}
                   onQuoteSelect={handleQuoteSelect}
                 />
               )}
