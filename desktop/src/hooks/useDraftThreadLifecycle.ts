@@ -29,7 +29,7 @@ import { clearUnsupportedRememberedEffort } from "../lib/newThreadEffort";
 import type { PendingAttachment } from "../lib/attachmentLimits";
 import type { PendingQuote } from "../lib/textQuoteAnchor";
 import type { RpcClient } from "../lib/rpc";
-import type { Slot } from "../lib/slots";
+import { LOCAL_SLOT, type Slot } from "../lib/slots";
 import type { ThreadMode } from "../lib/threadPermissionMode";
 import type { ThreadStore, ThreadView } from "../lib/threadStore";
 import type { Workspace } from "../lib/protocol";
@@ -54,6 +54,12 @@ export interface UseDraftThreadLifecycleDeps {
    * 同一模式）；调用时机只在用户交互之后，届时已指向真实实现。
    */
   ensureDraftCwdRef: { current: () => Promise<string | null> };
+  /** 静默对齐活动槽位（`useSlotSwitching.focusSlot`）。 */
+  focusSlot?: (slot: Slot) => void;
+  /** 确保某槽位已连接（`useSlotSwitching.ensureSlotConnected`）。 */
+  ensureSlotConnected?: (slot: Slot) => Promise<unknown>;
+  /** 取某槽位的最近目录列表；缺省回落到 `sess.workspaces`。 */
+  workspacesForSlot?: (slot: Slot) => Workspace[];
   /** 会话态（草稿进入要读工作区列表并清选中/收侧栏面板）。 */
   sess: {
     workspaces: Workspace[];
@@ -114,6 +120,9 @@ export function useDraftThreadLifecycle({
   trace,
   draftAttachments = [],
   draftQuotes = [],
+  focusSlot,
+  ensureSlotConnected,
+  workspacesForSlot,
 }: UseDraftThreadLifecycleDeps) {
   /** 离开视图时暂存的非空草稿；仅存客户端内存，切槽位/发送成功时彻底清空。 */
   const stashedDraftRef = useRef<DraftThread | null>(null);
@@ -193,10 +202,30 @@ export function useDraftThreadLifecycle({
    *   恢复文本/链接/配置并保留附件/引用；
    * - 通用入口且无活动/暂存草稿：按既有优先级解析 `cwd` 与默认值开空白草稿。
    */
-  const enterDraftThread = (preferredCwd?: string | null): void => {
+  /** 把焦点对齐到目标槽位（草稿要发给哪台机器，活动槽位就得是哪台）。 */
+  const alignSlotForDraft = (target: Slot, explicit: boolean): void => {
+    if (!explicit) return;
+    if (target !== activeSlotRef.current) {
+      focusSlot?.(target);
+      // `focusSlot` 在 App 里同步改写同一个 ref；这里再兜一层，保证即便宿主
+      // 没注入 `focusSlot`（旧测试）或它是异步实现，后续读到的槽位也一致。
+      activeSlotRef.current = target;
+    }
+    if (target !== LOCAL_SLOT) {
+      void ensureSlotConnected?.(target);
+    }
+  };
+
+  const workspacesOf = (slot: Slot): Workspace[] =>
+    workspacesForSlot ? workspacesForSlot(slot) : sess.workspaces;
+
+  const enterDraftThread = (preferredCwd?: string | null, slot?: Slot): void => {
     const explicitWorkspace = preferredCwd != null;
+    const targetSlot = slot ?? activeSlotRef.current;
+    alignSlotForDraft(targetSlot, slot !== undefined);
     const currentThreadCwd = current?.info?.cwd ?? null;
-    const defaults = readNewThreadDefaults(activeSlotRef.current);
+    const defaults = readNewThreadDefaults(targetSlot);
+    const slotWorkspaces = workspacesOf(targetSlot);
 
     if (!explicitWorkspace) {
       if (draftThreadRef.current !== null) {
@@ -204,15 +233,15 @@ export function useDraftThreadLifecycle({
         return;
       }
       const stashed = stashedDraftRef.current;
-      if (stashed !== null) {
+      if (stashed !== null && (stashed.slot ?? activeSlotRef.current) === targetSlot) {
         stashedDraftRef.current = null;
         const cwd = resolveDraftCwd({
           preferredCwd: stashed.cwd ?? undefined,
           currentThreadCwd,
           rememberedCwd: defaults.cwd ?? undefined,
-          workspaces: sess.workspaces,
+          workspaces: slotWorkspaces,
         });
-        const restored: DraftThread = { ...stashed, cwd };
+        const restored: DraftThread = { ...stashed, slot: targetSlot, cwd };
         draftThreadRef.current = restored;
         setDraftThread(restored);
         focusDraftNavigation();
@@ -225,9 +254,10 @@ export function useDraftThreadLifecycle({
       preferredCwd: preferredCwd ?? undefined,
       currentThreadCwd,
       rememberedCwd: defaults.cwd ?? undefined,
-      workspaces: sess.workspaces,
+      workspaces: slotWorkspaces,
     });
     const draft: DraftThread = {
+      slot: targetSlot,
       cwd,
       mode: defaults.mode ?? "normal",
       modelRef: defaults.modelRef ?? null,
@@ -255,12 +285,19 @@ export function useDraftThreadLifecycle({
     setDraftThread(next);
   };
 
-  /** 草稿工作区切换：记住新工作区并更新草稿。 */
-  const changeDraftWorkspace = (cwd: string | null): void => {
+  /**
+   * 草稿工作区切换：记住新工作区并更新草稿。
+   *
+   * `slot` 提供时对齐活动槽位并把草稿改挂到该槽位（选中的是远端工作区时，
+   * 首条消息与默认值都必须落到那台服务器上）。
+   */
+  const changeDraftWorkspace = (cwd: string | null, slot?: Slot): void => {
+    const targetSlot = slot ?? draftThreadRef.current?.slot ?? activeSlotRef.current;
+    alignSlotForDraft(targetSlot, slot !== undefined);
     if (cwd !== null) {
-      patchNewThreadDefaults(activeSlotRef.current, { cwd });
+      patchNewThreadDefaults(targetSlot, { cwd });
     }
-    updateDraft((d) => ({ ...d, cwd: cwd ?? d.cwd }));
+    updateDraft((d) => ({ ...d, slot: targetSlot, cwd: cwd ?? d.cwd }));
   };
 
   /** 草稿权限模式切换：实时记忆（spec §2.3）。 */
@@ -301,9 +338,9 @@ export function useDraftThreadLifecycle({
     });
   };
 
-  /** 草稿态选工作区（WorkspaceBubble 菜单项）：只改草稿 + 记忆。 */
-  const selectDraftWorkspace = (cwd: string): void => {
-    changeDraftWorkspace(cwd);
+  /** 草稿态选工作区（WorkspaceBubble 菜单项）：只改草稿 + 记忆并按需对齐槽位。 */
+  const selectDraftWorkspace = (cwd: string, slot?: Slot): void => {
+    changeDraftWorkspace(cwd, slot);
   };
 
   /**
@@ -312,24 +349,26 @@ export function useDraftThreadLifecycle({
    * - 当前不在草稿态，但有未绑定工作区（`cwd === null`）的暂存草稿：恢复该草稿并回填 `cwd`；
    * - 其余场景（已有会话/看板/空态且无无目录暂存草稿）：记忆 `cwd` 并按既有路径进入该目录的空白草稿。
    */
-  const adoptBrowsedWorkspace = (cwd: string): void => {
+  const adoptBrowsedWorkspace = (cwd: string, slot?: Slot): void => {
+    const targetSlot = slot ?? activeSlotRef.current;
+    alignSlotForDraft(targetSlot, slot !== undefined);
     if (draftThreadRef.current !== null) {
-      changeDraftWorkspace(cwd);
+      changeDraftWorkspace(cwd, slot);
       focusDraftNavigation();
       return;
     }
     const stashed = stashedDraftRef.current;
     if (stashed !== null && stashed.cwd === null) {
       stashedDraftRef.current = null;
-      patchNewThreadDefaults(activeSlotRef.current, { cwd });
-      const restored: DraftThread = { ...stashed, cwd };
+      patchNewThreadDefaults(targetSlot, { cwd });
+      const restored: DraftThread = { ...stashed, slot: targetSlot, cwd };
       draftThreadRef.current = restored;
       setDraftThread(restored);
       focusDraftNavigation();
       return;
     }
-    patchNewThreadDefaults(activeSlotRef.current, { cwd });
-    enterDraftThread(cwd);
+    patchNewThreadDefaults(targetSlot, { cwd });
+    enterDraftThread(cwd, slot);
   };
 
   /** 记忆补丁：供 composer 草稿提交与切换时清理使用。 */

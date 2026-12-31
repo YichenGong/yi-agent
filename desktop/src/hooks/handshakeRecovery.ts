@@ -272,6 +272,14 @@ export interface HandshakeRecoveryDeps
    * 默认 no-op：没接这条线的调用方行为不变。
    */
   setListSynced?: (v: boolean) => void;
+  /**
+   * 当前是否停在新建会话草稿态。
+   *
+   * 远端按需建连的握手若在草稿态发生（选远端工作区 / 进入远端草稿），自动
+   * 回落「列表第一条」会把用户从草稿里踢出去并把草稿清掉——草稿本身就是
+   * 这个槽位的当前视图，握手不该覆盖它。缺省 undefined = 旧行为。
+   */
+  isDraftActive?: () => boolean;
   /** 耗时汇总出口。缺省由 tracker 打到 `console.info`；测试用它抓取。 */
   onPerfSummary?: (summary: HandshakePerfSummary) => void;
 }
@@ -794,6 +802,10 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
         // 回落顺序：当前会话 → 上次选中的（冷启动没有当前会话）→ 列表第一条。
         // 记住值同样要过服务端列表这一关：会话可能已被别的端删掉。
         selectPromise = (async (): Promise<SelectPath> => {
+          if (deps.isDraftActive?.() === true) {
+            // 用户正在草稿态：连接就绪不等于「该选第一条会话」。保持草稿不动。
+            return "empty";
+          }
           const keptId = sess.currentIdRef.current ?? readSelectedThread();
           const kept =
             keptId !== null &&

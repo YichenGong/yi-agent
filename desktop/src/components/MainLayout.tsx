@@ -230,6 +230,20 @@ export interface MainLayoutModel {
     focusSlot: (slot: Slot) => void;
     /** 删除远端服务器后的清理（摘连接、清槽位、必要时切回本机）。 */
     onRemoteServerRemoved: (serverId: Slot) => void;
+    /** 跳转 设置 → 远程（`autoOpenAddForm` 自动展开新增表单）。 */
+    onOpenRemoteSettings: (autoOpenAddForm?: boolean) => void;
+    /** 侧栏远程工作区「断开服务器」。 */
+    onDisconnectRemoteServer: (serverId: Slot) => void;
+    /** 侧栏远程错误行「重试」（摘死连接后重建）。 */
+    retryRemoteConnect: (serverId: Slot) => void;
+    /** 侧栏远程错误行「信任主机」并重连。 */
+    onTrustRemoteHost: (serverId: Slot) => void;
+    /** 侧栏远程工作区「从列表移除」。 */
+    onRemoveRemoteWorkspace: (serverId: Slot, path: string) => void;
+    /** 从侧栏 `+` / 气泡菜单为指定服务器打开目录选择器。 */
+    browseRemoteServer: (serverId: Slot) => Promise<void>;
+    /** 外部请求侧栏展开某工作区（picker 确认后自动展开）。 */
+    expandWorkspaceRequest: { key: string; nonce: number } | null;
     /** 全量切换（保留给设置页「切换到此服务器」等剩余入口）。 */
     switchSlot: (slot: Slot) => Promise<void>;
     refreshKanbanAdded: () => Promise<unknown>;
@@ -365,7 +379,7 @@ export interface MainLayoutModel {
     onDraftModeChange?: (mode: ThreadMode) => void;
     onDraftModelChange?: (ref: string | null, model: string | null) => void;
     onDraftEffortChange?: (effort: string | null) => void;
-    onDraftWorkspaceSelect?: (cwd: string) => void;
+    onDraftWorkspaceSelect?: (cwd: string, slot?: Slot) => void;
     onDraftWorkspaceBrowse?: () => void;
   };
 
@@ -473,9 +487,21 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     environmentServers,
     remoteNeedsModels,
     setRemoteNeedsModels,
+    remoteEnabled,
+    environmentStatuses,
+    groupsBySlot,
+    unifiedWorkspaces,
+    ensureSlotConnected,
     remotePickerOpen,
     remotePickerSlot,
     onRemoteServerRemoved,
+    onOpenRemoteSettings,
+    onDisconnectRemoteServer,
+    retryRemoteConnect,
+    onTrustRemoteHost,
+    onRemoveRemoteWorkspace,
+    browseRemoteServer,
+    expandWorkspaceRequest,
     switchSlot,
     refreshKanbanAdded,
   } = model.environments;
@@ -1185,6 +1211,24 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                   statusStale={offline || syncStale}
                   leadAgentEnabled={leadAgentEnabled === true}
                   updater={updater}
+                  unifiedWorkspaces={unifiedWorkspaces}
+                  remoteEnabled={remoteEnabled}
+                  environmentServers={environmentServers}
+                  environmentStatuses={environmentStatuses}
+                  groupsBySlot={groupsBySlot}
+                  activeSlot={model.environments.activeSlot}
+                  onConnectRemoteWorkspace={(serverId) => {
+                    void ensureSlotConnected(serverId);
+                  }}
+                  onRetryRemoteConnect={retryRemoteConnect}
+                  onTrustRemoteHost={onTrustRemoteHost}
+                  onOpenRemoteSettings={onOpenRemoteSettings}
+                  onBrowseRemoteServer={(serverId) => {
+                    void browseRemoteServer(serverId);
+                  }}
+                  onDisconnectRemoteServer={onDisconnectRemoteServer}
+                  onRemoveRemoteWorkspace={onRemoveRemoteWorkspace}
+                  expandWorkspaceRequest={expandWorkspaceRequest}
                 />
               </WorkspaceActionsProvider>
             </div>
@@ -1589,8 +1633,20 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                         <WorkspaceBubble
                           cwd={draftThread.cwd}
                           workspaces={sess.workspaces}
-                          onSelect={(cwd) => onDraftWorkspaceSelect?.(cwd)}
+                          unifiedWorkspaces={unifiedWorkspaces}
+                          remoteEnabled={remoteEnabled}
+                          remoteServers={environmentServers}
+                          activeSlot={draftThread.slot ?? LOCAL_SLOT}
+                          onSelect={(cwd, serverId) =>
+                            onDraftWorkspaceSelect?.(cwd, serverId)
+                          }
                           onBrowse={() => onDraftWorkspaceBrowse?.()}
+                          onBrowseRemoteServer={(serverId) => {
+                            void browseRemoteServer(serverId as Slot);
+                          }}
+                          onManageRemoteServers={(autoOpenAddForm) =>
+                            onOpenRemoteSettings(autoOpenAddForm)
+                          }
                           disabled={false}
                         />
                       </div>

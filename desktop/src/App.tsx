@@ -283,6 +283,18 @@ export default function App() {
   /** 当前活动槽位：本地是 `local`，切到某台 SSH 服务器时换成它的 server id。 */
   const activeSlotRef = useRef<Slot>(LOCAL_SLOT);
   /**
+   * 槽位建连 / 焦点对齐的早期 ref 桥。
+   *
+   * `useSlotSwitching` 声明在 App 后部（依赖一批 ref），而草稿生命周期（约 1649
+   * 行）、`useThreadMutations`（约 1989 行）与灵动岛都需要 `ensureSlotConnected`
+   * / `focusSlot`。用 ref 转发，声明后立即赋值（见 `useSlotSwitching` 之后），
+   * 调用只发生在用户交互/异步回调之后，届时已指向真实实现。
+   */
+  const ensureSlotConnectedForIslandRef = useRef<
+    (slot: Slot) => Promise<RpcClient | null>
+  >(async () => null);
+  const focusSlotForIslandRef = useRef<(slot: Slot) => void>(() => {});
+  /**
    * 活动槽位的 React 影子，**只**由 `switchSlot` 写。
    *
    * 需要一个 state 而不是只读 ref：环境徽章、侧栏切换器、空态文案都要随它重绘。
@@ -348,6 +360,22 @@ export default function App() {
    * 调用），保持既有行为。
    */
   const [remotePickerSlot, setRemotePickerSlot] = useState<Slot>(LOCAL_SLOT);
+  /** `remotePickerSlot` 的 ref 影子：确认目录时按它决定路由到哪台服务器。 */
+  const remotePickerSlotRef = useRef<Slot>(LOCAL_SLOT);
+  remotePickerSlotRef.current = remotePickerSlot;
+  /**
+   * 外部请求侧栏展开某个工作区（picker 确认后自动展开刚加入的远程工作区）。
+   * `nonce` 递增保证同一个 key 连续请求也能再次触发。
+   */
+  const [expandWorkspaceRequest, setExpandWorkspaceRequest] = useState<{
+    key: string;
+    nonce: number;
+  } | null>(null);
+  const expandWorkspaceNonceRef = useRef(0);
+  const requestExpandWorkspace = useCallback((key: string) => {
+    expandWorkspaceNonceRef.current += 1;
+    setExpandWorkspaceRequest({ key, nonce: expandWorkspaceNonceRef.current });
+  }, []);
   // Set once the effect wires up; `RpcClient` calls it to re-handshake the current
   // client after the relay bridge restarts (see `RpcClient.request`). A ref, not
   // a closure over `clientRef`, so the client created inside the effect captures
@@ -1652,6 +1680,12 @@ export default function App() {
     current,
     draftThreadRef,
     ensureDraftCwdRef,
+    focusSlot: (slot) => focusSlotForIslandRef.current(slot),
+    ensureSlotConnected: (slot) => ensureSlotConnectedForIslandRef.current(slot),
+    workspacesForSlot: (slot) =>
+      slot === LOCAL_SLOT
+        ? sess.localWorkspaces
+        : (sess.remoteWorkspacesBySlot[slot] ?? []),
     sess,
     setDraftError,
     setDraftThread,
@@ -2004,6 +2038,7 @@ export default function App() {
     changeThreadEffort,
     removeWorkspace,
     browseWorkspace: onBrowse,
+    browseRemoteServer,
     selectRemoteDir,
     closeRemotePicker,
     onNew,
@@ -2042,6 +2077,11 @@ export default function App() {
     sess,
     setRemotePickerOpen,
     setRemotePickerSlot,
+    remotePickerSlotRef,
+    ensureSlotConnected: (slot) => ensureSlotConnectedForIslandRef.current(slot),
+    focusSlot: (slot) => focusSlotForIslandRef.current(slot),
+    onRemoteWorkspaceAdded: remoteEnvironments.addRemoteWorkspace,
+    onExpandWorkspace: requestExpandWorkspace,
     setCurrentError,
     setKanbanProject: setKanbanProjectSafe,
     onEnterDraft: enterDraftThread,
@@ -2196,6 +2236,7 @@ export default function App() {
       sess,
       prefs,
       isMobile,
+      isDraftActive: () => draftThreadRef.current !== null,
       setStatus,
       setTagOverrides,
       setCurrentError,
@@ -2610,12 +2651,6 @@ export default function App() {
    * `hooks/useDynamicIsland.ts`：它们只通过 `islandEnabled` 与 `selectThread`
    * 与主流程相连。第二段依赖 `selectThread` 的最新实现，hook 内部用 ref 转发。
    */
-  // 浮窗跳转要调 `ensureSlotConnected` / `focusSlot`，而它们声明在下面（依赖
-  // 一批 ref）。用 ref 转发：监听器只注册一次，必须读到最新实现而不是首帧闭包。
-  const ensureSlotConnectedForIslandRef = useRef<
-    (slot: Slot) => Promise<RpcClient | null>
-  >(async () => null);
-  const focusSlotForIslandRef = useRef<(slot: Slot) => void>(() => {});
   const { onToggleDynamicIsland } = useDynamicIsland({
     islandEnabled,
     setIslandEnabled,
@@ -3280,6 +3315,93 @@ export default function App() {
     [sess, refreshRemoteEnvironments],
   );
 
+  /** 跳转 设置 → 远程（`autoOpenAddForm` 由 Task 7 的设置页集成消费）。 */
+  const onOpenRemoteSettings = useCallback(
+    (autoOpenAddForm?: boolean) => {
+      void autoOpenAddForm;
+      setSettingsInitialTab("remote");
+      prefs.setSettingsOpen(true);
+    },
+    [prefs, setSettingsInitialTab],
+  );
+
+  /** 侧栏远程工作区「断开服务器」：摘连接、刷新状态，焦点在本机时保持不动。 */
+  const onDisconnectRemoteServer = useCallback(
+    (serverId: Slot) => {
+      void (async () => {
+        try {
+          const { invoke } = await import("@tauri-apps/api/core");
+          await invoke("remote_disconnect", { serverId });
+        } catch (e) {
+          setCurrentError(formatError(e));
+        }
+        registryRef.current.remove(serverId);
+        if (activeSlotRef.current === serverId) {
+          void switchSlotRef.current(LOCAL_SLOT);
+        }
+        void refreshRemoteEnvironments();
+      })();
+    },
+    [refreshRemoteEnvironments, setCurrentError],
+  );
+
+  /** 侧栏远程错误行「重试」：摘掉失败留下的死连接后重新建连。 */
+  const retryRemoteConnect = useCallback(
+    (serverId: Slot) => {
+      registryRef.current.remove(serverId);
+      void ensureSlotConnectedForIslandRef.current(serverId);
+    },
+    [],
+  );
+
+  /** 侧栏远程错误行「信任主机」：信任后重连。 */
+  const onTrustRemoteHost = useCallback(
+    (serverId: Slot) => {
+      const server = environmentServers.find((s) => s.id === serverId);
+      if (!server) return;
+      void (async () => {
+        try {
+          const { invoke } = await import("@tauri-apps/api/core");
+          await invoke("remote_trust_host", {
+            host: server.host,
+            port: (server as { port?: number | null }).port ?? null,
+          });
+          registryRef.current.remove(serverId);
+          await ensureSlotConnectedForIslandRef.current(serverId);
+        } catch (e) {
+          setCurrentError(formatError(e));
+        }
+      })();
+    },
+    [environmentServers, setCurrentError],
+  );
+
+  /**
+   * 侧栏远程工作区「从列表移除」：更新持久化列表；若该槽位已连接，再
+   * best-effort 通知服务端 `workspace/remove`（离线时仅移除本机记忆）。
+   */
+  const onRemoveRemoteWorkspace = useCallback(
+    (serverId: Slot, path: string) => {
+      void (async () => {
+        try {
+          await remoteEnvironments.removeRemoteWorkspace(serverId, path);
+        } catch (e) {
+          setCurrentError(formatError(e));
+          return;
+        }
+        const client = registryRef.current.get(serverId);
+        if (client) {
+          await client.request("workspace/remove", { path }).catch(() => {});
+          await Promise.all([
+            sess.refreshWorkspaces(serverId),
+            sess.refreshThreads(serverId),
+          ]);
+        }
+      })();
+    },
+    [remoteEnvironments, sess, setCurrentError],
+  );
+
   /**
    * 主视图正文的同步态：**一份**计算同时喂 `ChatView` 与首页判定。
    *
@@ -3457,6 +3579,13 @@ export default function App() {
       ensureSlotConnected,
       focusSlot,
       onRemoteServerRemoved,
+      onOpenRemoteSettings,
+      onDisconnectRemoteServer,
+      retryRemoteConnect,
+      onTrustRemoteHost,
+      onRemoveRemoteWorkspace,
+      browseRemoteServer,
+      expandWorkspaceRequest,
       switchSlot,
       refreshKanbanAdded,
     },

@@ -66,6 +66,7 @@ function makeDeps(
     setCurrentError: vi.fn(),
     setKanbanProject: vi.fn(),
     setRemotePickerOpen: vi.fn(),
+    setRemotePickerSlot: vi.fn(),
     setRevealRequest: vi.fn(),
     sideSession: { closeSide: vi.fn() },
     store,
@@ -617,5 +618,127 @@ describe("useThreadMutations draft entry & real-time defaults", () => {
     await expect(cancelled).resolves.toBeNull();
     expect(requestSpy(deps)).not.toHaveBeenCalledWith("workspace/add", expect.anything());
     expect(requestSpy(deps)).not.toHaveBeenCalledWith("thread/start", expect.anything());
+  });
+});
+
+describe("useThreadMutations remote slot routing (Task 6)", () => {
+  function fakeClient(requests: Array<{ method: string; params: unknown }>) {
+    return {
+      request: vi.fn(async (method: string, params: unknown) => {
+        requests.push({ method, params });
+        return { ok: true };
+      }),
+      dispose: vi.fn(),
+    };
+  }
+
+  it("selectRemoteDir routes workspace/add to the remotePickerSlot client and wires remote bookkeeping", async () => {
+    const registry = new ClientRegistry<RpcClient & { dispose: () => void }>();
+    const remoteRequests: Array<{ method: string; params: unknown }> = [];
+    const remoteClient = fakeClient(remoteRequests);
+    registry.put("gpu-1", remoteClient as unknown as RpcClient & { dispose: () => void });
+    const onRemoteWorkspaceAdded = vi.fn();
+    const onExpandWorkspace = vi.fn();
+    const focusSlot = vi.fn();
+    const onWorkspaceBrowsed = vi.fn();
+    const onEnterDraft = vi.fn();
+    const deps = makeDeps({
+      remotePickerSlotRef: { current: "gpu-1" },
+      onRemoteWorkspaceAdded,
+      onExpandWorkspace,
+      focusSlot,
+      onWorkspaceBrowsed,
+      onEnterDraft,
+    });
+    deps.registryRef.current = registry as unknown as ClientRegistry<RpcClient>;
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    await act(async () => {
+      await result.current.selectRemoteDir("/srv/picked");
+    });
+
+    expect(remoteRequests).toEqual([
+      { method: "workspace/add", params: { path: "/srv/picked" } },
+    ]);
+    // 本机连接不得收到这条 workspace/add。
+    expect(requestSpy(deps)).not.toHaveBeenCalledWith("workspace/add", expect.anything());
+    expect(onRemoteWorkspaceAdded).toHaveBeenCalledWith("gpu-1", "/srv/picked");
+    expect(onExpandWorkspace).toHaveBeenCalledWith("remote:gpu-1:/srv/picked");
+    expect(focusSlot).toHaveBeenCalledWith("gpu-1");
+    expect(onWorkspaceBrowsed).toHaveBeenCalledWith("/srv/picked", "gpu-1");
+    expect(onEnterDraft).not.toHaveBeenCalled();
+    expect(deps.sess.refreshWorkspaces).toHaveBeenCalledWith("gpu-1");
+    expect(deps.sess.refreshThreads).toHaveBeenCalledWith("gpu-1");
+  });
+
+  it("selectRemoteDir ensures the remote slot is connected when its client is missing", async () => {
+    const remoteRequests: Array<{ method: string; params: unknown }> = [];
+    const remoteClient = fakeClient(remoteRequests);
+    const registry = new ClientRegistry<RpcClient & { dispose: () => void }>();
+    const ensureSlotConnected = vi.fn(async (slot: Slot) => {
+      registry.put(slot, remoteClient as unknown as RpcClient & { dispose: () => void });
+      return remoteClient;
+    });
+    const deps = makeDeps({
+      remotePickerSlotRef: { current: "gpu-1" },
+      ensureSlotConnected,
+    });
+    deps.registryRef.current = registry as unknown as ClientRegistry<RpcClient>;
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    await act(async () => {
+      await result.current.selectRemoteDir("/srv/late");
+    });
+
+    expect(ensureSlotConnected).toHaveBeenCalledWith("gpu-1");
+    expect(remoteRequests).toEqual([
+      { method: "workspace/add", params: { path: "/srv/late" } },
+    ]);
+  });
+
+  it("local picker path keeps using the active client and never calls remote bookkeeping", async () => {
+    const onRemoteWorkspaceAdded = vi.fn();
+    const onExpandWorkspace = vi.fn();
+    const deps = makeDeps({
+      remotePickerSlotRef: { current: LOCAL_SLOT },
+      onRemoteWorkspaceAdded,
+      onExpandWorkspace,
+    });
+    requestSpy(deps).mockResolvedValueOnce({ ok: true });
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    await act(async () => {
+      await result.current.selectRemoteDir("/local/picked");
+    });
+
+    expect(requestSpy(deps)).toHaveBeenCalledWith("workspace/add", { path: "/local/picked" });
+    expect(onRemoteWorkspaceAdded).not.toHaveBeenCalled();
+    expect(onExpandWorkspace).not.toHaveBeenCalled();
+  });
+
+  it("browseRemoteServer binds remotePickerSlot, awaits ensureSlotConnected, then opens the picker", async () => {
+    const ensureSlotConnected = vi.fn(async () => null);
+    const deps = makeDeps({ ensureSlotConnected });
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    await act(async () => {
+      await result.current.browseRemoteServer("gpu-1");
+    });
+
+    expect(deps.setRemotePickerSlot).toHaveBeenCalledWith("gpu-1");
+    expect(ensureSlotConnected).toHaveBeenCalledWith("gpu-1");
+    expect(deps.setRemotePickerOpen).toHaveBeenCalledWith(true);
+  });
+
+  it("onNew forwards the slot to the draft entry", async () => {
+    const onEnterDraft = vi.fn();
+    const deps = makeDeps({ onEnterDraft });
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    await act(async () => {
+      await result.current.onNew("/srv/proj", "gpu-1");
+    });
+
+    expect(onEnterDraft).toHaveBeenCalledWith("/srv/proj", "gpu-1");
   });
 });

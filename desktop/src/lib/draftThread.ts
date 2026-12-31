@@ -9,6 +9,7 @@ import type { PendingAttachment } from "./attachmentLimits";
 import type { DraftInlineLink } from "./inlineLinks";
 import type { PendingQuote } from "./textQuoteAnchor";
 import type { ThreadMode } from "./threadPermissionMode";
+import { LOCAL_SLOT, type Slot } from "./slots";
 
 /**
  * 草稿态待发附件在 `pending` map 里的专用键。
@@ -19,6 +20,13 @@ import type { ThreadMode } from "./threadPermissionMode";
 export const DRAFT_ATTACHMENT_KEY = "__draft__";
 
 export interface DraftThread {
+  /**
+   * 草稿所属槽位（spec §3.3 / §6.1）：`"local"` 或远端服务器 id。
+   *
+   * 缺省按 `"local"` 处理（旧草稿对象可能没有该字段）。发首条消息时据此把
+   * `activeSlot` 对齐到该槽位，确保 `thread/start` 发给正确的机器。
+   */
+  slot?: Slot;
   /** 目标工作区绝对路径；当前环境无可用工作区时为 null。 */
   cwd: string | null;
   /** 权限模式，默认读取本槽位记忆值，回退 "normal"。 */
@@ -53,4 +61,9 @@ export function hasDraftContent(
     return true;
   }
   return attachments.length > 0 || quotes.length > 0;
+}
+
+/** 草稿所属槽位；缺省 `"local"`（旧草稿/旧调用方不带 `slot`）。 */
+export function draftSlot(draft: DraftThread | null | undefined): Slot {
+  return draft?.slot ?? LOCAL_SLOT;
 }

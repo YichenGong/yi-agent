@@ -29,6 +29,8 @@ import { applyAvatarChange } from "../lib/threadListUpdate";
 import { threadStartParams, usesLocalPaths, type ThreadStartOptions } from "../lib/threadStart";
 import { patchNewThreadDefaults } from "../lib/newThreadDefaults";
 import { clearUnsupportedRememberedEffort } from "../lib/newThreadEffort";
+import type { RpcClient } from "../lib/rpc";
+import { remoteWorkspaceKey } from "../lib/unifiedWorkspace";
 import type { ThreadStartResult, ThreadSummary, WorkspaceGroup } from "../lib/protocol";
 import type { TagId } from "../lib/threadTags";
 
@@ -76,6 +78,19 @@ export interface ThreadMutationsDeps
    * 方便只关心打开/关闭的旧测试）；Task 6 的远程工作区入口会显式传目标服务器。
    */
   setRemotePickerSlot?: (slot: Slot) => void;
+  /**
+   * 读取目录选择器当前绑定的槽位（`remotePickerSlot` 的 ref 影子）。确认目录时
+   * 据此决定把 `workspace/add` 发给哪台机器；缺省按活动槽位（旧行为）。
+   */
+  remotePickerSlotRef?: { current: Slot };
+  /** 确保某槽位已连接（按需建连，失败返回 null）。 */
+  ensureSlotConnected?: (slot: Slot) => Promise<unknown>;
+  /** 静默对齐活动槽位（选中的目录属于哪台机器，焦点就对齐到哪台）。 */
+  focusSlot?: (slot: Slot) => void;
+  /** 把目录记进服务器持久化工作区列表（`remote_workspace_add`）。 */
+  onRemoteWorkspaceAdded?: (serverId: string, path: string) => Promise<void> | void;
+  /** 侧栏自动展开某个工作区（按 `ws.key`，远端为 `remote:<server>:<path>`）。 */
+  onExpandWorkspace?: (key: string) => void;
   /** 远端预热的前置：连接是否可用（生命周期 effect 维护的两个只读开关）。 */
   offline: boolean;
   /** 轻量激活（`useThreadSelection` 提供），预热只在判据全过时才调用。 */
@@ -98,8 +113,8 @@ export interface ThreadMutationsDeps
     setGroups: (groups: WorkspaceGroup[]) => void;
     setPinned: (pinned: ThreadSummary[]) => void;
     setPanelOpen: (open: boolean) => void;
-    refreshThreads: () => Promise<WorkspaceGroup[] | null>;
-    refreshWorkspaces: () => Promise<unknown>;
+    refreshThreads: (slot?: Slot) => Promise<WorkspaceGroup[] | null>;
+    refreshWorkspaces: (slot?: Slot) => Promise<unknown>;
     refreshSubagents: (threadId: string) => Promise<unknown>;
     forgetView: (threadId: string) => void;
   };
@@ -115,14 +130,14 @@ export interface ThreadMutationsDeps
    * 客户端草稿，直到发首条消息才真正 `thread/start`。未注入时退回旧行为
    * （立即 `newThread`），便于只测本 hook 的旧用例继续成立。
    */
-  onEnterDraft?: (preferredCwd?: string | null) => void;
+  onEnterDraft?: (preferredCwd?: string | null, slot?: Slot) => void;
   /**
    * 「添加工作区 / 打开目录」选定路径后的落位回调（`App` 的 `adoptBrowsedWorkspace`）。
    *
    * 与 `onEnterDraft`（明确新建空白草稿）分离：若当前处于草稿态（尤其是未选工作区时
    * 已输入长文本/附件），应原地补填 `cwd` 而不清空草稿。未注入时回退到 `onEnterDraft`。
    */
-  onWorkspaceBrowsed?: (cwd: string) => void;
+  onWorkspaceBrowsed?: (cwd: string, slot?: Slot) => void;
 }
 
 export interface ThreadMutations {
@@ -160,7 +175,12 @@ export interface ThreadMutations {
   /** 关上远端目录选择器，并清掉待关联主根（取消不留下副作用）。 */
   closeRemotePicker: () => void;
   /** 带上 cwd 直接新建；没有 cwd 时退化为目录选择器（侧栏入口）。未注入草稿入口时的回退。 */
-  onNew: (cwd?: string) => Promise<void>;
+  onNew: (cwd?: string, slot?: Slot) => Promise<void>;
+  /**
+   * 侧栏 `+` 菜单的「从 <label> 选择文件夹…」：把目录选择器绑定到该服务器，
+   * 按需建连后打开（确认后走 `selectRemoteDir`）。
+   */
+  browseRemoteServer: (serverId: Slot) => Promise<void>;
   /**
    * 草稿提交时若 `cwd === null`：本机弹原生目录选择器 / 远端打开
    * `RemoteDirPicker`，等到用户选定（或取消）后 resolve 选中路径或 `null`。
@@ -192,6 +212,11 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     modeForThread,
     setRemotePickerOpen,
     setRemotePickerSlot = () => {},
+    remotePickerSlotRef,
+    ensureSlotConnected,
+    focusSlot,
+    onRemoteWorkspaceAdded,
+    onExpandWorkspace,
     offline,
     listSyncedRef,
     ensureRuntimeActive,
@@ -452,10 +477,15 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     });
   };
 
-  /** 侧栏入口：进入草稿态（带 cwd 则预选该目录）；无草稿入口时回退旧行为。 */
-  const onNew = async (cwd?: string) => {
+  /**
+   * 侧栏入口：进入草稿态（带 cwd 则预选该目录）；无草稿入口时回退旧行为。
+   *
+   * `slot` 来自远程工作区的「在此新建会话」：草稿挂到该服务器上（按需建连）。
+   */
+  const onNew = async (cwd?: string, slot?: Slot) => {
     if (onEnterDraft) {
-      onEnterDraft(cwd ?? undefined);
+      if (slot === undefined) onEnterDraft(cwd ?? undefined);
+      else onEnterDraft(cwd ?? undefined, slot);
       return;
     }
     if (cwd) {
@@ -465,6 +495,20 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     } else {
       await onBrowse();
     }
+  };
+
+  /**
+   * 侧栏 `+` 菜单的「从 <label> 选择文件夹…」：把目录选择器绑定到该服务器，
+   * 按需建连后打开。确认后由 `selectRemoteDir` 发 `workspace/add` 并挂草稿。
+   */
+  const browseRemoteServer = async (serverId: Slot): Promise<void> => {
+    remotePickerLinkPrimaryRef.current = null;
+    cancelPendingDirPick();
+    setRemotePickerSlot(serverId);
+    if (serverId !== LOCAL_SLOT) {
+      await ensureSlotConnected?.(serverId);
+    }
+    setRemotePickerOpen(true);
   };
 
   /**
@@ -497,21 +541,48 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     await sess.refreshWorkspaces();
   };
 
-  /** `RemoteDirPicker` 的确认回调：有关联主根时关联，否则加入工作区并进入草稿。 */
+  /**
+   * `RemoteDirPicker` 的确认回调：有关联主根时关联，否则加入工作区并进入草稿。
+   *
+   * 槽位路由（spec §6.1）：选择器绑定的槽位（`remotePickerSlot`）决定
+   * `workspace/add` 发给哪台机器——用户在看着本机会话时也可以从 `+` 菜单/草稿
+   * `WorkspaceBubble` 为某台服务器选目录。远程槽位确认时还要：
+   * 按需建连、把目录记进该服务器的持久化工作区（`remote_workspace_add`）、
+   * 展开侧栏里对应的远程工作区、对齐活动槽位并让草稿挂到该槽位。
+   */
   const selectRemoteDir = async (path: string): Promise<void> => {
+    const slot = remotePickerSlotRef?.current ?? activeSlotRef.current;
+    const isRemote = slot !== LOCAL_SLOT;
+    const clientFor = (): RpcClient | null =>
+      registryRef.current.get(slot) ??
+      (slot === activeSlotRef.current ? clientRef.current : null);
     const primary = remotePickerLinkPrimaryRef.current;
     if (primary !== null) {
       // 成功前不清待关联主根：`RemoteDirPicker` 会把失败内联显示并留在弹窗里，
       // 用户重试时必须仍走 `workspace/link`，不能退化成 `workspace/add`。
       // 取消关闭由 `closeRemotePicker` 负责清掉。
-      await clientRef.current?.request("workspace/link", { primary, child: path });
+      await clientFor()?.request("workspace/link", { primary, child: path });
       remotePickerLinkPrimaryRef.current = null;
-      await sess.refreshThreads();
-      await sess.refreshWorkspaces();
+      await sess.refreshThreads(isRemote ? slot : undefined);
+      await sess.refreshWorkspaces(isRemote ? slot : undefined);
       return;
     }
-    await clientRef.current?.request("workspace/add", { path });
-    await sess.refreshWorkspaces();
+    let client = clientFor();
+    if (client === null && isRemote && ensureSlotConnected) {
+      await ensureSlotConnected(slot);
+      client = clientFor();
+    }
+    await client?.request("workspace/add", { path });
+    if (isRemote) {
+      await onRemoteWorkspaceAdded?.(slot, path);
+      onExpandWorkspace?.(remoteWorkspaceKey(slot, path));
+      focusSlot?.(slot);
+      await sess.refreshWorkspaces(slot);
+      await sess.refreshThreads(slot);
+    } else {
+      await sess.refreshWorkspaces();
+    }
+    const slotArg = isRemote ? slot : undefined;
     // 草稿提交在等目录：把选中路径交回调用方，不在此处另起草稿/会话。
     const resolver = pendingDirPickRef.current;
     if (resolver) {
@@ -520,11 +591,13 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
       return;
     }
     if (onWorkspaceBrowsed) {
-      onWorkspaceBrowsed(path);
+      if (slotArg === undefined) onWorkspaceBrowsed(path);
+      else onWorkspaceBrowsed(path, slotArg);
       return;
     }
     if (onEnterDraft) {
-      onEnterDraft(path);
+      if (slotArg === undefined) onEnterDraft(path);
+      else onEnterDraft(path, slotArg);
       return;
     }
     await newThread(path);
@@ -981,6 +1054,7 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     changeThreadEffort,
     removeWorkspace,
     browseWorkspace: onBrowse,
+    browseRemoteServer,
     selectRemoteDir,
     closeRemotePicker,
     onNew,

@@ -44,6 +44,8 @@ interface Harness {
   bumpNavRev: ReturnType<typeof vi.fn>;
   closeTrace: ReturnType<typeof vi.fn>;
   ensureDraftCwd: ReturnType<typeof vi.fn>;
+  focusSlot: ReturnType<typeof vi.fn>;
+  ensureSlotConnected: ReturnType<typeof vi.fn>;
   request: ReturnType<typeof vi.fn>;
 }
 
@@ -56,6 +58,7 @@ function makeHarness(
     initialDraft?: DraftThread | null;
     slot?: Slot;
     client?: RpcClient | null;
+    workspacesBySlot?: Partial<Record<Slot, Workspace[]>>;
   } = {},
 ): Harness {
   const store = new ThreadStore();
@@ -93,13 +96,23 @@ function makeHarness(
     ? ({ request } as unknown as RpcClient)
     : overrides.client;
   const ensureDraftCwd = vi.fn(async () => null as string | null);
+  const activeSlotRef = { current: overrides.slot ?? LOCAL_SLOT };
+  const focusSlot = vi.fn((slot: Slot) => {
+    activeSlotRef.current = slot;
+  });
+  const ensureSlotConnected = vi.fn(async () => null);
 
   const deps: UseDraftThreadLifecycleDeps = {
-    activeSlotRef: { current: overrides.slot ?? LOCAL_SLOT },
+    activeSlotRef,
     clientRef: { current: client },
     current: overrides.current ?? null,
     draftThreadRef,
     ensureDraftCwdRef: { current: ensureDraftCwd },
+    focusSlot,
+    ensureSlotConnected,
+    workspacesForSlot: (slot) =>
+      overrides.workspacesBySlot?.[slot] ??
+      (slot === (overrides.slot ?? LOCAL_SLOT) ? (overrides.workspaces ?? []) : []),
     sess: {
       workspaces: overrides.workspaces ?? [],
       setCurrentId,
@@ -138,6 +151,8 @@ function makeHarness(
     bumpNavRev,
     closeTrace,
     ensureDraftCwd,
+    focusSlot,
+    ensureSlotConnected,
     request,
   };
 }
@@ -199,6 +214,7 @@ describe("useDraftThreadLifecycle", () => {
       act(() => result.current.enterDraftThread());
 
       expect(h.draftThreadRef.current).toEqual({
+        slot: LOCAL_SLOT,
         cwd: "/remembered",
         mode: "yolo",
         modelRef: "model-ref",
@@ -639,6 +655,7 @@ describe("useDraftThreadLifecycle", () => {
 
       act(() => result.current.enterDraftThread());
       expect(h.draftThreadRef.current).toEqual({
+        slot: LOCAL_SLOT,
         cwd: "/w",
         mode: "normal",
         modelRef: null,
@@ -690,6 +707,7 @@ describe("useDraftThreadLifecycle", () => {
       act(() => result.current.enterDraftThread());
 
       expect(h.draftThreadRef.current).toEqual({
+        slot: LOCAL_SLOT,
         cwd: "/w",
         mode: "yolo",
         modelRef: "claude",
@@ -824,6 +842,7 @@ describe("useDraftThreadLifecycle", () => {
       act(() => result.current.enterDraftThread());
 
       expect(h.draftThreadRef.current).toEqual({
+        slot: LOCAL_SLOT,
         cwd: "/alive",
         mode: "yolo",
         modelRef: "m1",
@@ -975,6 +994,7 @@ describe("useDraftThreadLifecycle", () => {
       act(() => result.current.adoptBrowsedWorkspace("/picked"));
 
       expect(h.draftThreadRef.current).toEqual({
+        slot: LOCAL_SLOT,
         cwd: "/picked",
         mode: "yolo",
         modelRef: "model-b",
@@ -1045,6 +1065,7 @@ describe("useDraftThreadLifecycle", () => {
       act(() => result.current.adoptBrowsedWorkspace("/picked"));
 
       expect(h.draftThreadRef.current).toEqual({
+        slot: LOCAL_SLOT,
         cwd: "/picked",
         mode: "yolo",
         modelRef: "m1",
@@ -1103,5 +1124,83 @@ describe("useDraftThreadLifecycle", () => {
       });
       expect(readDefaults(LOCAL_SLOT).cwd).toBe("/picked");
     });
+  });
+});
+
+describe("useDraftThreadLifecycle remote slots", () => {
+  it("enterDraftThread(slot) carries slot, aligns active slot and uses that slot's defaults/workspaces", () => {
+    localStorage.setItem(
+      DEFAULTS_KEY("remote-a"),
+      JSON.stringify({ cwd: "/srv/a", mode: "yolo" }),
+    );
+    const h = makeHarness({
+      slot: LOCAL_SLOT,
+      workspacesBySlot: {
+        "remote-a": [{ path: "/srv/a", exists: true }],
+      },
+    });
+    const { result } = renderHook(() => useDraftThreadLifecycle(h.deps));
+
+    act(() => result.current.enterDraftThread(undefined, "remote-a"));
+
+    expect(h.focusSlot).toHaveBeenCalledWith("remote-a");
+    expect(h.deps.activeSlotRef.current).toBe("remote-a");
+    expect(h.ensureSlotConnected).toHaveBeenCalledWith("remote-a");
+    expect(h.draftThreadRef.current).toMatchObject({
+      slot: "remote-a",
+      cwd: "/srv/a",
+      mode: "yolo",
+    });
+  });
+
+  it("changeDraftWorkspace(cwd, slot) updates draft slot and remembers defaults on that slot", () => {
+    const h = makeHarness({
+      initialDraft: {
+        slot: LOCAL_SLOT,
+        cwd: "/old",
+        mode: "normal",
+        modelRef: null,
+        reasoningEffort: null,
+        text: "keep",
+        links: [],
+      },
+    });
+    const { result } = renderHook(() => useDraftThreadLifecycle(h.deps));
+
+    act(() => result.current.changeDraftWorkspace("/srv/new", "remote-a"));
+
+    expect(h.focusSlot).toHaveBeenCalledWith("remote-a");
+    expect(h.draftThreadRef.current).toMatchObject({
+      slot: "remote-a",
+      cwd: "/srv/new",
+      text: "keep",
+    });
+    expect(readDefaults("remote-a")).toMatchObject({ cwd: "/srv/new" });
+    expect(readDefaults(LOCAL_SLOT)).toBeNull();
+  });
+
+  it("adoptBrowsedWorkspace(cwd, slot) switches an existing draft to the remote slot", () => {
+    const h = makeHarness({
+      initialDraft: {
+        slot: LOCAL_SLOT,
+        cwd: "/old",
+        mode: "normal",
+        modelRef: null,
+        reasoningEffort: null,
+        text: "hello",
+        links: [],
+      },
+    });
+    const { result } = renderHook(() => useDraftThreadLifecycle(h.deps));
+
+    act(() => result.current.adoptBrowsedWorkspace("/srv/picked", "remote-a"));
+
+    expect(h.focusSlot).toHaveBeenCalledWith("remote-a");
+    expect(h.draftThreadRef.current).toMatchObject({
+      slot: "remote-a",
+      cwd: "/srv/picked",
+      text: "hello",
+    });
+    expect(readDefaults("remote-a")).toMatchObject({ cwd: "/srv/picked" });
   });
 });

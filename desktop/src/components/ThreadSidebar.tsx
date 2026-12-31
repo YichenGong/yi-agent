@@ -56,6 +56,9 @@ import type { UpdaterState } from "../lib/appUpdater";
 import { TAG_DOT_CLASS, TAG_IDS, isValidTagId, tagLabel, type TagId } from "../lib/threadTags";
 import { useOptionalWorkspaceActions } from "../contexts/WorkspaceActionsContext";
 import { buildThreadMenuState, resolveContextMenuTargets } from "../lib/threadContextMenu";
+import { LOCAL_SLOT, type Slot } from "../lib/slots";
+import type { EnvironmentServer, StatusRow } from "../hooks/useRemoteEnvironments";
+import type { UnifiedWorkspace } from "../lib/unifiedWorkspace";
 import { useI18n } from "../lib/i18n";
 import { isMacOS, isTauriRuntime, modKeyLabel } from "../lib/platform";
 import { t as translate } from "../lib/i18n";
@@ -399,6 +402,20 @@ export const ThreadSidebar = memo(function ThreadSidebar({
   onCollapseSidebar,
   onRefresh,
   refreshOffline = false,
+  unifiedWorkspaces = [],
+  remoteEnabled = false,
+  environmentServers = [],
+  environmentStatuses = {},
+  groupsBySlot,
+  activeSlot,
+  onConnectRemoteWorkspace,
+  onRetryRemoteConnect,
+  onTrustRemoteHost,
+  onOpenRemoteSettings,
+  onBrowseRemoteServer,
+  onDisconnectRemoteServer,
+  onRemoveRemoteWorkspace,
+  expandWorkspaceRequest = null,
 }: {
   groups: WorkspaceGroup[];
   /** Recent dirs for the New-thread dropdown. */
@@ -415,7 +432,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
    * 快照）取并集；缺省按空集处理，既有用法行为不变。
    */
   clientInterrupted?: ReadonlySet<string>;
-  onSelect?: (id: string) => void;
+  onSelect?: (id: string, opts?: { slot?: Slot }) => void;
   onRename?: (id: string, title: string) => void;
   onDelete?: (id: string) => void;
   onFork?: (id: string) => void;
@@ -457,7 +474,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
   /** 已解析的标签显示名（6 键齐全，由 App 经 `resolveTagNames` 得到）。 */
   tagNames: Record<TagId, string>;
   /** No cwd → App opens the picker; with cwd → create in that dir. */
-  onNew?: (cwd?: string) => void;
+  onNew?: (cwd?: string, slot?: Slot) => void;
   onRemoveWorkspace?: (cwd: string) => void;
   /** Open the native folder picker (App adds the dir + creates a thread). */
   onBrowse?: () => void;
@@ -524,6 +541,34 @@ export const ThreadSidebar = memo(function ThreadSidebar({
   onRefresh?: () => Promise<boolean>;
   /** 移动端下拉刷新时的离线标记；为 true 时不触发 onRefresh 并短暂提示未连接。 */
   refreshOffline?: boolean;
+  /** 本机 + 远程合并后的统一工作区视图模型（spec §3.3）：远程工作区由它驱动。 */
+  unifiedWorkspaces?: UnifiedWorkspace[];
+  /** 远端环境总闸；关闭时侧栏零远程 UI（不渲染远程工作区、`+` 菜单不展开）。 */
+  remoteEnabled?: boolean;
+  /** 已配置的远端服务器（`+` 菜单按它们逐台列「从 <label> 选择文件夹…」）。 */
+  environmentServers?: EnvironmentServer[];
+  /** 服务器 id → 状态行（兜底读 lastError / errorCode / stage）。 */
+  environmentStatuses?: Record<string, StatusRow>;
+  /** 按槽位的会话列表（远程工作区按 `serverId` 取行）。缺省时远程工作区只显示状态。 */
+  groupsBySlot?: Record<string, WorkspaceGroup[]>;
+  /** 当前活动槽位：本机槽位之外的选会话必须带 `{ slot }` 才能路由到那台机器。 */
+  activeSlot?: Slot;
+  /** 展开未连接的远程工作区时按需建连（`ensureSlotConnected`）。 */
+  onConnectRemoteWorkspace?: (serverId: Slot) => void;
+  /** 远程连接失败时的「重试」（`ensureSlotConnected`）。 */
+  onRetryRemoteConnect?: (serverId: Slot) => void;
+  /** 「信任主机指纹」（仅 `errorCode === "host_key_untrusted"` 时显示）。 */
+  onTrustRemoteHost?: (serverId: Slot) => void;
+  /** 跳转 设置 → 远程；`autoOpenAddForm` 表示自动展开新增服务器表单。 */
+  onOpenRemoteSettings?: (autoOpenAddForm?: boolean) => void;
+  /** 从 `+` 菜单为某台服务器选择文件夹（打开绑定该服务器的 RemoteDirPicker）。 */
+  onBrowseRemoteServer?: (serverId: Slot) => void;
+  /** 断开某台远程服务器的连接（`remote_disconnect`）。 */
+  onDisconnectRemoteServer?: (serverId: Slot) => void;
+  /** 从列表移除某台服务器上的远程工作区（`remote_workspace_remove`）。 */
+  onRemoveRemoteWorkspace?: (serverId: Slot, path: string) => void;
+  /** 外部请求展开某个工作区（按 `ws.key`，如远端目录选择器选定后自动展开）。 */
+  expandWorkspaceRequest?: { key: string; nonce: number } | null;
 }) {
   /**
    * 动作表的来源次序：显式 prop 优先，缺省回落到 `WorkspaceActionsContext`。
@@ -573,6 +618,17 @@ export const ThreadSidebar = memo(function ThreadSidebar({
   const onAddKanban = onAddKanbanProp ?? ctxActions?.onAddKanban;
   const onRemoveKanban = onRemoveKanbanProp ?? ctxActions?.onRemoveKanban;
   const onOpenSettings = onOpenSettingsProp ?? ctxActions?.onOpenSettings ?? NOOP;
+  // `onNew(cwd, slot?)`：本地菜单仍只传 cwd（既有行为不变）；远程工作区传 slot。
+  const onNewWithSlot = onNew as (cwd?: string, slot?: Slot) => void;
+  // 选会话的槽位感知包装：本机槽位且宿主未传 `activeSlot`（旧单测）时只传 id，
+  // 保持既有 `onSelect(id)` 断言不变；否则带上 `{ slot }` 走隐式槽位路由。
+  const selectThreadInSlot = (id: string, slot: Slot): void => {
+    if (slot === LOCAL_SLOT && activeSlot === undefined) {
+      (onSelect as (id: string) => void)(id);
+      return;
+    }
+    (onSelect as (id: string, opts?: { slot?: Slot }) => void)(id, { slot });
+  };
   const onLinkFolder = onLinkFolderProp ?? ctxActions?.onLinkFolder ?? NOOP;
   const onUnlinkFolder = onUnlinkFolderProp ?? ctxActions?.onUnlinkFolder ?? NOOP;
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -771,8 +827,14 @@ export const ThreadSidebar = memo(function ThreadSidebar({
   // Remove any lingering document listeners if we unmount mid-drag.
   useEffect(() => () => cleanupDrag.current?.(), []);
 
+  // 远程工作区的右键菜单（按 `ws.key`）与 `+` 菜单的开合。
+  const [remoteMenuKey, setRemoteMenuKey] = useState<string | null>(null);
+  const [addMenuOpen, setAddMenuOpen] = useState(false);
+
   const closeMenus = useCallback(() => {
     setMenu(null);
+    setRemoteMenuKey(null);
+    setAddMenuOpen(false);
   }, []);
 
   // 长按 → 打开对应菜单。落点判定复用 sidebarPress 的标记属性；桌面端 enabled=false
@@ -895,6 +957,13 @@ export const ThreadSidebar = memo(function ThreadSidebar({
       return next;
     });
   };
+
+  // 外部请求展开某工作区（如远端目录选择器选定后自动展开该远程工作区）。
+  useEffect(() => {
+    if (expandWorkspaceRequest === null) return;
+    expandWorkspace(expandWorkspaceRequest.key);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- expandWorkspace 身份每次渲染都变，只按请求 nonce 触发
+  }, [expandWorkspaceRequest]);
 
   /** 工作区被显式移除时清掉它的展开记录，避免同名路径重新加入时带着过时状态。 */
   const forgetWorkspaceExpansion = (ws: string) => {
@@ -1463,6 +1532,8 @@ export const ThreadSidebar = memo(function ThreadSidebar({
        * 置顶与否、拖拽语义、选中逻辑一概不变——它仍是一条普通会话。
        */
       isLead?: boolean;
+      /** 该会话所属槽位（远程工作区里的会话带服务器 id，选中时据此路由）。 */
+      slot?: Slot;
     } = {},
   ) => {
     const active = thread.thread_id === currentId;
@@ -1590,7 +1661,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
             setSelectionAnchor(null);
             return;
           }
-          onSelect(thread.thread_id);
+          selectThreadInSlot(thread.thread_id, opts.slot ?? LOCAL_SLOT);
         }}
         onContextMenu={(e) => {
           // 桌面端打标签的入口：右键会话行打开与手机长按**同一份**菜单。
@@ -2161,30 +2232,88 @@ export const ThreadSidebar = memo(function ThreadSidebar({
             </svg>
           </button>
         )}
-        {/* 复用既有的 `onBrowse`（原生目录选择器）：不新增功能，只是把入口从
-            新建下拉里的「Browse…」提到标题行。 */}
-        <button
-          type="button"
-          data-sidebar-add-workspace=""
-          aria-label={t("sidebar.addWorkspace")}
-          title={t("sidebar.addWorkspace")}
-          onClick={onBrowse}
-          className="flex size-7 items-center justify-center rounded-md text-fg-subtle transition-colors hover:bg-raised/70 hover:text-fg"
-        >
-          <svg
-            viewBox="0 0 16 16"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.4"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            className="size-3.5"
-            aria-hidden="true"
+        {/* `remoteEnabled === false`：保持原单点弹本地目录对话框；打开远端总闸
+            后改为轻量菜单（本机文件夹 / 各服务器的远端文件夹 / 管理远程服务器）。 */}
+        <div className="relative">
+          <button
+            type="button"
+            data-sidebar-add-workspace=""
+            aria-label={t("sidebar.addWorkspace")}
+            aria-haspopup={remoteEnabled ? "menu" : undefined}
+            aria-expanded={remoteEnabled ? addMenuOpen : undefined}
+            title={t("sidebar.addWorkspace")}
+            onClick={remoteEnabled ? () => setAddMenuOpen((v) => !v) : onBrowse}
+            className="flex size-7 items-center justify-center rounded-md text-fg-subtle transition-colors hover:bg-raised/70 hover:text-fg"
           >
-            <path d="M2 4.25A1.25 1.25 0 0 1 3.25 3h2.8a1.25 1.25 0 0 1 .94.43l.76.87c.19.22.46.35.75.35h4.25A1.25 1.25 0 0 1 14 5.9v5.85A1.25 1.25 0 0 1 12.75 13h-9.5A1.25 1.25 0 0 1 2 11.75v-7.5Z" />
-            <path d="M8 6.8v3.6M6.2 8.6h3.6" />
-          </svg>
-        </button>
+            <svg
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className="size-3.5"
+              aria-hidden="true"
+            >
+              <path d="M2 4.25A1.25 1.25 0 0 1 3.25 3h2.8a1.25 1.25 0 0 1 .94.43l.76.87c.19.22.46.35.75.35h4.25A1.25 1.25 0 0 1 14 5.9v5.85A1.25 1.25 0 0 1 12.75 13h-9.5A1.25 1.25 0 0 1 2 11.75v-7.5Z" />
+              <path d="M8 6.8v3.6M6.2 8.6h3.6" />
+            </svg>
+          </button>
+          {remoteEnabled && (
+            <Popover open={addMenuOpen} onClose={closeMenus}>
+              <div
+                role="menu"
+                data-sidebar-add-menu=""
+                className="absolute top-8 right-0 z-30 min-w-[200px] rounded-md border border-line-strong bg-raised py-1 shadow-xl"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-sidebar-add-local=""
+                  onClick={() => {
+                    closeMenus();
+                    onBrowse();
+                  }}
+                  className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised/80"
+                >
+                  {t("sidebar.addLocalFolder")}
+                </button>
+                {environmentServers.map((server) => (
+                  <button
+                    key={server.id}
+                    type="button"
+                    role="menuitem"
+                    data-sidebar-add-remote={server.id}
+                    onClick={() => {
+                      closeMenus();
+                      onBrowseRemoteServer?.(server.id);
+                    }}
+                    className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised/80"
+                  >
+                    {t("sidebar.browseRemoteServer", {
+                      label: server.label?.trim() || server.host,
+                    })}
+                  </button>
+                ))}
+                {environmentServers.length > 0 && (
+                  <div className="my-1 border-t border-line/70" />
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-sidebar-manage-remote=""
+                  onClick={() => {
+                    closeMenus();
+                    onOpenRemoteSettings?.(false);
+                  }}
+                  className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised/80"
+                >
+                  {t("sidebar.manageRemoteServers")}
+                </button>
+              </div>
+            </Popover>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -2242,6 +2371,243 @@ export const ThreadSidebar = memo(function ThreadSidebar({
       </div>
     </div>
   );
+
+  /** 远程工作区（`kind === "remote"`，仅在远端总闸打开时出现）。 */
+  const remoteNodes = useMemo<Extract<UnifiedWorkspace, { kind: "remote" }>[]>(
+    () =>
+      remoteEnabled
+        ? unifiedWorkspaces.filter(
+            (w): w is Extract<UnifiedWorkspace, { kind: "remote" }> => w.kind === "remote",
+          )
+        : [],
+    [remoteEnabled, unifiedWorkspaces],
+  );
+
+  /**
+   * 渲染一个远程工作区节点（spec §5.2）。
+   *
+   * 折叠箭头 + 远程图标 + 目录名 + 服务器标签徽标 + 状态点。未连接时展开即按需
+   * 建连，并在展开区展示内联状态行（连接中 / 安装中 / 失败 + 重试 / 信任主机 /
+   * 打开远程设置）。已连接时渲染该服务器上这个目录的会话行。
+   */
+  const renderRemoteWorkspaceNode = (
+    ws: Extract<UnifiedWorkspace, { kind: "remote" }>,
+  ) => {
+    const isCollapsed = searching ? false : !expanded.has(ws.key);
+    const menuOpen = remoteMenuKey === ws.key;
+    const statusRow = environmentStatuses[ws.serverId];
+    const state = ws.connectionState;
+    const lastError = ws.lastError ?? statusRow?.lastError ?? null;
+    const errorCode = ws.errorCode ?? statusRow?.errorCode ?? null;
+    const isConnected = state === "connected";
+    const dotClass =
+      state === "connected"
+        ? "bg-emerald-400"
+        : state === "error"
+          ? "bg-red-400"
+          : state === "disconnected"
+            ? "bg-fg-faint"
+            : "bg-blue-400";
+    const dotTitle =
+      state === "connected"
+        ? t("env.dot.connected")
+        : state === "error"
+          ? t("env.dot.error")
+          : state === "disconnected"
+            ? t("env.dot.offline")
+            : t("env.dot.busy");
+    const threads = (groupsBySlot?.[ws.serverId] ?? [])
+      .filter((g) => g.workspace === ws.path)
+      .flatMap((g) => g.threads);
+    return (
+      <div key={ws.key} className="relative">
+        <div
+          data-remote-workspace={ws.key}
+          tabIndex={0}
+          aria-haspopup="menu"
+          aria-expanded={menuOpen}
+          aria-label={t("sidebar.remoteWorkspaceAria", {
+            label: ws.serverLabel,
+            name: basename(ws.path),
+          })}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            closeMenus();
+            setRemoteMenuKey(ws.key);
+          }}
+          onKeyDown={(e) => {
+            if (e.target !== e.currentTarget) return;
+            if (e.key !== "Enter" && e.key !== " ") return;
+            e.preventDefault();
+            setRemoteMenuKey((cur) => (cur === ws.key ? null : ws.key));
+          }}
+          className="mx-1 flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-[15px] font-medium text-fg hover:bg-raised/60 focus:bg-raised/60 focus:outline-none"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              if (isCollapsed && !isConnected) {
+                onConnectRemoteWorkspace?.(ws.serverId);
+              }
+              toggleCollapse(ws.key);
+            }}
+            disabled={searching}
+            aria-label={isCollapsed ? t("sidebar.expand") : t("sidebar.collapse")}
+            title={isCollapsed ? t("sidebar.expand") : t("sidebar.collapse")}
+            className="shrink-0 px-0.5 text-fg-subtle hover:text-fg-muted"
+          >
+            {isCollapsed ? "▸" : "▾"}
+          </button>
+          <svg
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.4"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+            data-remote-workspace-icon=""
+            className={`size-4 shrink-0 ${ws.exists ? "text-fg-subtle" : "text-fg-faint"}`}
+          >
+            <rect x="2" y="2.5" width="12" height="5" rx="1.2" />
+            <rect x="2" y="8.5" width="12" height="5" rx="1.2" />
+            <path d="M4.5 5h.01M4.5 11h.01" />
+          </svg>
+          <div
+            className={`min-w-0 flex-1 truncate ${
+              ws.exists ? "text-fg" : "text-fg-faint"
+            }`}
+            title={`${ws.serverHost}:${ws.path}`}
+          >
+            {basename(ws.path)}
+            {!ws.exists && ` ${t("sidebar.missing")}`}
+          </div>
+          <span
+            data-remote-server-badge=""
+            className="max-w-[110px] shrink-0 truncate rounded bg-raised px-1.5 py-0.5 text-[10px] font-normal text-fg-subtle"
+          >
+            {ws.serverLabel}
+          </span>
+          <span
+            data-remote-status-dot=""
+            data-status={state}
+            title={dotTitle}
+            aria-label={dotTitle}
+            className={`size-2 shrink-0 rounded-full ${dotClass}`}
+          />
+        </div>
+        <Popover open={menuOpen} onClose={closeMenus}>
+          <div
+            role="menu"
+            data-remote-menu=""
+            className="absolute top-7 left-4 z-20 rounded-md border border-line-strong bg-raised py-1 shadow-xl"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              data-remote-menu-new=""
+              onClick={() => {
+                closeMenus();
+                onNewWithSlot(ws.path, ws.slot);
+              }}
+              className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
+            >
+              {t("sidebar.newThreadHere")}
+            </button>
+            {(state === "connected" || state === "connecting") && (
+              <button
+                type="button"
+                role="menuitem"
+                data-remote-menu-disconnect=""
+                onClick={() => {
+                  closeMenus();
+                  onDisconnectRemoteServer?.(ws.serverId);
+                }}
+                className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
+              >
+                {t("sidebar.disconnectServer")}
+              </button>
+            )}
+            <button
+              type="button"
+              role="menuitem"
+              data-remote-menu-remove=""
+              onClick={() => {
+                closeMenus();
+                onRemoveRemoteWorkspace?.(ws.serverId, ws.path);
+                forgetWorkspaceExpansion(ws.key);
+              }}
+              className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
+            >
+              {t("sidebar.removeFromList")}
+            </button>
+          </div>
+        </Popover>
+        {!isCollapsed && !isConnected && (
+          <div
+            data-remote-status-row={
+              state === "error" ? "error" : state === "installing" ? "installing" : "connecting"
+            }
+            className="mx-1 ml-7 flex flex-col gap-1 rounded-lg px-2 py-1.5 text-xs text-fg-subtle"
+          >
+            {state === "error" ? (
+              <>
+                <span className="min-w-0 truncate" title={lastError ?? undefined}>
+                  {lastError
+                    ? t("sidebar.remoteError", { error: lastError })
+                    : t("sidebar.remoteErrorGeneric")}
+                </span>
+                <div className="flex flex-wrap items-center gap-1">
+                  <button
+                    type="button"
+                    data-remote-retry=""
+                    onClick={() => onRetryRemoteConnect?.(ws.serverId)}
+                    className="rounded border border-line-strong px-1.5 py-0.5 text-[11px] text-fg hover:bg-raised"
+                  >
+                    {t("sidebar.remoteRetry")}
+                  </button>
+                  {errorCode === "host_key_untrusted" && (
+                    <button
+                      type="button"
+                      data-remote-trust-host=""
+                      onClick={() => onTrustRemoteHost?.(ws.serverId)}
+                      className="rounded border border-line-strong px-1.5 py-0.5 text-[11px] text-fg hover:bg-raised"
+                    >
+                      {t("sidebar.remoteTrustHost")}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    data-remote-open-settings=""
+                    onClick={() => onOpenRemoteSettings?.(false)}
+                    className="rounded border border-line-strong px-1.5 py-0.5 text-[11px] text-fg hover:bg-raised"
+                  >
+                    {t("sidebar.remoteOpenSettings")}
+                  </button>
+                </div>
+              </>
+            ) : state === "installing" ? (
+              <span>
+                {t("sidebar.remoteInstalling", { label: ws.serverLabel })}
+                {ws.stage ? ` · ${ws.stage}` : ""}
+              </span>
+            ) : (
+              <span>{t("sidebar.remoteConnecting", { label: ws.serverLabel })}</span>
+            )}
+          </div>
+        )}
+        {!isCollapsed &&
+          isConnected &&
+          threads.map((thread) =>
+            renderThread(thread, {
+              rowAttr: "group",
+              indentLevel: 0,
+              slot: ws.slot,
+            }),
+          )}
+      </div>
+    );
+  };
 
   /**
    * 渲染一个目录分组节点。`indent === 0` 是主根（顶层组头，功能齐全）；`indent === 1`
@@ -2746,6 +3112,14 @@ export const ThreadSidebar = memo(function ThreadSidebar({
           <div className="space-y-2 [&>*+*]:border-t [&>*+*]:border-line">
             {nested.top.map(({ group: g, children }) => renderGroupNode(g, children, 0))}
           </div>
+          {remoteNodes.length > 0 && (
+            <div
+              data-remote-workspaces=""
+              className="mt-2 space-y-2 [&>*+*]:border-t [&>*+*]:border-line"
+            >
+              {remoteNodes.map((ws) => renderRemoteWorkspaceNode(ws))}
+            </div>
+          )}
         </div>
       </div>
       {selectionBar}

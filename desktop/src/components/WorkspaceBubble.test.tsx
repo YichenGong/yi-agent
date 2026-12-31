@@ -3,6 +3,8 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import { render, screen, fireEvent, cleanup } from "@testing-library/react";
 import { I18nProvider } from "../lib/i18n";
 import type { Workspace } from "../lib/protocol";
+import type { UnifiedWorkspace } from "../lib/unifiedWorkspace";
+import type { EnvironmentServer } from "../hooks/useRemoteEnvironments";
 import { WorkspaceBubble } from "./WorkspaceBubble";
 
 afterEach(cleanup);
@@ -23,6 +25,12 @@ function renderBubble(props: Partial<Parameters<typeof WorkspaceBubble>[0]> = {}
         onSelect={onSelect}
         onBrowse={onBrowse}
         disabled={props.disabled}
+        remoteEnabled={props.remoteEnabled}
+        remoteServers={props.remoteServers}
+        unifiedWorkspaces={props.unifiedWorkspaces}
+        activeSlot={props.activeSlot}
+        onBrowseRemoteServer={props.onBrowseRemoteServer}
+        onManageRemoteServers={props.onManageRemoteServers}
       />
     </I18nProvider>,
   );
@@ -108,5 +116,132 @@ describe("WorkspaceBubble", () => {
     const classes = screen.getByRole("menu").className.split(/\s+/);
     expect(classes).toContain("max-h-[min(20rem,60vh)]");
     expect(classes).toContain("overflow-y-auto");
+  });
+
+  it("renders remote workspaces with a server badge and selects them with the server id", () => {
+    const servers: EnvironmentServer[] = [
+      { id: "gpu-1", label: "GPU 服务器", host: "dev@gpu", workspaces: ["/srv/gpu"] },
+    ];
+    const unified: UnifiedWorkspace[] = [
+      {
+        kind: "local",
+        key: "/Users/alice/projects/alpha",
+        slot: "local",
+        path: "/Users/alice/projects/alpha",
+        exists: true,
+      },
+      {
+        kind: "remote",
+        key: "remote:gpu-1:/srv/gpu",
+        slot: "gpu-1",
+        serverId: "gpu-1",
+        serverLabel: "GPU 服务器",
+        serverHost: "dev@gpu",
+        path: "/srv/gpu",
+        exists: true,
+        connectionState: "connected",
+      },
+    ];
+    const onSelect = vi.fn();
+    renderBubble({
+      remoteEnabled: true,
+      remoteServers: servers,
+      unifiedWorkspaces: unified,
+      onSelect,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "选择工作区" }));
+
+    const remoteItem = screen.getByRole("menuitemradio", { name: /gpu/ });
+    expect(remoteItem.textContent).toContain("GPU 服务器");
+    // Server badge marks the remote item so it cannot be confused with a local path.
+    expect(remoteItem.querySelector("[data-remote-server-badge]")?.textContent).toBe(
+      "GPU 服务器",
+    );
+
+    fireEvent.click(remoteItem);
+    expect(onSelect).toHaveBeenCalledWith("/srv/gpu", "gpu-1");
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("shows the remote badge on the trigger when the draft workspace is remote", () => {
+    const unified: UnifiedWorkspace[] = [
+      {
+        kind: "remote",
+        key: "remote:gpu-1:/srv/gpu",
+        slot: "gpu-1",
+        serverId: "gpu-1",
+        serverLabel: "GPU 服务器",
+        serverHost: "dev@gpu",
+        path: "/srv/gpu",
+        exists: true,
+        connectionState: "connected",
+      },
+    ];
+    renderBubble({
+      cwd: "/srv/gpu",
+      workspaces: [],
+      unifiedWorkspaces: unified,
+      activeSlot: "gpu-1",
+      remoteEnabled: true,
+      remoteServers: [
+        { id: "gpu-1", label: "GPU 服务器", host: "dev@gpu", workspaces: ["/srv/gpu"] },
+      ],
+    });
+    const trigger = screen.getByRole("button", { name: "选择工作区" });
+    expect(trigger.textContent).toContain("gpu");
+    expect(trigger.querySelector("[data-remote-server-badge]")?.textContent).toBe(
+      "GPU 服务器",
+    );
+  });
+
+  it("offers Add remote workspace when remote is enabled with no servers", () => {
+    const onManageRemoteServers = vi.fn();
+    renderBubble({
+      remoteEnabled: true,
+      remoteServers: [],
+      onManageRemoteServers,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "选择工作区" }));
+    const item = screen.getByRole("menuitem", { name: "添加远程工作区…" });
+    fireEvent.click(item);
+    expect(onManageRemoteServers).toHaveBeenCalledWith(true);
+  });
+
+  it("lists a folder picker entry per server plus manage servers", () => {
+    const onBrowseRemoteServer = vi.fn();
+    const onManageRemoteServers = vi.fn();
+    renderBubble({
+      remoteEnabled: true,
+      remoteServers: [
+        { id: "gpu-1", label: "GPU 服务器", host: "dev@gpu", workspaces: [] },
+        { id: "cpu-2", label: "CPU 服务器", host: "dev@cpu", workspaces: [] },
+      ],
+      onBrowseRemoteServer,
+      onManageRemoteServers,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "选择工作区" }));
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "从 GPU 服务器 选择文件夹…" }));
+    expect(onBrowseRemoteServer).toHaveBeenCalledWith("gpu-1");
+
+    fireEvent.click(screen.getByRole("button", { name: "选择工作区" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "从 CPU 服务器 选择文件夹…" }));
+    expect(onBrowseRemoteServer).toHaveBeenCalledWith("cpu-2");
+
+    fireEvent.click(screen.getByRole("button", { name: "选择工作区" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "管理远程服务器…" }));
+    expect(onManageRemoteServers).toHaveBeenCalledWith(false);
+  });
+
+  it("renders no remote options when remote is disabled", () => {
+    renderBubble({
+      remoteEnabled: false,
+      remoteServers: [{ id: "gpu-1", label: "GPU 服务器", host: "dev@gpu", workspaces: [] }],
+      onManageRemoteServers: vi.fn(),
+      onBrowseRemoteServer: vi.fn(),
+    });
+    fireEvent.click(screen.getByRole("button", { name: "选择工作区" }));
+    expect(screen.queryByRole("menuitem", { name: /远程/ })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: /GPU 服务器/ })).toBeNull();
   });
 });

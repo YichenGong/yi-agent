@@ -124,6 +124,9 @@ export function useSlotSwitching({
             created = client;
           }
           await handshakeRef.current(client);
+          // 若该槽位此刻已是活动槽位（如草稿先 focusSlot 再 ensure），把
+          // `clientRef` 对齐到刚建好的连接；否则它仍停在 null，首条消息发不出去。
+          if (slot === activeSlotRef.current) syncActiveClientRef.current();
           // 只刷新该槽位自己的两份列表；不碰其他槽位、不改活动槽位。
           await Promise.all([
             sess.refreshWorkspaces(slot),

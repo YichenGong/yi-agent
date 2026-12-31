@@ -108,7 +108,9 @@ export function useWorkspaceActions({
   const { selectThread } = selection;
 
   const impl: WorkspaceActions = {
-    onSelect: selectThread,
+    onSelect: (id, opts) => {
+      void selectThread(id, opts);
+    },
     onRename: renameThread,
     onDelete: deleteThread,
     onFork: (id) => void forkThread(id),
@@ -150,7 +152,10 @@ export function useWorkspaceActions({
   // 逐字段包装，只为让 Context value 的身份稳定在首帧；读值一律走 ref。
   return useMemo<WorkspaceActions>(
     () => ({
-      onSelect: (id) => implRef.current.onSelect(id),
+      onSelect: (id, opts) =>
+        opts === undefined
+          ? implRef.current.onSelect(id)
+          : implRef.current.onSelect(id, opts),
       onRename: (id, title) => implRef.current.onRename(id, title),
       onDelete: (id) => implRef.current.onDelete(id),
       onFork: (id) => implRef.current.onFork(id),
@@ -174,7 +179,10 @@ export function useWorkspaceActions({
       onDeleteGroup: (workspace, groupId) =>
         implRef.current.onDeleteGroup(workspace, groupId),
       onError: (msg) => implRef.current.onError(msg),
-      onNew: (cwd) => implRef.current.onNew(cwd),
+      onNew: (cwd, slot) =>
+        slot === undefined
+          ? implRef.current.onNew(cwd)
+          : implRef.current.onNew(cwd, slot),
       onRemoveWorkspace: (cwd) => implRef.current.onRemoveWorkspace(cwd),
       onBrowse: () => implRef.current.onBrowse(),
       onOpenKanban: (cwd) => implRef.current.onOpenKanban?.(cwd),

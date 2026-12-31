@@ -19,6 +19,8 @@
 import { createContext, useContext } from "react";
 import type { ReactNode } from "react";
 import type { TagId } from "../lib/threadTags";
+import type { Slot } from "../lib/slots";
+import type { SelectThreadOptions } from "../hooks/useThreadSelection";
 
 /**
  * 动作表。
@@ -36,7 +38,11 @@ import type { TagId } from "../lib/threadTags";
  *   `updateGroup` / `setGroupMembers` / `deleteGroup` 都收 `workspace` 首参。
  */
 export interface WorkspaceActions {
-  onSelect: (id: string) => void;
+  /**
+   * 选中会话。第二参 `opts.slot` 为隐式槽位路由入口（spec §5.3）：侧栏在远程
+   * 工作区里点会话、或活动槽位不是本机时带上所属槽位；省略时保持旧行为。
+   */
+  onSelect: (id: string, opts?: SelectThreadOptions & { slot?: Slot }) => void;
   onRename: (id: string, title: string) => Promise<void> | void;
   onDelete: (id: string) => Promise<void> | void;
   onFork: (id: string) => Promise<void> | void;
@@ -73,8 +79,8 @@ export interface WorkspaceActions {
   ) => Promise<boolean>;
   onDeleteGroup: (workspace: string, groupId: string) => Promise<boolean>;
   onError: (msg: string) => void;
-  /** 无 cwd 时宿主弹目录选择器；带 cwd 时直接在该目录新建。 */
-  onNew: (cwd?: string) => Promise<void> | void;
+  /** 无 cwd 时宿主弹目录选择器；带 cwd 时直接在该目录新建（`slot` 指定所属槽位）。 */
+  onNew: (cwd?: string, slot?: Slot) => Promise<void> | void;
   onRemoveWorkspace: (cwd: string) => Promise<void> | void;
   onBrowse: () => Promise<void> | void;
   /**
