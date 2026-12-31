@@ -139,6 +139,61 @@ describe("RemoteSettings", () => {
     expect(screen.getByRole("button", { name: "连接" })).toBeTruthy();
   });
 
+  it("renders live install progress from app-server://status events", async () => {
+    const bus = fakeBus();
+    const { invoke } = fakeInvoke({
+      remote_enabled: true,
+      remote_list: { enabled: true, servers: [FOO] },
+      remote_status: { slots: { "build-box": { status: "connecting" } } },
+    });
+    render(<RemoteSettings invoke={invoke} listen={bus.listen} />);
+    await waitFor(() => expect(bus.events()).toContain("app-server://status/build-box"));
+
+    bus.emit("app-server://status/build-box", {
+      state: "installing",
+      stage: "uploading",
+      progress: {
+        transferredBytes: 6400000,
+        totalBytes: 15200000,
+        bytesPerSec: 327680,
+        resumed: true,
+        mode: "zstd",
+      },
+    });
+
+    const bar = await screen.findByRole("progressbar");
+    expect(bar.getAttribute("aria-valuenow")).toBe("42");
+    expect(screen.getByText(/320 KB\/s/)).toBeTruthy();
+    expect(screen.getByText("已续传")).toBeTruthy();
+    expect(screen.getByText("正在上传到远端…")).toBeTruthy();
+  });
+
+  it("renders install progress from the remote_status snapshot", async () => {
+    const { invoke } = fakeInvoke({
+      remote_enabled: true,
+      remote_list: { enabled: true, servers: [FOO] },
+      remote_status: {
+        slots: {
+          "build-box": {
+            status: "installing",
+            stage: "downloading",
+            progress: {
+              transferredBytes: 6400000,
+              totalBytes: 15200000,
+              bytesPerSec: 327680,
+              resumed: true,
+            },
+          },
+        },
+      },
+    });
+    render(<RemoteSettings invoke={invoke} />);
+
+    const bar = await screen.findByRole("progressbar");
+    expect(bar.getAttribute("aria-valuenow")).toBe("42");
+    expect(screen.getByText("正在下载远端组件…")).toBeTruthy();
+  });
+
   it("connects and disconnects through the server id", async () => {
     const { invoke, calls } = fakeInvoke({
       remote_enabled: true,

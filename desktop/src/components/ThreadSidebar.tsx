@@ -53,6 +53,7 @@ import { Popover } from "../ui/Popover";
 import { LeadAvatar } from "./LeadAvatar";
 import { LeadAvatarPicker } from "./LeadAvatarPicker";
 import { UpdateButton } from "./UpdateButton";
+import { InstallProgressBar } from "./InstallProgressBar";
 import type { UpdaterState } from "../lib/appUpdater";
 import { TAG_DOT_CLASS, TAG_IDS, isValidTagId, tagLabel, type TagId } from "../lib/threadTags";
 import { useOptionalWorkspaceActions } from "../contexts/WorkspaceActionsContext";
@@ -2772,10 +2773,15 @@ export const ThreadSidebar = memo(function ThreadSidebar({
                 </div>
               </>
             ) : viewState === "installing" ? (
-              <span>
-                {t("sidebar.remoteInstalling", { label: ws.serverLabel })}
-                {ws.stage ? ` · ${ws.stage}` : ""}
-              </span>
+              <InstallProgressBar
+                compact
+                label={
+                  ws.stage
+                    ? `${t("sidebar.remoteInstalling", { label: ws.serverLabel })} · ${ws.stage}`
+                    : t("sidebar.remoteInstalling", { label: ws.serverLabel })
+                }
+                progress={ws.progress}
+              />
             ) : viewState === "disconnected" ? (
               <>
                 <span className="min-w-0 truncate">

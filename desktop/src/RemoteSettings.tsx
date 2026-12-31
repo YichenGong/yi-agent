@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { getActiveLocale, t as translate, useI18n } from "./lib/i18n";
+import { InstallProgressBar } from "./components/InstallProgressBar";
+import type { RemoteInstallProgress } from "./lib/formatTransfer";
+import { normalizeInstallProgress } from "./hooks/useRemoteEnvironments";
 
 /**
  * 「远程服务器」设置面板：增删 SSH 服务器、看连接/安装状态、手动连接、管理远程工作区与模型配置入口。
@@ -53,6 +56,18 @@ export interface RemoteSlotState {
   stage?: string | null;
   reason?: string | null;
   errorCode?: string | null;
+  /** 安装期间的字节进度；非安装态或宿主没推进度时为 `null`。 */
+  progress?: RemoteInstallProgress | null;
+}
+
+/**
+ * 把 IPC 里来路不明的 `progress` 归一化成 `RemoteInstallProgress | null`。
+ * 复用 hooks 里的同一套规则（缺 `transferredBytes` 或类型不对一律当作没有进度），
+ * 确保设置页与侧边栏显示的是同一个值。
+ */
+function parseProgress(raw: unknown): RemoteInstallProgress | null {
+  if (raw === null || typeof raw !== "object") return null;
+  return normalizeInstallProgress(raw as RemoteInstallProgress);
 }
 
 /** 宿主 IPC 接缝。可注入是为了让组件在测试里不碰真实 Tauri。 */
@@ -75,6 +90,7 @@ export type RemoteStatusListener = (
     stage?: unknown;
     reason?: unknown;
     errorCode?: unknown;
+    progress?: unknown;
   }) => void,
 ) => Promise<() => void>;
 
@@ -86,6 +102,7 @@ export const defaultStatusListener: RemoteStatusListener = async (event, handler
       stage?: unknown;
       reason?: unknown;
       errorCode?: unknown;
+      progress?: unknown;
     }>(event, (e) => handler(e.payload ?? {}));
     return off;
   } catch {
@@ -237,7 +254,13 @@ export function RemoteSettings({
       const state = await invoke<{
         slots: Record<
           string,
-          { status: string; stage?: string; lastError?: string; errorCode?: string }
+          {
+            status: string;
+            stage?: string;
+            lastError?: string;
+            errorCode?: string;
+            progress?: unknown;
+          }
         >;
       }>("remote_status");
       const next: Record<string, RemoteSlotState> = {};
@@ -249,6 +272,7 @@ export function RemoteSettings({
           // 两条读法都认，界面只有一个说法。
           reason: row.lastError ?? null,
           errorCode: row.errorCode ?? null,
+          progress: parseProgress(row.progress),
         };
       }
       setSlots(next);
@@ -289,6 +313,7 @@ export function RemoteSettings({
               stage: typeof payload.stage === "string" ? payload.stage : null,
               reason: typeof payload.reason === "string" ? payload.reason : null,
               errorCode: typeof payload.errorCode === "string" ? payload.errorCode : null,
+              progress: parseProgress(payload.progress),
             },
           }));
         });
@@ -546,7 +571,14 @@ function ServerRow({
         </div>
       ) : null}
 
-      {status !== "connected" && stage !== null && stage !== "done" ? (
+      {status === "installing" ? (
+        <div className="mt-2">
+          <InstallProgressBar
+            label={stageLabel(stage ?? "probing")}
+            progress={slot?.progress}
+          />
+        </div>
+      ) : status !== "connected" && stage !== null && stage !== "done" ? (
         <p className="mt-2 text-xs text-fg-subtle">{stageLabel(stage)}</p>
       ) : null}
 
