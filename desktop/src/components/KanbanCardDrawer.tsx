@@ -28,7 +28,7 @@ export interface KanbanCardDrawerProps {
   /** 当前选中的卡；`null` 表示抽屉关闭。 */
   card: KanbanCard | null;
   /** 这张卡正在进行的动作（合并 / 取消 / 恢复 / 取消任务），用于切换按钮文案并挡住重复点击。 */
-  pendingAction?: "request" | "cancel" | "resume" | "cancelCard";
+  pendingAction?: "request" | "cancel" | "prioritize" | "resume" | "cancelCard";
   /** 整块板是否已有卡在合并 / 排队：决定按钮说「合并」还是「加入合并队列」。 */
   mergeBusy: boolean;
   isMobile?: boolean;
@@ -52,6 +52,8 @@ export interface KanbanCardDrawerProps {
   onOpenThread?: (threadId: string) => void;
   onMergeRequest: (cardId: string) => void;
   onMergeCancel: (cardId: string) => void;
+  /** 把排队中的卡置顶到合并队列最前；不传时不渲染「置顶」。 */
+  onMergePrioritize?: (cardId: string) => void;
   /**
    * 手动恢复一张失联的实现卡（续跑原会话）。
    *
@@ -129,6 +131,7 @@ export function KanbanCardDrawer({
   onOpenThread,
   onMergeRequest,
   onMergeCancel,
+  onMergePrioritize,
   onResumeStale,
   onCancelCard,
 }: KanbanCardDrawerProps) {
@@ -218,6 +221,7 @@ export function KanbanCardDrawer({
   const meta = cardStatusMeta(card);
   const pendingRequest = pendingAction === "request";
   const pendingCancel = pendingAction === "cancel";
+  const pendingPrioritize = pendingAction === "prioritize";
   const pendingCancelCard = pendingAction === "cancelCard";
   const anyPendingAction = pendingAction !== undefined;
   const canCancelCard = Boolean(onCancelCard && !isTerminalState(card.state));
@@ -242,6 +246,8 @@ export function KanbanCardDrawer({
   // `awaiting_merge`，抽屉里会冒出一个卡片上没有的「合并」按钮。
   const canMergeRequest = !card.merging && card.state === "awaiting_merge";
   const canMergeCancel = !card.merging && card.state === "merge_queued";
+  const canMergePrioritize =
+    canMergeCancel && card.mergeQueuePosition !== 1 && Boolean(onMergePrioritize);
   const canOpenOrigin = Boolean(
     card.originThreadId &&
       card.originThreadId !== card.threadId &&
@@ -356,6 +362,7 @@ export function KanbanCardDrawer({
           canOpenOrigin ||
           canMergeRequest ||
           canMergeCancel ||
+          canMergePrioritize ||
           canResumeStale ||
           canCancelCard) && (
           // 主操作条吸顶在正文之上：滚到时间线底部时，「合并」「打开会话」仍
@@ -408,10 +415,22 @@ export function KanbanCardDrawer({
                       : t("kanban.merge.submit")}
                 </button>
               )}
+              {canMergePrioritize && (
+                <button
+                  type="button"
+                  disabled={anyPendingAction}
+                  onClick={() => onMergePrioritize?.(card.id)}
+                  className={primaryButton}
+                >
+                  {pendingPrioritize
+                    ? t("kanban.merge.prioritizing")
+                    : t("kanban.merge.prioritize")}
+                </button>
+              )}
               {canMergeCancel && (
                 <button
                   type="button"
-                  disabled={pendingCancel}
+                  disabled={pendingCancel || pendingPrioritize}
                   onClick={() => onMergeCancel(card.id)}
                   className={secondaryButton}
                 >

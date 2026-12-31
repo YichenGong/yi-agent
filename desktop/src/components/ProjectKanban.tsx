@@ -71,7 +71,7 @@ function Diagnostics({ detail }: { detail: string }) {
 }
 
 /** 某张卡正在进行的动作，用于挡住重复点击并切换按钮文案。 */
-type PendingAction = "request" | "cancel" | "resume" | "cancelCard";
+type PendingAction = "request" | "cancel" | "prioritize" | "resume" | "cancelCard";
 
 /** 合并动作的应答形状：被拒时后端给 `reason`，用来解释为什么不能合并。 */
 type MergeActionResult = { status?: string; reason?: string } | null | undefined;
@@ -296,6 +296,7 @@ export function ProjectKanban({
       method:
         | "kanban/mergeRequest"
         | "kanban/mergeCancel"
+        | "kanban/mergePrioritize"
         | "kanban/resumeStale"
         | "kanban/cancelCard",
       deniedFallback: string,
@@ -353,6 +354,18 @@ export function ProjectKanban({
     [runAction, t],
   );
 
+  const handleMergePrioritize = useCallback(
+    (cardId: string) => {
+      void runAction(
+        cardId,
+        "prioritize",
+        "kanban/mergePrioritize",
+        t("kanban.merge.prioritizeFailed"),
+      );
+    },
+    [runAction, t],
+  );
+
   const handleResumeStale = useCallback(
     (cardId: string) => {
       void runAction(cardId, "resume", "kanban/resumeStale", t("kanban.resume.failed"));
@@ -368,13 +381,15 @@ export function ProjectKanban({
   );
 
   /**
-   * 卡片列表与手机端只认识合并两态；「恢复中」对它们等同「没在忙」。
-   * 抽屉拿完整的 `pendingCards`，才能把恢复按钮切到「恢复中…」并禁用。
+   * 卡片列表与手机端只认识合并三态（合并 / 取消 / 置顶）；「恢复中」对它们等同
+   * 「没在忙」。抽屉拿完整的 `pendingCards`，才能把恢复按钮切到「恢复中…」并禁用。
    */
   const mergePendingCards = useMemo(() => {
-    const next: Record<string, "request" | "cancel"> = {};
+    const next: Record<string, "request" | "cancel" | "prioritize"> = {};
     for (const [cardId, action] of Object.entries(pendingCards)) {
-      if (action === "request" || action === "cancel") next[cardId] = action;
+      if (action === "request" || action === "cancel" || action === "prioritize") {
+        next[cardId] = action;
+      }
     }
     return next;
   }, [pendingCards]);
@@ -579,6 +594,7 @@ export function ProjectKanban({
           onOpenThread={onOpenThread}
           onMergeRequest={handleMergeRequest}
           onMergeCancel={handleMergeCancel}
+          onMergePrioritize={handleMergePrioritize}
           topNotices={systemBanners}
         />
       ) : (
@@ -731,6 +747,7 @@ export function ProjectKanban({
                                 onOpenThread={onOpenThread}
                                 onMergeRequest={handleMergeRequest}
                                 onMergeCancel={handleMergeCancel}
+                                onMergePrioritize={handleMergePrioritize}
                               />
                             ))}
                           </ul>
@@ -769,6 +786,7 @@ export function ProjectKanban({
         onOpenThread={onOpenThread}
         onMergeRequest={handleMergeRequest}
         onMergeCancel={handleMergeCancel}
+        onMergePrioritize={handleMergePrioritize}
         onResumeStale={handleResumeStale}
         onCancelCard={handleCancelCard}
       />

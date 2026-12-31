@@ -410,6 +410,29 @@ describe("ProjectKanban", () => {
     await waitFor(() => expect(boardReads(call).length).toBe(before + 1));
   });
 
+  it("置顶调用 mergePrioritize 并重读，且只对非队首卡显示", async () => {
+    const call = boardWith([
+      { id: "q1", title: "队首卡", state: "merge_queued", merge_queue_position: 1 },
+      { id: "q2", title: "第二张", state: "merge_queued", merge_queue_position: 2 },
+    ]);
+    render(<ProjectKanban enabled project="/proj/a" call={call} />);
+
+    expect(await screen.findByText("合并队列 #2")).toBeTruthy();
+    const pins = screen.getAllByRole("button", { name: "置顶" });
+    expect(pins).toHaveLength(1);
+
+    const before = boardReads(call).length;
+    fireEvent.click(pins[0]);
+
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith("kanban/mergePrioritize", {
+        project: "/proj/a",
+        cardId: "q2",
+      }),
+    );
+    await waitFor(() => expect(boardReads(call).length).toBe(before + 1));
+  });
+
   it("没有队列号时兜底显示「合并排队中」，仍可取消", async () => {
     const call = boardWith([
       { id: "q1", title: "无号卡", state: "merge_queued" },
