@@ -805,6 +805,7 @@ mod tests {
             port: None,
             remote_arch: Some("x86_64-unknown-linux-gnu".into()),
             binary_version: None,
+            workspaces: Vec::new(),
         }
     }
 

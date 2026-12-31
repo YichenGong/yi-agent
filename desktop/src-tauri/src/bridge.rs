@@ -1668,28 +1668,64 @@ async fn upsert_remote(
         .map(|existing| existing.id.clone())
         .collect();
 
-    let mut validated = crate::remote::rpc::validate_server_payload(&server, &existing_ids)?;
-    match config
-        .servers
-        .iter()
-        .position(|existing| existing.id == validated.id)
-    {
-        Some(index) => {
-            // 编辑同一台服务器（host 与 port 未变）且表单未显式覆盖 remote_arch 时，
-            // 保留已探测到的架构，避免改个显示名或版本号后丢失缓存的 remote_arch。
-            let existing = &config.servers[index];
-            if validated.remote_arch.is_none()
-                && existing.host == validated.host
-                && existing.port == validated.port
-            {
-                validated.remote_arch = existing.remote_arch.clone();
-            }
-            config.servers[index] = validated.clone();
-        }
-        None => config.servers.push(validated.clone()),
-    }
+    let validated = crate::remote::rpc::validate_server_payload(&server, &existing_ids)?;
+    // 合并逻辑（保留既有 `workspaces`、host/port 未变时保留缓存 `remote_arch`）
+    // 放在 config 里，单测可直接覆盖，不必绕过闸门。
+    let merged = crate::remote::config::upsert_server(&mut config, validated);
     crate::remote::config::save(&path, &config).map_err(|error| error.to_string())?;
-    Ok(serde_json::json!({ "id": validated.id, "server": validated }))
+    Ok(serde_json::json!({ "id": merged.id, "server": merged }))
+}
+
+/// 给一台服务器登记一个远端工作区目录（只写本机 `remote.json`，不连 ssh）。
+///
+/// 成功返回与 `remote_list` 同形的 `{ enabled: true, servers }`，前端一次替换
+/// 整份清单即可。闸门关闭时由 `remote_gate()` 拒绝，不碰 `remote.json`。
+#[tauri::command]
+pub async fn remote_workspace_add(
+    server_id: String,
+    path: String,
+) -> Result<serde_json::Value, String> {
+    let gate = remote_gate()?;
+    workspace_add(gate, server_id, path).await
+}
+
+async fn workspace_add(
+    _gate: RemoteGateToken,
+    server_id: String,
+    path: String,
+) -> Result<serde_json::Value, String> {
+    mutate_remote_config(|config| crate::remote::config::add_workspace(config, &server_id, &path))
+}
+
+/// 从一台服务器名下移除一个远端工作区目录（幂等；不删远端磁盘目录）。
+#[tauri::command]
+pub async fn remote_workspace_remove(
+    server_id: String,
+    path: String,
+) -> Result<serde_json::Value, String> {
+    let gate = remote_gate()?;
+    workspace_remove(gate, server_id, path).await
+}
+
+async fn workspace_remove(
+    _gate: RemoteGateToken,
+    server_id: String,
+    path: String,
+) -> Result<serde_json::Value, String> {
+    mutate_remote_config(|config| {
+        crate::remote::config::remove_workspace(config, &server_id, &path)
+    })
+}
+
+/// 读-改-写 `remote.json` 并把最新 server 清单回给前端；`mutate` 失败时不落盘。
+fn mutate_remote_config(
+    mutate: impl FnOnce(&mut crate::remote::config::RemoteConfig) -> Result<(), String>,
+) -> Result<serde_json::Value, String> {
+    let path = remote_config_path();
+    let mut config = crate::remote::config::load(&path);
+    mutate(&mut config)?;
+    crate::remote::config::save(&path, &config).map_err(|error| error.to_string())?;
+    Ok(serde_json::json!({ "enabled": true, "servers": config.servers }))
 }
 
 /// 删掉一台远端服务器：先断开（否则监督循环会继续为重连而持有它），再落盘。
@@ -2613,9 +2649,10 @@ mod tests {
     /// 闸门是每个命令的第一条语句：`remote_gate()?` 失败就在此返回，不会进入
     /// `app.state::<Sidecar>()`、ssh、配置读写。
     ///
-    /// 覆盖面说明（C4 的 fallback）：`remote_upsert` 与 `remote_trust_host` 不接收
-    /// `AppHandle`，可以直接按真实入口行为级调用。另外三个（`remote_connect` /
-    /// `remote_status` / `remote_remove`）需要 `AppHandle`，而 `#[tauri::command]`
+    /// 覆盖面说明（C4 的 fallback）：`remote_upsert`、`remote_trust_host`、
+    /// `remote_workspace_add`、`remote_workspace_remove` 不接收 `AppHandle`，可以直接
+    /// 按真实入口行为级调用。另外三个（`remote_connect` / `remote_status` /
+    /// `remote_remove`）需要 `AppHandle`，而 `#[tauri::command]`
     /// 把整个函数对 `Wry` 单态化、宏又拒绝泛型运行时，所以拿不到可传入的
     /// `MockRuntime` 句柄（实测 `E0277` / `E0308`）。它们的拒绝路径由两点保证：
     /// (1) 包装体是同一句 `let gate = remote_gate()?; helper(gate, app, …)`，闸门
@@ -2640,6 +2677,17 @@ mod tests {
         assert_gate_closed(
             tauri::async_runtime::block_on(remote_trust_host("host".into(), None)),
             "remote_trust_host",
+        );
+        assert_gate_closed(
+            tauri::async_runtime::block_on(remote_workspace_add("gpu".into(), "/home/u/a".into())),
+            "remote_workspace_add",
+        );
+        assert_gate_closed(
+            tauri::async_runtime::block_on(remote_workspace_remove(
+                "gpu".into(),
+                "/home/u/a".into(),
+            )),
+            "remote_workspace_remove",
         );
     }
 

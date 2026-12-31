@@ -80,6 +80,78 @@ pub fn save(path: &Path, config: &RemoteConfig) -> io::Result<()> {
     crate::fs_atomic::write_file_atomic(path, body.as_bytes())
 }
 
+/// 合并一条已校验的服务器配置：同 `id` 已存在时更新该条，`workspaces` 永远
+/// 沿用磁盘上的既有列表（编辑表单的 payload 不参与它）；host 与 port 未变且
+/// 新 payload 未显式覆盖 `remote_arch` 时，保留已探测到的架构。新 `id` 追加。
+pub fn upsert_server(cfg: &mut RemoteConfig, mut validated: RemoteServer) -> RemoteServer {
+    match cfg
+        .servers
+        .iter()
+        .position(|existing| existing.id == validated.id)
+    {
+        Some(index) => {
+            let existing = &cfg.servers[index];
+            if validated.remote_arch.is_none()
+                && existing.host == validated.host
+                && existing.port == validated.port
+            {
+                validated.remote_arch = existing.remote_arch.clone();
+            }
+            validated.workspaces = existing.workspaces.clone();
+            cfg.servers[index] = validated.clone();
+        }
+        None => cfg.servers.push(validated.clone()),
+    }
+    validated
+}
+
+/// 远端工作区路径必须是规范化的绝对路径：只读账本、不碰磁盘，但相对路径在
+/// 远端没有唯一含义，NUL 则会污染 JSON/命令行。
+fn normalize_workspace_path(raw_path: &str) -> Result<String, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('/') || trimmed.contains('\0') {
+        return Err(format!(
+            "workspace path `{raw_path}` must be an absolute path without NUL"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn server_mut<'a>(
+    cfg: &'a mut RemoteConfig,
+    server_id: &str,
+) -> Result<&'a mut RemoteServer, String> {
+    cfg.servers
+        .iter_mut()
+        .find(|server| server.id == server_id)
+        .ok_or_else(|| format!("unknown remote server `{server_id}`"))
+}
+
+/// 给一台服务器登记一个远端工作区目录。去重后插到队首（最近添加在前）。
+pub fn add_workspace(
+    cfg: &mut RemoteConfig,
+    server_id: &str,
+    raw_path: &str,
+) -> Result<(), String> {
+    let path = normalize_workspace_path(raw_path)?;
+    let server = server_mut(cfg, server_id)?;
+    server.workspaces.retain(|existing| existing != &path);
+    server.workspaces.insert(0, path);
+    Ok(())
+}
+
+/// 从一台服务器名下移除一个远端工作区目录（幂等；不删远端磁盘目录）。
+pub fn remove_workspace(
+    cfg: &mut RemoteConfig,
+    server_id: &str,
+    raw_path: &str,
+) -> Result<(), String> {
+    let path = normalize_workspace_path(raw_path)?;
+    let server = server_mut(cfg, server_id)?;
+    server.workspaces.retain(|existing| existing != &path);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,6 +164,7 @@ mod tests {
             port: Some(2222),
             remote_arch: Some("x86_64-unknown-linux-gnu".into()),
             binary_version: Some("0.1.19".into()),
+            workspaces: Vec::new(),
         }
     }
 
@@ -182,6 +255,7 @@ mod tests {
                     port: None,
                     remote_arch: None,
                     binary_version: None,
+                    workspaces: Vec::new(),
                 }],
             },
         )
@@ -189,6 +263,83 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("null"), "{text}");
         assert!(!text.contains("port"), "{text}");
+        assert!(!text.contains("workspaces"), "{text}");
+    }
+
+    /// 旧 v2 文件没有 `workspaces` 字段：必须反序列化为空列表，而不是报错。
+    #[test]
+    fn v2_without_workspaces_field_loads_as_empty_vec() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("remote.json");
+        std::fs::write(
+            &path,
+            r#"{"version":2,"servers":[{"id":"gpu","label":"GPU","host":"u@h"}]}"#,
+        )
+        .unwrap();
+        let cfg = load(&path);
+        assert_eq!(cfg.servers.len(), 1);
+        assert!(cfg.servers[0].workspaces.is_empty());
+    }
+
+    #[test]
+    fn add_and_remove_server_workspace_dedupes_and_is_idempotent() {
+        let mut cfg = RemoteConfig {
+            version: CONFIG_VERSION,
+            servers: vec![server("gpu")],
+        };
+        add_workspace(&mut cfg, "gpu", "/home/u/a").unwrap();
+        add_workspace(&mut cfg, "gpu", "/home/u/b").unwrap();
+        add_workspace(&mut cfg, "gpu", "/home/u/a").unwrap();
+        assert_eq!(cfg.servers[0].workspaces, vec!["/home/u/a", "/home/u/b"]);
+        assert!(add_workspace(&mut cfg, "gpu", "relative/path").is_err());
+        assert!(add_workspace(&mut cfg, "gpu", "   ").is_err());
+        assert!(add_workspace(&mut cfg, "gpu", "/home/u/a\0b").is_err());
+        assert!(add_workspace(&mut cfg, "missing", "/home/u/a").is_err());
+        remove_workspace(&mut cfg, "gpu", "/home/u/a").unwrap();
+        remove_workspace(&mut cfg, "gpu", "/home/u/a").unwrap();
+        assert_eq!(cfg.servers[0].workspaces, vec!["/home/u/b"]);
+        assert!(remove_workspace(&mut cfg, "missing", "/home/u/b").is_err());
+    }
+
+    /// 编辑同一台服务器时：已添加的远端工作区不能被空 `workspaces` 覆盖清空；
+    /// host/port 未变且未显式带 `remote_arch` 时，缓存架构也要保留。
+    #[test]
+    fn upsert_server_preserves_workspaces_and_cached_arch() {
+        let mut cfg = RemoteConfig {
+            version: CONFIG_VERSION,
+            servers: vec![RemoteServer {
+                workspaces: vec!["/home/u/a".into()],
+                ..server("gpu")
+            }],
+        };
+
+        let mut edited = server("gpu");
+        edited.label = "renamed".into();
+        edited.remote_arch = None;
+        edited.workspaces = Vec::new();
+        let merged = upsert_server(&mut cfg, edited);
+
+        assert_eq!(merged.workspaces, vec!["/home/u/a"]);
+        assert_eq!(
+            merged.remote_arch.as_deref(),
+            Some("x86_64-unknown-linux-gnu")
+        );
+        assert_eq!(cfg.servers[0].label, "renamed");
+        assert_eq!(cfg.servers[0].workspaces, vec!["/home/u/a"]);
+
+        // 换了 host：缓存架构不再适用，但已添加的工作区仍保留。
+        let mut moved = server("gpu");
+        moved.host = "dev@other".into();
+        moved.remote_arch = None;
+        moved.workspaces = Vec::new();
+        let merged = upsert_server(&mut cfg, moved);
+        assert_eq!(merged.remote_arch, None);
+        assert_eq!(merged.workspaces, vec!["/home/u/a"]);
+
+        // 新 id：原样追加。
+        let added = upsert_server(&mut cfg, server("gpu-2"));
+        assert_eq!(added.workspaces, Vec::<String>::new());
+        assert_eq!(cfg.servers.len(), 2);
     }
 
     #[test]
