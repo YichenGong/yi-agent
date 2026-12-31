@@ -44,7 +44,7 @@ export function ScrollToBottomButton({ visible, onClick }: ScrollToBottomButtonP
       aria-label={label}
       title={label}
       onClick={onClick}
-      className="scroll-bottom-btn absolute right-5 bottom-4 z-10 inline-flex h-10 w-10 cursor-pointer items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-solid)] focus-visible:ring-offset-2 focus-visible:ring-offset-surface"
+      className="scroll-bottom-btn absolute right-5 bottom-4 z-10 inline-flex h-10 w-10 cursor-pointer items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-solid)] focus-visible:ring-offset-2 focus-visible:ring-offset-surface @max-[480px]/main:right-3 @max-[480px]/main:bottom-3 @max-[480px]/main:h-8 @max-[480px]/main:w-8"
     >
       <svg
         viewBox="0 0 20 20"

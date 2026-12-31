@@ -63,4 +63,14 @@ describe("ApprovalBanner", () => {
     fireEvent.click(screen.getByRole("button", { name: /jump to t2/i }));
     expect(onJump).toHaveBeenCalledWith("t2");
   });
+
+  it("keeps a jump button inside a narrow banner", () => {
+    render(
+      <ApprovalBanner items={[req("p1", "t1", "bash")]} onJump={vi.fn()} onDismiss={vi.fn()} />,
+    );
+    const button = screen.getByRole("button", { name: /jump/i });
+    const tokens = button.className.split(/\s+/);
+    expect(tokens).toContain("max-w-full");
+    expect(tokens).toContain("truncate");
+  });
 });

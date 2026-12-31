@@ -51,7 +51,7 @@ export function QuoteChips({
             data-testid="quote-chip"
             data-active={active ? "true" : undefined}
             className={
-              "inline-flex max-w-[18rem] items-center gap-1.5 rounded-xl border px-2 py-1.5 text-xs shadow-xs transition-colors " +
+              "inline-flex max-w-[min(18rem,100%)] items-center gap-1.5 rounded-xl border px-2 py-1.5 text-xs shadow-xs transition-colors " +
               (active
                 ? "border-quote-highlight-active-border bg-quote-highlight-active-bg text-fg"
                 : "border-line bg-quote-highlight-bg/70 text-fg")

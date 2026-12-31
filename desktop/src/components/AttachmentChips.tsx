@@ -100,7 +100,7 @@ export function AttachmentChips({
         return (
           <span
             key={a.path}
-            className="relative inline-flex items-center gap-2 rounded-xl border border-line bg-panel/70 px-2.5 py-1.5 text-xs text-fg shadow-xs"
+            className="relative inline-flex min-w-0 max-w-full items-center gap-2 rounded-xl border border-line bg-panel/70 px-2.5 py-1.5 text-xs text-fg shadow-xs"
           >
             {/* 只有图片有缩略图：文档走 `read_document` 清单，本地不必（也不该）
                 去读它的字节，改用类型徽标标识。 */}
@@ -120,7 +120,7 @@ export function AttachmentChips({
                 {badge!.text}
               </span>
             )}
-            <span className="max-w-[11rem] truncate font-medium text-fg" title={a.path}>
+            <span className="min-w-0 flex-1 max-w-[11rem] truncate font-medium text-fg" title={a.path}>
               {label}
             </span>
             {/* `size: 0` 意为「未知」（桌面端 dialog 只给路径），不是 0 字节：
@@ -132,7 +132,7 @@ export function AttachmentChips({
               type="button"
               // 逐附件定位：多个 chip 时必须说清移除的是哪一个。
               aria-label={t("input.removeAttachment", { name: label })}
-              className="absolute -right-1.5 -top-1.5 flex h-5 w-5 items-center justify-center rounded-full border border-line-strong bg-surface text-fg-subtle shadow-sm transition-colors hover:border-fg-subtle hover:bg-raised hover:text-fg focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fg-subtle"
+              className="absolute -right-1 -top-1 flex h-5 w-5 items-center justify-center rounded-full border border-line-strong bg-surface text-fg-subtle shadow-sm transition-colors hover:border-fg-subtle hover:bg-raised hover:text-fg focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fg-subtle"
               onClick={() => onRemove(a.path)}
             >
               <svg

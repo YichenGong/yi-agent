@@ -145,7 +145,7 @@ export function IncomingSessionBubble({
             )}
             {origin.project && (
               <span
-                className={`rounded-full px-1.5 py-0.5 text-[11px] font-medium text-fg-muted ${chipBgClass}`}
+                className={`max-w-full truncate rounded-full px-1.5 py-0.5 text-[11px] font-medium text-fg-muted ${chipBgClass}`}
               >
                 @ <HighlightText text={origin.project} query={query} />
               </span>
@@ -159,7 +159,7 @@ export function IncomingSessionBubble({
           {item.attachments.map((a) => (
             <span
               key={a.path}
-              className={`rounded px-1.5 py-0.5 text-xs text-fg-muted ${chipBgClass}`}
+              className={`max-w-full truncate rounded px-1.5 py-0.5 text-xs text-fg-muted ${chipBgClass}`}
               title={a.path}
               data-testid="bubble-attachment"
             >

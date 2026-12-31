@@ -327,7 +327,7 @@ export function ModelPicker({
       >
         <div
           role="menu"
-          className="absolute right-0 bottom-full z-20 mb-1.5 max-h-64 overflow-y-auto rounded-xl border border-line bg-surface p-1 shadow-[var(--popover-shadow)]"
+          className="absolute right-0 bottom-full z-20 mb-1.5 max-h-64 max-w-[min(20rem,calc(100vw-2rem))] overflow-y-auto rounded-xl border border-line bg-surface p-1 shadow-[var(--popover-shadow)]"
         >
           {options.map((option) => (
             <button
@@ -341,14 +341,17 @@ export function ModelPicker({
               }`}
             >
               <span className="w-3 text-fg-muted">{option.selected ? "✓" : ""}</span>
-              {option.label}
+              <span className="min-w-0 truncate">{option.label}</span>
             </button>
           ))}
         </div>
       </Popover>
 
       {error !== null && (
-        <p role="alert" className="absolute right-0 bottom-full mb-1 text-xs text-red-400">
+        <p
+          role="alert"
+          className="absolute right-0 bottom-full mb-1 max-w-full break-words text-xs text-red-400"
+        >
           {error}
         </p>
       )}
@@ -391,7 +394,7 @@ export function ModelPicker({
       >
         <div
           role="menu"
-          className="absolute right-0 bottom-full z-20 mb-1.5 max-h-64 overflow-y-auto rounded-xl border border-line bg-surface p-1 shadow-[var(--popover-shadow)]"
+          className="absolute right-0 bottom-full z-20 mb-1.5 max-h-64 max-w-[min(20rem,calc(100vw-2rem))] overflow-y-auto rounded-xl border border-line bg-surface p-1 shadow-[var(--popover-shadow)]"
         >
           {effortOptions.map((option) => (
             <button
@@ -405,14 +408,17 @@ export function ModelPicker({
               }`}
             >
               <span className="w-3 text-fg-muted">{option.selected ? "✓" : ""}</span>
-              {option.label}
+              <span className="min-w-0 truncate">{option.label}</span>
             </button>
           ))}
         </div>
       </Popover>
 
       {effortError !== null && (
-        <p role="alert" className="absolute right-0 bottom-full mb-1 text-xs text-red-400">
+        <p
+          role="alert"
+          className="absolute right-0 bottom-full mb-1 max-w-full break-words text-xs text-red-400"
+        >
           {effortError}
         </p>
       )}

@@ -391,6 +391,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
   onOpenSettings: onOpenSettingsProp,
   onLinkFolder: onLinkFolderProp,
   onUnlinkFolder: onUnlinkFolderProp,
+  effectiveWidth,
   isMobile = false,
   statusStale = false,
   runningSubagents = 0,
@@ -494,6 +495,11 @@ export const ThreadSidebar = memo(function ThreadSidebar({
    * 桌面端才渲染；手机端抽屉靠遮罩关闭，不出现此按钮。
    */
   onCollapseSidebar?: () => void;
+  /**
+   * 三栏共享预算算出的当前展示宽度（px）。只在桌面端生效：只改渲染宽度，
+   * 不改也不落盘用户持久化的期望宽度。缺省时退回本地持久化宽度。
+   */
+  effectiveWidth?: number;
   /** 手机端才挂长按（= 右键）；桌面端保持现状，不装监听、不渲染会话菜单。 */
   isMobile?: boolean;
   /** 内容来自缓存、尚未与服务器对齐时置 true：徽标降透明并标注"可能过期"。
@@ -724,6 +730,8 @@ export const ThreadSidebar = memo(function ThreadSidebar({
   }, [isMobile, searchOpen]);
   const [width, setWidth] = useState(loadSidebarWidth);
   const widthRef = useRef(width);
+  // 桌面端展示宽度优先用三栏预算下发的值（可能是缩窄后的），持久化宽度不动。
+  const renderedWidth = !isMobile && effectiveWidth !== undefined ? effectiveWidth : width;
   // 把宽度广播出去：旁支的返回条要跟这颗「+ New thread」一样宽，而它只能靠
   // 广播拿到拖动中的实时值（落盘的 `loadSidebarWidth()` 要等松手才更新）。
   useEffect(() => {
@@ -741,7 +749,8 @@ export const ThreadSidebar = memo(function ThreadSidebar({
     // unwind it before starting a new one so listeners/body styles can't stack.
     cleanupDrag.current?.();
     const startX = e.clientX;
-    const startWidth = widthRef.current;
+    // 从用户实际看到的宽度起拖，预算缩窄过的侧栏不会起拖就跳。
+    const startWidth = renderedWidth;
     const prevCursor = document.body.style.cursor;
     const prevUserSelect = document.body.style.userSelect;
 
@@ -2649,7 +2658,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
     <aside
       {...(isMobile ? { ...longPress, "data-sidebar-longpress": "" } : {})}
       className="relative flex shrink-0 flex-col border-r border-line bg-panel"
-      style={{ width }}
+      style={{ width: isMobile ? `min(${width}px, 85vw)` : renderedWidth }}
     >
       {/*
        * 通顶的侧栏头部：底色用 `--panel-top` 比下方列表区（`--panel`）略深，

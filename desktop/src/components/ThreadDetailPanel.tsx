@@ -37,6 +37,7 @@ import type { ProcessInfo, ThreadFsEntry } from "../lib/protocol";
 import {
   clampPanelWidth,
   loadPanelWidth,
+  publishPanelDesiredWidth,
   savePanelWidth,
 } from "../lib/panelWidth";
 import {
@@ -203,6 +204,7 @@ export function ThreadDetailPanel({
   traceProps,
   processProps,
   isMobile,
+  effectiveWidth: effectiveWidthProp,
   inferenceTelemetryEnabled = false,
   inferenceProps,
   livePreviewEnabled = false,
@@ -249,6 +251,11 @@ export function ThreadDetailPanel({
   };
   /** 手机端不渲染拖拽手柄（那里宽度由媒体查询定）。 */
   isMobile: boolean;
+  /**
+   * 三栏共享预算算出的当前展示宽度（px）。桌面端优先于自动加宽与视口安全上限，
+   * 只影响展示，绝不写入 `savePanelWidth`。缺省时走原有的本地计算。
+   */
+  effectiveWidth?: number;
   /**
    * 推理遥测偏好 `inference_telemetry_enabled`（设置 → 特色功能）。为假时启动器
    * 不渲染「推理速度」卡片，侧栏与改动前逐像素一致。
@@ -365,13 +372,27 @@ export function ThreadDetailPanel({
   const fileSplitWideActive =
     !isMobile && activeKind === "file" && treeOpen && !splitManualWidth;
 
+  // 向三栏共享预算广播本栏的期望宽度（含预览演示 / 分栏自动加宽）：只广播，
+  // 绝不落盘；预算再据此决定本栏与侧栏的最终展示宽度。
+  const desiredWidth = previewDemoActive
+    ? Math.max(width, DEMO_PREVIEW_WIDTH)
+    : fileSplitWideActive
+      ? Math.max(width, SPLIT_FILE_PANEL_WIDTH)
+      : width;
+  useEffect(() => {
+    publishPanelDesiredWidth(desiredWidth);
+  }, [desiredWidth]);
+
   const autoWideWidth = previewDemoActive
     ? viewportSafeWidth(Math.max(width, DEMO_PREVIEW_WIDTH), viewportWidth)
     : fileSplitWideActive
       ? viewportSafeWidth(Math.max(width, SPLIT_FILE_PANEL_WIDTH), viewportWidth)
       : null;
-  // 普通拖拽宽度同样受视口安全上限约束（窄窗口下不挤没聊天区）。
-  const effectiveWidth = autoWideWidth ?? viewportSafeWidth(width, viewportWidth);
+  // 桌面端三栏预算下发的展示宽度优先于本地计算；手机端仍走原路径。
+  const effectiveWidth =
+    effectiveWidthProp !== undefined && !isMobile
+      ? effectiveWidthProp
+      : (autoWideWidth ?? viewportSafeWidth(width, viewportWidth));
 
   // 不在分栏态（切走文件标签 / 收起目录树 / 手机端）时，重置手动宽度覆盖。
   useEffect(() => {
@@ -387,9 +408,23 @@ export function ThreadDetailPanel({
   // 自动加宽到 `SPLIT_FILE_PANEL_WIDTH`。这里按「打开后」的宽度判定，否则桌面端
   // 默认 360px 下点文件永远会被当成抽屉而把目录树收掉。文件标签激活后它与
   // `isDrawerMode` 等价。
-  const splitWidthIfTreeOpen = splitManualWidth
-    ? viewportSafeWidth(width, viewportWidth)
-    : viewportSafeWidth(Math.max(width, SPLIT_FILE_PANEL_WIDTH), viewportWidth);
+  //
+  // 桌面端父级始终会下发预算宽度（`effectiveWidthProp`），但 `files` 标签下它只是
+  // 用户当前期望宽度（如 360），并不代表打开文件后的宽度；只有「已处于自动加宽态」
+  // 或「预算确实把当前宽度压得比本地计算更窄」时才用它，否则仍按打开后的投影宽度
+  // 判定，避免宽屏默认 360px 下点文件被误判为抽屉而收起目录树。
+  const budgetClampingWidth =
+    effectiveWidthProp !== undefined &&
+    !isMobile &&
+    effectiveWidthProp < viewportSafeWidth(width, viewportWidth);
+  const splitWidthIfTreeOpen =
+    effectiveWidthProp !== undefined &&
+    !isMobile &&
+    (fileSplitWideActive || previewDemoActive || budgetClampingWidth)
+      ? effectiveWidthProp
+      : splitManualWidth
+        ? viewportSafeWidth(width, viewportWidth)
+        : viewportSafeWidth(Math.max(width, SPLIT_FILE_PANEL_WIDTH), viewportWidth);
   const drawerModeWhenTreeOpen =
     isMobile || splitWidthIfTreeOpen < SPLIT_MIN_PANEL_WIDTH;
   // 目录树渲染宽度：保证左侧文件内容区至少 `MIN_FILE_CONTENT_WIDTH`。

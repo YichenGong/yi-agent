@@ -358,117 +358,120 @@ export function StatusBar({
       }
     : null;
   return (
-    <div className="app-statusbar relative flex h-[var(--app-footer-height)] shrink-0 items-center gap-3 border-t border-line bg-panel px-4 text-xs text-fg-muted">
-      <span
-        className={`inline-block h-2 w-2 shrink-0 rounded-full ${connected ? "bg-emerald-500" : "bg-red-500"}`}
-        title={status}
-      />
-      {/*
-        `title` 留着原始状态：底栏用的是中文说法（`connecting` / `exited` /
-        `error: …` 对用户没有意义），排查连接问题时把鼠标放上去仍能看到传输层
-        原值，两边各取所需。
-      */}
-      <span className="shrink-0 whitespace-nowrap text-fg-muted" title={status}>
-        {conversationLabel !== undefined && conversationLabel !== null && connected
-          ? conversationLabel
-          : connectionStatusLabel(status)}
-      </span>
-      {persistentBadge !== null && <PersistentBadge {...persistentBadge} />}
-      {remoteEnvironment !== null && (
-        // 醒目但不用告警色：这不是故障，只是「你现在在另一台机器上」。
-        // 用强调边框 + 等宽宿主名，扫一眼就能与本地路径区分。
+    <div className="app-statusbar relative flex h-[var(--app-footer-height)] min-w-0 shrink-0 items-center border-t border-line bg-panel px-2.5 text-xs text-fg-muted @[520px]/main:px-4">
+      {/* 裁切只落在这一行：根要留 `relative` 给向上展开的 `<UsagePanel>` 当定位包含块。 */}
+      <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden @[520px]/main:gap-3">
         <span
-          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-line-strong bg-raised px-1.5 py-0.5 font-mono text-fg"
-          title={`SSH: ${remoteEnvironment.host}`}
-          data-remote-badge={remoteEnvironment.label}
-        >
-          <span aria-hidden="true">SSH:</span>
-          <span className="max-w-40 truncate">{remoteEnvironment.label}</span>
-          <span className="max-w-56 truncate text-fg-muted">
-            ({remoteEnvironment.host})
-          </span>
+          className={`inline-block h-2 w-2 shrink-0 rounded-full ${connected ? "bg-emerald-500" : "bg-red-500"}`}
+          title={status}
+        />
+        {/*
+          `title` 留着原始状态：底栏用的是中文说法（`connecting` / `exited` /
+          `error: …` 对用户没有意义），排查连接问题时把鼠标放上去仍能看到传输层
+          原值，两边各取所需。
+        */}
+        <span className="shrink-0 whitespace-nowrap text-fg-muted" title={status}>
+          {conversationLabel !== undefined && conversationLabel !== null && connected
+            ? conversationLabel
+            : connectionStatusLabel(status)}
         </span>
-      )}
-      {cwd && (
-        <span className="group inline-flex min-w-0 items-center gap-0.5">
-          <span className="min-w-0 truncate font-mono" title={cwd}>
-            {shortenPath(cwd)}
-          </span>
-          <CwdActions cwd={cwd} canReveal={isTauriRuntime() && remoteEnvironment === null} />
-        </span>
-      )}
-      <div className="ml-auto flex shrink-0 items-center gap-3 whitespace-nowrap">
-        {inferenceBadge && <InferenceBadge {...inferenceBadge} />}
-        {shown && (
-          <button
-            type="button"
-            className="inline-flex cursor-pointer items-center gap-1 font-mono hover:text-fg"
-            aria-expanded={showUsage}
-            aria-controls="usage-panel"
-            aria-label={t("status.usageAria")}
-            onClick={() => setShowUsage((v) => !v)}
+        {persistentBadge !== null && <PersistentBadge {...persistentBadge} />}
+        {remoteEnvironment !== null && (
+          // 醒目但不用告警色：这不是故障，只是「你现在在另一台机器上」。
+          // 用强调边框 + 等宽宿主名，扫一眼就能与本地路径区分。
+          <span
+            className="inline-flex min-w-0 shrink items-center gap-1 whitespace-nowrap rounded border border-line-strong bg-raised px-1.5 py-0.5 font-mono text-fg"
+            title={`SSH: ${remoteEnvironment.host}`}
+            data-remote-badge={remoteEnvironment.label}
           >
-            {/*
-             * 机械数字对读屏没有意义（每一位都是整条 0-9），故整块 `aria-hidden`
-             * 并另给一句完整文本：读屏拿到的仍是精确数字。
-             */}
-            <span className="sr-only">
+            <span aria-hidden="true">SSH:</span>
+            <span className="max-w-40 truncate">{remoteEnvironment.label}</span>
+            <span className="hidden max-w-56 truncate text-fg-muted @[560px]/main:inline">
+              ({remoteEnvironment.host})
+            </span>
+          </span>
+        )}
+        {cwd && (
+          <span className="group inline-flex min-w-0 items-center gap-0.5">
+            <span className="min-w-0 truncate font-mono" title={cwd}>
+              {shortenPath(cwd)}
+            </span>
+            <CwdActions cwd={cwd} canReveal={isTauriRuntime() && remoteEnvironment === null} />
+          </span>
+        )}
+        <div className="ml-auto flex min-w-0 shrink items-center gap-2 overflow-hidden whitespace-nowrap @[520px]/main:gap-3">
+          {inferenceBadge && <InferenceBadge {...inferenceBadge} />}
+          {shown && (
+            <button
+              type="button"
+              className="inline-flex cursor-pointer items-center gap-1 font-mono hover:text-fg"
+              aria-expanded={showUsage}
+              aria-controls="usage-panel"
+              aria-label={t("status.usageAria")}
+              onClick={() => setShowUsage((v) => !v)}
+            >
               {/*
-               * 读屏句子必须与可见数字表达**同一件事**（都是合计），否则读屏用户
-               * 与视觉用户看到的是两个数。没有 subagent 时逐字保持原句。
+               * 机械数字对读屏没有意义（每一位都是整条 0-9），故整块 `aria-hidden`
+               * 并另给一句完整文本：读屏拿到的仍是精确数字。
                */}
-              {combined === null
-                ? ""
-                : !totals
-                  ? t("status.sr.fallback", {
-                      input: thousands(combined.input),
-                      output: thousands(combined.output),
-                    })
-                  : hasSubagents
-                    ? t("status.sr.withSubagents", {
+              <span className="sr-only">
+                {/*
+                 * 读屏句子必须与可见数字表达**同一件事**（都是合计），否则读屏用户
+                 * 与视觉用户看到的是两个数。没有 subagent 时逐字保持原句。
+                 */}
+                {combined === null
+                  ? ""
+                  : !totals
+                    ? t("status.sr.fallback", {
                         input: thousands(combined.input),
-                        cacheRead: thousands(combined.cacheRead),
                         output: thousands(combined.output),
-                        count: subagentCount,
                       })
-                    : t("status.sr.plain", {
-                        input: thousands(combined.input),
-                        cacheRead: thousands(combined.cacheRead),
-                        output: thousands(combined.output),
-                      })}
-            </span>
-            <span aria-hidden="true" className="inline-flex items-center gap-1">
-              <RollingToken
-                value={combined!.input}
-                label={t("status.usageIn")}
-                usageKey={usageId}
-              />
-              <span className="text-fg-muted/60">/</span>
-              <RollingToken
-                value={combined!.cacheRead}
-                label={t("status.usageCache")}
-                usageKey={usageId}
-              />
-              <span className="text-fg-muted/60">/</span>
-              <RollingToken
-                value={combined!.output}
-                label={t("status.usageOut")}
-                usageKey={usageId}
-              />
+                    : hasSubagents
+                      ? t("status.sr.withSubagents", {
+                          input: thousands(combined.input),
+                          cacheRead: thousands(combined.cacheRead),
+                          output: thousands(combined.output),
+                          count: subagentCount,
+                        })
+                      : t("status.sr.plain", {
+                          input: thousands(combined.input),
+                          cacheRead: thousands(combined.cacheRead),
+                          output: thousands(combined.output),
+                        })}
+              </span>
+              <span aria-hidden="true" className="inline-flex items-center gap-1">
+                <RollingToken
+                  value={combined!.input}
+                  label={t("status.usageIn")}
+                  usageKey={usageId}
+                />
+                <span className="text-fg-muted/60">/</span>
+                <RollingToken
+                  value={combined!.cacheRead}
+                  label={t("status.usageCache")}
+                  usageKey={usageId}
+                />
+                <span className="text-fg-muted/60">/</span>
+                <RollingToken
+                  value={combined!.output}
+                  label={t("status.usageOut")}
+                  usageKey={usageId}
+                />
 
-            </span>
-          </button>
-        )}
-        {onRepair && (
-          <button
-            type="button"
-            onClick={onRepair}
-            className="rounded border border-line-strong px-2 py-0.5 text-fg-muted hover:text-fg"
-          >
-            {t("status.repair")}
-          </button>
-        )}
-        {actions}
+              </span>
+            </button>
+          )}
+          {onRepair && (
+            <button
+              type="button"
+              onClick={onRepair}
+              className="rounded border border-line-strong px-2 py-0.5 text-fg-muted hover:text-fg"
+            >
+              {t("status.repair")}
+            </button>
+          )}
+          {actions}
+        </div>
       </div>
       {shown && combined && showUsage && (
         <UsagePanel

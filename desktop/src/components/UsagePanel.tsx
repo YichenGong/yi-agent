@@ -58,7 +58,7 @@ export function UsagePanel({
     <div
       id="usage-panel"
       role="dialog"
-      className="absolute right-4 bottom-full z-10 mb-1 w-64 rounded-md border border-line-strong bg-panel p-3 text-xs shadow-lg"
+      className="absolute right-4 bottom-full z-10 mb-1 w-64 max-w-[calc(100%-2rem)] rounded-md border border-line-strong bg-panel p-3 text-xs shadow-lg"
     >
       <div className="mb-2 font-semibold text-fg">
         {isFallback ? t("usage.panel.titleLastCall") : t("usage.panel.titleSession")}

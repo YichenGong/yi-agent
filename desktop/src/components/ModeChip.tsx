@@ -115,7 +115,7 @@ export function ModeChip({
         onClick={() => {
           if (!confirming) setOpen((v) => !v);
         }}
-        className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium disabled:opacity-50 ${
+        className={`inline-flex min-w-0 max-w-full truncate items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium disabled:opacity-50 ${
           isYolo
             ? "border border-yolo-border bg-yolo-bg text-yolo-fg hover:brightness-95"
             : "text-fg-muted hover:bg-raised/70 hover:text-fg"
@@ -156,7 +156,7 @@ export function ModeChip({
         <div
           role="menu"
           onKeyDown={onMenuKeyDown}
-          className="absolute bottom-full left-0 z-20 mb-1.5 w-max rounded-xl border border-line bg-surface p-1 shadow-[var(--popover-shadow)]"
+          className="absolute bottom-full left-0 z-20 mb-1.5 w-max max-w-[calc(100vw-2rem)] rounded-xl border border-line bg-surface p-1 shadow-[var(--popover-shadow)]"
         >
           {OPTIONS.map((m, i) => (
             <button

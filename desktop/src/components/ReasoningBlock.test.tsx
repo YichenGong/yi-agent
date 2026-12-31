@@ -262,4 +262,19 @@ describe("ReasoningBlock", () => {
     expect(block.className).toContain("max-w-[min(100%,38rem)]");
     expect(block.className).not.toContain("self-start");
   });
+
+  it("expanded reasoning body wraps long words and paths without clipping", () => {
+    render(
+      <ReasoningBlock
+        text={"查看路径 /very/long/path/without/any/break/opportunity/at/all/anywhere"}
+        streaming={false}
+      />,
+    );
+    const block = screen.getByTestId("reasoning-block");
+    fireEvent.click(screen.getByRole("button", { name: /思考/ }));
+    const body = block.querySelector(".mt-1");
+    expect(body).not.toBeNull();
+    expect(body!.className).toContain("break-words");
+    expect(body!.className).toContain("[overflow-wrap:anywhere]");
+  });
 });

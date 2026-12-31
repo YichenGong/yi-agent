@@ -135,7 +135,7 @@ function Badge({ children, tone = "muted" }: { children: string; tone?: "muted" 
 function PolicyRow({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex gap-3">
-      <span className="w-24 shrink-0 text-fg-muted">{label}</span>
+      <span className="w-20 shrink-0 text-fg-muted @[480px]/main:w-24">{label}</span>
       <span className="min-w-0 break-all text-fg">{value}</span>
     </div>
   );
@@ -157,8 +157,8 @@ function BreakdownRow({
 }) {
   const share = percentOf(row.tokens, estimatedTotal);
   return (
-    <div className="flex items-baseline gap-3">
-      <span className="flex min-w-0 flex-1 items-center gap-1.5">
+    <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 @[460px]/main:flex-nowrap @[460px]/main:gap-3">
+      <span className="flex min-w-[7rem] flex-1 items-center gap-1.5">
         <span
           aria-hidden="true"
           className={`h-2 w-2 shrink-0 rounded-full ${row.color}`}
@@ -168,15 +168,11 @@ function BreakdownRow({
           <span className="shrink-0 text-xs text-fg-subtle">{row.note}</span>
         )}
       </span>
-      <span className="w-14 shrink-0 text-right tabular-nums text-fg-subtle">
-        {countText(row, t)}
-      </span>
-      <span className="w-20 shrink-0 text-right tabular-nums text-fg">
-        {thousands(row.tokens)}
-      </span>
-      <span className="w-12 shrink-0 text-right tabular-nums text-fg-subtle">
-        {`${share.toFixed(1)}%`}
-      </span>
+      <div className="ml-auto flex shrink-0 items-baseline gap-2 @[460px]/main:gap-3">
+        <span className="w-12 text-right tabular-nums text-fg-subtle @[460px]/main:w-14">{countText(row, t)}</span>
+        <span className="w-16 text-right tabular-nums text-fg @[460px]/main:w-20">{thousands(row.tokens)}</span>
+        <span className="w-11 text-right tabular-nums text-fg-subtle @[460px]/main:w-12">{`${share.toFixed(1)}%`}</span>
+      </div>
     </div>
   );
 }
@@ -194,7 +190,7 @@ export function ContextCard({
       data-testid="context-card"
       className="my-2 self-stretch rounded-lg border border-line-strong bg-surface px-3 py-2 text-sm"
     >
-      <div className="mb-1 flex items-center gap-2">
+      <div className="mb-1 flex flex-wrap items-center gap-2">
         <span className="font-medium text-fg">{t("card.context.title")}</span>
         {error == null && data != null && (
           <>

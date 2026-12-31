@@ -263,7 +263,10 @@ export function ToolCallCard({
           <polyline points="4.5,2.5 8,6 4.5,9.5" />
         </svg>
         <ToolKindIcon name={item.name} />
-        <span className="shrink-0 font-mono font-medium text-fg">
+        <span
+          className={`min-w-0 truncate font-mono font-medium text-fg ${summary ? "max-w-[55%] shrink" : "flex-1"}`}
+          title={item.name || t("tool.unknownName")}
+        >
           {item.name || t("tool.unknownName")}
         </span>
         {summary && (
@@ -338,7 +341,7 @@ export function ToolCallCard({
             <div className="mb-1 text-xs uppercase tracking-wide text-fg-subtle">
               {t("tool.resultLabel")}
             </div>
-            <pre className="max-h-64 overflow-y-auto rounded bg-surface p-2 font-mono text-xs whitespace-pre-wrap text-fg-muted">
+            <pre className="max-h-64 overflow-x-auto overflow-y-auto break-words rounded bg-surface p-2 font-mono text-xs whitespace-pre-wrap text-fg-muted">
               {item.result}
             </pre>
           </div>

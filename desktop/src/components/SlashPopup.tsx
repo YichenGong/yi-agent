@@ -31,7 +31,7 @@ export function SlashPopup({
               : "flex items-baseline gap-2 px-3 py-1 text-sm"
           }
         >
-          <span className="font-mono text-fg">
+          <span className="min-w-0 max-w-[60%] shrink-0 truncate font-mono text-fg">
             /{c.name}
             {c.usage ? ` ${c.usage}` : ""}
           </span>

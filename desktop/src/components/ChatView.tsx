@@ -215,8 +215,8 @@ const ChatItem = memo(
               data-testid="notice"
               className={
                 item.level === "Warn"
-                  ? "my-1 self-center rounded-md bg-amber-500/10 px-3 py-1 text-xs text-amber-300"
-                  : "my-1 self-center rounded-md bg-raised/60 px-3 py-1 text-xs text-fg-muted"
+                  ? "my-1 max-w-full self-center rounded-md bg-amber-500/10 px-3 py-1 text-xs break-words text-amber-300"
+                  : "my-1 max-w-full self-center rounded-md bg-raised/60 px-3 py-1 text-xs break-words text-fg-muted"
               }
             >
               {item.text}
@@ -246,7 +246,7 @@ const ChatItem = memo(
           );
         }
         return (
-          <div className="my-1 max-w-[80%] self-end rounded-lg bg-blue-600 px-3 py-2 text-sm whitespace-pre-wrap text-white">
+          <div className="my-1 min-w-0 max-w-[80%] self-end rounded-lg bg-blue-600 px-3 py-2 text-sm whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-white">
             {item.quotes && item.quotes.length > 0 && (
               <UserMessageQuotes quotes={item.quotes} onSelect={(q) => onQuoteSelect?.(q)} />
             )}
@@ -255,7 +255,7 @@ const ChatItem = memo(
                 {item.attachments.map((a) => (
                   <span
                     key={a.path}
-                    className="rounded bg-blue-700/60 px-1.5 py-0.5 text-xs text-blue-50"
+                    className="max-w-full min-w-0 rounded bg-blue-700/60 px-1.5 py-0.5 text-xs truncate text-blue-50"
                     title={a.path}
                     data-testid="bubble-attachment"
                   >
@@ -2344,14 +2344,14 @@ export function ChatView({
         // 必须保持普通块级滚动容器（不加 flex / flex-col）：macOS WKWebView 对
         // `display: flex; flex-direction: column` + `scrollbar-gutter: stable both-edges`
         // 存在布局 bug，会把内层居中正文列往左多推 17px；竖向 flex 布局已由内层 content 承担。
-        className="subtle-scrollbar min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-4 py-3 md:[scrollbar-gutter:stable_both-edges]"
+        className="subtle-scrollbar min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-2.5 py-3 @[520px]/main:px-4 @[520px]/main:[scrollbar-gutter:stable_both-edges]"
         onMouseUp={enableTextSelection ? handleTranscriptMouseUp : undefined}
       >
         {/* 居中限宽内容列：滚动容器本身铺满整列以保证滚动条贴右且两侧留白可滚，
             正文/占位/spacer 统一收窄到 max-w-3xl，与空会话首页和底部输入卡对齐。 */}
         <div
           data-transcript-content=""
-          className="relative mx-auto flex w-full max-w-3xl flex-col"
+          className="relative mx-auto flex w-full max-w-3xl flex-col pb-10"
         >
           {/* `structuralVersion` travels as a **prop**, not a `key`. `items` is the
               same array instance for the whole session, so without a changing input
@@ -2485,7 +2485,7 @@ export function ChatView({
             style={{ height: spacerBottom }}
           />
           {retrying && (
-            <div className="my-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-[var(--trace-warning)]">
+            <div className="my-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs break-words text-[var(--trace-warning)]">
               {t("chat.retrying", {
                 cause: t(RETRY_CAUSE_KEYS[retrying.cause]),
                 attempt: retrying.attempt,

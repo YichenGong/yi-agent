@@ -85,4 +85,23 @@ describe("IncomingSessionBubble", () => {
     expect(marks.length).toBe(2);
     expect(screen.getByTestId("bubble-attachment").textContent).toBe("spec.md");
   });
+
+  it("caps and truncates project chip and attachment chip so long names never clip", () => {
+    const { container } = renderBubble(
+      "[来自会话 t1 | 会话标题 @ very-long-project-name-without-breaks] 正文",
+      {
+        attachments: [
+          { path: "/tmp/very-long-attachment-name-without-breaks.pdf", name: "长附件.pdf", size: 1 },
+        ],
+      },
+    );
+    const projectChip = container.querySelector("span.rounded-full");
+    expect(projectChip).not.toBeNull();
+    expect(projectChip!.className).toContain("max-w-full");
+    expect(projectChip!.className).toContain("truncate");
+
+    const attachmentChip = screen.getByTestId("bubble-attachment");
+    expect(attachmentChip.className).toContain("max-w-full");
+    expect(attachmentChip.className).toContain("truncate");
+  });
 });

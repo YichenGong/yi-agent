@@ -1475,10 +1475,12 @@ export function MessageInput({
            * `max-md:flex-wrap` + `max-md:min-w-0` + `max-md:basis-full`（见下）：整组
            * 独占第二行，其最小内容宽不再撑破屏幕，模型名也被单独收紧到 8rem
            * （`ModelPicker` 的 `max-md:max-w-[8rem]`），使这三件在窄屏同一行放得下。
+           * 窄桌面主列（`@container/main`）用镜像的 `@max-[480px]/main:` 变体承担同一套
+           * 换行规则：视口仍是桌面宽度时 `max-md:` 不会命中。
            */}
           <div
             data-composer-toolbar
-            className={`flex min-w-0 flex-wrap items-center justify-between gap-2 max-md:flex-wrap max-md:justify-start ${
+            className={`flex min-w-0 flex-wrap items-center justify-between gap-2 max-md:flex-wrap max-md:justify-start @max-[480px]/main:flex-wrap @max-[480px]/main:justify-start ${
               isHome ? "px-3.5 pb-3" : "px-3 pb-2.5"
             }`}
           >
@@ -1511,7 +1513,7 @@ export function MessageInput({
               </svg>
               <span className="sr-only">{t("input.attach")}</span>
             </button>
-            <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2 max-md:ml-0 max-md:basis-full max-md:min-w-0 max-md:flex-wrap max-md:justify-start">
+            <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2 max-md:ml-0 max-md:basis-full max-md:min-w-0 max-md:flex-wrap max-md:justify-start @max-[480px]/main:ml-0 @max-[480px]/main:basis-full @max-[480px]/main:min-w-0 @max-[480px]/main:flex-wrap @max-[480px]/main:justify-start">
               <ModeChip mode={mode} onChange={onModeChange} disabled={mode === null} />
               {modelPicker}
               {/*

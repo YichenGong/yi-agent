@@ -52,4 +52,14 @@ describe("ScrollToBottomButton", () => {
     fireEvent.click(btn);
     expect(onClick).toHaveBeenCalledTimes(1);
   });
+
+  it("compacts on narrow main containers via the /main container query", () => {
+    const { getByTestId } = render(<ScrollToBottomButton visible={true} onClick={() => {}} />);
+    const btn = getByTestId("scroll-to-bottom-button") as HTMLButtonElement;
+    const classes = btn.className.split(/\s+/).filter(Boolean);
+    expect(classes).toContain("@max-[480px]/main:right-3");
+    expect(classes).toContain("@max-[480px]/main:bottom-3");
+    expect(classes).toContain("@max-[480px]/main:h-8");
+    expect(classes).toContain("@max-[480px]/main:w-8");
+  });
 });

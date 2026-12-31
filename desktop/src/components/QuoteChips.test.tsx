@@ -121,6 +121,20 @@ describe("QuoteChips", () => {
     expect(onSelect).not.toHaveBeenCalled();
   });
 
+  it("caps a quote chip to the width of a narrow composer column", () => {
+    render(
+      <QuoteChips
+        quotes={[quote()]}
+        activeQuoteId={null}
+        onSelect={() => {}}
+        onRemove={() => {}}
+      />,
+    );
+    const chip = screen.getByTestId("quote-chip");
+    // 上限与容器宽度取小者：18rem 的固定上限在窄主区里会撑破卡片。
+    expect(chip.className).toContain("max-w-[min(18rem,100%)]");
+  });
+
   it("renders nothing when there are no quotes", () => {
     const { container } = render(
       <QuoteChips quotes={[]} activeQuoteId={null} onSelect={() => {}} onRemove={() => {}} />,

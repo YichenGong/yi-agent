@@ -566,6 +566,7 @@ html[data-platform="windows"] {
  */
 [data-mobile="true"] .app-sidebar {
   width: auto;
+  max-width: 100vw;
   overscroll-behavior: contain;
   pointer-events: none;
 }
@@ -598,7 +599,7 @@ html[data-platform="windows"] {
  * `white-space: nowrap` 后，挤压只落在会截断的 cwd 上（它是全栏唯一的
  * `.truncate`），用量按钮保持自身宽度、恒为一行。只作用于手机（选择器带
  * `[data-mobile="true"]`，由 `useIsMobile` 设在 `<html>` 上）；桌面不匹配，
- * 逐字节不变——桌面窗口（最小 800px）宽度本就富余，用量的自然宽度与折行与否
+ * 逐字节不变——桌面窗口（最小 900px）宽度本就富余，用量的自然宽度与折行与否
  * 并不改变它现在的单行观感。
  */
 [data-mobile="true"] .app-statusbar {
@@ -1079,6 +1080,11 @@ mark.search-hit[data-search-active="true"] {
 .prose .katex {
   color: inherit;
   font-size: 1.1em;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  display: inline-block;
+  vertical-align: middle;
 }
 
 .prose .katex-display {
@@ -1089,6 +1095,8 @@ mark.search-hit[data-search-active="true"] {
 }
 
 .prose .katex-display > .katex {
+  display: block;
+  overflow-x: visible;
   white-space: nowrap;
 }
 

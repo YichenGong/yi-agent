@@ -184,6 +184,27 @@ describe("ToolCallCard", () => {
       view.unmount();
     }
   });
+
+  it("lets a long tool name shrink and truncate instead of crowding the status", () => {
+    render(<ToolCallCard item={bash({ command: "echo hi" })} />);
+    const name = screen.getByText("bash");
+    expect(name.className).toContain("min-w-0");
+    expect(name.className).toContain("truncate");
+    expect(name.className).not.toContain("shrink-0");
+  });
+
+  it("contains long result text with horizontal scroll and word wrapping", () => {
+    const { container } = render(
+      <ToolCallCard item={bash({ command: "ls" }, { result: "x".repeat(400) })} />,
+    );
+    fireEvent.click(screen.getByRole("button"));
+    const resultPre = [...container.querySelectorAll("pre")].find((pre) =>
+      pre.textContent?.includes("x".repeat(400)),
+    );
+    expect(resultPre).toBeTruthy();
+    expect(resultPre!.className).toContain("overflow-x-auto");
+    expect(resultPre!.className).toContain("break-words");
+  });
 });
 
 /**
