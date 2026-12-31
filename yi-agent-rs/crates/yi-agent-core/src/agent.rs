@@ -144,6 +144,38 @@ impl Session {
     }
 }
 
+/// Runtime-injected switch for CES Demo-only runtime behaviors (stale tool
+/// screenshot eviction and the bounded ephemeral dangling-promise retry).
+///
+/// The closure is consulted live at each safe point, so toggling CES Demo mode
+/// takes effect on the very next provider request without rebuilding the
+/// session. `None` on [`AgentConfig`] keeps both behaviors off.
+#[derive(Clone)]
+pub struct CesDemoModeGate(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl CesDemoModeGate {
+    /// Wrap a closure; the closure is consulted on every `is_enabled` call.
+    pub fn new<F>(gate: F) -> Self
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        Self(Arc::new(gate))
+    }
+
+    /// Current gate state.
+    pub fn is_enabled(&self) -> bool {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for CesDemoModeGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("CesDemoModeGate")
+            .field(&self.is_enabled())
+            .finish()
+    }
+}
+
 /// Agent configuration.
 #[derive(Clone)]
 pub struct AgentConfig {
@@ -205,6 +237,10 @@ pub struct AgentConfig {
     /// Runtime-injected switch consulted on every THINK attempt; `Some(gate)`
     /// replaces `stream_resilience.enabled` with the gate's current value.
     pub stream_resilience_gate: Option<crate::stream_guard::StreamResilienceGate>,
+    /// CES Demo-only runtime behaviors: stale tool screenshot eviction before
+    /// projection and the bounded ephemeral dangling-promise retry. Evaluated
+    /// live; `None` keeps both off.
+    pub ces_demo_mode_gate: Option<CesDemoModeGate>,
     /// 请求体超过它就执行同 path 去重（无损）。默认 2 MiB。
     ///
     /// 网关按字节拒绝超限请求（413），auto-compact 只按 token 触发，两者在
@@ -295,6 +331,7 @@ impl Default for AgentConfig {
             worker_recovering_max_delay_secs: 60,
             stream_resilience: crate::stream_guard::StreamResilienceConfig::disabled(),
             stream_resilience_gate: None,
+            ces_demo_mode_gate: None,
             request_body_soft_limit: 2 * 1024 * 1024,
             request_body_hard_limit: 8 * 1024 * 1024,
             request_keep_full_images: 3,
@@ -350,6 +387,10 @@ impl std::fmt::Debug for AgentConfig {
                 "stream_resilience_gate",
                 &self.stream_resilience_gate.as_ref().map(|_| "<gate>"),
             )
+            .field(
+                "ces_demo_mode_gate",
+                &self.ces_demo_mode_gate.as_ref().map(|_| "<gate>"),
+            )
             .field("request_body_soft_limit", &self.request_body_soft_limit)
             .field("request_body_hard_limit", &self.request_body_hard_limit)
             .field("request_keep_full_images", &self.request_keep_full_images)
@@ -377,6 +418,14 @@ impl AgentConfig {
             cfg.enabled = gate.is_enabled();
         }
         cfg
+    }
+
+    /// Whether CES Demo-only runtime behaviors (stale tool screenshot eviction
+    /// and the bounded dangling-promise retry) are active right now.
+    pub(crate) fn is_ces_demo_mode_active(&self) -> bool {
+        self.ces_demo_mode_gate
+            .as_ref()
+            .is_some_and(|gate| gate.is_enabled())
     }
 
     /// Built-in system prompt encouraging batch tool calls and persistent
@@ -2391,11 +2440,26 @@ async fn prepare_think_request(
         return Err(ThinkOutcome::Stopped);
     }
 
-    let request_messages = if effective.preserve_thinking {
+    let mut request_messages = if effective.preserve_thinking {
         state.messages.clone()
     } else {
         crate::thinking::strip_thinking_except_last_assistant(&state.messages)
     };
+    // CES Demo only: after a successful file mutation, replace screenshots
+    // captured *before* that mutation with an explicit stale-screenshot text
+    // placeholder. Runs before projection so evicted images never consume the
+    // image quota and the cloned request copy is the only thing touched
+    // (`state.messages` / persisted `.jsonl` stay verbatim).
+    if effective.is_ces_demo_mode_active() {
+        let stale_evicted = crate::image_projection::evict_stale_tool_images(&mut request_messages);
+        if stale_evicted > 0 {
+            tracing::info!(
+                stale_evicted,
+                turn,
+                "evicted stale tool screenshots after file mutation"
+            );
+        }
+    }
     // 请求体字节闸：网关按**字节**拒绝超限请求（413），而 auto-compact 只按
     // token 触发，长会话里内联图片的 base64 能让两者相差三个数量级。这里只在
     // 请求副本上降级：`session` 与落盘的 `.jsonl` 逐字不变（桌面端按 path 读回
@@ -2827,6 +2891,36 @@ async fn handle_think_retry(
     }
 }
 
+/// Extra messages appended to the clone of the frozen operation for one retry
+/// attempt only. Never persisted to `state` / `session` and never emitted as an
+/// event.
+#[derive(Clone)]
+enum EphemeralSuffix {
+    /// A single user corrective nudge (stream resilience).
+    UserNudge(String),
+    /// The uncommitted assistant reply that preceded the nudge (dangling
+    /// promise retry), so the provider sees the reply it is being corrected on.
+    AssistantThenUserNudge {
+        assistant: Vec<ContentBlock>,
+        nudge: String,
+    },
+}
+
+impl EphemeralSuffix {
+    /// Clone `req` and append the suffix to its message list.
+    fn apply_to(&self, req: &ProviderRequest) -> ProviderRequest {
+        let mut cloned = req.clone();
+        match self {
+            Self::UserNudge(nudge) => cloned.messages.push(Message::user(nudge.clone())),
+            Self::AssistantThenUserNudge { assistant, nudge } => {
+                cloned.messages.push(Message::assistant(assistant.clone()));
+                cloned.messages.push(Message::user(nudge.clone()));
+            }
+        }
+        cloned
+    }
+}
+
 /// 1. THINK
 ///
 /// The attempt loop. Three invariants hold here and are pinned by
@@ -2857,8 +2951,10 @@ async fn think_phase(
     // A short `invalid_model_tool_output` stream gets one plain retry before
     // switching to the ephemeral nudge.
     let mut short_tool_output_plain_retried = false;
+    // CES Demo dangling-promise retry budget: max 1 per turn.
+    let mut dangling_promise_retries: u32 = 0;
     // Appended to the *request copy* only; never enters `state` / `session`.
-    let mut ephemeral_nudge: Option<String> = None;
+    let mut ephemeral_suffix: Option<EphemeralSuffix> = None;
 
     let attempt = loop {
         // One admission per attempt. Attempt 1 therefore takes exactly one lease
@@ -2880,16 +2976,12 @@ async fn think_phase(
             .as_ref()
             .expect("operation snapshot is built after the first admission");
 
-        // The ephemeral corrective nudge is applied to a clone of the frozen
-        // operation for this attempt only: `state` and `session` are never
-        // modified and no user-message event is ever emitted for it. With no
-        // nudge the original snapshot is used directly (no clone).
-        let nudged = ephemeral_nudge.as_ref().map(|nudge| {
-            let mut cloned = req.clone();
-            cloned.messages.push(Message::user(nudge.clone()));
-            cloned
-        });
-        let request_for_attempt = nudged.as_ref().unwrap_or(req);
+        // The ephemeral suffix is applied to a clone of the frozen operation
+        // for this attempt only: `state` and `session` are never modified and
+        // no user-message event is ever emitted for it. With no suffix the
+        // original snapshot is used directly (no clone).
+        let suffixed = ephemeral_suffix.as_ref().map(|suffix| suffix.apply_to(req));
+        let request_for_attempt = suffixed.as_ref().unwrap_or(req);
 
         state.call_seq = state.call_seq.saturating_add(1);
         let call_seq = state.call_seq;
@@ -2972,7 +3064,9 @@ async fn think_phase(
                     //    invalid-tool-output stream, or a second short one.
                     if corrective_retries < resilience.max_corrective_retries {
                         corrective_retries += 1;
-                        ephemeral_nudge = Some(CORRECTIVE_NUDGE_TEXT.to_string());
+                        ephemeral_suffix = Some(EphemeralSuffix::UserNudge(
+                            CORRECTIVE_NUDGE_TEXT.to_string(),
+                        ));
                         match wait_for_corrective_retry(
                             ctx,
                             turn,
@@ -2989,6 +3083,36 @@ async fn think_phase(
                     // terminal error path reports it (never a silent extra
                     // plain retry through the shared budget).
                     break attempt;
+                }
+
+                // 4. Dangling-promise EndTurn (CES Demo only): a tool-less
+                //    reply that reads like an unexecuted next-step promise
+                //    would end the turn prematurely. Retry exactly once per
+                //    turn, carrying the uncommitted reply plus an ephemeral
+                //    nudge on the request copy only; a second EndTurn commits
+                //    normally.
+                let ces_demo_active =
+                    matches!(attempt.end, StreamEnd::Stopped(StopReason::EndTurn))
+                        && ctx
+                            .effective_config
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .is_ces_demo_mode_active();
+                if ces_demo_active
+                    && dangling_promise_retries < 1
+                    && crate::dangling_promise::is_dangling_promise_content(&attempt.content)
+                {
+                    dangling_promise_retries += 1;
+                    tracing::warn!(
+                        turn,
+                        call_seq,
+                        "detected dangling-promise EndTurn without tool calls; retrying with ephemeral nudge"
+                    );
+                    ephemeral_suffix = Some(EphemeralSuffix::AssistantThenUserNudge {
+                        assistant: attempt.content.clone(),
+                        nudge: crate::dangling_promise::DANGLING_PROMISE_NUDGE_TEXT.to_string(),
+                    });
+                    continue;
                 }
 
                 match handle_think_retry(
@@ -9839,6 +9963,7 @@ mod tests {
             worker_recovering_max_delay_secs: 60,
             stream_resilience: crate::stream_guard::StreamResilienceConfig::disabled(),
             stream_resilience_gate: None,
+            ces_demo_mode_gate: None,
             request_body_soft_limit: 2 * 1024 * 1024,
             request_body_hard_limit: 8 * 1024 * 1024,
             request_keep_full_images: 3,
@@ -13136,6 +13261,258 @@ mod tests {
                 reason: StopReason::EndTurn,
             },
         ]
+    }
+
+    /// A `view_image` screenshot followed by a successful `edit` is stale. In
+    /// CES Demo mode the request copy replaces it with the explicit
+    /// stale-screenshot placeholder while the session keeps the original image;
+    /// with no gate attached the request is unchanged.
+    #[tokio::test]
+    async fn ces_demo_gate_evicts_stale_tool_screenshot_only_when_enabled() {
+        fn tool_result(id: &str, content: Vec<ContentBlock>, is_error: bool) -> Message {
+            Message {
+                role: Role::Tool,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: id.into(),
+                    content,
+                    is_error,
+                }],
+            }
+        }
+        fn has_tool_image(messages: &[Message]) -> bool {
+            messages.iter().any(|message| {
+                message.content.iter().any(|block| {
+                    matches!(
+                        block,
+                        ContentBlock::ToolResult { content, .. }
+                            if content
+                                .iter()
+                                .any(|inner| matches!(inner, ContentBlock::Image { .. }))
+                    )
+                })
+            })
+        }
+        fn has_stale_placeholder(messages: &[Message]) -> bool {
+            messages.iter().any(|message| {
+                message.content.iter().any(|block| {
+                    matches!(
+                        block,
+                        ContentBlock::ToolResult { content, .. }
+                            if content.iter().any(|inner| matches!(
+                                inner,
+                                ContentBlock::Text(text) if text.contains("Stale screenshot omitted")
+                            ))
+                    )
+                })
+            })
+        }
+        fn stale_history() -> Vec<Message> {
+            vec![
+                Message::user("fix the lighting"),
+                Message::assistant(vec![ContentBlock::ToolUse {
+                    id: "view-1".into(),
+                    name: "view_image".into(),
+                    input: serde_json::json!({ "path": "shot.png" }),
+                }]),
+                tool_result(
+                    "view-1",
+                    vec![
+                        ContentBlock::Text("viewed shot.png".into()),
+                        inline_image("shot.png", 8),
+                    ],
+                    false,
+                ),
+                Message::assistant(vec![ContentBlock::ToolUse {
+                    id: "edit-1".into(),
+                    name: "edit".into(),
+                    input: serde_json::json!({ "path": "app.rs" }),
+                }]),
+                tool_result(
+                    "edit-1",
+                    vec![ContentBlock::Text("edited app.rs".into())],
+                    false,
+                ),
+            ]
+        }
+
+        // Gate off (no gate attached): the screenshot is still sent.
+        let provider = Arc::new(ScriptedProvider::new(vec![clean_end_turn(
+            "Done. All checks passed.",
+        )]));
+        let mut agent = Agent::new(
+            provider.clone(),
+            Arc::new(ToolRegistry::new()),
+            fast_stall_config(),
+        )
+        .with_session(Session::from_messages(stale_history()));
+        let _ = collect_events_async(agent.run("continue".into()).await.unwrap()).await;
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            has_tool_image(&requests[0].messages),
+            "with the gate off the stale screenshot must stay in the request"
+        );
+        assert!(!has_stale_placeholder(&requests[0].messages));
+
+        // Gate on: the request copy gets the placeholder, the session keeps the
+        // original image.
+        let provider = Arc::new(ScriptedProvider::new(vec![clean_end_turn(
+            "Done. All checks passed.",
+        )]));
+        let config = AgentConfig {
+            ces_demo_mode_gate: Some(CesDemoModeGate::new(|| true)),
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(provider.clone(), Arc::new(ToolRegistry::new()), config)
+            .with_session(Session::from_messages(stale_history()));
+        let _ = collect_events_async(agent.run("continue".into()).await.unwrap()).await;
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            !has_tool_image(&requests[0].messages),
+            "the stale screenshot must be evicted from the request copy"
+        );
+        assert!(
+            has_stale_placeholder(&requests[0].messages),
+            "the stale screenshot must be replaced by the explicit placeholder"
+        );
+        assert!(
+            has_tool_image(agent.session().messages()),
+            "the persisted session history must keep the original image"
+        );
+    }
+
+    /// CES Demo gate retries one dangling-promise EndTurn with an ephemeral
+    /// suffix (uncommitted assistant reply + nudge) that never touches the
+    /// session or events; the budget caps retries at one per turn, and with the
+    /// gate off the EndTurn finishes immediately.
+    #[tokio::test]
+    async fn ces_demo_gate_retries_dangling_promise_once_with_ephemeral_nudge() {
+        const DANGLING: &str = "The screenshot shows it is too dark. Let me fix the lighting.";
+        const CLEAN_FINAL: &str = "Done. All checks passed.";
+        const NUDGE: &str = crate::dangling_promise::DANGLING_PROMISE_NUDGE_TEXT;
+
+        // Gate on: dangling EndTurn on attempt 1, clean final on attempt 2.
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            clean_end_turn(DANGLING),
+            clean_end_turn(CLEAN_FINAL),
+        ]));
+        let config = AgentConfig {
+            ces_demo_mode_gate: Some(CesDemoModeGate::new(|| true)),
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(provider.clone(), Arc::new(ToolRegistry::new()), config);
+        let events = collect_events_async(agent.run("hi".into()).await.unwrap()).await;
+
+        let requests = provider.recorded_requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "one dangling EndTurn + one retried attempt"
+        );
+        assert_eq!(
+            requests[1].messages.last(),
+            Some(&Message::user(NUDGE)),
+            "the retry request must end with the ephemeral dangling-promise nudge"
+        );
+        let last_two = &requests[1].messages[requests[1].messages.len() - 2..];
+        assert_eq!(
+            last_two[0],
+            Message::assistant(vec![ContentBlock::Text(DANGLING.into())]),
+            "the retry must carry the uncommitted dangling reply ahead of the nudge"
+        );
+        assert!(
+            !format!("{:?}", requests[0].messages).contains(NUDGE),
+            "the first attempt must not carry the nudge"
+        );
+        let session = agent.session();
+        let rendered_session = format!("{:?}", session.messages());
+        assert!(
+            !rendered_session.contains(NUDGE),
+            "the ephemeral nudge must never enter the session"
+        );
+        assert!(
+            !rendered_session.contains(DANGLING),
+            "the dangling response must not be committed: {rendered_session}"
+        );
+        assert!(
+            !format!("{events:?}").contains(NUDGE),
+            "the ephemeral nudge must never be emitted as an event: {events:?}"
+        );
+        assert_eq!(
+            session.messages().last(),
+            Some(&Message::assistant(vec![ContentBlock::Text(
+                CLEAN_FINAL.into()
+            )])),
+            "only the retried final reply is committed"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Done {
+                reason: DoneReason::EndTurn
+            })
+        ));
+
+        // Boundedness: a second dangling EndTurn is committed, not retried a
+        // second time (2 requests total, Done(EndTurn)).
+        let second = "Now I'll rebuild and verify the app.";
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            clean_end_turn(DANGLING),
+            clean_end_turn(second),
+            clean_end_turn(CLEAN_FINAL),
+        ]));
+        let config = AgentConfig {
+            ces_demo_mode_gate: Some(CesDemoModeGate::new(|| true)),
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(provider.clone(), Arc::new(ToolRegistry::new()), config);
+        let events = collect_events_async(agent.run("hi".into()).await.unwrap()).await;
+        assert_eq!(
+            provider.recorded_requests().len(),
+            2,
+            "the dangling-promise retry budget is max 1 per turn"
+        );
+        assert_eq!(
+            agent.session().messages().last(),
+            Some(&Message::assistant(vec![ContentBlock::Text(second.into())])),
+            "the second dangling EndTurn commits normally"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Done {
+                reason: DoneReason::EndTurn
+            })
+        ));
+
+        // Gate off: the dangling-looking EndTurn finishes immediately.
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            clean_end_turn(DANGLING),
+            clean_end_turn(CLEAN_FINAL),
+        ]));
+        let mut agent = Agent::new(
+            provider.clone(),
+            Arc::new(ToolRegistry::new()),
+            fast_stall_config(),
+        );
+        let events = collect_events_async(agent.run("hi".into()).await.unwrap()).await;
+        assert_eq!(
+            provider.recorded_requests().len(),
+            1,
+            "with the gate off no retry is issued"
+        );
+        assert_eq!(
+            agent.session().messages().last(),
+            Some(&Message::assistant(vec![ContentBlock::Text(
+                DANGLING.into()
+            )])),
+            "the dangling EndTurn commits immediately when the gate is off"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Done {
+                reason: DoneReason::EndTurn
+            })
+        ));
     }
 
     /// `resilience` enabled with the documented defaults (guard on, 2000-event

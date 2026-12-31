@@ -495,6 +495,11 @@ pub fn build_agent_config(
         stream_resilience_gate: Some(yi_agent_core::StreamResilienceGate::new(
             crate::ces_demo_gate::is_process_ces_demo_enabled,
         )),
+        // CES Demo-only runtime behaviors (stale tool screenshot eviction and
+        // bounded dangling-promise retry) share the same live process gate.
+        ces_demo_mode_gate: Some(yi_agent_core::CesDemoModeGate::new(
+            crate::ces_demo_gate::is_process_ces_demo_enabled,
+        )),
         ..Default::default()
     }
 }
@@ -2169,6 +2174,40 @@ mod tests {
         }
         assert!(
             !ac.effective_stream_resilience().enabled,
+            "flipping the gate back off must disable it again"
+        );
+    }
+
+    /// CES Demo mode gate wiring: `build_agent_config` must attach the live
+    /// process gate so flipping the flag toggles stale-screenshot eviction and
+    /// the dangling-promise retry on the next safe point without a rebuild.
+    #[test]
+    fn bootstrap_agent_config_wires_ces_demo_mode_gate_to_process_switch() {
+        let _lock = crate::ces_demo_gate::CES_DEMO_GATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::ces_demo_gate::set_ces_demo_enabled(false);
+
+        let cfg = sample_config();
+        let ac = build_agent_config(&cfg, None);
+
+        let gate = ac
+            .ces_demo_mode_gate
+            .as_ref()
+            .expect("the live CES demo mode gate must be attached");
+        assert!(
+            !gate.is_enabled(),
+            "gate off while the process CES demo switch is false"
+        );
+        {
+            let _guard = crate::ces_demo_gate::CesDemoGateGuard::set(true);
+            assert!(
+                gate.is_enabled(),
+                "flipping the process gate on must enable the mode live"
+            );
+        }
+        assert!(
+            !gate.is_enabled(),
             "flipping the gate back off must disable it again"
         );
     }

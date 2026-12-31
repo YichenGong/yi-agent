@@ -24,10 +24,10 @@ pub mod tool;
 
 // Re-export most-used types at crate root.
 pub use agent::{
-    Agent, AgentConfig, AgentError, AgentEvent, AgentRebuild, AgentSnapshotBindings, DoneReason,
-    INTERRUPTED_TOOL_RESULT_TEXT, Inbox, InboxHandle, InterjectError, Interjection,
-    ProviderTurnGate, ProviderTurnLease, RetryCause, Session, fork_prefix_len, forkable_messages,
-    repair_unpaired_tool_uses,
+    Agent, AgentConfig, AgentError, AgentEvent, AgentRebuild, AgentSnapshotBindings,
+    CesDemoModeGate, DoneReason, INTERRUPTED_TOOL_RESULT_TEXT, Inbox, InboxHandle, InterjectError,
+    Interjection, ProviderTurnGate, ProviderTurnLease, RetryCause, Session, fork_prefix_len,
+    forkable_messages, repair_unpaired_tool_uses,
 };
 pub use compact::{
     CompactError, CompactionPlan, DEFAULT_COMPACT_TOOL_BUDGET_TOKENS,

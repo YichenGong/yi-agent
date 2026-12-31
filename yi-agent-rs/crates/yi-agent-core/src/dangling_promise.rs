@@ -16,10 +16,6 @@
 //! 5. Explicit polite-closing exclusions => not dangling.
 //! 6. Next-step action-intent / in-progress narration prefixes => dangling.
 
-// The `think_phase` integration (CES Demo gate) consumes this API in the very
-// next commit; until then the crate-internal items look unused to rustc.
-#![allow(dead_code)]
-
 use crate::message::ContentBlock;
 
 /// Ephemeral nudge appended on the retry attempt when a dangling promise is
