@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { render, fireEvent, cleanup } from "@testing-library/react";
+import { render, fireEvent, cleanup, screen } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { ThreadSidebar } from "./ThreadSidebar";
 import { DEFAULT_TAG_NAMES } from "../lib/threadTags";
@@ -8,6 +8,7 @@ import type { ThreadSummary, WorkspaceGroup } from "../lib/protocol";
 import type { EnvironmentServer, StatusRow } from "../hooks/useRemoteEnvironments";
 import type { UnifiedWorkspace } from "../lib/unifiedWorkspace";
 import { saveExpandedWorkspaces } from "../lib/workspaceExpansion";
+import { LOCAL_SLOT } from "../lib/slots";
 
 afterEach(() => {
   cleanup();
@@ -321,5 +322,111 @@ describe("ThreadSidebar add menu", () => {
     fireEvent.click(container.querySelector("[data-sidebar-add-workspace]")!);
     expect(onBrowse).toHaveBeenCalledTimes(1);
     expect(container.querySelector("[data-sidebar-add-menu]")).toBeNull();
+  });
+});
+
+describe("ThreadSidebar unified sidebar fixes", () => {
+  const localThread: ThreadSummary = {
+    thread_id: "l1",
+    cwd: "/local/proj",
+    model: "m",
+    created_at: 0,
+    updated_at: 0,
+    title: "local-thread",
+  };
+  const localGroups: WorkspaceGroup[] = [
+    { workspace: "/local/proj", exists: true, threads: [localThread] },
+  ];
+
+  it("shows pending-approval dots on background remote workspace and thread rows", () => {
+    const { container } = renderSidebar(
+      {
+        remoteEnabled: true,
+        unifiedWorkspaces: [remoteWorkspace({ connectionState: "connected" })],
+        groupsBySlot: remoteGroups,
+        activeSlot: LOCAL_SLOT,
+        environmentServers: [SERVER],
+        pendingApprovalsBySlot: {
+          "gpu-1": [
+            {
+              id: "a1",
+              params: {
+                thread_id: "r1",
+                turn_id: "turn-1",
+                request_id: 1,
+                tool_name: "bash",
+                tool_input: { command: "ls" },
+                prefix_suggestion: null,
+                kind: "Normal",
+              },
+            },
+          ],
+        },
+      },
+      true,
+    );
+
+    expect(container.querySelector("[data-remote-approval-dot]")).not.toBeNull();
+    expect(container.querySelector("[data-approval-dot]")).not.toBeNull();
+  });
+
+  it("hides the pending-approval dot when the remote slot is the active view", () => {
+    const { container } = renderSidebar(
+      {
+        remoteEnabled: true,
+        unifiedWorkspaces: [remoteWorkspace({ connectionState: "connected" })],
+        groupsBySlot: remoteGroups,
+        activeSlot: "gpu-1",
+        environmentServers: [SERVER],
+        pendingApprovalsBySlot: {
+          "gpu-1": [
+            {
+              id: "a1",
+              params: {
+                thread_id: "r1",
+                turn_id: "turn-1",
+                request_id: 1,
+                tool_name: "bash",
+                tool_input: {},
+                prefix_suggestion: null,
+                kind: "Normal",
+              },
+            },
+          ],
+        },
+      },
+      true,
+    );
+
+    expect(container.querySelector("[data-remote-approval-dot]")).toBeNull();
+    expect(container.querySelector("[data-approval-dot]")).toBeNull();
+  });
+
+  it("routes local workspace actions to LOCAL_SLOT while a remote slot is active", () => {
+    const onNew = vi.fn();
+    const onRemoveWorkspace = vi.fn();
+    const onLinkFolder = vi.fn();
+    const { container } = renderSidebar({
+      remoteEnabled: true,
+      activeSlot: "gpu-1",
+      groups: localGroups,
+      workspaces: [{ path: "/local/proj", exists: true }],
+      onNew,
+      onRemoveWorkspace,
+      onLinkFolder,
+    });
+
+    const header = container.querySelector('[data-ws-header="/local/proj"]')!;
+    fireEvent.contextMenu(header);
+    fireEvent.click(screen.getByText("New thread here"));
+    expect(onNew).toHaveBeenCalledWith("/local/proj", LOCAL_SLOT);
+
+    fireEvent.contextMenu(header);
+    fireEvent.click(screen.getByText("关联文件夹…"));
+    expect(onLinkFolder).toHaveBeenCalledWith("/local/proj", LOCAL_SLOT);
+
+    fireEvent.contextMenu(header);
+    fireEvent.click(screen.getByText("Remove from list"));
+    expect(onRemoveWorkspace).toHaveBeenCalledWith("/local/proj", LOCAL_SLOT);
   });
 });

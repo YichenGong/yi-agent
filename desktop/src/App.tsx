@@ -1657,7 +1657,7 @@ export default function App() {
    * `enterDraftThread`），故经 ref 桥接拿最新实现——与 `ensureRuntimeActiveRef`
    * 同一模式。`browseDraftWorkspace` 只在用户交互后调用，届时 ref 已就位。
    */
-  const ensureDraftCwdRef = useRef<() => Promise<string | null>>(() =>
+  const ensureDraftCwdRef = useRef<(slot?: Slot) => Promise<string | null>>(() =>
     Promise.resolve(null),
   );
   const {
@@ -2141,6 +2141,7 @@ export default function App() {
     maybePrewarmRuntime,
     draftThread,
     ensureDraftCwd,
+    ensureSlotConnected: (slot) => ensureSlotConnectedForIslandRef.current(slot),
     persistNewThreadDefaults,
     updateDraft,
     clearDraft: clearDraftState,
@@ -3364,7 +3365,7 @@ export default function App() {
           const { invoke } = await import("@tauri-apps/api/core");
           await invoke("remote_trust_host", {
             host: server.host,
-            port: (server as { port?: number | null }).port ?? null,
+            port: server.port ?? null,
           });
           registryRef.current.remove(serverId);
           await ensureSlotConnectedForIslandRef.current(serverId);

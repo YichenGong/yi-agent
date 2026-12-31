@@ -51,6 +51,7 @@ export const enShell: Record<keyof typeof zhShell, string> = {
     "Send a message to start the session before using /{name}",
 
   "app.connectingWait": "Connecting, please wait",
+  "app.remoteDraftOffline": "Remote server is not connected. Please try again.",
   "app.syncingWait": "Syncing, please wait",
   "app.preparingSend":
     "The runtime is being prepared; it will send when ready. Switching sessions or editing the draft cancels this send.",
@@ -535,7 +536,6 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "sidebar.remoteTrustHost": "Trust host",
   "sidebar.remoteOpenSettings": "Open remote settings",
   "sidebar.remoteWorkspaceAria": "Remote workspace {name} on {label}",
-  "sidebar.remoteThreadAria": "Remote session {title}",
   "home.draftRemoteImageUnsupported":
     "Image upload from a phone isn't available in a new-thread draft yet. Send a message to create the thread first.",
 

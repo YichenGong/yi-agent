@@ -555,7 +555,7 @@ describe("useThreadMutations draft entry & real-time defaults", () => {
     });
 
     expect(requestSpy(deps)).toHaveBeenCalledWith("workspace/add", { path: "/picked" });
-    expect(onEnterDraft).toHaveBeenCalledWith("/picked");
+    expect(onEnterDraft).toHaveBeenCalledWith("/picked", LOCAL_SLOT);
     expect(requestSpy(deps)).not.toHaveBeenCalledWith("thread/start", expect.anything());
   });
 
@@ -570,7 +570,7 @@ describe("useThreadMutations draft entry & real-time defaults", () => {
     await act(async () => {
       await result.current.browseWorkspace();
     });
-    expect(onWorkspaceBrowsed).toHaveBeenCalledWith("/picked");
+    expect(onWorkspaceBrowsed).toHaveBeenCalledWith("/picked", LOCAL_SLOT);
     expect(onEnterDraft).not.toHaveBeenCalled();
 
     onWorkspaceBrowsed.mockClear();
@@ -740,5 +740,86 @@ describe("useThreadMutations remote slot routing (Task 6)", () => {
     });
 
     expect(onEnterDraft).toHaveBeenCalledWith("/srv/proj", "gpu-1");
+  });
+});
+
+describe("useThreadMutations slot routing fixes", () => {
+  it("aborts selectRemoteDir when the remote slot cannot connect", async () => {
+    const ensureSlotConnected = vi.fn(async () => null);
+    const onRemoteWorkspaceAdded = vi.fn();
+    const onExpandWorkspace = vi.fn();
+    const focusSlot = vi.fn();
+    const deps = makeDeps({
+      remotePickerSlotRef: { current: "gpu-1" },
+      ensureSlotConnected,
+      onRemoteWorkspaceAdded,
+      onExpandWorkspace,
+      focusSlot,
+    });
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    await expect(result.current.selectRemoteDir("/srv/late")).rejects.toThrow();
+
+    expect(ensureSlotConnected).toHaveBeenCalledWith("gpu-1");
+    expect(requestSpy(deps)).not.toHaveBeenCalledWith("workspace/add", expect.anything());
+    expect(onRemoteWorkspaceAdded).not.toHaveBeenCalled();
+    expect(onExpandWorkspace).not.toHaveBeenCalled();
+    expect(focusSlot).not.toHaveBeenCalled();
+    expect(deps.sess.refreshWorkspaces).not.toHaveBeenCalled();
+  });
+
+  it("routes local browse/remove/link to LOCAL_SLOT while a remote slot is active", async () => {
+    const remoteRequests: Array<{ method: string; params: unknown }> = [];
+    const remoteClient = {
+      request: vi.fn(async (method: string, params: unknown) => {
+        remoteRequests.push({ method, params });
+        return { ok: true };
+      }),
+      dispose: vi.fn(),
+    };
+    const registry = new ClientRegistry<RpcClient & { dispose: () => void }>();
+    registry.put("gpu-1", remoteClient as unknown as RpcClient & { dispose: () => void });
+    const onEnterDraft = vi.fn();
+    const onWorkspaceBrowsed = vi.fn();
+    const deps = makeDeps({
+      activeSlotRef: { current: "gpu-1" },
+      onEnterDraft,
+      onWorkspaceBrowsed,
+    });
+    deps.registryRef.current = registry as unknown as ClientRegistry<RpcClient>;
+    registry.put(
+      LOCAL_SLOT,
+      deps.clientRef.current as unknown as RpcClient & { dispose: () => void },
+    );
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    vi.mocked(pluginDialogOpen).mockResolvedValueOnce("/local/picked");
+    await act(async () => {
+      await result.current.browseWorkspace();
+    });
+    expect(requestSpy(deps)).toHaveBeenCalledWith("workspace/add", {
+      path: "/local/picked",
+    });
+    expect(onWorkspaceBrowsed).toHaveBeenCalledWith("/local/picked", LOCAL_SLOT);
+
+    requestSpy(deps).mockClear();
+    await act(async () => {
+      await result.current.removeWorkspace("/local/proj", LOCAL_SLOT);
+    });
+    expect(requestSpy(deps)).toHaveBeenCalledWith("workspace/remove", {
+      path: "/local/proj",
+    });
+    expect(deps.sess.refreshThreads).toHaveBeenCalledWith(LOCAL_SLOT);
+    expect(deps.sess.refreshWorkspaces).toHaveBeenCalledWith(LOCAL_SLOT);
+
+    vi.mocked(pluginDialogOpen).mockResolvedValueOnce("/local/child");
+    await act(async () => {
+      await result.current.linkFolder("/local/proj", LOCAL_SLOT);
+    });
+    expect(requestSpy(deps)).toHaveBeenCalledWith("workspace/link", {
+      primary: "/local/proj",
+      child: "/local/child",
+    });
+    expect(remoteRequests).toEqual([]);
   });
 });

@@ -8,6 +8,7 @@ import {
   useState,
 } from "react";
 import type {
+  ApprovalRequest,
   SessionGroup,
   ThreadSummary,
   ThreadStatus,
@@ -408,6 +409,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
   environmentStatuses = {},
   groupsBySlot,
   activeSlot,
+  pendingApprovalsBySlot,
   onConnectRemoteWorkspace,
   onRetryRemoteConnect,
   onTrustRemoteHost,
@@ -553,6 +555,8 @@ export const ThreadSidebar = memo(function ThreadSidebar({
   groupsBySlot?: Record<string, WorkspaceGroup[]>;
   /** 当前活动槽位：本机槽位之外的选会话必须带 `{ slot }` 才能路由到那台机器。 */
   activeSlot?: Slot;
+  /** 按槽位的待审批队列：后台槽位有请求时在对应工作区/会话行显示红点（spec §5.2）。 */
+  pendingApprovalsBySlot?: Record<string, ApprovalRequest[]>;
   /** 展开未连接的远程工作区时按需建连（`ensureSlotConnected`）。 */
   onConnectRemoteWorkspace?: (serverId: Slot) => void;
   /** 远程连接失败时的「重试」（`ensureSlotConnected`）。 */
@@ -620,6 +624,10 @@ export const ThreadSidebar = memo(function ThreadSidebar({
   const onOpenSettings = onOpenSettingsProp ?? ctxActions?.onOpenSettings ?? NOOP;
   // `onNew(cwd, slot?)`：本地菜单仍只传 cwd（既有行为不变）；远程工作区传 slot。
   const onNewWithSlot = onNew as (cwd?: string, slot?: Slot) => void;
+  // 本地工作区行的动作显式绑定本机槽位：活动槽位可能停在远端服务器上，此时
+  // 「新建 / 移除 / 关联」必须仍发给本机，不能跟着活动槽位漂到远端。
+  // `remoteEnabled` 关闭时保持只传首参的旧调用形态（既有单测按单参断言）。
+  const localSlotArg = remoteEnabled ? LOCAL_SLOT : undefined;
   // 选会话的槽位感知包装：本机槽位且宿主未传 `activeSlot`（旧单测）时只传 id，
   // 保持既有 `onSelect(id)` 断言不变；否则带上 `{ slot }` 走隐式槽位路由。
   const selectThreadInSlot = (id: string, slot: Slot): void => {
@@ -1539,6 +1547,14 @@ export const ThreadSidebar = memo(function ThreadSidebar({
     const active = thread.thread_id === currentId;
     const st = statuses.get(thread.thread_id) ?? "idle";
     const un = unread.get(thread.thread_id);
+    // 后台槽位的待审批红点：审批只会在活动槽位的正文区弹窗，后台槽位必须在
+    // 侧栏给出可见提示（spec §5.2）。当前活动槽位不重复画点。
+    const threadSlot = opts.slot ?? LOCAL_SLOT;
+    const waitingApproval =
+      threadSlot !== activeSlot &&
+      (pendingApprovalsBySlot?.[threadSlot] ?? []).some(
+        (req) => req.params.thread_id === thread.thread_id,
+      );
     // 未恢复中断徽标：服务端快照（`has_interrupted_turn`，仅 idle 且磁盘留有
     // 未完成回合）与客户端侧集合（sidecar 退出时仍在跑）取并集；只在 idle 时
     // 亮，running / awaiting_approval 有自己的状态徽标。与未读点不同，它**不**
@@ -1803,6 +1819,15 @@ export const ThreadSidebar = memo(function ThreadSidebar({
                 aria-label={t("sidebar.thread.interruptedTooltip")}
                 title={t("sidebar.thread.interruptedTooltip")}
                 className="size-2 shrink-0 rounded-full bg-amber-500"
+              />
+            )}
+            {waitingApproval && (
+              <span
+                data-approval-dot=""
+                role="img"
+                aria-label={t("sidebar.statusAwaiting")}
+                title={t("sidebar.statusAwaiting")}
+                className="size-2 shrink-0 rounded-full bg-red-500"
               />
             )}
             {un && !active && (
@@ -2488,9 +2513,20 @@ export const ThreadSidebar = memo(function ThreadSidebar({
           >
             {ws.serverLabel}
           </span>
+          {ws.slot !== activeSlot &&
+            (pendingApprovalsBySlot?.[ws.slot] ?? []).length > 0 && (
+              <span
+                data-remote-approval-dot=""
+                role="img"
+                aria-label={t("sidebar.statusAwaiting")}
+                title={t("sidebar.statusAwaiting")}
+                className="size-2 shrink-0 rounded-full bg-red-500"
+              />
+            )}
           <span
             data-remote-status-dot=""
             data-status={state}
+            role="img"
             title={dotTitle}
             aria-label={dotTitle}
             className={`size-2 shrink-0 rounded-full ${dotClass}`}
@@ -2639,6 +2675,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
           aria-expanded={menuOpen}
           onContextMenu={(e) => {
             e.preventDefault();
+            closeMenus();
             setMenu({ kind: menuKind, ws: g.workspace });
           }}
           /*
@@ -2715,7 +2752,8 @@ export const ThreadSidebar = memo(function ThreadSidebar({
                 role="menuitem"
                 onClick={() => {
                   closeMenus();
-                  onNew(g.workspace);
+                  if (localSlotArg !== undefined) onNew(g.workspace, localSlotArg);
+                  else onNew(g.workspace);
                 }}
                 className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
               >
@@ -2774,7 +2812,8 @@ export const ThreadSidebar = memo(function ThreadSidebar({
                 role="menuitem"
                 onClick={() => {
                   closeMenus();
-                  onUnlinkFolder(g.workspace);
+                  if (localSlotArg !== undefined) onUnlinkFolder(g.workspace, localSlotArg);
+                  else onUnlinkFolder(g.workspace);
                 }}
                 className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
               >
@@ -2787,7 +2826,8 @@ export const ThreadSidebar = memo(function ThreadSidebar({
                   role="menuitem"
                   onClick={() => {
                     closeMenus();
-                    onLinkFolder(g.workspace);
+                    if (localSlotArg !== undefined) onLinkFolder(g.workspace, localSlotArg);
+                    else onLinkFolder(g.workspace);
                   }}
                   className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
                 >
@@ -2798,7 +2838,8 @@ export const ThreadSidebar = memo(function ThreadSidebar({
                   role="menuitem"
                   onClick={() => {
                     closeMenus();
-                    onRemoveWorkspace(g.workspace);
+                    if (localSlotArg !== undefined) onRemoveWorkspace(g.workspace, localSlotArg);
+                    else onRemoveWorkspace(g.workspace);
                     forgetWorkspaceExpansion(g.workspace);
                   }}
                   className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"

@@ -19,7 +19,12 @@
  * `browseDraftWorkspace` 只由用户交互触发，届时 ref 已指向真实实现，行为不变。
  */
 import { useRef } from "react";
-import { DRAFT_ATTACHMENT_KEY, hasDraftContent, type DraftThread } from "../lib/draftThread";
+import {
+  DRAFT_ATTACHMENT_KEY,
+  draftSlot,
+  hasDraftContent,
+  type DraftThread,
+} from "../lib/draftThread";
 import {
   patchNewThreadDefaults,
   readNewThreadDefaults,
@@ -53,7 +58,7 @@ export interface UseDraftThreadLifecycleDeps {
    * 该 hook 在本 hook 之后创建，用 ref 桥接拿最新实现（与 `ensureRuntimeActiveRef`
    * 同一模式）；调用时机只在用户交互之后，届时已指向真实实现。
    */
-  ensureDraftCwdRef: { current: () => Promise<string | null> };
+  ensureDraftCwdRef: { current: (slot?: Slot) => Promise<string | null> };
   /** 静默对齐活动槽位（`useSlotSwitching.focusSlot`）。 */
   focusSlot?: (slot: Slot) => void;
   /** 确保某槽位已连接（`useSlotSwitching.ensureSlotConnected`）。 */
@@ -228,7 +233,12 @@ export function useDraftThreadLifecycle({
     const slotWorkspaces = workspacesOf(targetSlot);
 
     if (!explicitWorkspace) {
-      if (draftThreadRef.current !== null) {
+      // 只在草稿本就属于目标槽位时复用；草稿挂在另一台机器上时继续走创建
+      // 分支，为新槽位开出对齐后的草稿（否则槽位会错配）。
+      if (
+        draftThreadRef.current !== null &&
+        draftSlot(draftThreadRef.current) === targetSlot
+      ) {
         focusDraftNavigation();
         return;
       }
@@ -332,9 +342,15 @@ export function useDraftThreadLifecycle({
    * 远端 picker），选中后加入工作区、刷新列表并更新草稿。
    */
   const browseDraftWorkspace = (): void => {
-    void ensureDraftCwdRef.current().then((picked) => {
+    // 草稿在哪个槽位，目录选择就面向哪个槽位：本机草稿不能因活动槽位在远端
+    // 而弹出那台服务器的 `RemoteDirPicker`。
+    const slot =
+      draftThreadRef.current !== null
+        ? draftSlot(draftThreadRef.current)
+        : activeSlotRef.current;
+    void ensureDraftCwdRef.current(slot).then((picked) => {
       if (picked === null) return;
-      changeDraftWorkspace(picked);
+      changeDraftWorkspace(picked, slot);
     });
   };
 

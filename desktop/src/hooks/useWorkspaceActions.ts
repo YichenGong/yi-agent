@@ -183,14 +183,14 @@ export function useWorkspaceActions({
         slot === undefined
           ? implRef.current.onNew(cwd)
           : implRef.current.onNew(cwd, slot),
-      onRemoveWorkspace: (cwd) => implRef.current.onRemoveWorkspace(cwd),
+      onRemoveWorkspace: (cwd, slot) => implRef.current.onRemoveWorkspace(cwd, slot),
       onBrowse: () => implRef.current.onBrowse(),
       onOpenKanban: (cwd) => implRef.current.onOpenKanban?.(cwd),
       onAddKanban: (cwd) => implRef.current.onAddKanban?.(cwd),
       onRemoveKanban: (cwd) => implRef.current.onRemoveKanban?.(cwd),
       onOpenSettings: () => implRef.current.onOpenSettings(),
-      onLinkFolder: (primary) => implRef.current.onLinkFolder(primary),
-      onUnlinkFolder: (child) => implRef.current.onUnlinkFolder(child),
+      onLinkFolder: (primary, slot) => implRef.current.onLinkFolder(primary, slot),
+      onUnlinkFolder: (child, slot) => implRef.current.onUnlinkFolder(child, slot),
     }),
     [],
   );

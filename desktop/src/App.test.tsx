@@ -15178,3 +15178,209 @@ describe("App 统一工作区与远程草稿（Task 6）", () => {
     );
   });
 });
+
+describe("App unified sidebar review fixes", () => {
+  const GPU = { id: "gpu-1", label: "构建机", host: "dev@build-box" };
+  const REMOTE_PATH = "/srv/app";
+  const REMOTE_KEY = `remote:gpu-1:${REMOTE_PATH}`;
+  const LOCAL_PATH = "/local-proj";
+
+  function threadSummary(id: string, cwd: string, title: string) {
+    return {
+      thread_id: id,
+      cwd,
+      model: "m",
+      created_at: 0,
+      updated_at: 0,
+      title,
+      status: "idle",
+      pinned: false,
+      permission_mode: "normal",
+    };
+  }
+
+  async function ready() {
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+  }
+
+  const remoteRow = () =>
+    document.querySelector(`[data-remote-workspace="${REMOTE_KEY}"]`) as HTMLElement | null;
+
+  async function waitRow() {
+    await waitFor(() => expect(remoteRow()).not.toBeNull());
+    return remoteRow()!;
+  }
+
+  it("keeps local sidebar groups while a remote slot is active and marks remote pending approvals", async () => {
+    const localThread = threadSummary("tl", LOCAL_PATH, "local-thread");
+    const remoteThread = threadSummary("tr", REMOTE_PATH, "remote-thread");
+    state.remote.enabled = true;
+    state.remote.servers = [{ ...GPU, workspaces: [REMOTE_PATH] }];
+    state.dataSources["thread/listAll"] = () => {
+      const remote = state.remote.connectCalls.length > 0;
+      const workspace = remote ? REMOTE_PATH : LOCAL_PATH;
+      return {
+        groups: [
+          {
+            workspace,
+            exists: true,
+            threads: [remote ? remoteThread : localThread],
+          },
+        ],
+        pinned: [],
+      };
+    };
+    await ready();
+    await waitFor(() =>
+      expect(document.querySelector(`[data-ws-header="${LOCAL_PATH}"]`)).not.toBeNull(),
+    );
+
+    const row = await waitRow();
+    fireEvent.click(row.querySelector("button")!);
+    await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
+    await waitFor(() => expect(clients.length).toBeGreaterThan(1));
+    await waitFor(() =>
+      expect(tauriEvents.handlers.has("app-server://status/gpu-1")).toBe(true),
+    );
+    act(() => {
+      tauriEvents.handlers.get("app-server://status/gpu-1")!({ payload: { state: "connected" } });
+    });
+    await waitFor(() =>
+      expect(document.querySelector(`[data-thread-row="${remoteThread.thread_id}"]`)).not.toBeNull(),
+    );
+
+    // 正在看远端草稿：本地侧栏分组不能被远端槽位的 groups 顶掉。
+    fireEvent.contextMenu(row);
+    fireEvent.click(document.querySelector("[data-remote-menu-new]")!);
+    await waitFor(() => expect(document.querySelector('[data-remote-badge="构建机"]')).not.toBeNull());
+    expect(document.querySelector(`[data-ws-header="${LOCAL_PATH}"]`)).not.toBeNull();
+    expect(document.querySelectorAll(`[data-remote-workspace="${REMOTE_KEY}"]`).length).toBe(1);
+
+    // 回到本地草稿（本地工作区右键 New thread here），让远端槽位变成后台；
+    // 远端审批到达时在远程工作区和会话行亮红点。
+    fireEvent.contextMenu(
+      document.querySelector(`[data-ws-header="${LOCAL_PATH}"]`) as HTMLElement,
+    );
+    fireEvent.click(screen.getByText("New thread here"));
+    await waitFor(() => expect(document.querySelector("[data-remote-badge]")).toBeNull());
+    const remoteApproval = state.approvalHandlers[state.approvalHandlers.length - 1];
+    act(() => {
+      remoteApproval({
+        id: "perm-remote-1",
+        params: {
+          thread_id: remoteThread.thread_id,
+          turn_id: "turn-r",
+          request_id: 1,
+          tool_name: "bash",
+          tool_input: { command: "ls" },
+          prefix_suggestion: null,
+          kind: "Normal",
+        },
+      });
+    });
+    await waitFor(() =>
+      expect(document.querySelector("[data-remote-approval-dot]")).not.toBeNull(),
+    );
+    expect(document.querySelector("[data-approval-dot]")).not.toBeNull();
+  });
+
+  it("resets the draft slot when a remote draft picks a local workspace", async () => {
+    state.remote.enabled = true;
+    state.remote.servers = [{ ...GPU, workspaces: [REMOTE_PATH] }];
+    state.dataSources["workspace/list"] = () => ({
+      workspaces: [{ path: LOCAL_PATH, exists: true }],
+    });
+    await ready();
+    const row = await waitRow();
+
+    fireEvent.contextMenu(row);
+    fireEvent.click(document.querySelector("[data-remote-menu-new]")!);
+    await waitFor(() => expect(document.querySelector('[data-remote-badge="构建机"]')).not.toBeNull());
+
+    const bubble = await screen.findByTestId("workspace-bubble");
+    expect(within(bubble).getByRole("button").getAttribute("title")).toBe(REMOTE_PATH);
+    fireEvent.click(within(bubble).getByRole("button"));
+    const matching = await screen.findAllByRole("menuitemradio", { name: /local-proj/ });
+    const localItem = matching.find((el) => el.querySelector("[data-remote-server-badge]") === null);
+    expect(localItem).toBeTruthy();
+    fireEvent.click(localItem!);
+
+    await waitFor(() => expect(document.querySelector("[data-remote-badge]")).toBeNull());
+    await waitFor(() =>
+      expect(
+        JSON.parse(localStorage.getItem("yi-agent.newThreadDefaults:local") ?? "{}").cwd,
+      ).toBe(LOCAL_PATH),
+    );
+    expect(within(bubble).getByRole("button").getAttribute("title")).toBe(LOCAL_PATH);
+  });
+
+  it("routes local sidebar new/remove/browse to the local slot while a remote slot is active", async () => {
+    state.remote.enabled = true;
+    state.remote.servers = [{ ...GPU, workspaces: [REMOTE_PATH] }];
+    await ready();
+    await waitFor(() => expect(document.querySelector('[data-ws-header="/w"]')).not.toBeNull());
+    const row = await waitRow();
+
+    async function enterRemoteDraft() {
+      fireEvent.contextMenu(row);
+      await waitFor(() =>
+        expect(document.querySelector("[data-remote-menu-new]")).not.toBeNull(),
+      );
+      fireEvent.click(document.querySelector("[data-remote-menu-new]")!);
+      await waitFor(() =>
+        expect(document.querySelector('[data-remote-badge="构建机"]')).not.toBeNull(),
+      );
+    }
+
+    await enterRemoteDraft();
+
+    // 本地工作区右键 New thread here：应切回本地草稿，而不是落在活动远端槽位。
+    const localHeader = () => document.querySelector('[data-ws-header="/w"]') as HTMLElement;
+    fireEvent.contextMenu(localHeader());
+    fireEvent.click(screen.getByText("New thread here"));
+    await waitFor(() => expect(document.querySelector("[data-remote-badge]")).toBeNull());
+
+    // 再次回到远端草稿，测试本地工作区 Remove from list 仍发给本机。
+    await enterRemoteDraft();
+    const remoteClient = clients[clients.length - 1];
+    fireEvent.contextMenu(localHeader());
+    fireEvent.click(screen.getByText("Remove from list"));
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "workspace/remove",
+        params: { path: "/w" },
+      }),
+    );
+    expect(remoteClient.requests).not.toContainEqual({
+      method: "workspace/remove",
+      params: { path: "/w" },
+    });
+
+    // 侧栏 + 的「添加本地文件夹…」在远端草稿激活时仍选本机目录、发给本机。
+    await enterRemoteDraft();
+    state.picks = ["/local-new"];
+    fireEvent.click(document.querySelector("[data-sidebar-add-workspace]")!);
+    await waitFor(() =>
+      expect(document.querySelector("[data-sidebar-add-local]")).not.toBeNull(),
+    );
+    fireEvent.click(document.querySelector("[data-sidebar-add-local]")!);
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "workspace/add",
+        params: { path: "/local-new" },
+      }),
+    );
+    expect(remoteClient.requests).not.toContainEqual({
+      method: "workspace/add",
+      params: { path: "/local-new" },
+    });
+    await waitFor(() =>
+      expect(
+        JSON.parse(localStorage.getItem("yi-agent.newThreadDefaults:local") ?? "{}").cwd,
+      ).toBe("/local-new"),
+    );
+  });
+});

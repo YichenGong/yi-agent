@@ -11,7 +11,7 @@ import { Popover } from "../ui/Popover";
 export interface WorkspaceBubbleProps {
   cwd: string | null;
   workspaces: Workspace[];
-  onSelect: (path: string, serverId?: string) => void;
+  onSelect: (path: string, serverId?: Slot) => void;
   onBrowse: () => void;
   disabled?: boolean;
   /** 远端环境总闸；关闭时菜单与列表里零远端条目。 */
@@ -23,7 +23,7 @@ export interface WorkspaceBubbleProps {
   /** 草稿当前所属槽位（决定选中态与触发按钮的远程徽标）。 */
   activeSlot?: Slot;
   /** 点击某台服务器的「选择文件夹」入口。 */
-  onBrowseRemoteServer?: (serverId: string) => void;
+  onBrowseRemoteServer?: (serverId: Slot) => void;
   /** 跳转设置 → 远程；`true` 表示自动展开新增服务器表单。 */
   onManageRemoteServers?: (autoOpenAddForm?: boolean) => void;
 }
@@ -164,6 +164,7 @@ export function WorkspaceBubble({
         {selectedRemote && (
           <span
             data-remote-server-badge=""
+            role="img"
             aria-label={t("home.workspace.remoteBadgeAria", {
               label: selectedRemote.serverLabel,
             })}
@@ -244,8 +245,7 @@ export function WorkspaceBubble({
           {remoteItems.map((workspace) => {
             const selected = selectedRemote?.key === workspace.key;
             const isMissing = !workspace.exists;
-            const label =
-              workspace.kind === "remote" ? workspace.serverLabel : workspace.path;
+            const label = workspace.serverLabel;
             return (
               <button
                 key={workspace.key}
@@ -256,11 +256,7 @@ export function WorkspaceBubble({
                 title={workspace.path}
                 onClick={() => {
                   close();
-                  if (workspace.kind === "remote") {
-                    onSelect(workspace.path, workspace.serverId);
-                  } else {
-                    onSelect(workspace.path);
-                  }
+                  onSelect(workspace.path, workspace.serverId);
                 }}
                 className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
                   isMissing

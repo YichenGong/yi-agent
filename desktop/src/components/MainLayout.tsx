@@ -485,6 +485,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
   const {
     activeRemoteEnvironment,
     environmentServers,
+    pendingApprovalsBySlot,
     remoteNeedsModels,
     setRemoteNeedsModels,
     remoteEnabled,
@@ -1177,11 +1178,11 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
               <WorkspaceActionsProvider value={model.workspaceActions}>
                 <ThreadSidebar
                   // 只传数据 / UI 状态；26 个动作回调由 Context 提供（见上）。
-                  groups={sess.groups}
-                  workspaces={sess.workspaces}
+                  groups={remoteEnabled ? (groupsBySlot[LOCAL_SLOT] ?? []) : sess.groups}
+                  workspaces={remoteEnabled ? sess.localWorkspaces : sess.workspaces}
                   currentId={sess.currentId}
                   revealRequest={revealRequest}
-                  pinned={sess.pinned}
+                  pinned={remoteEnabled ? (sess.pinnedBySlot[LOCAL_SLOT] ?? []) : sess.pinned}
                   statuses={statuses}
                   runningSubagents={sess.runningSubagents}
                   unread={unread}
@@ -1229,6 +1230,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                   onDisconnectRemoteServer={onDisconnectRemoteServer}
                   onRemoveRemoteWorkspace={onRemoveRemoteWorkspace}
                   expandWorkspaceRequest={expandWorkspaceRequest}
+                  pendingApprovalsBySlot={pendingApprovalsBySlot}
                 />
               </WorkspaceActionsProvider>
             </div>
@@ -1638,11 +1640,11 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                           remoteServers={environmentServers}
                           activeSlot={draftThread.slot ?? LOCAL_SLOT}
                           onSelect={(cwd, serverId) =>
-                            onDraftWorkspaceSelect?.(cwd, serverId)
+                            onDraftWorkspaceSelect?.(cwd, serverId ?? LOCAL_SLOT)
                           }
                           onBrowse={() => onDraftWorkspaceBrowse?.()}
                           onBrowseRemoteServer={(serverId) => {
-                            void browseRemoteServer(serverId as Slot);
+                            void browseRemoteServer(serverId);
                           }}
                           onManageRemoteServers={(autoOpenAddForm) =>
                             onOpenRemoteSettings(autoOpenAddForm)

@@ -21,6 +21,7 @@ import type {
 } from "./appLedgers";
 import { useRef } from "react";
 import { formatError } from "../lib/errorMessage";
+import { t as translate } from "../lib/i18n";
 import { isRemoteClient, isTauriRuntime } from "../lib/platform";
 import { permissionModeFromResponse, setPermissionModeParams, type ThreadMode } from "../lib/threadPermissionMode";
 import { writeSelectedThread } from "../lib/selectedThread";
@@ -164,7 +165,7 @@ export interface ThreadMutations {
   changeThreadModel: (id: string, ref: string | null, model: string | null) => void;
   /** effort 控件写入成功后的**已应用**档位（`null` = 已清除覆盖）。 */
   changeThreadEffort: (id: string, effort: string | null) => void;
-  removeWorkspace: (path: string) => Promise<void>;
+  removeWorkspace: (path: string, slot?: Slot) => Promise<void>;
   browseWorkspace: () => Promise<void>;
   /**
    * 远端（含纯浏览器宿主）目录选择器的确认回调：待关联主根为空时按「加入
@@ -186,9 +187,9 @@ export interface ThreadMutations {
    * `RemoteDirPicker`，等到用户选定（或取消）后 resolve 选中路径或 `null`。
    * 选中目录会先 `workspace/add` 并刷新工作区列表。取消不影响草稿内容。
    */
-  ensureDraftCwd: () => Promise<string | null>;
-  linkFolder: (primary: string) => Promise<void>;
-  unlinkFolder: (child: string) => Promise<void>;
+  ensureDraftCwd: (slot?: Slot) => Promise<string | null>;
+  linkFolder: (primary: string, slot?: Slot) => Promise<void>;
+  unlinkFolder: (child: string, slot?: Slot) => Promise<void>;
   /**
    * 远端冷会话的预热（`App` 的 `maybePrewarmRuntime`）。
    *
@@ -364,30 +365,22 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
    * 「移除这个分组」绝不能翻译成删掉服务器配置——那会把该机器的其它项目一起
    * 带走，是不可撤销的数据丢失。
    */
-  const removeWorkspace = async (path: string) => {
-    if (!usesLocalPaths(activeSlotRef.current)) {
-      try {
-        await registryRef.current
-          .get(activeSlotRef.current)
-          ?.request("workspace/remove", { path });
-      } catch (e) {
-        setCurrentError(formatError(e));
-      }
-      // 远端侧栏的两个列表都在那台机器上，刷新也要经该槽位的连接。
-      await sess.refreshWorkspaces();
-      await sess.refreshThreads();
-      return;
-    }
+  const removeWorkspace = async (path: string, slot?: Slot) => {
+    const targetSlot = slot ?? activeSlotRef.current;
+    const c =
+      registryRef.current.get(targetSlot) ??
+      (targetSlot === activeSlotRef.current ? clientRef.current : null);
     try {
-      await clientRef.current?.request("workspace/remove", { path });
+      await c?.request("workspace/remove", { path });
     } catch (e) {
       setCurrentError(formatError(e));
     }
     // 「移除」只是视图操作,不删数据:目录离开索引后 thread/listAll 不再扫描它,
     // 分组随之从侧栏消失,但 <dir>/.yi-agent/ 下的对话文件仍然保留。
-    // 失败时也刷新,保证 UI 与服务端状态一致。
-    await sess.refreshThreads();
-    await sess.refreshWorkspaces();
+    // 失败时也刷新,保证 UI 与服务端状态一致。刷新必须发给目标槽位：活动槽位
+    // 可能是另一台远程服务器（例如远程会话开着时移除本机项目）。
+    await sess.refreshThreads(targetSlot);
+    await sess.refreshWorkspaces(targetSlot);
   };
 
   /** 打开原生文件夹选择器，返回选中的绝对路径（取消则 null）。 */
@@ -400,27 +393,26 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     return typeof picked === "string" ? picked : null;
   };
 
-  const addWorkspace = async (path: string): Promise<boolean> => {
-    try {
-      await clientRef.current?.request("workspace/add", { path });
-      return true;
-    } catch (e) {
-      setCurrentError(formatError(e));
-      return false;
-    }
-  };
-
   /**
    * 目录选择（本地原生对话框）→ 加入最近目录 → 刷新工作区列表。
    * 取消或加入失败返回 null。草稿浏览与草稿提交补 cwd 共用这一条。
    */
-  const pickLocalDirAndAdd = async (): Promise<string | null> => {
+  const pickLocalDirAndAdd = async (slot: Slot = LOCAL_SLOT): Promise<string | null> => {
     try {
       const dir = await pickDirectory();
       if (!dir) return null;
-      // add 失败(-32602 等)时不再继续,错误已写入 lastError。
-      if (!(await addWorkspace(dir))) return null;
-      await sess.refreshWorkspaces();
+      // 本机目录必须加进本机槽位的最近目录：活动槽位可能是远端服务器，不能把
+      // 这台机器的路径写进它的 `workspaces.json`。
+      const c =
+        registryRef.current.get(slot) ??
+        (slot === activeSlotRef.current ? clientRef.current : null);
+      try {
+        await c?.request("workspace/add", { path: dir });
+      } catch (e) {
+        setCurrentError(formatError(e));
+        return null;
+      }
+      await sess.refreshWorkspaces(slot);
       return dir;
     } catch (e) {
       setCurrentError(formatError(e));
@@ -436,23 +428,26 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
    * `RemoteDirPicker`，由服务端 `fs/listDir` 浏览它自己的目录。
    */
   const onBrowse = async () => {
-    if (!isTauriRuntime() || !usesLocalPaths(activeSlotRef.current) || isRemoteClient()) {
+    // 侧栏 `+` 菜单的「添加本地文件夹…」/「打开目录」永远面向本机槽位：活动
+    // 槽位可能是远端服务器，此时既不能弹那台机器的 `RemoteDirPicker`，也不能
+    // 把本机路径加进它的最近目录（spec §6.1）。
+    if (!isTauriRuntime() || isRemoteClient()) {
       remotePickerLinkPrimaryRef.current = null;
       cancelPendingDirPick();
-      setRemotePickerSlot(activeSlotRef.current);
+      setRemotePickerSlot(LOCAL_SLOT);
       setRemotePickerOpen(true);
       return;
     }
-    const dir = await pickLocalDirAndAdd();
+    const dir = await pickLocalDirAndAdd(LOCAL_SLOT);
     if (!dir) return;
     // 有草稿入口：只进草稿并预选目录，发首条消息时才建会话（spec §3.1）。
     // 优先走「添加工作区」落位回调：草稿态原地补填 cwd，不清空已输入内容。
     if (onWorkspaceBrowsed) {
-      onWorkspaceBrowsed(dir);
+      onWorkspaceBrowsed(dir, LOCAL_SLOT);
       return;
     }
     if (onEnterDraft) {
-      onEnterDraft(dir);
+      onEnterDraft(dir, LOCAL_SLOT);
       return;
     }
     // 未注入草稿入口时的回退（旧行为：立即新建）。
@@ -463,14 +458,17 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
    * 草稿提交时确保有目标目录：本机弹原生选择器；远端/浏览器打开
    * `RemoteDirPicker` 并等待用户选定。选定路径先加入工作区并刷新；取消返回 null。
    */
-  const ensureDraftCwd = async (): Promise<string | null> => {
-    if (isTauriRuntime() && usesLocalPaths(activeSlotRef.current) && !isRemoteClient()) {
-      return pickLocalDirAndAdd();
+  const ensureDraftCwd = async (slot?: Slot): Promise<string | null> => {
+    // 目标槽位是草稿自己的槽位（不是活动槽位）：活动槽位可能停在别的服务器上，
+    // 本机草稿不能因此弹出远端选择器。
+    const targetSlot = slot ?? activeSlotRef.current;
+    if (isTauriRuntime() && usesLocalPaths(targetSlot) && !isRemoteClient()) {
+      return pickLocalDirAndAdd(targetSlot);
     }
     remotePickerLinkPrimaryRef.current = null;
     // 同一时刻只留一个等待者：已有等待者时先以「取消」结束它。
     cancelPendingDirPick();
-    setRemotePickerSlot(activeSlotRef.current);
+    setRemotePickerSlot(targetSlot);
     setRemotePickerOpen(true);
     return new Promise<string | null>((resolve) => {
       pendingDirPickRef.current = resolve;
@@ -517,13 +515,14 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
    * 关联只在**新建会话时**快照进 `ThreadMeta.extra_roots`，所以这里不需要碰任何
    * 已在跑的会话：它们的根集在设计上就固定了（改关联只影响之后新建的会话）。
    */
-  const linkFolder = async (primary: string) => {
+  const linkFolder = async (primary: string, slot?: Slot) => {
+    const targetSlot = slot ?? activeSlotRef.current;
     // 没有 Tauri dialog（纯浏览器 / 远端）时由 `RemoteDirPicker` 选目录：
     // 先记下主根，选择器确认后走 `selectRemoteDir` 发 `workspace/link`。
-    if (!isTauriRuntime() || !usesLocalPaths(activeSlotRef.current)) {
+    if (!isTauriRuntime() || !usesLocalPaths(targetSlot)) {
       remotePickerLinkPrimaryRef.current = primary;
       cancelPendingDirPick();
-      setRemotePickerSlot(activeSlotRef.current);
+      setRemotePickerSlot(targetSlot);
       setRemotePickerOpen(true);
       return;
     }
@@ -531,14 +530,18 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     try {
       child = await pickDirectory();
       if (!child) return;
-      await clientRef.current?.request("workspace/link", { primary, child });
+      const c =
+        registryRef.current.get(targetSlot) ??
+        (targetSlot === activeSlotRef.current ? clientRef.current : null);
+      await c?.request("workspace/link", { primary, child });
     } catch (e) {
       setCurrentError(formatError(e));
       return;
     }
     // 成功后刷新：附属根要从顶层分组挪进主根的嵌套小节，两份数据都得重新拉。
-    await sess.refreshThreads();
-    await sess.refreshWorkspaces();
+    // 刷新发给目标槽位：活动槽位可能是另一台机器。
+    await sess.refreshThreads(targetSlot);
+    await sess.refreshWorkspaces(targetSlot);
   };
 
   /**
@@ -556,22 +559,34 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     const clientFor = (): RpcClient | null =>
       registryRef.current.get(slot) ??
       (slot === activeSlotRef.current ? clientRef.current : null);
+    const ensureClient = async (): Promise<RpcClient | null> => {
+      let client = clientFor();
+      if (client === null && isRemote && ensureSlotConnected) {
+        await ensureSlotConnected(slot);
+        client = clientFor();
+      }
+      return client;
+    };
     const primary = remotePickerLinkPrimaryRef.current;
     if (primary !== null) {
       // 成功前不清待关联主根：`RemoteDirPicker` 会把失败内联显示并留在弹窗里，
       // 用户重试时必须仍走 `workspace/link`，不能退化成 `workspace/add`。
       // 取消关闭由 `closeRemotePicker` 负责清掉。
-      await clientFor()?.request("workspace/link", { primary, child: path });
+      const linkClient = await ensureClient();
+      // 远端建连失败时中止：让 `RemoteDirPicker` 留在弹窗里内联报错，而不是关掉
+      // 弹窗假装已确认。
+      if (linkClient === null && isRemote) throw new Error(translate("app.remoteDraftOffline"));
+      // 请求失败原样抛给选择器（内联显示）；成功前不清待关联主根。
+      await linkClient?.request("workspace/link", { primary, child: path });
       remotePickerLinkPrimaryRef.current = null;
-      await sess.refreshThreads(isRemote ? slot : undefined);
-      await sess.refreshWorkspaces(isRemote ? slot : undefined);
+      await sess.refreshThreads(slot);
+      await sess.refreshWorkspaces(slot);
       return;
     }
-    let client = clientFor();
-    if (client === null && isRemote && ensureSlotConnected) {
-      await ensureSlotConnected(slot);
-      client = clientFor();
-    }
+    const client = await ensureClient();
+    // 远端建连失败时中止：不能继续持久化工作区、展开侧栏或把焦点留在死槽位；
+    // 抛给选择器让它内联显示原因并留在弹窗里。
+    if (client === null && isRemote) throw new Error(translate("app.remoteDraftOffline"));
     await client?.request("workspace/add", { path });
     if (isRemote) {
       await onRemoteWorkspaceAdded?.(slot, path);
@@ -580,7 +595,7 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
       await sess.refreshWorkspaces(slot);
       await sess.refreshThreads(slot);
     } else {
-      await sess.refreshWorkspaces();
+      await sess.refreshWorkspaces(slot);
     }
     const slotArg = isRemote ? slot : undefined;
     // 草稿提交在等目录：把选中路径交回调用方，不在此处另起草稿/会话。
@@ -613,14 +628,18 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
   };
 
   /** 解除关联。失败也刷新，保证 UI 与服务端一致（与 removeWorkspace 同口径）。 */
-  const unlinkFolder = async (child: string) => {
+  const unlinkFolder = async (child: string, slot?: Slot) => {
+    const targetSlot = slot ?? activeSlotRef.current;
+    const c =
+      registryRef.current.get(targetSlot) ??
+      (targetSlot === activeSlotRef.current ? clientRef.current : null);
     try {
-      await clientRef.current?.request("workspace/unlink", { child });
+      await c?.request("workspace/unlink", { child });
     } catch (e) {
       setCurrentError(formatError(e));
     }
-    await sess.refreshThreads();
-    await sess.refreshWorkspaces();
+    await sess.refreshThreads(targetSlot);
+    await sess.refreshWorkspaces(targetSlot);
   };
 
   const renameThread = async (id: string, title: string) => {

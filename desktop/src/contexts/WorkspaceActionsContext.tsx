@@ -81,7 +81,7 @@ export interface WorkspaceActions {
   onError: (msg: string) => void;
   /** 无 cwd 时宿主弹目录选择器；带 cwd 时直接在该目录新建（`slot` 指定所属槽位）。 */
   onNew: (cwd?: string, slot?: Slot) => Promise<void> | void;
-  onRemoveWorkspace: (cwd: string) => Promise<void> | void;
+  onRemoveWorkspace: (cwd: string, slot?: Slot) => Promise<void> | void;
   onBrowse: () => Promise<void> | void;
   /**
    * 打开某个项目的看板。
@@ -94,7 +94,7 @@ export interface WorkspaceActions {
   onAddKanban?: (cwd: string) => Promise<void> | void;
   onRemoveKanban?: (cwd: string) => Promise<void> | void;
   onOpenSettings: () => void;
-  onLinkFolder: (parentCwd: string) => Promise<void> | void;
+  onLinkFolder: (parentCwd: string, slot?: Slot) => Promise<void> | void;
   /**
    * 解除某个附属根与主根的关联。
    *
@@ -102,7 +102,7 @@ export interface WorkspaceActions {
    * 真实调用点 `ThreadSidebar.tsx` 的 `onUnlinkFolder(g.workspace)` 与 `App.tsx`
    * 的 `unlinkFolder(child)` 都只给一个参数。
    */
-  onUnlinkFolder: (child: string) => Promise<void> | void;
+  onUnlinkFolder: (child: string, slot?: Slot) => Promise<void> | void;
 }
 
 const WorkspaceActionsContext = createContext<WorkspaceActions | null>(null);

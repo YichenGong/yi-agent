@@ -20,6 +20,8 @@ export interface EnvironmentServer {
   id: string;
   label: string;
   host: string;
+  /** SSH 端口；缺省/null 表示用 22（`remote_trust_host` 需要它）。 */
+  port?: number | null;
   /** 该服务器已添加的远程工作区绝对路径（`remote.json` 的 `workspaces`）。 */
   workspaces?: string[];
 }
@@ -105,7 +107,14 @@ function sameServers(a: EnvironmentServer[], b: EnvironmentServer[]): boolean {
   if (a.length !== b.length) return false;
   return a.every((x, i) => {
     const y = b[i];
-    if (x.id !== y.id || x.label !== y.label || x.host !== y.host) return false;
+    if (
+      x.id !== y.id ||
+      x.label !== y.label ||
+      x.host !== y.host ||
+      (x.port ?? null) !== (y.port ?? null)
+    ) {
+      return false;
+    }
     const xw = x.workspaces ?? [];
     const yw = y.workspaces ?? [];
     if (xw.length !== yw.length) return false;
