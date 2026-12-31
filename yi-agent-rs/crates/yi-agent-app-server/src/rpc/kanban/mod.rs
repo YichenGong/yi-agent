@@ -207,14 +207,17 @@ pub(crate) async fn handle(
                 }
             }
         }
-        // 合并 / 取消合并 / 恢复失联卡：把用户的动作原样转发给项目看板。
+        // 合并 / 取消合并 / 插队优先合并 / 恢复失联卡：把用户的动作原样转发给项目看板。
         //
         // 写操作（看板会改卡的状态、动合并闸门、排入恢复动作），所以要求 `Control`。
         //
         // 宿主**不判断**能不能合并或恢复：卡的状态、锁、队列顺序都在看板侧，宿主
         // 只做「找到那个项目的 socket、转发、把应答交回去」。在这里复制一份业务
         // 判断，就等于两份规则迟早不一致。
-        "kanban/mergeRequest" | "kanban/mergeCancel" | "kanban/resumeStale" => {
+        "kanban/mergeRequest"
+        | "kanban/mergeCancel"
+        | "kanban/mergePrioritize"
+        | "kanban/resumeStale" => {
             if !state
                 .require_scope(&id, crate::protocol::Scope::Control)
                 .await?
@@ -248,6 +251,7 @@ pub(crate) async fn handle(
             // RPC 名是宿主的对外契约，看板方法名是内部的；两层名字在这里对齐。
             let kanban_method = match req.method.as_str() {
                 "kanban/mergeRequest" => "merge_request",
+                "kanban/mergePrioritize" => "merge_prioritize",
                 "kanban/resumeStale" => "resume_stale",
                 _ => "merge_cancel",
             };
@@ -264,7 +268,7 @@ pub(crate) async fn handle(
                 )
             })
             .await
-            // 三个方法（`mergeRequest` / `mergeCancel` / `resumeStale`）共用这一臂，
+            // 四个方法（`mergeRequest` / `mergeCancel` / `mergePrioritize` / `resumeStale`）共用这一臂，
             // 文案不能只提「合并」——取消合并或恢复失联卡失败时那句话是错的。
             .unwrap_or_else(|error| Err(format!("看板操作任务失败：{error}")));
             state
@@ -926,8 +930,8 @@ fn requested_project(state: &AppState<'_>, params: &serde_json::Value) -> Option
     Some(path)
 }
 
-/// 解析 `kanban/mergeRequest` / `kanban/mergeCancel` / `kanban/resumeStale` 的入参：
-/// `project` 与 `cardId`。
+/// 解析 `kanban/mergeRequest` / `kanban/mergeCancel` / `kanban/mergePrioritize` /
+/// `kanban/resumeStale` 的入参：`project` 与 `cardId`。
 ///
 /// 两者都必须是非空白字符串。**先 trim 再判空**：桌面端从 DOM/URL 拼出来的路径
 /// 偶尔带首尾空格，而 `"  "` 这种值若当合法路径用，会变成一个既不存在也不报错的

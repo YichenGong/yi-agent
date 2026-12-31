@@ -336,6 +336,52 @@ async fn merge_cancel_forwards_merge_cancel_and_relays_the_answer() {
     h.shutdown().await;
 }
 
+/// 同上，`kanban/mergePrioritize` → `merge_prioritize`。
+///
+/// 与 `merge_cancel` 分开测，因为它是第三条独立的映射：写错只会让「插队（优先
+/// 合并）」这一个动作表现为「未知方法」。
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_prioritize_forwards_merge_prioritize_and_relays_the_answer() {
+    let project = tempfile::tempdir().unwrap();
+    let project_dir = project.path().canonicalize().unwrap();
+    let board = FakeBoard::serve(
+        &project_dir,
+        br#"{"type":"plugin.result","value":{"status":"prioritized","position":0}}"#,
+    );
+
+    let mut h = control_harness_with_project(&project_dir, true).await;
+    h.send(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "kanban/mergePrioritize",
+            "params": { "project": project_dir, "cardId": "card-11" },
+        })
+        .to_string(),
+    )
+    .await;
+    let v = read_response(&mut h, 3).await;
+
+    let frame = board.received();
+    assert_eq!(
+        frame["method"], "merge_prioritize",
+        "the RPC name must be translated to the board's method: {frame}"
+    );
+    assert_eq!(
+        frame["params"],
+        serde_json::json!({ "card_id": "card-11" }),
+        "the board must receive exactly the card id, under the board's own key: {frame}"
+    );
+
+    assert!(v.get("error").is_none(), "the prioritize must succeed: {v}");
+    assert_eq!(
+        v["result"],
+        serde_json::json!({ "status": "prioritized", "position": 0 }),
+        "the board's answer must be relayed verbatim: {v}"
+    );
+    h.shutdown().await;
+}
+
 /// 完整的 RPC 分派：`kanban/resumeStale` 必须把 `resume_stale` 送到看板。
 ///
 /// 断言四件事，每一件单独坏了都会让「恢复并继续」按钮失效：
