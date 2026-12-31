@@ -1338,10 +1338,12 @@ export function ChatView({
     }
     return {
       itemId: activeHit.itemId,
-      key: `${threadId ?? ""}:${activeHit.itemId}:${activeHit.offset}`,
+      // key 里带 `query`：换关键词后新命中可能落在同一 `(itemId, offset)`（例如都从
+      // offset 0 起），不带 query 会漏掉这次重新展开。
+      key: `${threadId ?? ""}:${query}:${activeHit.itemId}:${activeHit.offset}`,
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeHit, items.length, threadId]);
+  }, [activeHit, items.length, threadId, query]);
 
   // 搜索命中 / 锚点恢复落在某折叠回合的 `processIndices` 内：自动展开该回合。
   // 只展开「当前折叠」的回合；展开判断与渲染公式一致（manualOverrides 优先，
@@ -1608,12 +1610,19 @@ export function ChatView({
       row.setAttribute("data-search-active-row", "true");
     }
 
-    const hitKey = `${threadId ?? ""}:${activeHit.itemId}:${activeHit.offset}`;
+    // 视口尚未布局（高度 <= 0）不做对位，且**不能**把它记成「已对齐」——
+    // 否则布局落定后不会再重试。打标已在上方完成，这里直接早退。
+    const viewportRect = el.getBoundingClientRect();
+    const viewportHeight = el.clientHeight || viewportRect.height;
+    if (viewportHeight <= 0) return;
+
+    // key 里带 `query`：换关键词后新命中可能落在同一 `(itemId, offset)`，
+    // 不带 query 会误判成「已对齐」而跳过视口定位。
+    const hitKey = `${threadId ?? ""}:${query}:${activeHit.itemId}:${activeHit.offset}`;
     if (alignedHitKeyRef.current === hitKey) return;
     alignedHitKeyRef.current = hitKey;
 
     if (mark) {
-      const viewportRect = el.getBoundingClientRect();
       const rowRect = row.getBoundingClientRect();
       const markRect = mark.getBoundingClientRect();
       const offset = computeMarkRestoreOffset({
@@ -1621,7 +1630,7 @@ export function ChatView({
         markBottom: markRect.bottom,
         rowTop: rowRect.top,
         viewportTop: viewportRect.top,
-        viewportHeight: el.clientHeight || viewportRect.height,
+        viewportHeight,
       });
       if (offset !== null) {
         releaseFollow();
@@ -1632,15 +1641,11 @@ export function ChatView({
     }
 
     // 无 `<mark>` 兜底（如 redacted 思考块或仅匹配 Markdown 语法字符）：若行顶不在视口内，对到行顶。
-    const viewportHeight = el.clientHeight || el.getBoundingClientRect().height;
-    if (viewportHeight > 0) {
-      const viewportTop = el.getBoundingClientRect().top;
-      const rowRelTop = row.getBoundingClientRect().top - viewportTop;
-      if (rowRelTop < 0 || rowRelTop > viewportHeight - FOCUS_JUMP_OFFSET_PX) {
-        releaseFollow();
-        requestRestore({ itemId: activeHit.itemId, offset: FOCUS_JUMP_OFFSET_PX }, { clamp: true });
-        planLayout();
-      }
+    const rowRelTop = row.getBoundingClientRect().top - viewportRect.top;
+    if (rowRelTop < 0 || rowRelTop > viewportHeight - FOCUS_JUMP_OFFSET_PX) {
+      releaseFollow();
+      requestRestore({ itemId: activeHit.itemId, offset: FOCUS_JUMP_OFFSET_PX }, { clamp: true });
+      planLayout();
     }
   }, [
     activeHit,

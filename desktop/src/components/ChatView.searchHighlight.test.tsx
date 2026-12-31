@@ -179,4 +179,92 @@ describe("ChatView 主会话搜索高亮与视口定位", () => {
     expect(scroller.scrollTop).toBeGreaterThan(1000);
     expect(scroller.scrollTop).toBeLessThan(1600);
   });
+
+  it("切换 query 且新旧命中同为 offset 0 时，仍按新命中位置重新对位视口", () => {
+    const items: (Item | NoticeItem | ReasoningItem)[] = [
+      {
+        type: "agentMessage",
+        id: "long1",
+        text: "前段 alpha 命中\n\n中段填充文本\n\n末段 needle 命中",
+      } as Item,
+    ];
+
+    // 先不指定 activeHit 渲染，拿到滚动容器与行节点后装几何桩，
+    // 这样两次真正带 activeHit 的渲染都处在同一套几何之上。
+    const { container, rerender } = render(
+      <ChatView items={items} threadId="t1" call={noopCall} query="alpha" />,
+    );
+
+    const scroller = container.querySelector<HTMLElement>("[data-transcript-scroller]")!;
+    const row = container.querySelector<HTMLElement>('[data-item-id="long1"]')!;
+
+    const scroll = { top: 0 };
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 400 });
+    Object.defineProperty(scroller, "scrollHeight", { configurable: true, value: 2400 });
+    Object.defineProperty(scroller, "scrollTop", {
+      configurable: true,
+      get: () => scroll.top,
+      set: (v: number) => {
+        scroll.top = v;
+      },
+    });
+    scroller.scrollTop = 0;
+
+    const rect = (top: number, height: number) => ({
+      top,
+      bottom: top + height,
+      left: 0,
+      right: 600,
+      width: 600,
+      height,
+      x: 0,
+      y: top,
+      toJSON: () => ({}),
+    });
+    // `<mark>` 随 query 变化会被整体替换，逐个 spy 节点必然失效，
+    // 因此按元素类型在原型上给出几何：alpha 命中在行顶下方 800px，needle 在 1500px。
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: Element,
+    ) {
+      if (this === scroller) return rect(0, 400);
+      if (this === row) return rect(12 - scroller.scrollTop, 2200);
+      if (this instanceof HTMLElement && this.matches("mark.search-hit")) {
+        const markTop = this.textContent === "alpha" ? 812 : 1512;
+        return rect(markTop - scroller.scrollTop, 20);
+      }
+      return rect(0, 0);
+    });
+
+    // 第一次：query=alpha，唯一命中在 offset 0 -> 对位到约 812 - 140 = 672。
+    rerender(
+      <ChatView
+        items={items}
+        threadId="t1"
+        call={noopCall}
+        query="alpha"
+        activeHit={{ itemId: "long1", offset: 0 }}
+      />,
+    );
+    expect(scroller.scrollTop).toBeGreaterThan(600);
+    expect(scroller.scrollTop).toBeLessThan(900);
+    const alphaScrollTop = scroller.scrollTop;
+
+    // 换 query=needle：新命中同样落在 (long1, offset 0)，但纵向位置更低，必须重新对位。
+    rerender(
+      <ChatView
+        items={items}
+        threadId="t1"
+        call={noopCall}
+        query="needle"
+        activeHit={{ itemId: "long1", offset: 0 }}
+      />,
+    );
+
+    const activeMark = row.querySelector('mark.search-hit[data-search-active="true"]');
+    expect(activeMark?.textContent).toBe("needle");
+    expect(scroller.scrollTop).toBeGreaterThan(alphaScrollTop + 300);
+    // 期望滚到约 1512 - round(400 * 0.35) = 1372。
+    expect(scroller.scrollTop).toBeGreaterThan(1200);
+    expect(scroller.scrollTop).toBeLessThan(1600);
+  });
 });

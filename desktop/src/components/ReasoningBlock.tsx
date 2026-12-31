@@ -51,9 +51,9 @@ export function ReasoningBlock({
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const [lastRevealKey, setLastRevealKey] = useState<string | null>(null);
-  if (searchRevealKey && searchRevealKey !== lastRevealKey) {
+  if (searchRevealKey !== lastRevealKey) {
     setLastRevealKey(searchRevealKey);
-    if (!expanded) setExpanded(true);
+    if (searchRevealKey && !expanded) setExpanded(true);
   }
   const reduced = prefersReducedMotion();
 
