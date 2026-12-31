@@ -136,7 +136,7 @@ export function ConfigCard({
               <div className="text-xs text-fg-subtle">{t(groupTitles[group.titleKey])}</div>
               {group.rows.map((row) => (
                 <div key={row.labelKey} className="flex gap-3">
-                  <span className="w-24 shrink-0 text-fg-muted">{t(rowGroups[row.labelKey])}</span>
+                  <span className="w-20 shrink-0 text-fg-muted @[480px]/main:w-24">{t(rowGroups[row.labelKey])}</span>
                   <span className="min-w-0 break-all text-fg">
                     {row.value(config ?? {}, t)}
                   </span>

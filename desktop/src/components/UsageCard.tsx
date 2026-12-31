@@ -27,7 +27,7 @@ function Rows({ rows }: { rows: UsageGroupRow[] }) {
     <>
       {rows.map((row) => (
         <div key={row.label} className="flex gap-3">
-          <span className="w-24 shrink-0 text-fg-muted">{row.label}</span>
+          <span className="w-20 shrink-0 text-fg-muted @[480px]/main:w-24">{row.label}</span>
           <span className="min-w-0 break-all text-fg">{thousands(row.value)}</span>
         </div>
       ))}
@@ -40,7 +40,7 @@ function CostRow({ value }: { value: string }) {
   const { t } = useI18n();
   return (
     <div className="flex gap-3">
-      <span className="w-24 shrink-0 text-fg-muted">{t("card.field.cost")}</span>
+      <span className="w-20 shrink-0 text-fg-muted @[480px]/main:w-24">{t("card.field.cost")}</span>
       <span className="min-w-0 break-all text-fg">{value}</span>
     </div>
   );
@@ -58,11 +58,11 @@ export function UsageCard({ report }: { report: UsageReport }) {
       <div className="flex flex-col gap-2">
         <div className="flex flex-col gap-0.5">
           <div className="flex gap-3">
-            <span className="w-24 shrink-0 text-fg-muted">{t("card.field.model")}</span>
+            <span className="w-20 shrink-0 text-fg-muted @[480px]/main:w-24">{t("card.field.model")}</span>
             <span className="min-w-0 break-all text-fg">{report.model}</span>
           </div>
           <div className="flex gap-3">
-            <span className="w-24 shrink-0 text-fg-muted">{t("card.field.context")}</span>
+            <span className="w-20 shrink-0 text-fg-muted @[480px]/main:w-24">{t("card.field.context")}</span>
             <span className="min-w-0 break-all text-fg">{contextText(report.context)}</span>
           </div>
         </div>

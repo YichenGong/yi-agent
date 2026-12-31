@@ -74,4 +74,21 @@ describe("HelpCard", () => {
     expect(screen.queryByText(/未知命令/)).toBeNull();
     expect(screen.getByText("可用命令")).toBeTruthy();
   });
+
+  it("lets the command label wrap instead of overflowing a narrow card", () => {
+    render(<HelpCard />);
+    const label = screen.getByText("/help [command]");
+    const tokens = label.className.split(/\s+/);
+    expect(tokens).not.toContain("whitespace-nowrap");
+    expect(tokens).not.toContain("w-[8.5rem]");
+    expect(tokens).toContain("break-words");
+  });
+
+  it("lets catalog rows wrap their description onto the next line", () => {
+    render(<HelpCard />);
+    const label = screen.getByText("/help [command]");
+    const row = label.parentElement;
+    expect(row).toBeTruthy();
+    expect(row!.className.split(/\s+/)).toContain("flex-wrap");
+  });
 });

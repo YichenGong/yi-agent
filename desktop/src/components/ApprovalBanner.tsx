@@ -25,7 +25,7 @@ export function ApprovalBanner({
       aria-live="polite"
       className="flex flex-wrap items-center gap-3 border-b border-amber-900/60 bg-amber-950/60 px-3 py-2 text-xs text-amber-100"
     >
-      <span className="min-w-0 truncate">
+      <span className="min-w-0 flex-1 truncate">
         {items.length === 1
           ? t("approval.banner.one")
           : t("approval.banner.many", { count: items.length })}
@@ -36,7 +36,7 @@ export function ApprovalBanner({
           type="button"
           onClick={() => onJump(r.params.thread_id)}
           aria-label={t("approval.banner.jumpAria", { thread: r.params.thread_id })}
-          className="rounded bg-amber-800/70 px-2 py-0.5 hover:bg-amber-700/70"
+          className="max-w-full truncate rounded bg-amber-800/70 px-2 py-0.5 hover:bg-amber-700/70"
         >
           {t("approval.banner.jump", { tool: r.params.tool_name })}
         </button>

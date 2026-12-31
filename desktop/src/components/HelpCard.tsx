@@ -41,7 +41,7 @@ function byName(name: string, commands: SlashCommandSpec[]): SlashCommandSpec | 
  */
 function CommandLabel({ command }: { command: SlashCommandSpec }) {
   return (
-    <span className="w-[8.5rem] shrink-0 whitespace-nowrap font-mono text-fg">
+    <span className="min-w-[8.5rem] max-w-full break-words font-mono text-fg">
       /{command.name}
       {command.usage ? ` ${command.usage}` : ""}
     </span>
@@ -66,7 +66,7 @@ function Catalog({
             const command = byName(name, commands);
             if (!command) return null;
             return (
-              <div key={command.name} className="flex gap-3">
+              <div key={command.name} className="flex flex-wrap gap-x-3 gap-y-0.5">
                 <CommandLabel command={command} />
                 <span className="min-w-0 break-all text-fg-muted">
                   {command.description}
@@ -86,7 +86,7 @@ function Detail({ command }: { command: SlashCommandSpec }) {
   return (
     <div className="flex flex-col gap-0.5">
       <div className="flex gap-3">
-        <span className="w-24 shrink-0 text-fg-muted">{t("card.help.usage")}</span>
+        <span className="w-20 shrink-0 text-fg-muted @[480px]/main:w-24">{t("card.help.usage")}</span>
         <span className="min-w-0 break-all font-mono text-fg">
           /{command.name}
           {command.usage ? ` ${command.usage}` : ""}
@@ -95,7 +95,7 @@ function Detail({ command }: { command: SlashCommandSpec }) {
         {!command.usage && <span className="text-fg-muted">{EM_DASH}</span>}
       </div>
       <div className="flex gap-3">
-        <span className="w-24 shrink-0 text-fg-muted">{t("card.help.description")}</span>
+        <span className="w-20 shrink-0 text-fg-muted @[480px]/main:w-24">{t("card.help.description")}</span>
         <span className="min-w-0 break-all text-fg">{command.description}</span>
       </div>
     </div>

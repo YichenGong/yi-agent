@@ -203,4 +203,18 @@ describe("ContextCard", () => {
     expect(screen.getByText("128,000")).toBeTruthy();
     expect(screen.getByText("当前 0 张")).toBeTruthy();
   });
+
+  it("lets the header row wrap its badges", () => {
+    render(<ContextCard data={status()} />);
+    const header = screen.getByText("上下文状态").parentElement;
+    expect(header).toBeTruthy();
+    expect(header!.className.split(/\s+/)).toContain("flex-wrap");
+  });
+
+  it("lets a breakdown row wrap its label and numbers", () => {
+    render(<ContextCard data={status()} />);
+    const breakdownRow = screen.getByText("System Prompt").parentElement?.parentElement;
+    expect(breakdownRow).toBeTruthy();
+    expect(breakdownRow!.className.split(/\s+/)).toContain("flex-wrap");
+  });
 });
