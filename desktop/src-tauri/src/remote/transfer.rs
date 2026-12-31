@@ -159,17 +159,19 @@ fn remote_dir_word(version: &str) -> String {
     format!("\"$HOME/.yi-agent/bin/{version}\"")
 }
 
-/// 本地缓存里某版本的解压基线二进制：`<home>/remote-cache/<version>/yi-agent`。
-pub fn local_baseline_path(home: &Path, version: &str) -> PathBuf {
-    home.join("remote-cache").join(version).join("yi-agent")
+/// 本地缓存里某版本的解压基线二进制：
+/// `<home>/remote-cache/<version>/<target>/yi-agent`。
+pub fn local_baseline_path(home: &Path, version: &str, target: &str) -> PathBuf {
+    payload_cache_dir(home, version, target).join("yi-agent")
 }
 
-/// 本地载荷缓存目录：`<home>/remote-cache/<version>`。
+/// 本地载荷缓存目录：`<home>/remote-cache/<version>/<target>`。
+///
+/// 只按版本分目录时，同一版本装到不同架构（x86_64 与 aarch64）的服务器会共用
+/// 解压出的二进制与压缩产物而串包；target 进目录后各架构彻底隔离。`.tar.gz`
+/// 本身仍由 `cache::cache_path` 按 target 命名。
 fn payload_cache_dir(home: &Path, version: &str, target: &str) -> PathBuf {
-    crate::remote::cache::cache_path(home, version, target)
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| home.join("remote-cache").join(version))
+    home.join("remote-cache").join(version).join(target)
 }
 
 /// 载荷 sha256 的前 16 位 hex 作为 `.part` 的 tag：不同内容不会复用同一个半截文件。
@@ -315,6 +317,25 @@ fn ensure_binary(source: &TransferSource<'_>, cache_dir: &Path) -> Result<PathBu
     }
 }
 
+/// 压缩产物缓存路径。
+///
+/// `CachedTar` 的 `.tar.gz` 按 `version + target` 缓存且下载时已校验内容，
+/// 固定名即可复用；`RawBinary`（`--from` / 本地 sidecar）的源文件随时可能被
+/// 替换，用源内容 sha16 作 key，换了文件就不会误用上一份旧压缩产物。
+fn compressed_artifact_path(
+    cache_dir: &Path,
+    extension: &str,
+    source: &TransferSource<'_>,
+    bin_sha256: &str,
+) -> PathBuf {
+    match source {
+        TransferSource::CachedTar(_) => cache_dir.join(format!("yi-agent.{extension}")),
+        TransferSource::RawBinary(_) => {
+            cache_dir.join(format!("yi-agent.{}.{extension}", upload_tag(bin_sha256)))
+        }
+    }
+}
+
 fn prepare_for_mode(
     home: &Path,
     version: &str,
@@ -350,7 +371,8 @@ fn prepare_for_mode(
             let bin = ensure_binary(source, &cache_dir)?;
             std::fs::create_dir_all(&cache_dir)
                 .map_err(|error| format!("{}: {error}", cache_dir.display()))?;
-            let artifact = cache_dir.join("yi-agent.zst");
+            let bin_sha256 = sha256_file_hex(&bin)?;
+            let artifact = compressed_artifact_path(&cache_dir, "zst", source, &bin_sha256);
             if !artifact.is_file() {
                 let mut cmd = Command::new("zstd");
                 cmd.arg("-19").arg("-f").arg(&bin).arg("-o").arg(&artifact);
@@ -360,19 +382,19 @@ fn prepare_for_mode(
                 }
             }
             let payload_sha256 = sha256_file_hex(&artifact)?;
-            let bin_sha256 = sha256_file_hex(&bin).ok();
             Ok(PreparedPayload {
                 mode,
                 path: artifact,
                 payload_sha256,
-                bin_sha256,
+                bin_sha256: Some(bin_sha256),
             })
         }
         TransferMode::Xz => {
             let bin = ensure_binary(source, &cache_dir)?;
             std::fs::create_dir_all(&cache_dir)
                 .map_err(|error| format!("{}: {error}", cache_dir.display()))?;
-            let artifact = cache_dir.join("yi-agent.xz");
+            let bin_sha256 = sha256_file_hex(&bin)?;
+            let artifact = compressed_artifact_path(&cache_dir, "xz", source, &bin_sha256);
             if !artifact.is_file() {
                 let file = std::fs::File::create(&artifact)
                     .map_err(|error| format!("{}: {error}", artifact.display()))?;
@@ -392,19 +414,18 @@ fn prepare_for_mode(
                 }
             }
             let payload_sha256 = sha256_file_hex(&artifact)?;
-            let bin_sha256 = sha256_file_hex(&bin).ok();
             Ok(PreparedPayload {
                 mode,
                 path: artifact,
                 payload_sha256,
-                bin_sha256,
+                bin_sha256: Some(bin_sha256),
             })
         }
         TransferMode::DeltaZstd => {
             let prev = prev_version
                 .filter(|value| version_is_safe(value))
                 .ok_or_else(|| "delta-zstd requires a previous version".to_string())?;
-            let prev_bin = local_baseline_path(home, prev);
+            let prev_bin = local_baseline_path(home, prev, target);
             if !prev_bin.is_file() {
                 return Err(format!(
                     "local baseline {} does not exist",
@@ -469,6 +490,10 @@ pub trait Shell {
     fn spawn_with_stdin(&self, command: &str) -> Result<Child, String>;
     /// 失败反馈钩子：生产实现据此在 mux 失败后自动降级为普通 ssh。
     fn note_failure(&self, _error: &str) {}
+    /// 当前生效的 mux socket 路径：mux 失败降级后应返回 `None`。
+    fn effective_mux(&self) -> Option<&Path> {
+        None
+    }
 }
 
 struct SshShell<'a> {
@@ -485,14 +510,6 @@ impl<'a> SshShell<'a> {
             port,
             mux,
             mux_disabled: Cell::new(false),
-        }
-    }
-
-    fn effective_mux(&self) -> Option<&'a Path> {
-        if self.mux_disabled.get() {
-            None
-        } else {
-            self.mux
         }
     }
 }
@@ -522,6 +539,14 @@ impl Shell for SshShell<'_> {
     fn note_failure(&self, error: &str) {
         if self.mux.is_some() && super::install::is_mux_failure(error) {
             self.mux_disabled.set(true);
+        }
+    }
+
+    fn effective_mux(&self) -> Option<&Path> {
+        if self.mux_disabled.get() {
+            None
+        } else {
+            self.mux
         }
     }
 }
@@ -801,10 +826,10 @@ pub fn finalize_command_with_stage(
     stage_id: &str,
 ) -> String {
     if !version_is_safe(version) {
-        return format!("echo {}", sh_quote("refusing unsafe version"));
+        return format!("echo {} >&2; exit 1", sh_quote("refusing unsafe version"));
     }
     let mut parts: Vec<String> = Vec::new();
-    parts.push(format!("DIR=\"{}\"", remote_dir_word(version)));
+    parts.push(format!("DIR={}", remote_dir_word(version)));
     parts.push(format!("PART=\"$DIR/{}\"", upload_part_name(tag)));
     parts.push(format!("STAGE=\"$DIR/.stage-{stage_id}\""));
     parts.push("BIN=\"$DIR/yi-agent\"".to_string());
@@ -812,7 +837,7 @@ pub fn finalize_command_with_stage(
 
     if let (Some(tool), Some(expected)) = (sha_tool, expected_sha256.filter(|v| !v.is_empty())) {
         parts.push(format!(
-            "ACTUAL=$({} \"$PART\" 2>/dev/null | awk '{{print $1}}')",
+            "ACTUAL=$({} 2>/dev/null | awk '{{print $1}}')",
             remote_sha_command(tool, "\"$PART\"")
         ));
         parts.push(format!(
@@ -852,7 +877,7 @@ pub fn finalize_command_with_stage(
     if let (Some(tool), Some(expected)) = (sha_tool, expected_bin_sha256.filter(|v| !v.is_empty()))
     {
         parts.push(format!(
-            "STAGE_SHA=$({} \"$STAGE/yi-agent\" 2>/dev/null | awk '{{print $1}}')",
+            "STAGE_SHA=$({} 2>/dev/null | awk '{{print $1}}')",
             remote_sha_command(tool, "\"$STAGE/yi-agent\"")
         ));
         parts.push(format!(
@@ -933,11 +958,17 @@ pub fn upload_resumable_and_install(request: &UploadRequest<'_>) -> Result<(), S
             request.version
         ));
     }
+    if !version_is_safe(request.target) {
+        return Err(format!(
+            "binary target `{}` is not a safe path segment",
+            request.target
+        ));
+    }
     let prev_version = request.prev_version.filter(|value| version_is_safe(value));
     let local_caps = LocalCapabilities::detect_local_capabilities();
     let is_from_file = matches!(request.source, TransferSource::RawBinary(_));
     let has_local_baseline = prev_version
-        .map(|version| local_baseline_path(request.home, version).is_file())
+        .map(|version| local_baseline_path(request.home, version, request.target).is_file())
         .unwrap_or(false);
     let remote_has_baseline = prev_version.is_some();
     let chosen = choose_transfer_mode(
@@ -950,7 +981,16 @@ pub fn upload_resumable_and_install(request: &UploadRequest<'_>) -> Result<(), S
     let shell = SshShell::new(request.host, request.port, request.mux);
 
     let mut mode = chosen;
+    let mut retrying = false;
     loop {
+        if retrying {
+            // 上一轮可能已经报过 "unpacking"（远端校验/解压失败后降级重传），
+            // 重新进入上传阶段要让 UI 回到 "uploading"。
+            if let Some(on_stage) = request.on_stage {
+                on_stage("uploading");
+            }
+        }
+        retrying = true;
         let failure = match prepare_for_mode(
             request.home,
             request.version,
@@ -1044,7 +1084,7 @@ fn ssh_e_string(port: Option<u16>, mux: Option<&Path>) -> String {
     if let Some(mux) = mux {
         command.push_str(&format!(
             " -o ControlMaster=auto -o ControlPath={} -o ControlPersist=60",
-            mux.display()
+            sh_quote(&mux.to_string_lossy())
         ));
     }
     command
@@ -1123,9 +1163,10 @@ fn run_rsync_transfer(
     cmd.arg("-az")
         .arg("--partial")
         .arg("--inplace")
+        .arg("--timeout=45")
         .arg("--info=progress2")
         .arg("-e")
-        .arg(ssh_e_string(request.port, request.mux))
+        .arg(ssh_e_string(request.port, shell.effective_mux()))
         .arg(&prepared.path)
         .arg(format!(
             "{}:.yi-agent/bin/{}/{stage_dir}/yi-agent",
@@ -1377,8 +1418,13 @@ mod tests {
 
     #[test]
     fn part_filename_includes_sha16_prefix() {
-        let sha_a = sha256_file_hex(&write_temp_file(b"alpha")).unwrap();
-        let sha_b = sha256_file_hex(&write_temp_file(b"beta")).unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let file_a = dir.path().join("alpha");
+        let file_b = dir.path().join("beta");
+        std::fs::write(&file_a, b"alpha").unwrap();
+        std::fs::write(&file_b, b"beta").unwrap();
+        let sha_a = sha256_file_hex(&file_a).unwrap();
+        let sha_b = sha256_file_hex(&file_b).unwrap();
         assert_ne!(sha_a, sha_b, "different content must hash differently");
 
         let part_a = upload_part_name(&sha_a);
@@ -1391,16 +1437,169 @@ mod tests {
         assert!(tag.chars().all(|ch| ch.is_ascii_hexdigit()), "{tag}");
     }
 
-    fn write_temp_file(bytes: &[u8]) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "yi-transfer-test-{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("payload");
-        std::fs::write(&path, bytes).unwrap();
-        path
+    #[test]
+    fn local_cache_paths_include_the_target() {
+        let home = Path::new("/h");
+        let x86 = local_baseline_path(home, "0.1.19", "x86_64-unknown-linux-gnu");
+        let arm = local_baseline_path(home, "0.1.19", "aarch64-apple-darwin");
+        assert_ne!(
+            x86, arm,
+            "different arches for the same version must not share a baseline"
+        );
+        assert_eq!(
+            x86,
+            home.join("remote-cache")
+                .join("0.1.19")
+                .join("x86_64-unknown-linux-gnu")
+                .join("yi-agent")
+        );
+        assert_eq!(
+            payload_cache_dir(home, "0.1.19", "x86_64-unknown-linux-gnu"),
+            home.join("remote-cache")
+                .join("0.1.19")
+                .join("x86_64-unknown-linux-gnu")
+        );
+        assert!(
+            x86.starts_with(home.join("remote-cache").join("0.1.19")),
+            "payload artifacts must stay under the version directory: {}",
+            x86.display()
+        );
+    }
+
+    #[test]
+    fn compressed_artifact_names_are_keyed_for_raw_binaries() {
+        let cache = Path::new("/cache/0.1.19/t");
+        let tar_source = TransferSource::CachedTar(Path::new("/cache/tar.gz"));
+        let raw_source = TransferSource::RawBinary(Path::new("/from/yi-agent"));
+        let sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let sha_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        // Cached tar keeps the stable cached names.
+        assert_eq!(
+            compressed_artifact_path(cache, "zst", &tar_source, sha_a),
+            cache.join("yi-agent.zst")
+        );
+        assert_eq!(
+            compressed_artifact_path(cache, "xz", &tar_source, sha_a),
+            cache.join("yi-agent.xz")
+        );
+        // Raw binaries are keyed by source content; changing --from must not reuse stale output.
+        let zst_a = compressed_artifact_path(cache, "zst", &raw_source, sha_a);
+        let zst_b = compressed_artifact_path(cache, "zst", &raw_source, sha_b);
+        assert_ne!(zst_a, zst_b);
+        assert_eq!(zst_a, cache.join("yi-agent.aaaaaaaaaaaaaaaa.zst"));
+        let xz_a = compressed_artifact_path(cache, "xz", &raw_source, sha_a);
+        let xz_b = compressed_artifact_path(cache, "xz", &raw_source, sha_b);
+        assert_ne!(xz_a, xz_b);
+        assert_eq!(xz_a, cache.join("yi-agent.aaaaaaaaaaaaaaaa.xz"));
+    }
+
+    #[test]
+    fn raw_binary_zstd_artifacts_are_not_reused_after_the_source_changes() {
+        if !local_tool_available("zstd") {
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let source_a = dir.path().join("yi-agent-a");
+        let source_b = dir.path().join("yi-agent-b");
+        let bytes_a = deterministic_bytes(4096);
+        let bytes_b = deterministic_bytes(8192);
+        std::fs::write(&source_a, &bytes_a).unwrap();
+        std::fs::write(&source_b, &bytes_b).unwrap();
+
+        let prepared_a = prepare_for_mode(
+            &home,
+            "0.1.19",
+            "x86_64-unknown-linux-gnu",
+            &TransferSource::RawBinary(&source_a),
+            None,
+            TransferMode::Zstd,
+        )
+        .unwrap();
+        let prepared_b = prepare_for_mode(
+            &home,
+            "0.1.19",
+            "x86_64-unknown-linux-gnu",
+            &TransferSource::RawBinary(&source_b),
+            None,
+            TransferMode::Zstd,
+        )
+        .unwrap();
+
+        assert_ne!(
+            prepared_a.path, prepared_b.path,
+            "changing --from must not reuse the previous compressed artifact"
+        );
+        for (prepared, original, expected_bytes) in [
+            (&prepared_a, &source_a, &bytes_a),
+            (&prepared_b, &source_b, &bytes_b),
+        ] {
+            assert_eq!(
+                prepared.payload_sha256,
+                sha256_file_hex(&prepared.path).unwrap()
+            );
+            let expected_bin_sha = sha256_file_hex(original).unwrap();
+            assert_eq!(
+                prepared.bin_sha256.as_deref(),
+                Some(expected_bin_sha.as_str()),
+                "bin sha must come from the current source"
+            );
+            let decoded = dir.path().join("decoded");
+            let status = Command::new("zstd")
+                .args(["-q", "-d", "-f"])
+                .arg(&prepared.path)
+                .arg("-o")
+                .arg(&decoded)
+                .status()
+                .unwrap();
+            assert!(status.success(), "zstd -d must decode the artifact");
+            assert_eq!(
+                std::fs::read(&decoded).unwrap().as_slice(),
+                expected_bytes.as_slice(),
+                "cached artifact must decode to the current source bytes"
+            );
+            std::fs::remove_file(&decoded).unwrap();
+        }
+    }
+
+    #[test]
+    fn ssh_e_string_quotes_the_control_path_and_forwards_the_port() {
+        let mux = Path::new("/tmp/yi mux.sock");
+        let line = ssh_e_string(Some(2222), Some(mux));
+        assert!(line.contains("ControlPath='/tmp/yi mux.sock'"), "{line}");
+        assert!(line.contains("-p 2222"), "{line}");
+        let plain = ssh_e_string(None, None);
+        assert!(!plain.contains("ControlPath"), "{plain}");
+        assert!(!plain.contains(" -p "), "{plain}");
+    }
+
+    #[test]
+    fn ssh_shell_stops_using_mux_after_a_mux_failure() {
+        let mux = Path::new("/tmp/yi-mux.sock");
+        let shell = SshShell::new("dev@host", Some(22), Some(mux));
+        assert_eq!(shell.effective_mux(), Some(mux));
+        shell.note_failure("muxserver_listen: ControlMaster failed");
+        assert_eq!(
+            shell.effective_mux(),
+            None,
+            "after a mux failure the effective mux must disappear"
+        );
+    }
+
+    #[test]
+    fn unsafe_version_finalize_command_exits_non_zero() {
+        let cmd = finalize_command(
+            "../evil",
+            "0123456789abcdef",
+            TransferMode::Raw,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(cmd.contains("refusing unsafe version"), "{cmd}");
+        assert!(cmd.contains("exit 1"), "{cmd}");
     }
 
     #[test]
@@ -1434,6 +1633,26 @@ mod tests {
             Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
             None,
             Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        );
+        assert!(
+            !cmd.contains("\"$PART\" \"$PART\""),
+            "sha256 must hash the part exactly once: {cmd}"
+        );
+        assert!(
+            !cmd.contains("\"$STAGE/yi-agent\" \"$STAGE/yi-agent\""),
+            "sha256 must hash the staged binary exactly once: {cmd}"
+        );
+        assert!(
+            cmd.contains("ACTUAL=$(sha256sum \"$PART\" 2>/dev/null"),
+            "sha256 command must receive the part path once: {cmd}"
+        );
+        assert!(
+            cmd.contains("STAGE_SHA=$(sha256sum \"$STAGE/yi-agent\" 2>/dev/null"),
+            "sha256 command must receive the staged path once: {cmd}"
+        );
+        assert!(
+            !cmd.contains("DIR=\"\""),
+            "DIR must not double-quote the already-quoted dir word: {cmd}"
         );
         assert!(cmd.contains("$HOME/.yi-agent/bin/0.1.19"), "{cmd}");
         assert!(cmd.contains(".stage-"), "{cmd}");
@@ -1502,6 +1721,144 @@ mod tests {
             None,
         );
         assert!(raw.contains("mv -f \"$PART\" \"$STAGE/yi-agent\""), "{raw}");
+    }
+
+    #[cfg(unix)]
+    fn available_sha_tool() -> Option<Sha256Tool> {
+        for (probe, tool) in [
+            ("sha256sum", Sha256Tool::Sha256Sum),
+            ("shasum", Sha256Tool::Shasum),
+        ] {
+            let found = Command::new("/bin/sh")
+                .args(["-c", &format!("command -v {probe} >/dev/null 2>&1")])
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false);
+            if found {
+                return Some(tool);
+            }
+        }
+        None
+    }
+
+    #[cfg(unix)]
+    fn run_finalize(home: &Path, command: &str) -> std::process::Output {
+        let script = format!("HOME={} {command}", sh_quote(&home.to_string_lossy()));
+        Command::new("/bin/sh")
+            .args(["-c", &script])
+            .output()
+            .expect("failed to run /bin/sh")
+    }
+
+    /// Critical regression: the sha command must hash the file exactly once, and the
+    /// generated command must actually verify + chmod + atomically place the binary.
+    #[cfg(unix)]
+    #[test]
+    fn finalize_command_verifies_the_upload_chmods_and_places_the_binary() {
+        let Some(tool) = available_sha_tool() else {
+            return;
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let version = "0.1.19";
+        let bin_dir = home.join(".yi-agent").join("bin").join(version);
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let payload = b"#!/bin/sh\necho installed\n".to_vec();
+        let payload_file = dir.path().join("payload");
+        std::fs::write(&payload_file, &payload).unwrap();
+        let expected_sha = sha256_file_hex(&payload_file).unwrap();
+        let part_path = bin_dir.join(upload_part_name(&expected_sha));
+        std::fs::write(&part_path, &payload).unwrap();
+
+        let command = finalize_command(
+            version,
+            &expected_sha,
+            TransferMode::Raw,
+            Some(tool),
+            Some(&expected_sha),
+            None,
+            Some(&expected_sha),
+        );
+        let output = run_finalize(home, &command);
+        assert!(
+            output.status.success(),
+            "finalize failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let installed = bin_dir.join("yi-agent");
+        assert_eq!(std::fs::read(&installed).unwrap(), payload);
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&installed).unwrap().permissions().mode();
+        assert!(
+            mode & 0o111 != 0,
+            "installed binary must be executable: {mode:o}"
+        );
+        assert!(
+            !part_path.exists(),
+            "the .part file must be consumed/cleaned"
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(&bin_dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".stage-") || name.starts_with(".upload."))
+            .collect();
+        assert!(leftovers.is_empty(), "staging leftovers: {leftovers:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finalize_command_decodes_a_zstd_payload_and_places_the_binary() {
+        let Some(tool) = available_sha_tool() else {
+            return;
+        };
+        if !local_tool_available("zstd") {
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let version = "0.2.0";
+        let bin_dir = home.join(".yi-agent").join("bin").join(version);
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let binary = b"#!/bin/sh\necho zstd payload\n".to_vec();
+        let binary_file = dir.path().join("binary");
+        std::fs::write(&binary_file, &binary).unwrap();
+        let expected_bin_sha = sha256_file_hex(&binary_file).unwrap();
+
+        let payload_file = dir.path().join("payload.zst");
+        let status = Command::new("zstd")
+            .args(["-q", "-19", "-f"])
+            .arg(&binary_file)
+            .arg("-o")
+            .arg(&payload_file)
+            .status()
+            .unwrap();
+        assert!(status.success(), "zstd compression must succeed");
+        let payload_sha = sha256_file_hex(&payload_file).unwrap();
+        let part_path = bin_dir.join(upload_part_name(&payload_sha));
+        std::fs::copy(&payload_file, &part_path).unwrap();
+
+        let command = finalize_command(
+            version,
+            &payload_sha,
+            TransferMode::Zstd,
+            Some(tool),
+            Some(&payload_sha),
+            None,
+            Some(&expected_bin_sha),
+        );
+        let output = run_finalize(home, &command);
+        assert!(
+            output.status.success(),
+            "finalize failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let installed = bin_dir.join("yi-agent");
+        assert_eq!(std::fs::read(&installed).unwrap(), binary);
+        assert!(!part_path.exists());
     }
 
     #[test]
@@ -1604,7 +1961,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     fn deterministic_bytes(len: usize) -> Vec<u8> {
         (0..len).map(|index| (index % 251) as u8).collect()
     }
