@@ -1518,7 +1518,7 @@ fn ensure_installed(
         return Ok(Some(target.to_string()));
     }
 
-    let fetcher = crate::remote::fetch::HttpFetcher;
+    let fetcher = crate::remote::fetch::HttpFetcher::default();
     crate::remote::install::install_for_server(
         &fetcher,
         home,

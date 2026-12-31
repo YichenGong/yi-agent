@@ -1227,7 +1227,7 @@ mod tests {
     fn an_unsafe_version_is_refused_before_any_io() {
         let dir = tempfile::TempDir::new().unwrap();
         let result = install_for_server(
-            &crate::remote::fetch::HttpFetcher,
+            &crate::remote::fetch::HttpFetcher::default(),
             dir.path(),
             &server(),
             "../../etc",
