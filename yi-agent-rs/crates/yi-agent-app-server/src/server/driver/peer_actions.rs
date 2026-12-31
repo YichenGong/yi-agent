@@ -22,6 +22,7 @@ use yi_agent_subagent::thread_root::ThreadRoot;
 use crate::feature_gates::FeatureGate;
 use crate::peer_messaging::{
     PEER_MAX_AUTO_EXCHANGES, PeerExchangeGuard, PeerInbox, PeerMessageRequest, format_peer_message,
+    format_peer_message_with_env,
 };
 use crate::server::driver::launcher::ServeLauncher;
 use crate::server::{ChildrenWatch, ProcessWatch, ProjectRuntimes, ThreadRoots, TurnEvent};
@@ -84,6 +85,10 @@ impl PeerActionCtx<'_> {
     /// 拼装前缀并投递 → 成功才计数。`req` 只读借用：回执的 `reply` 仍归调用方
     /// 所有，调用方在**所有**提前返回路径上都能把 `Err` 送回去，不会让等待方
     /// 只能等到 15 秒超时。
+    ///
+    /// 跨环境来信（`from_environment` 非空）与同环境来信共用这条投递路径，但
+    /// 自发校验与本地熔断计数只对同环境生效：跨端熔断由桌面端 `PeerRelayHub`
+    /// 按 `slot:thread` 维护，而两个不同环境理论上可能撞上同名 `thread_id`。
     pub(crate) async fn handle_peer_message(
         &mut self,
         req: &PeerMessageRequest,
@@ -98,7 +103,8 @@ impl PeerActionCtx<'_> {
         if message.is_empty() {
             return Err("消息内容不能为空。".to_string());
         }
-        if req.from_thread_id == req.to_thread_id {
+        let remote_env = remote_environment(req);
+        if remote_env.is_none() && req.from_thread_id == req.to_thread_id {
             return Err("不能向当前会话自身发送消息。".to_string());
         }
         // 3. 跨项目定位目标：热会话优先（内存里有权威 cwd），否则遍历工作区索引
@@ -114,24 +120,17 @@ impl PeerActionCtx<'_> {
             return Err("目标会话是项目组长会话，请勿通过普通会话互聊通道发送。".to_string());
         }
         // 5. 熔断检查：在读标题/投递这类有副作用的动作之前先判配额。
-        self.peer_exchange_guard.check(
-            &req.from_thread_id,
-            &req.to_thread_id,
-            PEER_MAX_AUTO_EXCHANGES,
-        )?;
-        // 6. 拼装来源前缀：读取发送方当前标题（读不到就省略），项目名取自
-        //    发送方 cwd 的末段目录名。
-        let title = ThreadStore::new(&req.from_cwd)
-            .read_meta(&req.from_thread_id)
-            .ok()
-            .flatten()
-            .and_then(|meta| meta.title);
-        let formatted = format_peer_message(
-            &req.from_thread_id,
-            title.as_deref(),
-            &req.from_cwd,
-            message,
-        );
+        //    跨环境对不占本地配额（见本函数文档）。
+        if remote_env.is_none() {
+            self.peer_exchange_guard.check(
+                &req.from_thread_id,
+                &req.to_thread_id,
+                PEER_MAX_AUTO_EXCHANGES,
+            )?;
+        }
+        // 6. 拼装来源前缀：跨环境来信直接用请求携带的标题/项目，同环境来信现读
+        //    发送方落盘 meta 与 cwd 末段目录名。
+        let formatted = compose_peer_message(req, message);
         // 7. 复用统一投递原语：热+运行中走插话、热+空闲走宣告三件套、冷会话载入
         //    历史再起 driver。`is_lead_target = false` 保持普通会话语义。
         let mut launcher = ServeLauncher {
@@ -177,8 +176,10 @@ impl PeerActionCtx<'_> {
             .await
             .map_err(|error| format!("向会话 {} 投递失败：{error}", req.to_thread_id))?;
         // 8. 成功才计数：投递失败（队列满/装配失败等）不消耗配额。
-        self.peer_exchange_guard
-            .increment(&req.from_thread_id, &req.to_thread_id);
+        if remote_env.is_none() {
+            self.peer_exchange_guard
+                .increment(&req.from_thread_id, &req.to_thread_id);
+        }
         Ok(format!("消息已异步投递至会话 {}。", req.to_thread_id))
     }
 
@@ -208,5 +209,114 @@ impl PeerActionCtx<'_> {
             }
         }
         Err(format!("未找到目标会话 {to_thread_id}。"))
+    }
+}
+
+/// 跨环境来信的来源环境标识；`None` 表示同环境（空白等价于未填）。
+///
+/// 与 [`crate::peer_messaging::format_peer_message_with_env`] 的判定口径一致，
+/// 保证「要不要跳过自发校验/本地熔断」与「拼哪种前缀」不会各判一套。
+fn remote_environment(req: &PeerMessageRequest) -> Option<&str> {
+    req.from_environment
+        .as_deref()
+        .map(str::trim)
+        .filter(|env| !env.is_empty())
+}
+
+/// 拼装投递给目标会话的消息正文（来源前缀 + 消息）。
+///
+/// - 跨环境来信：标题/项目只能取请求携带的值（对方的 `cwd` 本机不可知），前缀
+///   走 `<env>:<thread_id>`。
+/// - 同环境来信：与改造前完全一致，现读发送方落盘 meta 的标题、项目名取
+///   `from_cwd` 末段目录名。
+fn compose_peer_message(req: &PeerMessageRequest, message: &str) -> String {
+    match remote_environment(req) {
+        Some(environment) => format_peer_message_with_env(
+            Some(environment),
+            &req.from_thread_id,
+            req.from_title.as_deref(),
+            req.from_project.as_deref(),
+            message,
+        ),
+        None => {
+            let title = ThreadStore::new(&req.from_cwd)
+                .read_meta(&req.from_thread_id)
+                .ok()
+                .flatten()
+                .and_then(|meta| meta.title);
+            format_peer_message(
+                &req.from_thread_id,
+                title.as_deref(),
+                &req.from_cwd,
+                message,
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn request(
+        from_cwd: PathBuf,
+        from_environment: Option<&str>,
+        from_title: Option<&str>,
+        from_project: Option<&str>,
+    ) -> PeerMessageRequest {
+        let (reply, _reply_rx) = oneshot::channel();
+        PeerMessageRequest {
+            from_thread_id: "thread-1".to_string(),
+            from_cwd,
+            to_thread_id: "thread-target".to_string(),
+            message: "loss 已收敛".to_string(),
+            from_environment: from_environment.map(str::to_string),
+            from_title: from_title.map(str::to_string),
+            from_project: from_project.map(str::to_string),
+            reply,
+        }
+    }
+
+    #[test]
+    fn remote_peer_message_uses_request_metadata_instead_of_local_store() {
+        // 跨环境来信的 cwd 本机不可知（空路径）：标题/项目只能取请求里携带的值。
+        let req = request(
+            PathBuf::new(),
+            Some("prod-gpu"),
+            Some("训练任务"),
+            Some("trainer"),
+        );
+        assert_eq!(remote_environment(&req), Some("prod-gpu"));
+        assert_eq!(
+            compose_peer_message(&req, "loss 已收敛"),
+            "[来自会话 prod-gpu:thread-1 | 训练任务 @ trainer] loss 已收敛"
+        );
+    }
+
+    #[test]
+    fn blank_environment_is_treated_as_same_environment() {
+        let req = request(PathBuf::new(), Some("   "), Some("训练任务"), None);
+        assert_eq!(remote_environment(&req), None);
+    }
+
+    #[test]
+    fn local_peer_message_keeps_legacy_prefix_from_cwd() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("web");
+        std::fs::create_dir_all(&project).unwrap();
+        // 同环境路径不看请求里的 title/project，仍读发送方落盘 meta 与 cwd 末段
+        // 目录名（此处无 meta → 省略标题段）。
+        let req = request(
+            project,
+            None,
+            Some("ignored-title"),
+            Some("ignored-project"),
+        );
+        assert_eq!(remote_environment(&req), None);
+        assert_eq!(
+            compose_peer_message(&req, "hi"),
+            "[来自会话 thread-1 @ web] hi"
+        );
     }
 }

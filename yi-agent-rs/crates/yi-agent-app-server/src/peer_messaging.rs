@@ -477,6 +477,87 @@ struct ListSessionsArgs {
     project: Option<String>,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    environment: Option<String>,
+}
+
+/// `list_sessions` 返回行的环境标注：本机行带上自己的 `environment` /
+/// `environment_label`，远端汇总行由桌面端补齐这两个键，这里只补
+/// `is_current_environment = false`。
+fn annotate_current_environment(row: &mut Value, slot_id: &str, slot_label: &str) {
+    if let Some(obj) = row.as_object_mut() {
+        obj.insert(
+            "environment".to_string(),
+            Value::String(slot_id.to_string()),
+        );
+        obj.insert(
+            "environment_label".to_string(),
+            Value::String(slot_label.to_string()),
+        );
+        obj.insert("is_current_environment".to_string(), Value::Bool(true));
+    }
+}
+
+fn mark_remote_environment(row: &mut Value) {
+    if let Some(obj) = row.as_object_mut() {
+        obj.insert("is_current_environment".to_string(), Value::Bool(false));
+    }
+}
+
+/// `environment` 过滤：大小写不敏感子串，匹配本槽位 id 或显示名；空白即不过滤。
+fn environment_matches(filter: Option<&str>, slot_id: &str, slot_label: &str) -> bool {
+    let Some(needle) = filter.map(str::trim).filter(|n| !n.is_empty()) else {
+        return true;
+    };
+    let needle = needle.to_lowercase();
+    slot_id.to_lowercase().contains(&needle) || slot_label.to_lowercase().contains(&needle)
+}
+
+/// 向桌面端中继汇总其他环境的普通会话（spec §3.1 / §4.2 `peer/listRemoteSessions`）。
+///
+/// 过滤条件与 `limit` 原样上送（桌面端按同一口径过滤目标槽位并并行汇总）；失败
+/// 或超时只打 stderr 日志并返回空列表，使 `list_sessions` 静默降级为仅本环境。
+async fn fetch_remote_sessions(
+    relay: &PeerRelayClient,
+    project_filter: Option<&str>,
+    environment_filter: Option<&str>,
+    limit: usize,
+) -> Vec<Value> {
+    let mut params = serde_json::Map::new();
+    if let Some(project) = project_filter {
+        params.insert("project".to_string(), Value::String(project.to_string()));
+    }
+    if let Some(environment) = environment_filter {
+        params.insert(
+            "environment".to_string(),
+            Value::String(environment.to_string()),
+        );
+    }
+    params.insert("limit".to_string(), serde_json::json!(limit));
+    match relay
+        .request(
+            "peer/listRemoteSessions",
+            Value::Object(params),
+            PEER_LIST_REMOTE_TIMEOUT,
+        )
+        .await
+    {
+        Ok(value) => value["sessions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|row| row.is_object())
+            .map(|row| {
+                let mut row = row.clone();
+                mark_remote_environment(&mut row);
+                row
+            })
+            .collect(),
+        Err(e) => {
+            eprintln!("[app-server] list_sessions: 其他环境会话汇总失败，已降级为仅本环境：{e}");
+            Vec::new()
+        }
+    }
 }
 
 pub struct ListSessionsTool {
@@ -484,6 +565,8 @@ pub struct ListSessionsTool {
     workspaces: Arc<WorkspaceIndex>,
     live_sessions: Option<Arc<LiveSessions>>,
     peer_gate: FeatureGate,
+    /// 桌面端中继。`None` 等价于中继未开启：只列本环境会话，绝不发反向请求。
+    peer_relay: Option<Arc<PeerRelayClient>>,
 }
 
 impl ListSessionsTool {
@@ -493,11 +576,24 @@ impl ListSessionsTool {
         live_sessions: Option<Arc<LiveSessions>>,
         peer_gate: FeatureGate,
     ) -> Self {
+        Self::with_relay(self_thread_id, workspaces, live_sessions, peer_gate, None)
+    }
+
+    /// 接入桌面端中继：`peer_relay` 为 `Some` 且配置 `enabled` 时，额外汇总其他
+    /// 环境的会话（spec §3.1）。
+    pub fn with_relay(
+        self_thread_id: String,
+        workspaces: Arc<WorkspaceIndex>,
+        live_sessions: Option<Arc<LiveSessions>>,
+        peer_gate: FeatureGate,
+        peer_relay: Option<Arc<PeerRelayClient>>,
+    ) -> Self {
         Self {
             self_thread_id,
             workspaces,
             live_sessions,
             peer_gate,
+            peer_relay,
         }
     }
 }
@@ -520,6 +616,10 @@ impl Tool for ListSessionsTool {
                     "type": "string",
                     "description": "Optional case-insensitive substring filter matched against project path or directory name."
                 },
+                "environment": {
+                    "type": "string",
+                    "description": "Optional case-insensitive substring filter matched against environment id or label (e.g. 'local' or server name)."
+                },
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
@@ -540,14 +640,54 @@ impl Tool for ListSessionsTool {
             Err(e) => return ToolResult::error(format!("invalid arguments: {e}")),
         };
         let limit = parsed.limit.unwrap_or(30).clamp(1, 100);
-        let rows = scan_local_sessions(
-            &self.workspaces,
-            self.live_sessions.as_deref(),
-            Some(&self.self_thread_id),
-            parsed.project.as_deref(),
-            limit,
-        );
-        let sessions: Vec<Value> = rows.iter().map(LocalSessionRow::to_json).collect();
+        // 中继未接入/未开启时用默认配置（`slot_id = "local"`）：本环境照旧可列，
+        // 但绝不发任何反向请求（spec §7 旧客户端/无头模式零回归）。
+        let cfg = self
+            .peer_relay
+            .as_ref()
+            .map(|relay| relay.config())
+            .unwrap_or_default();
+        let project_filter = parsed
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+        let environment_filter = parsed
+            .environment
+            .as_deref()
+            .map(str::trim)
+            .filter(|env| !env.is_empty());
+
+        // 本环境：先按既有口径扫描（已倒序并截断到 limit，故合并后再截断不会
+        // 缺行），再标上环境标识。environment 过滤只作用于本环境行——远端汇总
+        // 由桌面端按同一子串过滤。
+        let mut sessions: Vec<Value> = Vec::new();
+        if environment_matches(environment_filter, &cfg.slot_id, &cfg.slot_label) {
+            let rows = scan_local_sessions(
+                &self.workspaces,
+                self.live_sessions.as_deref(),
+                Some(&self.self_thread_id),
+                project_filter,
+                limit,
+            );
+            sessions.extend(rows.iter().map(|row| {
+                let mut value = row.to_json();
+                annotate_current_environment(&mut value, &cfg.slot_id, &cfg.slot_label);
+                value
+            }));
+        }
+
+        // 其他环境：中继开启才发反向请求；失败/超时静默降级为仅本环境（spec §7）。
+        if cfg.enabled
+            && let Some(relay) = &self.peer_relay
+        {
+            sessions.extend(
+                fetch_remote_sessions(relay, project_filter, environment_filter, limit).await,
+            );
+        }
+
+        sessions.sort_by_key(|row| std::cmp::Reverse(row["updated_at"].as_i64().unwrap_or(0)));
+        sessions.truncate(limit);
         ToolResult::text(serde_json::json!({ "sessions": sessions }).to_string())
     }
 
@@ -567,13 +707,25 @@ impl Tool for ListSessionsTool {
 struct SendToSessionArgs {
     thread_id: String,
     message: String,
+    #[serde(default)]
+    environment: Option<String>,
 }
+
+/// 目标环境不是当前槽位、且客户端未开启跨环境中继时的固定提示（spec §3.2）。
+const PEER_RELAY_UNSUPPORTED: &str =
+    "当前客户端不支持跨环境会话互聊，仅支持向当前环境内的会话发送消息。";
+/// 客户端返回 `{ ok: true }` 却没带回执时的兜底文案。
+const PEER_FORWARD_FALLBACK_RECEIPT: &str = "消息已跨环境投递。";
+/// 客户端返回 `{ ok: false }` 却又没给出原因的兜底文案。
+const PEER_FORWARD_FALLBACK_ERROR: &str = "跨环境消息投递失败。";
 
 pub struct SendToSessionTool {
     inbox: PeerInbox,
     from_thread_id: String,
     from_cwd: PathBuf,
     peer_gate: FeatureGate,
+    /// 桌面端中继。`None` 等价于中继未开启：目标环境只能指向当前槽位。
+    peer_relay: Option<Arc<PeerRelayClient>>,
 }
 
 impl SendToSessionTool {
@@ -583,11 +735,24 @@ impl SendToSessionTool {
         from_cwd: PathBuf,
         peer_gate: FeatureGate,
     ) -> Self {
+        Self::with_relay(inbox, from_thread_id, from_cwd, peer_gate, None)
+    }
+
+    /// 接入桌面端中继：`peer_relay` 为 `Some` 且配置 `enabled` 时，目标
+    /// `environment` 指向其他环境会经 `peer/forwardMessage` 反向请求转发（spec §3.2）。
+    pub fn with_relay(
+        inbox: PeerInbox,
+        from_thread_id: String,
+        from_cwd: PathBuf,
+        peer_gate: FeatureGate,
+        peer_relay: Option<Arc<PeerRelayClient>>,
+    ) -> Self {
         Self {
             inbox,
             from_thread_id,
             from_cwd,
             peer_gate,
+            peer_relay,
         }
     }
 }
@@ -599,7 +764,7 @@ impl Tool for SendToSessionTool {
     }
 
     fn description(&self) -> &str {
-        "向指定普通会话异步发送一条消息，入队或唤醒后立即返回，不等待对方回复。目标 thread_id 可通过 list_sessions 获取。"
+        "向指定普通会话异步发送一条消息，入队或唤醒后立即返回，不等待对方回复。目标 thread_id 与环境可通过 list_sessions 获取；目标在其他环境时需传 environment。"
     }
 
     fn schema(&self) -> Value {
@@ -613,6 +778,10 @@ impl Tool for SendToSessionTool {
                 "message": {
                     "type": "string",
                     "description": "Non-empty message body to deliver asynchronously."
+                },
+                "environment": {
+                    "type": "string",
+                    "description": "Optional target environment id (from list_sessions, e.g. 'local' or remote server id). Omit or set to current environment for local delivery. When replying to a cross-environment message prefixed with '<env>:<thread_id>', pass '<env>' here."
                 }
             },
             "required": ["thread_id", "message"],
@@ -636,20 +805,96 @@ impl Tool for SendToSessionTool {
         if message.is_empty() {
             return ToolResult::error("消息内容不能为空。");
         }
-        if thread_id == self.from_thread_id {
-            return ToolResult::error("不能向当前会话自身发送消息。");
+        let cfg = self
+            .peer_relay
+            .as_ref()
+            .map(|relay| relay.config())
+            .unwrap_or_default();
+        // 空白 `environment` 等价于省略；与当前槽位相同即本地快路径（spec §3.2）。
+        let target_env = parsed
+            .environment
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let is_local = match target_env.as_deref() {
+            None => true,
+            Some(env) => env == cfg.slot_id,
+        };
+        if is_local {
+            // 自发校验只在同环境成立：不同环境可能撞上同名 thread_id。
+            if thread_id == self.from_thread_id {
+                return ToolResult::error("不能向当前会话自身发送消息。");
+            }
+            return match self
+                .inbox
+                .send_and_wait(
+                    self.from_thread_id.clone(),
+                    self.from_cwd.clone(),
+                    thread_id,
+                    message,
+                )
+                .await
+            {
+                Ok(reply) => ToolResult::text(reply),
+                Err(e) => ToolResult::error(e),
+            };
         }
-        match self
-            .inbox
-            .send_and_wait(
-                self.from_thread_id.clone(),
-                self.from_cwd.clone(),
-                thread_id,
-                message,
+        // 跨环境：中继未接入或未开启时直接拒绝，绝不发反向请求也不回落本地信箱。
+        let relay = match self.peer_relay.as_ref() {
+            Some(relay) if cfg.enabled => relay,
+            _ => return ToolResult::error(PEER_RELAY_UNSUPPORTED),
+        };
+        let to_environment = target_env.unwrap_or_default();
+        // 发送方标题与项目名由本机现读（对方环境看不到本机落盘 meta）。读不到就
+        // 整个键省略，避免给客户端送 `null`。
+        let from_title = ThreadStore::new(&self.from_cwd)
+            .read_meta(&self.from_thread_id)
+            .ok()
+            .flatten()
+            .and_then(|meta| meta.title);
+        let from_project = self
+            .from_cwd
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_string);
+        let mut params = serde_json::Map::new();
+        params.insert(
+            "from_thread_id".to_string(),
+            Value::String(self.from_thread_id.clone()),
+        );
+        if let Some(title) = from_title {
+            params.insert("from_title".to_string(), Value::String(title));
+        }
+        if let Some(project) = from_project {
+            params.insert("from_project".to_string(), Value::String(project));
+        }
+        params.insert("to_environment".to_string(), Value::String(to_environment));
+        params.insert("to_thread_id".to_string(), Value::String(thread_id));
+        params.insert("message".to_string(), Value::String(message));
+        match relay
+            .request(
+                "peer/forwardMessage",
+                Value::Object(params),
+                PEER_ACTION_TIMEOUT,
             )
             .await
         {
-            Ok(reply) => ToolResult::text(reply),
+            Ok(value) => {
+                if value["ok"].as_bool() == Some(true) {
+                    ToolResult::text(
+                        value["receipt"]
+                            .as_str()
+                            .unwrap_or(PEER_FORWARD_FALLBACK_RECEIPT)
+                            .to_string(),
+                    )
+                } else {
+                    ToolResult::error(
+                        value["error"]
+                            .as_str()
+                            .unwrap_or(PEER_FORWARD_FALLBACK_ERROR)
+                            .to_string(),
+                    )
+                }
+            }
             Err(e) => ToolResult::error(e),
         }
     }
@@ -1409,5 +1654,397 @@ mod tests {
         // 空白过滤串等于不过滤。
         let blank = scan_local_sessions(&index, None, None, Some("   "), 30);
         assert_eq!(blank.len(), 3);
+    }
+
+    /// 建一套 `Broadcaster` + 已注册客户端接收端，用于拦截工具发出的反向请求。
+    fn relay_fixture() -> (Arc<PeerRelayClient>, mpsc::Receiver<Value>) {
+        let hub = Arc::new(crate::broadcast::Broadcaster::new());
+        let rx = hub.register(crate::broadcast::ClientId::local());
+        (Arc::new(PeerRelayClient::new(hub)), rx)
+    }
+
+    fn session_ids(result: &ToolResult) -> Vec<String> {
+        let parsed: Value = serde_json::from_str(&text_of(result)).unwrap();
+        parsed["sessions"]
+            .as_array()
+            .expect("sessions array")
+            .iter()
+            .map(|s| s["thread_id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn list_sessions_merges_remote_sessions_and_sorts_by_updated_at() {
+        let root = tempfile::tempdir().unwrap();
+        let frontend = root.path().join("frontend");
+        std::fs::create_dir_all(&frontend).unwrap();
+        let store = ThreadStore::new(&frontend);
+        store
+            .create(&meta("thread-self", &frontend, Some("自己"), 999))
+            .unwrap();
+        store
+            .create(&meta("thread-local-new", &frontend, Some("本机新"), 100))
+            .unwrap();
+        store
+            .create(&meta("thread-local-old", &frontend, Some("本机旧"), 50))
+            .unwrap();
+        let index = Arc::new(WorkspaceIndex::new(root.path().join("workspaces.json")));
+        index.add(&frontend).unwrap();
+
+        let (relay, mut hub_rx) = relay_fixture();
+        relay.configure(true, "local".into(), "本机".into());
+        let tool = Arc::new(ListSessionsTool::with_relay(
+            "thread-self".to_string(),
+            index,
+            None,
+            constant(true),
+            Some(Arc::clone(&relay)),
+        ));
+
+        let remote_session = serde_json::json!({
+            "environment": "prod-gpu",
+            "environment_label": "GPU 服务器",
+            "thread_id": "thread-remote",
+            "title": "训练任务",
+            "cwd": "/data/train",
+            "project": "train",
+            "status": "running",
+            "updated_at": 200,
+        });
+
+        // 第一轮：不带过滤，远端会话更新的 updated_at 必须排到最前。
+        let call = {
+            let tool = Arc::clone(&tool);
+            tokio::spawn(async move { tool.call(serde_json::json!({})).await })
+        };
+        let frame = hub_rx.recv().await.expect("reverse request frame");
+        let id = frame["id"].as_str().expect("string id").to_string();
+        assert!(id.starts_with(PEER_REQ_PREFIX), "id must keep prefix: {id}");
+        assert_eq!(frame["method"], "peer/listRemoteSessions");
+        assert_eq!(frame["params"]["limit"], 30);
+        assert!(
+            frame["params"].get("environment").is_none(),
+            "no environment filter must omit the key: {}",
+            frame["params"]
+        );
+        assert!(
+            relay
+                .try_resolve(
+                    &id,
+                    Ok(serde_json::json!({ "sessions": [remote_session.clone()] }))
+                )
+                .await
+        );
+
+        let result = call.await.unwrap();
+        assert!(!result.is_error, "unexpected error: {}", text_of(&result));
+        assert_eq!(
+            session_ids(&result),
+            vec!["thread-remote", "thread-local-new", "thread-local-old"],
+            "merged newest-first"
+        );
+        let parsed: Value = serde_json::from_str(&text_of(&result)).unwrap();
+        let sessions = parsed["sessions"].as_array().unwrap();
+        assert_eq!(sessions[0]["environment"], "prod-gpu");
+        assert_eq!(sessions[0]["environment_label"], "GPU 服务器");
+        assert_eq!(sessions[0]["is_current_environment"], false);
+        assert_eq!(sessions[0]["title"], "训练任务");
+        assert_eq!(sessions[0]["status"], "running");
+        assert_eq!(sessions[1]["environment"], "local");
+        assert_eq!(sessions[1]["environment_label"], "本机");
+        assert_eq!(sessions[1]["is_current_environment"], true);
+        assert_eq!(sessions[2]["is_current_environment"], true);
+
+        // 第二轮：environment / project / limit 原样转给客户端，本机行被
+        // environment 过滤掉（远端汇总交给桌面端处理）。
+        let call = {
+            let tool = Arc::clone(&tool);
+            tokio::spawn(async move {
+                tool.call(serde_json::json!({
+                    "environment": " prod-gpu ",
+                    "project": " frontend ",
+                    "limit": 2
+                }))
+                .await
+            })
+        };
+        let frame = hub_rx.recv().await.expect("reverse request frame");
+        assert_eq!(frame["params"]["environment"], "prod-gpu");
+        assert_eq!(frame["params"]["project"], "frontend");
+        assert_eq!(frame["params"]["limit"], 2);
+        let id = frame["id"].as_str().expect("string id").to_string();
+        assert!(
+            relay
+                .try_resolve(
+                    &id,
+                    Ok(serde_json::json!({ "sessions": [remote_session.clone()] }))
+                )
+                .await
+        );
+        let result = call.await.unwrap();
+        assert!(!result.is_error, "unexpected error: {}", text_of(&result));
+        assert_eq!(session_ids(&result), vec!["thread-remote"]);
+
+        // 第三轮：合并后按 updated_at 倒序截断到 limit。
+        let call = {
+            let tool = Arc::clone(&tool);
+            tokio::spawn(async move { tool.call(serde_json::json!({ "limit": 1 })).await })
+        };
+        let frame = hub_rx.recv().await.expect("reverse request frame");
+        let id = frame["id"].as_str().expect("string id").to_string();
+        assert!(
+            relay
+                .try_resolve(&id, Ok(serde_json::json!({ "sessions": [remote_session] })))
+                .await
+        );
+        let result = call.await.unwrap();
+        assert_eq!(session_ids(&result), vec!["thread-remote"]);
+    }
+
+    #[tokio::test]
+    async fn list_sessions_degrades_gracefully_when_relay_disabled() {
+        let root = tempfile::tempdir().unwrap();
+        let frontend = root.path().join("frontend");
+        std::fs::create_dir_all(&frontend).unwrap();
+        ThreadStore::new(&frontend)
+            .create(&meta("thread-local", &frontend, Some("本机"), 100))
+            .unwrap();
+        let index = Arc::new(WorkspaceIndex::new(root.path().join("workspaces.json")));
+        index.add(&frontend).unwrap();
+
+        let (relay, mut hub_rx) = relay_fixture();
+        relay.configure(false, "local".into(), "本机".into());
+        let tool = ListSessionsTool::with_relay(
+            "thread-self".to_string(),
+            index,
+            None,
+            constant(true),
+            Some(Arc::clone(&relay)),
+        );
+
+        let result = tool.call(serde_json::json!({})).await;
+        assert!(!result.is_error, "unexpected error: {}", text_of(&result));
+        let parsed: Value = serde_json::from_str(&text_of(&result)).unwrap();
+        let sessions = parsed["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["thread_id"], "thread-local");
+        assert_eq!(sessions[0]["environment"], "local");
+        assert_eq!(sessions[0]["environment_label"], "本机");
+        assert_eq!(sessions[0]["is_current_environment"], true);
+        assert!(
+            hub_rx.try_recv().is_err(),
+            "disabled relay must not broadcast any reverse request"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_to_session_forwards_via_relay_for_remote_environment() {
+        let root = tempfile::tempdir().unwrap();
+        let here = root.path().join("web");
+        std::fs::create_dir_all(&here).unwrap();
+        ThreadStore::new(&here)
+            .create(&meta("thread-self", &here, Some("前端调整"), 10))
+            .unwrap();
+
+        let (relay, mut hub_rx) = relay_fixture();
+        relay.configure(true, "local".into(), "本机".into());
+        let tool = Arc::new(SendToSessionTool::with_relay(
+            PeerInbox::new(),
+            "thread-self".to_string(),
+            here.clone(),
+            constant(true),
+            Some(Arc::clone(&relay)),
+        ));
+
+        let call = {
+            let tool = Arc::clone(&tool);
+            tokio::spawn(async move {
+                tool.call(serde_json::json!({
+                    "thread_id": " thread-xyz ",
+                    "message": " 请帮我看下训练日志 ",
+                    "environment": " prod-gpu "
+                }))
+                .await
+            })
+        };
+        let frame = hub_rx.recv().await.expect("reverse request frame");
+        let id = frame["id"].as_str().expect("string id").to_string();
+        assert!(id.starts_with(PEER_REQ_PREFIX), "id must keep prefix: {id}");
+        assert_eq!(frame["method"], "peer/forwardMessage");
+        assert_eq!(
+            frame["params"],
+            serde_json::json!({
+                "from_thread_id": "thread-self",
+                "from_title": "前端调整",
+                "from_project": "web",
+                "to_environment": "prod-gpu",
+                "to_thread_id": "thread-xyz",
+                "message": "请帮我看下训练日志",
+            })
+        );
+        assert!(
+            relay
+                .try_resolve(
+                    &id,
+                    Ok(serde_json::json!({ "ok": true, "receipt": "已投递" }))
+                )
+                .await
+        );
+        let res = call.await.unwrap();
+        assert!(!res.is_error, "unexpected error: {}", text_of(&res));
+        assert_eq!(text_of(&res), "已投递");
+
+        // 业务失败由客户端包装成 `{ ok: false, error }`，工具透传为错误。
+        let call = {
+            let tool = Arc::clone(&tool);
+            tokio::spawn(async move {
+                tool.call(serde_json::json!({
+                    "thread_id": "thread-xyz",
+                    "message": "再试一次",
+                    "environment": "prod-gpu"
+                }))
+                .await
+            })
+        };
+        let frame = hub_rx.recv().await.expect("reverse request frame");
+        let id = frame["id"].as_str().expect("string id").to_string();
+        assert!(
+            relay
+                .try_resolve(
+                    &id,
+                    Ok(serde_json::json!({
+                        "ok": false,
+                        "error": "目标环境 \"prod-gpu\" 未连接，请先在桌面端连接后再重试。"
+                    }))
+                )
+                .await
+        );
+        let res = call.await.unwrap();
+        assert!(res.is_error);
+        assert!(
+            text_of(&res).contains("未连接"),
+            "expected the client error to be surfaced, got: {}",
+            text_of(&res)
+        );
+    }
+
+    #[tokio::test]
+    async fn send_to_session_rejects_remote_when_relay_disabled() {
+        let (relay, mut hub_rx) = relay_fixture();
+        relay.configure(false, "local".into(), "本机".into());
+        let inbox = PeerInbox::new();
+        let mut inbox_rx = inbox.take_receiver().expect("receiver");
+        let tool = SendToSessionTool::with_relay(
+            inbox,
+            "thread-self".to_string(),
+            PathBuf::from("/repos/sender"),
+            constant(true),
+            Some(relay),
+        );
+
+        let res = tool
+            .call(serde_json::json!({
+                "thread_id": "thread-xyz",
+                "message": "hi",
+                "environment": "prod-gpu"
+            }))
+            .await;
+        assert!(res.is_error);
+        assert_eq!(
+            text_of(&res),
+            "error: 当前客户端不支持跨环境会话互聊，仅支持向当前环境内的会话发送消息。"
+        );
+        assert!(
+            inbox_rx.try_recv().is_err(),
+            "a remote target must never fall back to the local inbox"
+        );
+        assert!(
+            hub_rx.try_recv().is_err(),
+            "disabled relay must not broadcast any reverse request"
+        );
+
+        // 未接入中继（等价于 relay 未开启）时同样拒绝。
+        let tool = SendToSessionTool::new(
+            PeerInbox::new(),
+            "thread-self".to_string(),
+            PathBuf::from("/repos/sender"),
+            constant(true),
+        );
+        let res = tool
+            .call(serde_json::json!({
+                "thread_id": "thread-xyz",
+                "message": "hi",
+                "environment": "prod-gpu"
+            }))
+            .await;
+        assert!(res.is_error);
+        assert!(
+            text_of(&res).contains("当前客户端不支持跨环境会话互聊"),
+            "got: {}",
+            text_of(&res)
+        );
+    }
+
+    #[tokio::test]
+    async fn send_to_session_uses_local_inbox_when_environment_matches_current_slot() {
+        let (relay, mut hub_rx) = relay_fixture();
+        relay.configure(true, "local".into(), "本机".into());
+        let inbox = PeerInbox::new();
+        let mut inbox_rx = inbox.take_receiver().expect("receiver");
+        let tool = Arc::new(SendToSessionTool::with_relay(
+            inbox,
+            "thread-self".to_string(),
+            PathBuf::from("/repos/sender"),
+            constant(true),
+            Some(Arc::clone(&relay)),
+        ));
+
+        // 显式指向当前槽位：走本地快路径。
+        let call = {
+            let tool = Arc::clone(&tool);
+            tokio::spawn(async move {
+                tool.call(serde_json::json!({
+                    "thread_id": " target ",
+                    "message": "hi",
+                    "environment": "local"
+                }))
+                .await
+            })
+        };
+        let req = inbox_rx.recv().await.expect("local inbox request");
+        assert_eq!(req.from_thread_id, "thread-self");
+        assert_eq!(req.from_cwd, PathBuf::from("/repos/sender"));
+        assert_eq!(req.to_thread_id, "target");
+        assert_eq!(req.message, "hi");
+        assert_eq!(req.from_environment, None, "local fast path stays same-env");
+        req.reply
+            .send(Ok("消息已异步投递至会话 target。".into()))
+            .unwrap();
+        let res = call.await.unwrap();
+        assert!(!res.is_error, "unexpected error: {}", text_of(&res));
+        assert_eq!(text_of(&res), "消息已异步投递至会话 target。");
+
+        // 空白 environment 等价于省略，同样走本地快路径。
+        let call = {
+            let tool = Arc::clone(&tool);
+            tokio::spawn(async move {
+                tool.call(serde_json::json!({
+                    "thread_id": "target",
+                    "message": "hi again",
+                    "environment": "   "
+                }))
+                .await
+            })
+        };
+        let req = inbox_rx.recv().await.expect("local inbox request");
+        assert_eq!(req.message, "hi again");
+        req.reply.send(Ok("已投递".into())).unwrap();
+        let res = call.await.unwrap();
+        assert_eq!(text_of(&res), "已投递");
+
+        assert!(
+            hub_rx.try_recv().is_err(),
+            "current-slot targets must not emit any reverse request"
+        );
     }
 }
