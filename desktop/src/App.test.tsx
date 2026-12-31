@@ -14411,6 +14411,76 @@ describe("App 新建会话草稿态", () => {
     expect(draftTextBox().value).toBe("");
     expect(screen.queryByTestId("attachment-chips")).toBeNull();
   });
+
+  it("preserves draft text and attachments when picking a first workspace via sidebar Add workspace or Open Workspace shortcut", async () => {
+    state.threads = [];
+    state.groupWorkspaces = [];
+    state.dataSources["workspace/list"] = () => ({ workspaces: [] });
+    state.picks = ["/first-proj", "/second-proj"];
+    render(<App />);
+    await waitFor(() => expect(document.querySelector("[data-sidebar-top]")).not.toBeNull());
+
+    // 1. 首次使用无工作区：点「+ 新建会话」进入草稿态，输入长指令并拖入附件。
+    await clickNewThread();
+    expect(screen.getByRole("button", { name: "选择工作区" }).textContent).toContain("选择工作区");
+    const longPrompt = "这是一段很长的首次使用指令\n包含多行要求与上下文";
+    fireEvent.change(draftTextBox(), { target: { value: longPrompt } });
+    const card = screen.getByTestId("composer-card");
+    stubRect(card, { left: 0, top: 0, right: 400, bottom: 120 });
+    await act(async () => {
+      dragDrop.fn?.({
+        payload: { type: "drop", paths: ["/tmp/spec.pdf"], position: { x: 10, y: 10 } },
+      });
+    });
+    expect(draftTextBox().value).toBe(longPrompt);
+    expect(screen.getByTestId("attachment-chips").textContent).toContain("spec.pdf");
+
+    // 2. 点击侧栏「添加工作区」选择 /first-proj：正文与附件必须原样保留，工作区气泡更新。
+    fireEvent.click(document.querySelector<HTMLElement>("[data-sidebar-add-workspace]")!);
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "选择工作区" }).getAttribute("title")).toBe(
+        "/first-proj",
+      ),
+    );
+    expect(draftTextBox().value).toBe(longPrompt);
+    expect(screen.getByTestId("attachment-chips").textContent).toContain("spec.pdf");
+    expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(false);
+
+    // 3. 再按打开工作区快捷键（Cmd+Shift+N）改选 /second-proj：正文与附件仍然保留。
+    act(() => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "n",
+          metaKey: true,
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "选择工作区" }).getAttribute("title")).toBe(
+        "/second-proj",
+      ),
+    );
+    expect(draftTextBox().value).toBe(longPrompt);
+    expect(screen.getByTestId("attachment-chips").textContent).toContain("spec.pdf");
+
+    // 4. 点击发送：使用选中的 /second-proj 建会话并发送原指令。
+    fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(true),
+    );
+    const startReq = clients[0].requests.find((r) => r.method === "thread/start")!;
+    expect(startReq.params).toMatchObject({ cwd: "/second-proj" });
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "turn/start")).toBe(true),
+    );
+    const turnReq = clients[0].requests.find((r) => r.method === "turn/start")!;
+    expect(turnReq.params).toMatchObject({
+      input: expect.arrayContaining([{ type: "text", text: longPrompt }]),
+    });
+  });
 });
 
 /**

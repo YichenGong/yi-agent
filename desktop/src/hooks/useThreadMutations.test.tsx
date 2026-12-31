@@ -558,6 +558,35 @@ describe("useThreadMutations draft entry & real-time defaults", () => {
     expect(requestSpy(deps)).not.toHaveBeenCalledWith("thread/start", expect.anything());
   });
 
+  it("onBrowse 与 selectRemoteDir 优先调用 onWorkspaceBrowsed 而非 onEnterDraft，onNew(cwd) 仍走 onEnterDraft", async () => {
+    vi.mocked(pluginDialogOpen).mockResolvedValueOnce("/picked");
+    const onEnterDraft = vi.fn();
+    const onWorkspaceBrowsed = vi.fn();
+    const deps = makeDeps({ onEnterDraft, onWorkspaceBrowsed });
+    requestSpy(deps).mockResolvedValue({ ok: true });
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    await act(async () => {
+      await result.current.browseWorkspace();
+    });
+    expect(onWorkspaceBrowsed).toHaveBeenCalledWith("/picked");
+    expect(onEnterDraft).not.toHaveBeenCalled();
+
+    onWorkspaceBrowsed.mockClear();
+    await act(async () => {
+      await result.current.selectRemoteDir("/remote/picked");
+    });
+    expect(onWorkspaceBrowsed).toHaveBeenCalledWith("/remote/picked");
+    expect(onEnterDraft).not.toHaveBeenCalled();
+
+    onWorkspaceBrowsed.mockClear();
+    await act(async () => {
+      await result.current.onNew("/w");
+    });
+    expect(onEnterDraft).toHaveBeenCalledWith("/w");
+    expect(onWorkspaceBrowsed).not.toHaveBeenCalled();
+  });
+
   it("ensureDraftCwd 远端路径等待 RemoteDirPicker 选择；取消返回 null 且结束等待", async () => {
     restoreTauriHost();
     const deps = makeDeps({ activeSlotRef: { current: LOCAL_SLOT } });
