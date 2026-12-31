@@ -275,6 +275,7 @@ fn is_write(method: &str) -> bool {
             | "merge_finish"
             | "merge_recover"
             | "merge_cancel"
+            | "merge_prioritize"
             | "resume_stale"
             | "cancel_card"
             | "card.state"
@@ -601,6 +602,18 @@ fn dispatch_in(
                 .ok_or_else(|| "merge_cancel needs a card_id".to_string())?;
             service.merge_cancel(card_id)?;
             Ok(json!({ "status": "cancelled" }))
+        }
+        // 将合并队列里的指定卡片置顶到队首（下一个合并）。只在 `merge_queued`
+        // 上成立，不打断已在进行的合并。
+        "merge_prioritize" => {
+            let card_id = params
+                .get("card_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| "merge_prioritize needs a card_id".to_string())?;
+            let position = service.merge_prioritize(card_id)?;
+            Ok(json!({ "status": "prioritized", "position": position }))
         }
         // 手动恢复失联实现卡（spec §4.3）：只在用户显式调用时登记一次进程内
         // 待办；是否准入（stale、running、非 merging、有绑定）由 service 判定，
@@ -1547,6 +1560,43 @@ mod tests {
             back.get(&CardId::new("card-1")).unwrap().state,
             CardState::AwaitingMerge
         );
+    }
+
+    /// 置顶合并队列必须能从 IPC 走通，且返回的位置与 `list` 投影一致。
+    #[test]
+    fn merge_prioritize_is_reachable_over_ipc() {
+        assert!(is_write("merge_prioritize"));
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        use yi_agent_kanban_core::board::Board;
+        use yi_agent_kanban_core::card::{CardId, CardState};
+        let mut board = Board::new();
+        for id in ["a", "b"] {
+            board.enqueue(
+                CardId::new(id),
+                format!("{id}.spec.md").into(),
+                format!("{id}.plan.md").into(),
+                chrono::Local::now(),
+            );
+            board
+                .transition(&CardId::new(id), CardState::AwaitingMerge)
+                .unwrap();
+        }
+        crate::persist::save_board(&state.join("board.json"), &board).unwrap();
+        dispatch_with_global(state, None, "merge_request", &json!({ "card_id": "a" })).unwrap();
+        dispatch_with_global(state, None, "merge_request", &json!({ "card_id": "b" })).unwrap();
+        let result =
+            dispatch_with_global(state, None, "merge_prioritize", &json!({ "card_id": "b" }))
+                .unwrap();
+        assert_eq!(result["status"], "prioritized");
+        assert_eq!(result["position"], 0);
+        let listed = dispatch_with_global(state, None, "list", &json!({})).unwrap();
+        let cards = listed["cards"].as_array().unwrap();
+        let position = |id: &str| {
+            cards.iter().find(|card| card["id"] == id).unwrap()["merge_queue_position"].clone()
+        };
+        assert_eq!(position("b"), 1);
+        assert_eq!(position("a"), 2);
     }
 
     #[test]
