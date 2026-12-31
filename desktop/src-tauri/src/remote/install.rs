@@ -9,13 +9,15 @@
 //! 「先写临时名再 `mv -f`」是关键：同名 `scp` 直接覆盖正在运行的二进制会得到
 //! `Text file busy`，而 `mv -f` 是 rename，正在运行的 inode 不受影响。
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::argv::remote_binary_expr;
+use sha2::{Digest, Sha256};
+
+use super::argv::{control_master_options, remote_binary_expr};
 use super::profile::{version_is_safe, RemoteServer};
 
 /// ssh 命令的 watchdog。`ConnectTimeout=20` 只盖住建连；host 可达但远端卡住
@@ -118,10 +120,85 @@ fn base_options(port: Option<u16>, port_flag: &str) -> Vec<String> {
 
 /// `ssh` 的参数（不含 `ssh` 本身）：选项、host、一条完整远端命令。
 pub fn ssh_args(host: &str, port: Option<u16>, command: &str) -> Vec<String> {
+    ssh_args_with_mux(host, port, None, command)
+}
+
+/// 同 [`ssh_args`]，但给了 `mux`（ControlMaster socket 路径）就追加连接复用选项。
+///
+/// 复用的价值在安装流程：探测、上传、解压、启动会连续起多次 ssh，每次重新
+/// 握手（TCP + 密钥交换 + 认证）要几百毫秒到几秒；`ControlMaster` 把它们
+/// 压到同一条连接上。
+pub fn ssh_args_with_mux(
+    host: &str,
+    port: Option<u16>,
+    mux: Option<&Path>,
+    command: &str,
+) -> Vec<String> {
     let mut args = base_options(port, "-p");
+    if let Some(mux) = mux {
+        args.extend(control_master_options(mux));
+    }
     args.push(host.to_string());
     args.push(command.to_string());
     args
+}
+
+// ---- Unix ControlMaster socket 路径 ----
+
+/// ControlMaster socket 路径的 UTF-8 长度上限。
+///
+/// Unix domain socket 的 `sun_path` 是 104 字节（含结尾 NUL），超过就 `bind`
+/// 失败；留出余量定 95，宁可提前换短路径，也不要等到 ssh 报错。
+const MUX_SOCKET_PATH_LIMIT: usize = 95;
+
+/// Unix 上的 ControlMaster socket 路径；Windows 返回 `None`（不启用连接复用）。
+///
+/// 路径确定性地由 `(host, port)` 派生：同一台机器上的多次 ssh 必须算出**同一个**
+/// socket 才能复用同一条连接。目录用 0700——socket 可被同机其他用户连上就等于
+/// 借用已认证会话。
+// Task 6（bridge 连接层）会把它接进真实连接路径；在那之前只有单测调用它。
+#[allow(dead_code)]
+pub fn mux_socket_path(home: &Path, host: &str, port: Option<u16>) -> Option<PathBuf> {
+    mux_socket_path_for(cfg!(windows), home, host, port)
+}
+
+/// 参数化版本：Unix 单测也能钉住 Windows 分支。
+pub(crate) fn mux_socket_path_for(
+    windows: bool,
+    home: &Path,
+    host: &str,
+    port: Option<u16>,
+) -> Option<PathBuf> {
+    if windows {
+        return None;
+    }
+    let key = mux_key(host, port);
+    let candidate = home.join("ssh-mux").join(format!("mux-{key}.sock"));
+    if candidate.to_string_lossy().len() < MUX_SOCKET_PATH_LIMIT && prepare_mux_dir(&candidate) {
+        return Some(candidate);
+    }
+    // 超长 home（或目录建不出来）：退回 temp_dir，不能让 socket 路径本身把连接堵死。
+    Some(std::env::temp_dir().join(format!("yi-ssh-mux-{key}.sock")))
+}
+
+/// `(host, port)` 的 16 位 hex 摘要：只取前 16 位（64 bit）已足够区分主机，
+/// 又保住整个路径长度可控。
+fn mux_key(host: &str, port: Option<u16>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(format!("{host}:{}", port.unwrap_or(22)).as_bytes());
+    let hex = format!("{:x}", hasher.finalize());
+    hex.chars().take(16).collect()
+}
+
+/// 把 socket 的父目录建出来并设成 0700。失败只是回退到 temp_dir，绝不阻塞连接。
+fn prepare_mux_dir(socket: &Path) -> bool {
+    let Some(dir) = socket.parent() else {
+        return false;
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    set_mode(dir, 0o700).is_ok()
 }
 
 /// `scp` 的参数（不含 `scp` 本身）。注意 scp 的端口是**大写** `-P`。
@@ -270,6 +347,13 @@ fn decode_lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// 已通过 `-V` 检查的客户端程序名缓存。
+///
+/// 每次 ssh 调用前都起一个子进程跑 `-V`，一次安装流程会多出好几次进程启动；
+/// 缓存后只查一次。**只缓存成功**：失败往往是「用户刚装完 OpenSSH」这类
+/// 可恢复状态，记住失败会让程序永远连不上直到重启。
+static AVAILABLE_CLIENTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
 /// Windows 上 `ssh` / `scp` / `ssh-keyscan` 来自「可选功能 -> OpenSSH 客户端」，
 /// 缺失是常见状态；在这里给出结构化、可操作的错误，而不是让调用方只看到一句
 /// `program not found`。
@@ -279,6 +363,14 @@ pub fn ensure_ssh_client_available(program: &str) -> Result<(), String> {
 
 /// 参数化版本：Unix 单测也能验证 Windows 指引文案。
 pub(crate) fn ensure_ssh_client_available_for(program: &str, windows: bool) -> Result<(), String> {
+    let cache = AVAILABLE_CLIENTS.get_or_init(|| Mutex::new(HashSet::new()));
+    if cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(program)
+    {
+        return Ok(());
+    }
     let mut cmd = Command::new(program);
     configure_no_window(&mut cmd);
     match cmd
@@ -290,7 +382,13 @@ pub(crate) fn ensure_ssh_client_available_for(program: &str, windows: bool) -> R
     {
         // 能启动就算可用：`ssh -V` 退出 0，而 `scp -V` / `ssh-keyscan -V` 可能
         // 打印 usage 并以非零退出，这不代表二进制缺失。
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(program.to_string());
+            Ok(())
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(format!(
             "`{program}` was not found; {}",
             missing_client_hint(windows)
@@ -383,10 +481,45 @@ pub fn install_for_server(
 
 /// 跑一条远端命令，失败时带上 stderr。
 pub fn run_remote(host: &str, port: Option<u16>, command: &str) -> Result<String, String> {
+    run_remote_with_mux(host, port, None, command)
+}
+
+/// 同 [`run_remote`]，但给了 `mux` 就走 ControlMaster 连接复用。
+///
+/// 复用选项在某些环境会被 ssh 拒绝（别处的 `ControlMaster`/`ControlPath` 配置、
+/// 只读的 HOME 等），这时自动**去掉 mux 重试一次**：连接复用只是加速，不能
+/// 因为它让本来能连的主机连不上。
+pub fn run_remote_with_mux(
+    host: &str,
+    port: Option<u16>,
+    mux: Option<&Path>,
+    command: &str,
+) -> Result<String, String> {
     ensure_ssh_client_available("ssh")?;
+    match run_remote_once(host, port, mux, command) {
+        Err(error) if mux.is_some() && is_mux_failure(&error) => {
+            run_remote_once(host, port, None, command)
+        }
+        other => other,
+    }
+}
+
+/// ssh 的失败信息是否与 mux 选项有关（去掉 mux 重试才可能救回来）。
+pub(crate) fn is_mux_failure(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("controlpath") || lower.contains("controlmaster") || lower.contains("mux")
+}
+
+/// 真正起一次 ssh：不重试，参数里带什么就是什么。
+fn run_remote_once(
+    host: &str,
+    port: Option<u16>,
+    mux: Option<&Path>,
+    command: &str,
+) -> Result<String, String> {
     let mut builder = Command::new("ssh");
     configure_no_window(&mut builder);
-    builder.args(ssh_args(host, port, command));
+    builder.args(ssh_args_with_mux(host, port, mux, command));
     let label = match port {
         Some(port) => format!("ssh `{host}`:{port}"),
         None => format!("ssh `{host}`"),
@@ -1446,5 +1579,125 @@ mod tests {
         if let Err(error) = ensure_ssh_client_available("ssh") {
             eprintln!("skipping: ssh is not installed on this machine ({error})");
         }
+    }
+
+    // ---- Unix ControlMaster 连接复用 ----
+
+    #[test]
+    fn mux_socket_path_is_short_and_deterministic() {
+        let short_home = Path::new("/tmp/yi");
+        let a = mux_socket_path_for(false, short_home, "dev@10.0.0.5", Some(2222)).unwrap();
+        let b = mux_socket_path_for(false, short_home, "dev@10.0.0.5", Some(2222)).unwrap();
+        assert_eq!(a, b);
+        assert!(a.to_string_lossy().len() < 95, "{}", a.display());
+
+        // 超长 home 路径自动回退到 temp_dir，避免触发 Unix sun_path 104 字节上限。
+        let long_home = PathBuf::from(format!("/{}", "a".repeat(120)));
+        let fallback = mux_socket_path_for(false, &long_home, "dev@host", None).unwrap();
+        assert!(
+            fallback.to_string_lossy().len() < 95,
+            "{}",
+            fallback.display()
+        );
+
+        // Windows 不启用 ControlMaster。
+        assert!(mux_socket_path_for(true, short_home, "dev@host", None).is_none());
+    }
+
+    #[test]
+    fn ssh_args_with_mux_injects_control_master_options() {
+        let sock = Path::new("/tmp/yi-mux.sock");
+        let args = ssh_args_with_mux("dev@host", Some(2222), Some(sock), "true");
+        for expected in [
+            "ControlMaster=auto",
+            "ControlPath=/tmp/yi-mux.sock",
+            "ControlPersist=60",
+        ] {
+            assert!(
+                args.windows(2).any(|p| p[0] == "-o" && p[1] == expected),
+                "missing `-o {expected}`: {args:?}"
+            );
+        }
+    }
+
+    /// 不传 mux 时保持原样：既有调用方（以及 Windows）不该凭空多出 Control* 选项。
+    #[test]
+    fn ssh_args_without_mux_stay_plain() {
+        let args = ssh_args("dev@host", None, "true");
+        assert!(!args.iter().any(|arg| arg.contains("Control")), "{args:?}");
+        assert!(ssh_args_with_mux("dev@host", None, None, "true")
+            .iter()
+            .all(|arg| !arg.contains("Control")));
+    }
+
+    /// socket 目录必须 0700：同机其他用户连上 socket 就等于借用已认证的会话。
+    #[cfg(unix)]
+    #[test]
+    fn mux_socket_dir_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let sock = mux_socket_path_for(false, dir.path(), "dev@host", None).unwrap();
+        let mux_dir = dir.path().join("ssh-mux");
+        assert!(sock.starts_with(&mux_dir), "{}", sock.display());
+        let mode = std::fs::metadata(&mux_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o700,
+            "the mux socket dir must not be group/world writable"
+        );
+    }
+
+    /// mux 相关失败要能被认出来（去掉 mux 重试）；网络/指纹失败不该重试。
+    #[test]
+    fn mux_failures_are_recognized_for_retry_without_mux() {
+        for mux_error in [
+            "ssh `dev@host` failed (exit status: 255): controlpath too long",
+            "muxserver_listen: ControlMaster failed",
+            "could not bind to mux socket",
+        ] {
+            assert!(is_mux_failure(mux_error), "{mux_error}");
+        }
+        for other in [
+            "Host key verification failed.",
+            "Permission denied (publickey).",
+            "ssh: connect to host port 22: Connection refused",
+        ] {
+            assert!(!is_mux_failure(other), "{other}");
+        }
+    }
+
+    /// 成功的 `-V` 检查要缓存（只起一次子进程）；失败绝不能缓存。
+    #[cfg(unix)]
+    #[test]
+    fn ssh_client_check_caches_only_successes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let counter = dir.path().join("count");
+        let script = dir.path().join("fake-ssh-client");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho x >> {}\nexit 0\n",
+                sh_quote(&counter.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let program = script.to_string_lossy().to_string();
+        ensure_ssh_client_available_for(&program, false).unwrap();
+        ensure_ssh_client_available_for(&program, false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&counter).unwrap().lines().count(),
+            1,
+            "a passing -V check must be cached"
+        );
+
+        // 缺失客户端每次都要重新报错（用户可能刚装上，不能让失败被记住）。
+        let missing = "yi-agent-definitely-missing-ssh-client-binary";
+        assert!(ensure_ssh_client_available_for(missing, false).is_err());
+        assert!(
+            ensure_ssh_client_available_for(missing, false).is_err(),
+            "a failed check must never be cached as available"
+        );
     }
 }
