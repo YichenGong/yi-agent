@@ -257,6 +257,7 @@ export const enKanban: Record<keyof typeof zhKanban, string> = {
   "onboarding.later": "Set up later",
   "onboarding.target.introPrefix": "Configuring for server {label} ({host}) ",
   "onboarding.target.introSuffix": " — remote only, your local keys are not copied.",
+  "onboarding.target.configureInSettings": "Configure models",
   "onboarding.target.body":
     "The model config and keys on this machine are not synced to this server; enter a separate set here.",
   "onboarding.welcome.body":
@@ -314,4 +315,15 @@ export const enKanban: Record<keyof typeof zhKanban, string> = {
   "remote.file": "File",
   "remote.notLoaded": "No directory read yet",
   "remote.select": "Choose this directory",
+  "remote.newFolder": "New folder",
+  "remote.newFolderName": "Folder name",
+  "remote.createFolder": "Create",
+  "remote.creating": "Creating…",
+  "remote.cancelCreate": "Cancel new folder",
+  "remote.emptySubdir": "Empty folder",
+  "remote.createUnsupported":
+    "This remote version does not support creating folders; update the remote component in Settings",
+  "remote.createFailed": "Could not create folder: {reason}",
+  "remote.expand": "Expand",
+  "remote.collapse": "Collapse",
 };

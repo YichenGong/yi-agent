@@ -1,9 +1,10 @@
 //! `fs/*` 域的 RPC 处理函数。
 //!
-//! 本期只有 `fs/listDir`：桌面端在**远端槽位**下添加项目目录时，不能弹本机文件
-//! 对话框（那台机器的路径在本机根本不存在），于是改由远端 `app-server` 枚举它
-//! 自己看得见的目录。它能遍历宿主机任意可读目录，因此臂内要求 `Scope::Admin`
-//! 门禁（桌面端 stdio 拥有 `Admin`，手机端配对 token 为 `Observe` 时被拒绝）。
+//! 桌面端在**远端槽位**下添加项目目录时，不能弹本机文件对话框（那台机器的路径
+//! 在本机根本不存在），于是改由远端 `app-server` 枚举它自己看得见的目录
+//! （`fs/listDir`），并在用户选中的目录下新建空项目目录（`fs/createDir`）。
+//! 两者都能触及宿主机任意路径，因此臂内要求 `Scope::Admin` 门禁（桌面端 stdio
+//! 拥有 `Admin`，手机端配对 token 为 `Observe` 时被拒绝）。
 //!
 //! 与其他域同构：臂内在域内应答后回主循环下一轮，`_` 交回 `serve()` 的原始
 //! dispatch。
@@ -97,6 +98,50 @@ pub(crate) fn list_dir_entries(
     }))
 }
 
+/// 在指定父目录下新建一个空目录并返回 `fs/listDir` 同形的条目元数据。
+///
+/// - `name` trim 后必须是非空单段名：拒绝 `.`、`..` 与路径分隔符/NUL，避免
+///   借名字越级创建。
+/// - `parent` 经 `resolve_target_path` 解析并 `canonicalize`，必须已存在且为目录。
+/// - 用 `create_dir` 而非 `create_dir_all`：父目录不存在时直接报错，不悄悄
+///   越级创建。
+pub(crate) fn create_dir_entry(
+    raw_parent: Option<&str>,
+    raw_name: &str,
+    home: Option<&Path>,
+) -> Result<Value, String> {
+    let name = raw_name.trim();
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err(format!("invalid directory name `{raw_name}`"));
+    }
+    let parent_path = resolve_target_path(raw_parent, home)?;
+    let canonical_parent = std::fs::canonicalize(&parent_path)
+        .map_err(|e| format!("cannot access `{}`: {e}", parent_path.display()))?;
+    if !canonical_parent.is_dir() {
+        return Err(format!(
+            "`{}` is not a directory",
+            canonical_parent.display()
+        ));
+    }
+    let target = canonical_parent.join(name);
+    if target.exists() {
+        return Err(format!("`{}` already exists", target.display()));
+    }
+    std::fs::create_dir(&target)
+        .map_err(|e| format!("cannot create `{}`: {e}", target.display()))?;
+    Ok(json!({
+        "name": name,
+        "path": target.to_string_lossy(),
+        "isDir": true,
+    }))
+}
+
 /// 处理本域的一个 RPC 请求。
 ///
 /// 返回 [`Flow::Continue`] 表示「本域已应答，主循环回到下一轮」；
@@ -135,6 +180,47 @@ pub(crate) async fn handle(
             .await;
             let result = match listed {
                 Ok(result) => result,
+                Err(join_err) => Err(join_err.to_string()),
+            };
+            state
+                .respond(
+                    id,
+                    result.map_err(crate::protocol::RpcError::invalid_params),
+                )
+                .await?;
+        }
+        "fs/createDir" => {
+            // 与 `fs/listDir` 同口径：写文件系统并暴露任意路径，要求 `Admin`。
+            if !state
+                .require_scope(&id, crate::protocol::Scope::Admin)
+                .await?
+            {
+                return Ok(Flow::Continue);
+            }
+            let raw_parent = req
+                .params
+                .get("parent")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let raw_name = match req.params.get("name").and_then(Value::as_str) {
+                Some(n) => n.to_string(),
+                None => {
+                    state
+                        .respond(
+                            id,
+                            Err(crate::protocol::RpcError::invalid_params("missing `name`")),
+                        )
+                        .await?;
+                    return Ok(Flow::Continue);
+                }
+            };
+            let home = crate::server::home_dir();
+            let created = tokio::task::spawn_blocking(move || {
+                create_dir_entry(raw_parent.as_deref(), &raw_name, Some(home.as_path()))
+            })
+            .await;
+            let result = match created {
+                Ok(res) => res,
                 Err(join_err) => Err(join_err.to_string()),
             };
             state
@@ -308,5 +394,35 @@ mod tests {
         assert!(error.contains("is not a directory"), "{error}");
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn create_dir_entry_creates_child_and_returns_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let res = create_dir_entry(
+            Some(tmp.path().to_str().unwrap()),
+            "new-project",
+            Some(tmp.path()),
+        )
+        .expect("create_dir_entry should succeed");
+        assert_eq!(res["name"], "new-project");
+        assert_eq!(res["isDir"], true);
+        let created = PathBuf::from(res["path"].as_str().unwrap());
+        assert!(created.is_dir());
+    }
+
+    #[test]
+    fn create_dir_entry_rejects_invalid_names_and_duplicates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().to_str().unwrap();
+        for bad in ["", "   ", ".", "..", "a/b", "a\\b", "a\0b"] {
+            assert!(
+                create_dir_entry(Some(parent), bad, Some(tmp.path())).is_err(),
+                "expected `{bad:?}` to be rejected"
+            );
+        }
+        std::fs::create_dir(tmp.path().join("exists")).unwrap();
+        let dup = create_dir_entry(Some(parent), "exists", Some(tmp.path()));
+        assert!(dup.is_err());
     }
 }

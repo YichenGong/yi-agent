@@ -124,6 +124,8 @@ pub fn validate_server_payload(
         None => None,
     };
 
+    // `workspaces` 只由 `remote_workspace_add/remove` 维护；编辑表单的 payload
+    // 不参与它，`remote_upsert` 会为已有服务器保留原列表。
     Ok(RemoteServer {
         id,
         label,
@@ -131,6 +133,7 @@ pub fn validate_server_payload(
         port,
         remote_arch,
         binary_version,
+        workspaces: Vec::new(),
     })
 }
 

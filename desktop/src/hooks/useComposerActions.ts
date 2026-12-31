@@ -35,7 +35,8 @@ import { isHeic, uploadImage } from "../lib/imageUpload";
 import type { RpcCall } from "../lib/rpcCall";
 import { superpowersInstallPrompt } from "../lib/kanbanGuide";
 import { draftLinksToWire, type DraftInlineLink } from "../lib/inlineLinks";
-import { DRAFT_ATTACHMENT_KEY, type DraftThread } from "../lib/draftThread";
+import { DRAFT_ATTACHMENT_KEY, draftSlot, type DraftThread } from "../lib/draftThread";
+import { LOCAL_SLOT, type Slot } from "../lib/slots";
 import type { PendingQuote } from "../lib/textQuoteAnchor";
 import { listModels } from "../lib/models";
 import type { NewThreadDefaults } from "../lib/newThreadDefaults";
@@ -192,7 +193,9 @@ export interface ComposerActionsDeps
   /** 当前草稿态（null = 不在草稿态）。草稿提交、附件归属都据它分流。 */
   draftThread?: DraftThread | null;
   /** 草稿提交时若 cwd 为 null：唤起目录选择并返回选中路径（取消为 null）。 */
-  ensureDraftCwd?: () => Promise<string | null>;
+  ensureDraftCwd?: (slot?: Slot) => Promise<string | null>;
+  /** 确保某槽位已连接（远端草稿提交前先建连）；返回该槽位 client 或 null。 */
+  ensureSlotConnected?: (slot: Slot) => Promise<unknown>;
   /** 记录新建会话默认配置记忆（草稿提交/切模型清理时用）。 */
   persistNewThreadDefaults?: (patch: Partial<NewThreadDefaults>) => void;
   /** 更新草稿对象（如提交时补上选定目录，失败后草稿仍保留该目录）。 */
@@ -269,6 +272,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     tr,
     draftThread = null,
     ensureDraftCwd,
+    ensureSlotConnected,
     persistNewThreadDefaults,
     updateDraft,
     clearDraft,
@@ -711,8 +715,21 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     attachmentsOverride?: PendingAttachment[],
   ): Promise<boolean> => {
     if (!draftThread) return false;
-    const c = clientRef.current;
-    if (!c) return false;
+    const draftTargetSlot = draftSlot(draftThread);
+    let c = clientRef.current;
+    // 远端草稿：首条消息提交前必须先等连接完成，不能因为 client 还没建好就
+    // 静默返回 false（用户看到的会是一条永远发不出去的消息）。建连失败给出
+    // 明确错误，草稿文本/附件原样保留。
+    if (draftTargetSlot !== LOCAL_SLOT && c === null && ensureSlotConnected) {
+      await ensureSlotConnected(draftTargetSlot);
+      c = clientRef.current;
+    }
+    if (!c) {
+      if (draftTargetSlot !== LOCAL_SLOT) {
+        setDraftError(tr("app.remoteDraftOffline"));
+      }
+      return false;
+    }
     const connecting = !isRemoteClient() && status !== "connected";
     const gate = validateSendConnectionGate({
       offline,
@@ -733,7 +750,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
       draftThread.persistentMode === true && persistentModeFlagEnabled === true;
     let cwd = draftThread.cwd;
     if (cwd === null) {
-      const picked = ensureDraftCwd ? await ensureDraftCwd() : null;
+      const picked = ensureDraftCwd ? await ensureDraftCwd(draftTargetSlot) : null;
       if (picked === null) return false; // 取消：留在草稿态，文本/附件原样保留
       cwd = picked;
     }
@@ -1026,15 +1043,17 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     attachmentsOverride?: PendingAttachment[],
     opts?: SendInternalOpts,
   ): Promise<boolean> => {
-    const c = clientRef.current;
-    if (!c) return false;
-    const connecting = !isRemoteClient() && status !== "connected";
-
     // 草稿态提交首条消息：cwd、模型校正、thread/start 与失败恢复全在
     // submitDraftThread 里；成功后再沿本链路把文本/链接/附件发给新会话。
+    // 放在 client 空值闸门前：远端草稿的 client 可能还没建好，要由
+    // submitDraftThread 先 await ensureSlotConnected，不能在这里静默返回。
     if (threadIdOverride === undefined && draftThread !== null) {
       return submitDraftThread(text, draftLinks, attachmentsOverride);
     }
+
+    const c = clientRef.current;
+    if (!c) return false;
+    const connecting = !isRemoteClient() && status !== "connected";
 
     const id = threadIdOverride ?? store.currentId;
     if (!id) return false;

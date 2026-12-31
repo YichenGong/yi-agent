@@ -236,9 +236,9 @@ describe("RemoteSettings", () => {
     ).toBeTruthy();
   });
 
-  it("switches to a server and closes the dialog", async () => {
-    const switched: string[] = [];
-    let closed = 0;
+  it("no longer offers switch-to; renders add-folder and configure-models actions", async () => {
+    const added: string[] = [];
+    const configured: string[] = [];
     const { invoke } = fakeInvoke({
       remote_enabled: true,
       remote_list: { enabled: true, servers: [FOO] },
@@ -247,15 +247,81 @@ describe("RemoteSettings", () => {
     render(
       <RemoteSettings
         invoke={invoke}
-        onSwitchSlot={(slot) => switched.push(slot)}
-        onClose={() => {
-          closed += 1;
+        onAddFolder={(id) => {
+          added.push(id);
+        }}
+        onConfigureModels={(id) => {
+          configured.push(id);
         }}
       />,
     );
-    fireEvent.click(await screen.findByRole("button", { name: "切换到此服务器" }));
-    expect(switched).toEqual(["build-box"]);
-    expect(closed).toBe(1);
+    await screen.findByText("构建机");
+    // 全局环境切换器已移除（spec §5.1）：不再有「切换到此服务器」。
+    expect(screen.queryByRole("button", { name: "切换到此服务器" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "添加文件夹" }));
+    expect(added).toEqual(["build-box"]);
+    fireEvent.click(screen.getByRole("button", { name: "配置模型" }));
+    expect(configured).toEqual(["build-box"]);
+  });
+
+  it("lists saved remote workspaces and removes one through the host", async () => {
+    let servers = [{ ...FOO, workspaces: ["/srv/app", "/srv/data"] }];
+    const removed: Array<[string, string]> = [];
+    const invoke: RemoteInvoke = async <T,>(
+      command: string,
+      args?: Record<string, unknown>,
+    ) => {
+      if (command === "remote_enabled") return true as T;
+      if (command === "remote_list") return { enabled: true, servers } as T;
+      if (command === "remote_status") return { slots: {} } as T;
+      void args;
+      return null as T;
+    };
+    render(
+      <RemoteSettings
+        invoke={invoke}
+        onRemoveRemoteWorkspace={async (serverId, path) => {
+          removed.push([serverId, path]);
+          servers = servers.map((s) =>
+            s.id === serverId
+              ? { ...s, workspaces: (s.workspaces ?? []).filter((p) => p !== path) }
+              : s,
+          );
+        }}
+      />,
+    );
+    expect(await screen.findByText("/srv/app")).toBeTruthy();
+    expect(screen.getByText("/srv/data")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "移除工作区 /srv/app" }));
+    await waitFor(() => expect(removed).toEqual([["build-box", "/srv/app"]]));
+    // 移除后本地列表刷新，剩下一项。
+    await waitFor(() => expect(screen.queryByText("/srv/app")).toBeNull());
+    expect(screen.getByText("/srv/data")).toBeTruthy();
+  });
+
+  it("auto-opens the add-server form when autoOpenAddForm is true", async () => {
+    const { invoke } = fakeInvoke({
+      remote_enabled: true,
+      remote_list: { enabled: true, servers: [] },
+      remote_status: { slots: {} },
+    });
+    render(<RemoteSettings invoke={invoke} autoOpenAddForm />);
+    // 表单字段直接可见，不必再点「新增」。
+    expect(await screen.findByLabelText(/显示名/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "保存" })).toBeTruthy();
+  });
+
+  it("does not auto-open the add-server form by default", async () => {
+    const { invoke } = fakeInvoke({
+      remote_enabled: true,
+      remote_list: { enabled: true, servers: [] },
+      remote_status: { slots: {} },
+    });
+    render(<RemoteSettings invoke={invoke} />);
+    await screen.findByText("远程服务器");
+    expect(screen.queryByLabelText(/显示名/)).toBeNull();
   });
 
   it("creates a server with only label/host/port/binary_version", async () => {

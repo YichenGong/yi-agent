@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactElement } from "react";
 import { SettingsDialog } from "./SettingsDialog";
 import { I18nProvider, setActiveLocale } from "../lib/i18n";
@@ -792,6 +792,155 @@ describe("SettingsDialog hides desktop-only runtime groups on the phone", () => 
     expect(
       await screen.findByText(/正在为服务器 构建机 \(dev@build-box\) 配置/),
     ).toBeTruthy();
+  });
+
+  it("Configure models in RemoteSettings jumps to the models tab targeted at that server", async () => {
+    const GPU = { id: "gpu-1", label: "构建机", host: "dev@build-box" };
+    const remoteCall = vi.fn(async (method: string) =>
+      method === "model/list"
+        ? { models: [], default_model: null, subagent_model: null, effective: null }
+        : { ok: true },
+    );
+    const registry = new ClientRegistry<RpcClient>();
+    registry.put("gpu-1", {
+      request: remoteCall,
+      dispose: () => {},
+    } as unknown as RpcClient);
+    const onBrowseRemoteServer = vi.fn();
+    const onClose = vi.fn();
+    renderS(
+      <SettingsDialog
+        open
+        theme="dark"
+        onThemeChange={() => {}}
+        onClose={onClose}
+        initialTab="remote"
+        remoteEnabled
+        remoteServers={[GPU]}
+        onBrowseRemoteServer={onBrowseRemoteServer}
+        onRemoveRemoteWorkspace={() => {}}
+        onConnectServer={async () => null}
+      />,
+      {
+        registry,
+        hostInvoke: (async (command: string) => {
+          if (command === "remote_enabled") return true;
+          if (command === "remote_list") return { enabled: true, servers: [GPU] };
+          if (command === "remote_status") return { slots: { "gpu-1": { status: "connected" } } };
+          return null;
+        }) as unknown as AppServices["hostInvoke"],
+      },
+    );
+    const configure = await screen.findByRole("button", { name: "配置模型" });
+    fireEvent.click(screen.getByRole("button", { name: "添加文件夹" }));
+    // 设置弹窗先关掉，否则 RemoteDirPicker（同为 z-50 且先渲染）会被它遮住。
+    expect(onClose).toHaveBeenCalled();
+    expect(onBrowseRemoteServer).toHaveBeenCalledWith("gpu-1");
+
+    fireEvent.click(configure);
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "模型" }).getAttribute("aria-selected")).toBe(
+        "true",
+      ),
+    );
+    expect(await screen.findByText(/正在为服务器 构建机 \(dev@build-box\) 配置/)).toBeTruthy();
+    expect(remoteCall).toHaveBeenCalledWith("model/list", {});
+  });
+
+  it("preselects initialModelsSlot on the models tab", async () => {
+    const GPU = { id: "gpu-1", label: "构建机", host: "dev@build-box" };
+    const remoteCall = vi.fn(async (method: string) =>
+      method === "model/list"
+        ? { models: [], default_model: null, subagent_model: null, effective: null }
+        : { ok: true },
+    );
+    const registry = new ClientRegistry<RpcClient>();
+    registry.put("gpu-1", {
+      request: remoteCall,
+      dispose: () => {},
+    } as unknown as RpcClient);
+    renderS(
+      <SettingsDialog
+        open
+        theme="dark"
+        onThemeChange={() => {}}
+        onClose={() => {}}
+        initialTab="models"
+        initialModelsSlot="gpu-1"
+        remoteEnabled
+        remoteServers={[GPU]}
+        onConnectServer={async () => null}
+      />,
+      { registry },
+    );
+    await waitFor(() => expect(remoteCall).toHaveBeenCalledWith("model/list", {}));
+    expect(await screen.findByText(/正在为服务器 构建机 \(dev@build-box\) 配置/)).toBeTruthy();
+  });
+
+  it("resets the models target when settings closes and reopens without a preset", async () => {
+    const GPU = { id: "gpu-1", label: "构建机", host: "dev@build-box" };
+    const remoteCall = vi.fn(async (method: string) =>
+      method === "model/list"
+        ? { models: [], default_model: null, subagent_model: null, effective: null }
+        : { ok: true },
+    );
+    const registry = new ClientRegistry<RpcClient>();
+    registry.put("gpu-1", {
+      request: remoteCall,
+      dispose: () => {},
+    } as unknown as RpcClient);
+    const services = { registry };
+    const { rerender } = renderS(
+      <SettingsDialog
+        open
+        theme="dark"
+        onThemeChange={() => {}}
+        onClose={() => {}}
+        initialTab="models"
+        initialModelsSlot="gpu-1"
+        remoteEnabled
+        remoteServers={[GPU]}
+        onConnectServer={async () => null}
+      />,
+      services,
+    );
+    await waitFor(() => expect(remoteCall).toHaveBeenCalledWith("model/list", {}));
+
+    rerender(
+      withServices(
+        <SettingsDialog
+          open={false}
+          theme="dark"
+          onThemeChange={() => {}}
+          onClose={() => {}}
+          initialTab="models"
+          initialModelsSlot="gpu-1"
+          remoteEnabled
+          remoteServers={[GPU]}
+          onConnectServer={async () => null}
+        />,
+        services,
+      ),
+    );
+    // 正常重开：不带 initialModelsSlot，不应沿用上次的远端目标。
+    rerender(
+      withServices(
+        <SettingsDialog
+          open
+          theme="dark"
+          onThemeChange={() => {}}
+          onClose={() => {}}
+          remoteEnabled
+          remoteServers={[GPU]}
+          onConnectServer={async () => null}
+        />,
+        services,
+      ),
+    );
+    expect(
+      (await screen.findByRole("button", { name: "本机" })).getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(remoteCall).toHaveBeenCalledTimes(1);
   });
 });
 

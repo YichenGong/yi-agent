@@ -22,6 +22,8 @@
     "allow-remote-trust-host",
     "allow-remote-status",
     "allow-remote-upsert",
+    "allow-remote-workspace-add",
+    "allow-remote-workspace-remove",
     "allow-restart-sidecar",
     "allow-rpc",
     "allow-rpc-respond",

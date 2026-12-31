@@ -25,7 +25,8 @@ function makeDeps(overrides: Partial<UseDynamicIslandDeps> = {}): UseDynamicIsla
     currentId: null,
     summaryVersion: 0,
     activeSlotRef: { current: "local" },
-    switchSlotRef: { current: vi.fn(async () => {}) },
+    ensureSlotConnectedRef: { current: vi.fn(async () => ({}) as never) },
+    focusSlotRef: { current: vi.fn() },
     selectThread: vi.fn(async () => undefined),
     ...overrides,
   };
@@ -41,7 +42,8 @@ async function flush() {
 
 beforeEach(() => {
   invokeSpy.mockClear();
-  listenSpy.mockClear();
+  listenSpy.mockReset();
+  listenSpy.mockImplementation((async () => () => {}) as never);
 });
 
 afterEach(() => {
@@ -186,5 +188,99 @@ describe("useDynamicIsland", () => {
     rerender({ summaryVersion: 1 });
     await flush();
     expect(invokeSpy).not.toHaveBeenCalled();
+  });
+  describe("island://open-thread 跳转", () => {
+    function captureListener() {
+      let handler: ((event: { payload: unknown }) => void) | null = null;
+      listenSpy.mockImplementation((async (
+        _event: string,
+        cb: (event: { payload: unknown }) => void,
+      ) => {
+        handler = cb;
+        return () => {};
+      }) as never);
+      return () => handler;
+    }
+
+    it("跨槽位且建连成功：先 ensureSlotConnected，再 focusSlot，最后 selectThread", async () => {
+      stubTauriHost();
+      const getHandler = captureListener();
+      const order: string[] = [];
+      const ensure = vi.fn(async (slot: string) => {
+        order.push(`ensure:${slot}`);
+        return {} as never;
+      });
+      const focus = vi.fn((slot: string) => {
+        order.push(`focus:${slot}`);
+      });
+      const select = vi.fn(async (id: string) => {
+        order.push(`select:${id}`);
+        return undefined;
+      });
+      renderHook(() =>
+        useDynamicIsland(
+          makeDeps({
+            activeSlotRef: { current: "local" },
+            ensureSlotConnectedRef: { current: ensure },
+            focusSlotRef: { current: focus },
+            selectThread: select,
+          }),
+        ),
+      );
+      await waitFor(() => expect(getHandler()).not.toBeNull());
+      getHandler()!({ payload: { slot: "gpu", threadId: "t-gpu" } });
+      await flush();
+      expect(order).toEqual(["ensure:gpu", "focus:gpu", "select:t-gpu"]);
+      expect(select).toHaveBeenCalledWith("t-gpu", { reveal: true });
+    });
+
+    it("跨槽位但建连失败：不 focus、不 selectThread（留在当前槽位看错误 banner）", async () => {
+      stubTauriHost();
+      const getHandler = captureListener();
+      const ensure = vi.fn(async () => null);
+      const focus = vi.fn();
+      const select = vi.fn(async () => undefined);
+      renderHook(() =>
+        useDynamicIsland(
+          makeDeps({
+            activeSlotRef: { current: "local" },
+            ensureSlotConnectedRef: { current: ensure },
+            focusSlotRef: { current: focus },
+            selectThread: select,
+          }),
+        ),
+      );
+      await waitFor(() => expect(getHandler()).not.toBeNull());
+      getHandler()!({ payload: { slot: "gpu", threadId: "t-gpu" } });
+      await flush();
+      expect(ensure).toHaveBeenCalledWith("gpu");
+      expect(focus).not.toHaveBeenCalled();
+      expect(select).not.toHaveBeenCalled();
+    });
+
+    it("同槽位跳转：不 ensure、不 focus，直接 selectThread", async () => {
+      stubTauriHost();
+      const getHandler = captureListener();
+      const ensure = vi.fn(async () => ({}) as never);
+      const focus = vi.fn();
+      const select = vi.fn(async () => undefined);
+      renderHook(() =>
+        useDynamicIsland(
+          makeDeps({
+            activeSlotRef: { current: "local" },
+            ensureSlotConnectedRef: { current: ensure },
+            focusSlotRef: { current: focus },
+            selectThread: select,
+          }),
+        ),
+      );
+      await waitFor(() => expect(getHandler()).not.toBeNull());
+      // 旧裸字符串形态按当前槽位处理。
+      getHandler()!({ payload: "t-local" });
+      await flush();
+      expect(ensure).not.toHaveBeenCalled();
+      expect(focus).not.toHaveBeenCalled();
+      expect(select).toHaveBeenCalledWith("t-local", { reveal: true });
+    });
   });
 });

@@ -144,7 +144,7 @@ const { clients, state, dragDrop, runtimeNative, tauriEvents } = vi.hoisted(() =
     // 除 `remote_enabled` 外的调用都不该出现，行为与「没有 Tauri host」一致。
     remote: {
       enabled: false,
-      servers: [] as Array<{ id: string; label: string; host: string }>,
+      servers: [] as Array<{ id: string; label: string; host: string; workspaces?: string[] }>,
       slots: {} as Record<string, { status: string; errorCode?: string }>,
       connectCalls: [] as string[],
       /** `remote_connect` 的返回值；用例挂住它来制造切换竞态。 */
@@ -161,6 +161,50 @@ const { clients, state, dragDrop, runtimeNative, tauriEvents } = vi.hoisted(() =
 // 内容缓存模块级替换：每个用例本地/远端各一份内存实现。App 懒建，故用
 // `??=` 记录「本次用例创建的那个」，用例既可读它、也可在 `beforeEach` 里清空
 // 后由用例自己塞一份预置内容（见 "App mobile local cache"）。
+const { unifiedWorkspaceCalls, selectionCapture } = vi.hoisted(() => ({
+  // 每次 `mergeUnifiedWorkspaces` 调用留痕：用来断言 App 传进去的
+  // `localWorkspaces` 确实是 local 槽位那份，而不是活动槽位的派生视图。
+  unifiedWorkspaceCalls: [] as Array<{
+    localPaths: string[];
+    result: Array<{ kind: string; key: string; path: string; slot: string }>;
+  }>,
+  // 捕获 App 交给 `useWorkspaceActions` 的 `selectThread`（即槽位感知包装），
+  // 以便直接驱动跨槽位选择的竞态用例——侧栏当前还没有带 slot 的调用点。
+  selectionCapture: {
+    selectThread: null as null | ((
+      id: string,
+      opts?: { slot?: string; reveal?: boolean; forceResume?: boolean },
+    ) => Promise<unknown>),
+  },
+}));
+
+vi.mock("./lib/unifiedWorkspace", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./lib/unifiedWorkspace")>();
+  return {
+    ...actual,
+    mergeUnifiedWorkspaces: (...args: Parameters<typeof actual.mergeUnifiedWorkspaces>) => {
+      const result = actual.mergeUnifiedWorkspaces(...args);
+      unifiedWorkspaceCalls.push({
+        localPaths: args[0].map((w) => w.path),
+        result: result.map((w) => ({ kind: w.kind, key: w.key, path: w.path, slot: w.slot })),
+      });
+      return result;
+    },
+  };
+});
+
+vi.mock("./hooks/useWorkspaceActions", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./hooks/useWorkspaceActions")>();
+  return {
+    ...actual,
+    useWorkspaceActions: (deps: Parameters<typeof actual.useWorkspaceActions>[0]) => {
+      selectionCapture.selectThread = deps.selection
+        .selectThread as unknown as NonNullable<typeof selectionCapture.selectThread>;
+      return actual.useWorkspaceActions(deps);
+    },
+  };
+});
+
 const { contentStore } = vi.hoisted(() => ({
   contentStore: {
     current: null as null | import("./lib/contentStore").AsyncContentStore,
@@ -207,6 +251,34 @@ vi.mock("@tauri-apps/api/core", () => ({
         case "remote_disconnect":
         case "kill_remote_slots":
           return undefined;
+        case "remote_trust_host":
+          return undefined;
+        case "remote_workspace_add": {
+          const { serverId, path } = args as { serverId: string; path: string };
+          state.remote.servers = state.remote.servers.map((server) =>
+            server.id === serverId
+              ? {
+                  ...server,
+                  workspaces: Array.from(
+                    new Set([...(server.workspaces ?? []), path]),
+                  ),
+                }
+              : server,
+          );
+          return { enabled: true, servers: state.remote.servers };
+        }
+        case "remote_workspace_remove": {
+          const { serverId, path } = args as { serverId: string; path: string };
+          state.remote.servers = state.remote.servers.map((server) =>
+            server.id === serverId
+              ? {
+                  ...server,
+                  workspaces: (server.workspaces ?? []).filter((p) => p !== path),
+                }
+              : server,
+          );
+          return { enabled: true, servers: state.remote.servers };
+        }
       }
     }
     if (cmd === "remote_enabled") return false;
@@ -701,6 +773,8 @@ beforeEach(() => {
   state.remote.slots = {};
   state.remote.connectCalls = [];
   state.remote.connectGate = undefined;
+  unifiedWorkspaceCalls.length = 0;
+  selectionCapture.selectThread = null;
   dragDrop.fn = null;
   tauriEvents.handlers.clear();
   contentStore.current = null;
@@ -9396,21 +9470,34 @@ describe("App 旁支视图", () => {
     state.remote.enabled = true;
     state.remote.servers = [GPU];
     await readyWithSide();
-    const switcher = () => screen.getByRole("button", { name: "切换环境" });
+    /** 灵动岛跳转走隐式槽位路由：ensureSlotConnected → focusSlot → selectThread。 */
+    const fireIsland = async (slot: string, threadId: string) => {
+      await waitFor(() =>
+        expect(tauriEvents.handlers.has("island://open-thread")).toBe(true),
+      );
+      act(() => {
+        tauriEvents.handlers.get("island://open-thread")!({
+          payload: { slot, threadId },
+        });
+      });
+    };
 
     // 先把两个槽位都连上（本机已有连接，远端建一次），再切回本机。这样下面那次
     // 本机 → 远端走的是「目标槽位客户端已存在、不握手」的直达收尾路径——切向一个
     // 尚未建连的槽位会触发握手恢复 `selectThread → closeSide("session-switch")`，
     // 那是另一条路径，会掩盖本用例要测的「切槽位收尾」。
-    fireEvent.click(switcher());
-    fireEvent.click(await screen.findByRole("menuitemradio", { name: /构建机/ }));
+    await fireIsland("gpu-1", "t1");
     await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
+    await waitFor(() =>
+      expect(document.querySelector('[data-remote-badge="构建机"]')).not.toBeNull(),
+    );
     const local = clients[0];
     const remote = clients[clients.length - 1];
     expect(remote).not.toBe(local);
-    fireEvent.click(switcher());
-    fireEvent.click(await screen.findByRole("menuitemradio", { name: /本机/ }));
-    await waitFor(() => expect(switcher().textContent).toContain("本机"));
+    await fireIsland("local", "t1");
+    await waitFor(() =>
+      expect(document.querySelector("[data-remote-badge]")).toBeNull(),
+    );
 
     // 在本机槽位开一条旁问。
     await waitFor(() => expect(screen.queryByTestId("side-chat-panel")).toBeNull());
@@ -9422,9 +9509,10 @@ describe("App 旁支视图", () => {
     // 的远端连接；所有会话桶里的 `side_chat` 标签一并移除，旁问面板随之消失。
     local.requests.length = 0;
     remote.requests.length = 0;
-    fireEvent.click(switcher());
-    fireEvent.click(await screen.findByRole("menuitemradio", { name: /构建机/ }));
-    await waitFor(() => expect(switcher().textContent).toContain("构建机"));
+    await fireIsland("gpu-1", "t1");
+    await waitFor(() =>
+      expect(document.querySelector('[data-remote-badge="构建机"]')).not.toBeNull(),
+    );
     await waitFor(() =>
       expect(local.requests.some((r) => r.method === "side/close")).toBe(true),
     );
@@ -12334,18 +12422,16 @@ describe("App foreground wake probe", () => {
 
 
 /**
- * 环境切换器的入口行为都在 `App` 这一层判定（组件自己的渲染由
- * `EnvironmentSwitcher.test.tsx` 覆盖）：
+ * 远端槽位的隐式路由接线（EnvironmentSwitcher 已移除，spec §5.1 / §5.3）：
  *
- * 1. 闸门关着时整块不渲染——本机会话的侧栏逐像素不变；
- * 2. 闸门开着时列出配置里的服务器，点一下才真的把活动槽位换过去（挂载时只拉
- *    清单，不替用户开 ssh）；
+ * 1. 闸门关着时连 `remote_list` 都不发，侧栏没有全局切换器入口；
+ * 2. 闸门开着时挂载只拉清单，不替用户开 ssh；直到用户请求某台服务器的会话
+ *    （灵动岛跳转走 ensureSlotConnected → focusSlot → selectThread）才按需建连；
  * 3. 远端槽位上状态栏常驻 `SSH: <label>`，否则用户不知道自己在哪台机器上；
- * 4. 宿主报 `errorCode`（主机指纹变更、认证失败）时必须画成红点，不能只画成
- *    「已断开」的灰点——用户得看得出要去点「信任主机」。
+ * 4. 远端连接的建连失败/迟到不会把用户从当前会话拽走。
  */
-describe("App 环境切换器接线", () => {
-  /** 首屏握手完成即可操作切换器；断言都落在壳命令调用与 DOM 锚点上。 */
+describe("App 远端槽位隐式路由接线", () => {
+  /** 首屏握手完成即可操作；断言都落在壳命令调用与 DOM 锚点上。 */
   async function ready() {
     render(<App />);
     await waitFor(() =>
@@ -12355,16 +12441,18 @@ describe("App 环境切换器接线", () => {
 
   const GPU = { id: "gpu-1", label: "构建机", host: "dev@build-box" };
 
-  /** 打开切换器并选一台远端服务器。 */
-  async function switchToGpu() {
-    fireEvent.click(await screen.findByRole("button", { name: "切换环境" }));
-    fireEvent.click(await screen.findByRole("menuitemradio", { name: /构建机/ }));
+  /** 摸拟灵动岛请求打开远端槽位的会话：走隐式槽位路由并按需建连。 */
+  async function openRemoteThread(threadId = "t1") {
+    await waitFor(() =>
+      expect(tauriEvents.handlers.has("island://open-thread")).toBe(true),
+    );
+    act(() => {
+      tauriEvents.handlers.get("island://open-thread")!({
+        payload: { slot: "gpu-1", threadId },
+      });
+    });
     await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
   }
-
-  /** 当前切换器按钮上那颗状态点的分档（`data-status-tone`）。 */
-  const tone = () =>
-    document.querySelector("[data-status-tone]")?.getAttribute("data-status-tone");
 
   it("renders no switcher while the remote gate is off", async () => {
     state.remote.enabled = false;
@@ -12374,15 +12462,16 @@ describe("App 环境切换器接线", () => {
     expect(screen.queryByRole("button", { name: "切换环境" })).toBeNull();
   });
 
-  it("lists configured servers but does not connect until the user picks one", async () => {
+  it("lists configured servers on mount but does not open ssh until a remote thread is requested", async () => {
     state.remote.enabled = true;
     state.remote.servers = [GPU];
     await ready();
     // 挂载时只拉清单。连上就意味着开 ssh 子进程，用户没点之前不该付这个代价。
-    expect(await screen.findByRole("button", { name: "切换环境" })).toBeTruthy();
+    expect(runtimeNative.calls.some((c) => c.cmd === "remote_list")).toBe(true);
     expect(state.remote.connectCalls).toEqual([]);
-    await switchToGpu();
-    // 点过之后才真的拉起通道；否则新槽位的 client 发什么都会落空。
+    expect(screen.queryByRole("button", { name: "切换环境" })).toBeNull();
+    await openRemoteThread();
+    // 请求远端会话后才真的拉起通道；否则新槽位的 client 发什么都会落空。
     expect(state.remote.connectCalls).toEqual(["gpu-1"]);
   });
 
@@ -12392,37 +12481,27 @@ describe("App 环境切换器接线", () => {
     await ready();
     const badge = () => document.querySelector('[data-remote-badge="构建机"]');
     expect(badge()).toBeNull();
-    await switchToGpu();
+    await openRemoteThread();
     // 没有这枚徽章，用户会把发给远端的命令当成在本机跑。
     await waitFor(() => expect(badge()).not.toBeNull());
   });
 
-  it("paints an error dot when the host reports an errorCode", async () => {
-    // 主机指纹变更时宿主发的是 `disconnected` + `errorCode`：只读 `status` 会画成
-    // 灰点，用户看不出「这台机器根本没连上，得先信任主机」。
+  it("a late remote connect does not yank the user away from a thread they picked meanwhile", async () => {
+    // 建连/握手都要 await（远端可能要等安装上传），期间用户可能在本机选了
+    // 另一条会话。那次迟到的跳转回来后不得把用户切到远端——否则在一台机器上
+    // 看到的是另一台机器的对话。
     state.remote.enabled = true;
     state.remote.servers = [GPU];
-    state.remote.slots = {
-      "gpu-1": { status: "disconnected", errorCode: "host_key_untrusted" },
-    };
-    await ready();
-    await switchToGpu();
-    expect(tone()).toBe("error");
-  });
-
-  it("ignores the view side of a switch the user already left", async () => {
-    // 建连/握手都要 await（远端可能要等安装上传），期间用户可能又切走。先发起
-    // 的那一次若在 await 之后照旧收尾，就会用**新**槽位的连接去恢复旧目标槽位
-    // 记住的会话——在一台机器上看到另一台机器的对话。
-    state.remote.enabled = true;
-    state.remote.servers = [GPU];
+    state.threads = [
+      { thread_id: "t1", title: "one", permission_mode: "normal" },
+      { thread_id: "t2", title: "two", permission_mode: "normal" },
+    ];
     let release!: () => void;
     state.remote.connectGate = new Promise<void>((resolve) => {
       release = resolve;
     });
     await ready();
-    // 空主会话渲染 home 布局、没有转录容器；投递一条消息把对话态建起来，好让
-    // 下面「仍然停在本机：转录区还挂在 t1 上」能按 `data-thread-id` 断言。
+    // 投递一条消息把 t1 对话态建起来，好让下面按 `data-thread-id` 断言。
     act(() => {
       for (const cb of state.notifHandlers)
         cb({
@@ -12433,41 +12512,192 @@ describe("App 环境切换器接线", () => {
     await waitFor(() =>
       expect(document.querySelector('[data-thread-id="t1"]')).not.toBeNull(),
     );
-    fireEvent.click(await screen.findByRole("button", { name: "切换环境" }));
-    fireEvent.click(await screen.findByRole("menuitemradio", { name: /构建机/ }));
+
+    // 灵动岛请求远端会话：建连被挂住。
+    await waitFor(() =>
+      expect(tauriEvents.handlers.has("island://open-thread")).toBe(true),
+    );
+    act(() => {
+      tauriEvents.handlers.get("island://open-thread")!({
+        payload: { slot: "gpu-1", threadId: "t1" },
+      });
+    });
     await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
 
-    // 建连还没回来，用户已经切回本机。切回本机不需要重新握手（客户端还在），
-    // 所以判据是「切换器上又显示本机了」。
-    fireEvent.click(screen.getByRole("button", { name: "切换环境" }));
-    fireEvent.click(await screen.findByRole("menuitemradio", { name: /本机/ }));
+    // 建连还没回来，用户已经在本机点了另一条会话。
+    fireEvent.click(screen.getByText("two"));
     await waitFor(() =>
       expect(
-        screen.getByRole("button", { name: "切换环境" }).textContent,
-      ).toContain("本机"),
+        document
+          .querySelector('[data-thread-row="t2"]')
+          ?.getAttribute("aria-current"),
+      ).toBe("true"),
     );
 
-    // 基线：切回本机之后，本机客户端已经收到多少次列表刷新。
     const listCalls = () =>
       clients[0].requests.filter((r) => r.method === "thread/listAll").length;
     const before = listCalls();
 
-    // 现在把那次迟到的建连放行，并把微任务队列跑空。只 `await Promise.resolve()`
-    // 一次的话，那条被挂住的路径还没走到收尾就断言了——测试会「通过」却什么
-    // 都没证明，所以这里让出一轮宏任务。
+    // 放行那次迟到的建连并让微任务队列跑空。
     await act(async () => {
       release();
       await new Promise((resolve) => setTimeout(resolve, 50));
     });
 
-    // 过时的那一次**只**完成它自己的连接，不碰视图：它不该再去刷新会话列表
-    // （收尾动作会 `syncActiveClient` + 恢复旧目标槽位的会话 + 重拉三份列表）。
-    // 判据取「列表刷新次数没变」：这是那条收尾路径必经、且本机路径可观测的副作用。
+    // 过时的那一次**只**完成它自己的连接，不碰本机视图。
     expect(listCalls()).toBe(before);
-    // 仍然停在本机：转录区还挂在 t1 上。
-    expect(
-      document.querySelector('[data-thread-id="t1"]'),
-    ).not.toBeNull();
+    expect(document.querySelector("[data-remote-badge]")).toBeNull();
+    // t2 是空会话（无消息 → 首页），所以按侧栏选中态断言「仍是用户刚点的那条」。
+    const selectedRows = () =>
+      [...document.querySelectorAll("[data-thread-row]")]
+        .filter((e) => e.getAttribute("aria-current") === "true")
+        .map((e) => e.getAttribute("data-thread-row"));
+    expect(selectedRows()).toEqual(["t2"]);
+  });
+
+  it("keeps local workspaces in the unified view while the active slot is remote", async () => {
+    const REMOTE_WORKSPACE = "/srv/remote";
+    state.remote.enabled = true;
+    state.remote.servers = [{ ...GPU, workspaces: [REMOTE_WORKSPACE] }];
+    state.picks = ["/local-proj"];
+    state.dataSources["workspace/list"] = () => ({
+      workspaces: [
+        {
+          path:
+            state.remote.connectCalls.length > 0
+              ? REMOTE_WORKSPACE
+              : "/local-proj",
+          exists: true,
+        },
+      ],
+    });
+    await ready();
+
+    // Populate the local slot's workspaces first (native picker → workspace/add →
+    // refreshWorkspaces), then focus the remote slot so it owns the active view.
+    fireEvent.click(document.querySelector("[data-sidebar-add-workspace]")!);
+    await waitFor(() =>
+      expect(
+        unifiedWorkspaceCalls.some((c) => c.localPaths.includes("/local-proj")),
+      ).toBe(true),
+    );
+    await openRemoteThread();
+    await waitFor(() =>
+      expect(document.querySelector("[data-remote-badge]")).not.toBeNull(),
+    );
+
+    await waitFor(() => {
+      const last = unifiedWorkspaceCalls[unifiedWorkspaceCalls.length - 1];
+      expect(last.localPaths).toEqual(["/local-proj"]);
+      expect(last.result).toContainEqual({
+        kind: "remote",
+        key: `remote:gpu-1:${REMOTE_WORKSPACE}`,
+        path: REMOTE_WORKSPACE,
+        slot: "gpu-1",
+      });
+    });
+    const last = unifiedWorkspaceCalls[unifiedWorkspaceCalls.length - 1];
+    // The remote workspace is emitted only as remote; never misclassified local.
+    expect(last.result.filter((w) => w.kind === "local")).toEqual([
+      { kind: "local", key: "/local-proj", path: "/local-proj", slot: "local" },
+    ]);
+    expect(last.result.filter((w) => w.path === REMOTE_WORKSPACE)).toEqual([
+      {
+        kind: "remote",
+        key: `remote:gpu-1:${REMOTE_WORKSPACE}`,
+        path: REMOTE_WORKSPACE,
+        slot: "gpu-1",
+      },
+    ]);
+  });
+
+  it("drops a stale cross-slot selectThread when the user navigates while connecting", async () => {
+    state.remote.enabled = true;
+    state.remote.servers = [GPU];
+    state.threads = [
+      { thread_id: "t1", title: "one", permission_mode: "normal" },
+      { thread_id: "t2", title: "two", permission_mode: "normal" },
+    ];
+    let release!: () => void;
+    state.remote.connectGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await ready();
+    await waitFor(() => expect(selectionCapture.selectThread).not.toBeNull());
+
+    // 槽位感知的 selectThread：远端建连被挂住时用户又在本机选了 t2。
+    let pending!: Promise<unknown>;
+    act(() => {
+      pending = selectionCapture.selectThread!("t1", { slot: "gpu-1" });
+    });
+    await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
+
+    fireEvent.click(screen.getByText("two"));
+    await waitFor(() =>
+      expect(
+        document
+          .querySelector('[data-thread-row="t2"]')
+          ?.getAttribute("aria-current"),
+      ).toBe("true"),
+    );
+
+    let outcome: unknown;
+    await act(async () => {
+      release();
+      outcome = await pending;
+    });
+
+    // 迟到的建连不得把用户拽回远端槽位或选中旧目标。
+    expect(outcome).toBe("unknown");
+    expect(document.querySelector("[data-remote-badge]")).toBeNull();
+    const selectedRows = () =>
+      [...document.querySelectorAll("[data-thread-row]")]
+        .filter((e) => e.getAttribute("aria-current") === "true")
+        .map((e) => e.getAttribute("data-thread-row"));
+    expect(selectedRows()).toEqual(["t2"]);
+    const remote = clients[clients.length - 1];
+    expect(remote.requests.some((r) => r.method === "thread/resume")).toBe(false);
+  });
+
+  it("lets the latest overlapping cross-slot selectThread win on the same connecting slot", async () => {
+    state.remote.enabled = true;
+    state.remote.servers = [GPU];
+    state.threads = [
+      { thread_id: "r1", title: "remote one", permission_mode: "normal" },
+      { thread_id: "r2", title: "remote two", permission_mode: "normal" },
+    ];
+    let release!: () => void;
+    state.remote.connectGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await ready();
+    await waitFor(() => expect(selectionCapture.selectThread).not.toBeNull());
+
+    // 两次点击落在同一台正在建连的服务器上：它们共享同一个去重后的建连
+    // promise。先发起的旧请求不能在后点的那次之前落地。
+    let first!: Promise<unknown>;
+    let second!: Promise<unknown>;
+    act(() => {
+      first = selectionCapture.selectThread!("r1", { slot: "gpu-1" });
+      second = selectionCapture.selectThread!("r2", { slot: "gpu-1" });
+    });
+    await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
+
+    let firstOutcome: unknown;
+    let secondOutcome: unknown;
+    await act(async () => {
+      release();
+      [firstOutcome, secondOutcome] = await Promise.all([first, second]);
+    });
+
+    expect(firstOutcome).toBe("unknown");
+    expect(secondOutcome).not.toBe("unknown");
+    expect(document.querySelector("[data-remote-badge]")).not.toBeNull();
+    const selectedRows = () =>
+      [...document.querySelectorAll("[data-thread-row]")]
+        .filter((e) => e.getAttribute("aria-current") === "true")
+        .map((e) => e.getAttribute("data-thread-row"));
+    expect(selectedRows()).toEqual(["r2"]);
   });
 
   it("writes a global preference to the local sidecar even on a remote slot", async () => {
@@ -12476,7 +12706,10 @@ describe("App 环境切换器接线", () => {
     state.remote.enabled = true;
     state.remote.servers = [GPU];
     await ready();
-    await switchToGpu();
+    await openRemoteThread();
+    await waitFor(() =>
+      expect(document.querySelector("[data-remote-badge]")).not.toBeNull(),
+    );
     // 远端槽位自己那条连接（`clients[0]` 是本机）。
     expect(clients.length).toBeGreaterThan(1);
     const remote = clients[clients.length - 1];
@@ -12492,17 +12725,6 @@ describe("App 环境切换器接线", () => {
     expect(
       remote.requests.filter((r) => r.method === "ui/settings/write"),
     ).toEqual([]);
-  });
-
-  it("paints a green dot once the host reports connected", async () => {
-    state.remote.enabled = true;
-    state.remote.servers = [GPU];
-    await ready();
-    await switchToGpu();
-    const handler = tauriEvents.handlers.get("app-server://status/gpu-1");
-    expect(handler).toBeTruthy();
-    act(() => handler!({ payload: { state: "connected" } }));
-    await waitFor(() => expect(tone()).toBe("connected"));
   });
 });
 
@@ -13492,11 +13714,19 @@ describe("App 实时演播台开关", () => {
     );
 
     // 切到远端槽位：预览随槽位失效，但开关仍开着，t1 的标签记忆该留着。
-    const switcher = () => screen.getByRole("button", { name: "切换环境" });
-    fireEvent.click(switcher());
-    fireEvent.click(await screen.findByRole("menuitemradio", { name: /构建机/ }));
+    // 全局切换器已移除，改由灵动岛跳转走隐式槽位路由（ensure → focus → select）。
+    await waitFor(() =>
+      expect(tauriEvents.handlers.has("island://open-thread")).toBe(true),
+    );
+    act(() => {
+      tauriEvents.handlers.get("island://open-thread")!({
+        payload: { slot: "gpu-1", threadId: "t1" },
+      });
+    });
     await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
-    await waitFor(() => expect(switcher().textContent).toContain("构建机"));
+    await waitFor(() =>
+      expect(document.querySelector('[data-remote-badge="构建机"]')).not.toBeNull(),
+    );
 
     // 在远端槽位上关掉开关：写的是活动槽位（远端连接），跨会话清理必须照样跑。
     const toggle = await openLiveStageToggle();
@@ -13511,9 +13741,14 @@ describe("App 实时演播台开关", () => {
     fireEvent.keyDown(document.body, { key: "Escape" });
 
     // 切回本地：t1 的 preview 标签必须已被清掉，活跃落在「子 agent」。
-    fireEvent.click(switcher());
-    fireEvent.click(await screen.findByRole("menuitemradio", { name: /本机/ }));
-    await waitFor(() => expect(switcher().textContent).toContain("本机"));
+    act(() => {
+      tauriEvents.handlers.get("island://open-thread")!({
+        payload: { slot: "local", threadId: "t1" },
+      });
+    });
+    await waitFor(() =>
+      expect(document.querySelector("[data-remote-badge]")).toBeNull(),
+    );
     await ensureDetailPanelOpen();
     expect(screen.queryByRole("tab", { name: "实时演播台" })).toBeNull();
     const subagentsTab = screen.getByRole("tab", { name: /子 agent/ });
@@ -14654,5 +14889,673 @@ describe("App render isolation (summary vs content/draft channels)", () => {
     });
     await waitFor(() => expect(screen.queryByTestId("home-hero")).toBeNull());
     expect(screen.getByText("first")).toBeTruthy();
+  });
+});
+
+/**
+ * Task 6：侧栏统一工作区与草稿 `WorkspaceBubble` 的 App 级接线。
+ *
+ * 断言全部落在可观察行为（DOM 锚点、壳命令留痕、已发 RPC）：远端工作区与
+ * 本机工作区同列渲染、展开按需建连、内联状态/重试/信任主机、右键菜单动作、
+ * `+` 菜单选远端目录后的 workspace/add + remote_workspace_add + 自动展开 +
+ * 草稿槽位对齐。
+ */
+describe("App 统一工作区与远程草稿（Task 6）", () => {
+  const GPU = { id: "gpu-1", label: "构建机", host: "dev@build-box" };
+  const REMOTE_PATH = "/srv/app";
+  const REMOTE_KEY = `remote:gpu-1:${REMOTE_PATH}`;
+
+  async function ready() {
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+  }
+
+  const remoteRow = (key = REMOTE_KEY) =>
+    document.querySelector(`[data-remote-workspace="${key}"]`) as HTMLElement | null;
+
+  async function waitRow(key = REMOTE_KEY) {
+    await waitFor(() => expect(remoteRow(key)).not.toBeNull());
+    return remoteRow(key)!;
+  }
+
+  async function sendRemoteStatus(payload: Record<string, unknown>) {
+    await waitFor(() =>
+      expect(tauriEvents.handlers.has("app-server://status/gpu-1")).toBe(true),
+    );
+    act(() => {
+      tauriEvents.handlers.get("app-server://status/gpu-1")!({ payload });
+    });
+  }
+
+  it("renders remote workspaces with badge/status dot and connects on expand with inline states", async () => {
+    state.remote.enabled = true;
+    state.remote.servers = [{ ...GPU, workspaces: [REMOTE_PATH] }];
+    await ready();
+
+    const row = await waitRow();
+    expect(row.querySelector("[data-remote-server-badge]")!.textContent).toBe("构建机");
+    expect(row.querySelector("[data-remote-status-dot]")!.getAttribute("data-status")).toBe(
+      "disconnected",
+    );
+    // 挂载只拉清单，不替用户开 ssh。
+    expect(state.remote.connectCalls).toEqual([]);
+
+    fireEvent.click(row.querySelector("button")!);
+    await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
+    await waitFor(() =>
+      expect(document.querySelector('[data-remote-status-row="connecting"]')).not.toBeNull(),
+    );
+
+    await sendRemoteStatus({ state: "installing", stage: "uploading" });
+    await waitFor(() => {
+      const el = document.querySelector('[data-remote-status-row="installing"]');
+      expect(el?.textContent).toContain("uploading");
+    });
+
+    await sendRemoteStatus({
+      state: "disconnected",
+      errorCode: "host_key_untrusted",
+      lastError: "Host key verification failed",
+    });
+    await waitFor(() =>
+      expect(document.querySelector('[data-remote-status-row="error"]')).not.toBeNull(),
+    );
+    expect(document.querySelector("[data-remote-trust-host]")).not.toBeNull();
+
+    // 信任主机：带 host/port 调壳命令，然后摘掉死连接重连。
+    fireEvent.click(document.querySelector("[data-remote-trust-host]")!);
+    await waitFor(() =>
+      expect(runtimeNative.calls).toContainEqual({
+        cmd: "remote_trust_host",
+        args: { host: "dev@build-box", port: null },
+      }),
+    );
+    await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1", "gpu-1"]));
+
+    // 重试同样摘掉失败留下的连接再建。
+    fireEvent.click(document.querySelector("[data-remote-retry]")!);
+    await waitFor(() =>
+      expect(state.remote.connectCalls).toEqual(["gpu-1", "gpu-1", "gpu-1"]),
+    );
+  });
+
+  it("remote workspace context menu: disconnect, new thread here, remove from list", async () => {
+    state.remote.enabled = true;
+    state.remote.servers = [{ ...GPU, workspaces: [REMOTE_PATH] }];
+    await ready();
+
+    const row = await waitRow();
+    fireEvent.click(row.querySelector("button")!);
+    await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
+    await waitFor(() => expect(clients.length).toBeGreaterThan(1));
+    await sendRemoteStatus({ state: "connected" });
+    await waitFor(() =>
+      expect(
+        remoteRow()!.querySelector("[data-remote-status-dot]")!.getAttribute("data-status"),
+      ).toBe("connected"),
+    );
+
+    fireEvent.contextMenu(remoteRow()!);
+    await waitFor(() =>
+      expect(document.querySelector("[data-remote-menu-disconnect]")).not.toBeNull(),
+    );
+    fireEvent.click(document.querySelector("[data-remote-menu-disconnect]")!);
+    await waitFor(() =>
+      expect(runtimeNative.calls).toContainEqual({
+        cmd: "remote_disconnect",
+        args: { serverId: "gpu-1" },
+      }),
+    );
+
+    // New thread here：进入该服务器上的草稿（状态栏亮起远端徽标）。
+    fireEvent.contextMenu(remoteRow()!);
+    await waitFor(() => expect(document.querySelector("[data-remote-menu-new]")).not.toBeNull());
+    fireEvent.click(document.querySelector("[data-remote-menu-new]")!);
+    await waitFor(() =>
+      expect(document.querySelector('[data-remote-badge="构建机"]')).not.toBeNull(),
+    );
+    await waitFor(() =>
+      expect(state.remote.connectCalls).toEqual(["gpu-1", "gpu-1"]),
+    );
+
+    // Remove from list：持久化移除 + 已连接时 best-effort workspace/remove。
+    fireEvent.contextMenu(remoteRow()!);
+    await waitFor(() =>
+      expect(document.querySelector("[data-remote-menu-remove]")).not.toBeNull(),
+    );
+    fireEvent.click(document.querySelector("[data-remote-menu-remove]")!);
+    await waitFor(() =>
+      expect(runtimeNative.calls).toContainEqual({
+        cmd: "remote_workspace_remove",
+        args: { serverId: "gpu-1", path: REMOTE_PATH },
+      }),
+    );
+    await waitFor(() => expect(remoteRow()).toBeNull());
+    expect(
+      clients.some((c) =>
+        c.requests.some(
+          (r) =>
+            r.method === "workspace/remove" &&
+            JSON.stringify(r.params) === JSON.stringify({ path: REMOTE_PATH }),
+        ),
+      ),
+    ).toBe(true);
+  });
+
+  it("sidebar + menu browses a remote server, adds/expands the workspace and drafts on that slot", async () => {
+    const PATH = "/srv/project";
+    const KEY = `remote:gpu-1:${PATH}`;
+    state.remote.enabled = true;
+    state.remote.servers = [GPU];
+    state.dataSources["fs/listDir"] = () => ({
+      path: "/srv",
+      parent: "/",
+      entries: [{ name: "project", path: PATH, isDir: true }],
+    });
+    state.dataSources["workspace/list"] = () => ({
+      workspaces: [{ path: PATH, exists: true }],
+    });
+    await ready();
+
+    const addBtn = document.querySelector("[data-sidebar-add-workspace]")!;
+    await waitFor(() => expect(addBtn.getAttribute("aria-haspopup")).toBe("menu"));
+    fireEvent.click(addBtn);
+    await waitFor(() =>
+      expect(document.querySelector('[data-sidebar-add-remote="gpu-1"]')).not.toBeNull(),
+    );
+    fireEvent.click(document.querySelector('[data-sidebar-add-remote="gpu-1"]')!);
+
+    // 选择器打开前已绑定该槽位并建连；标题下显示服务器名。
+    await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
+    const treeItem = await screen.findByRole("treeitem", { name: "project" });
+    fireEvent.click(treeItem);
+    fireEvent.click(screen.getByRole("button", { name: "选择此目录" }));
+
+    await waitFor(() => {
+      const remote = clients[clients.length - 1];
+      expect(remote.requests).toContainEqual({
+        method: "workspace/add",
+        params: { path: PATH },
+      });
+    });
+    expect(clients[0].requests).not.toContainEqual({
+      method: "workspace/add",
+      params: { path: PATH },
+    });
+    await waitFor(() =>
+      expect(runtimeNative.calls).toContainEqual({
+        cmd: "remote_workspace_add",
+        args: { serverId: "gpu-1", path: PATH },
+      }),
+    );
+
+    // 新工作区出现在侧栏且已自动展开。
+    const row = await waitRow(KEY);
+    expect(row.querySelector("button")!.textContent).toBe("▾");
+    // 草稿落在该服务器：状态栏远端徽标 + 该槽位的默认值记录。
+    await waitFor(() =>
+      expect(document.querySelector('[data-remote-badge="构建机"]')).not.toBeNull(),
+    );
+    await waitFor(() =>
+      expect(
+        JSON.parse(localStorage.getItem("yi-agent.newThreadDefaults:gpu-1") ?? "{}").cwd,
+      ).toBe(PATH),
+    );
+  });
+
+  it("WorkspaceBubble selecting a remote workspace aligns the draft slot and sends there", async () => {
+    state.remote.enabled = true;
+    state.remote.servers = [{ ...GPU, workspaces: [REMOTE_PATH] }];
+    await ready();
+    await waitRow();
+
+    fireEvent.click(await screen.findByRole("button", { name: /新建会话/ }));
+    await screen.findByTestId("workspace-bubble");
+    fireEvent.click(screen.getByRole("button", { name: "选择工作区" }));
+    const remoteItem = await screen.findByRole("menuitemradio", { name: /app/ });
+    expect(within(remoteItem).getByText("构建机")).toBeTruthy();
+    fireEvent.click(remoteItem);
+
+    await waitFor(() =>
+      expect(document.querySelector('[data-remote-badge="构建机"]')).not.toBeNull(),
+    );
+    await waitFor(() =>
+      expect(
+        JSON.parse(localStorage.getItem("yi-agent.newThreadDefaults:gpu-1") ?? "{}").cwd,
+      ).toBe(REMOTE_PATH),
+    );
+    expect(state.remote.connectCalls).toEqual(["gpu-1"]);
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "hello" } });
+    fireEvent.click(screen.getByRole("button", { name: /^send$/i }));
+    await waitFor(() => {
+      const remote = clients[clients.length - 1];
+      expect(remote.requests).toContainEqual({
+        method: "thread/start",
+        params: expect.objectContaining({ cwd: REMOTE_PATH }),
+      });
+    });
+    expect(clients[0].requests.some((r) => r.method === "thread/start")).toBe(false);
+  });
+
+  it("sidebar + manage-remote entry opens Settings on the remote tab", async () => {
+    state.remote.enabled = true;
+    state.remote.servers = [GPU];
+    await ready();
+
+    const addBtn = document.querySelector("[data-sidebar-add-workspace]")!;
+    await waitFor(() => expect(addBtn.getAttribute("aria-haspopup")).toBe("menu"));
+    fireEvent.click(addBtn);
+    fireEvent.click(document.querySelector("[data-sidebar-manage-remote]")!);
+    await waitFor(() =>
+      expect(
+        document.querySelector("#settings-tab-remote")?.getAttribute("aria-selected"),
+      ).toBe("true"),
+    );
+  });
+
+  it("renders no remote UI and keeps direct local browse while remote is disabled", async () => {
+    state.remote.enabled = false;
+    state.picks = ["/local-proj"];
+    await ready();
+    await waitFor(() =>
+      expect(
+        document.querySelector("[data-sidebar-add-workspace]")?.getAttribute("aria-haspopup"),
+      ).toBeNull(),
+    );
+    expect(document.querySelector("[data-remote-workspace]")).toBeNull();
+    expect(document.querySelector("[data-sidebar-add-menu]")).toBeNull();
+    fireEvent.click(document.querySelector("[data-sidebar-add-workspace]")!);
+    await waitFor(() =>
+      expect(
+        clients[0].requests.some(
+          (r) =>
+            r.method === "workspace/add" &&
+            JSON.stringify(r.params) === JSON.stringify({ path: "/local-proj" }),
+        ),
+      ).toBe(true),
+    );
+  });
+});
+
+describe("App unified sidebar review fixes", () => {
+  const GPU = { id: "gpu-1", label: "构建机", host: "dev@build-box" };
+  const REMOTE_PATH = "/srv/app";
+  const REMOTE_KEY = `remote:gpu-1:${REMOTE_PATH}`;
+  const LOCAL_PATH = "/local-proj";
+
+  function threadSummary(id: string, cwd: string, title: string) {
+    return {
+      thread_id: id,
+      cwd,
+      model: "m",
+      created_at: 0,
+      updated_at: 0,
+      title,
+      status: "idle",
+      pinned: false,
+      permission_mode: "normal",
+    };
+  }
+
+  async function ready() {
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+  }
+
+  const remoteRow = () =>
+    document.querySelector(`[data-remote-workspace="${REMOTE_KEY}"]`) as HTMLElement | null;
+
+  async function waitRow() {
+    await waitFor(() => expect(remoteRow()).not.toBeNull());
+    return remoteRow()!;
+  }
+
+  it("keeps local sidebar groups while a remote slot is active and marks remote pending approvals", async () => {
+    const localThread = threadSummary("tl", LOCAL_PATH, "local-thread");
+    const remoteThread = threadSummary("tr", REMOTE_PATH, "remote-thread");
+    state.remote.enabled = true;
+    state.remote.servers = [{ ...GPU, workspaces: [REMOTE_PATH] }];
+    state.dataSources["thread/listAll"] = () => {
+      const remote = state.remote.connectCalls.length > 0;
+      const workspace = remote ? REMOTE_PATH : LOCAL_PATH;
+      return {
+        groups: [
+          {
+            workspace,
+            exists: true,
+            threads: [remote ? remoteThread : localThread],
+          },
+        ],
+        pinned: [],
+      };
+    };
+    await ready();
+    await waitFor(() =>
+      expect(document.querySelector(`[data-ws-header="${LOCAL_PATH}"]`)).not.toBeNull(),
+    );
+
+    const row = await waitRow();
+    fireEvent.click(row.querySelector("button")!);
+    await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
+    await waitFor(() => expect(clients.length).toBeGreaterThan(1));
+    await waitFor(() =>
+      expect(tauriEvents.handlers.has("app-server://status/gpu-1")).toBe(true),
+    );
+    act(() => {
+      tauriEvents.handlers.get("app-server://status/gpu-1")!({ payload: { state: "connected" } });
+    });
+    await waitFor(() =>
+      expect(document.querySelector(`[data-thread-row="${remoteThread.thread_id}"]`)).not.toBeNull(),
+    );
+
+    // 正在看远端草稿：本地侧栏分组不能被远端槽位的 groups 顶掉。
+    fireEvent.contextMenu(row);
+    fireEvent.click(document.querySelector("[data-remote-menu-new]")!);
+    await waitFor(() => expect(document.querySelector('[data-remote-badge="构建机"]')).not.toBeNull());
+    expect(document.querySelector(`[data-ws-header="${LOCAL_PATH}"]`)).not.toBeNull();
+    expect(document.querySelectorAll(`[data-remote-workspace="${REMOTE_KEY}"]`).length).toBe(1);
+
+    // 回到本地草稿（本地工作区右键 New thread here），让远端槽位变成后台；
+    // 远端审批到达时在远程工作区和会话行亮红点。
+    fireEvent.contextMenu(
+      document.querySelector(`[data-ws-header="${LOCAL_PATH}"]`) as HTMLElement,
+    );
+    fireEvent.click(screen.getByText("New thread here"));
+    await waitFor(() => expect(document.querySelector("[data-remote-badge]")).toBeNull());
+    const remoteApproval = state.approvalHandlers[state.approvalHandlers.length - 1];
+    act(() => {
+      remoteApproval({
+        id: "perm-remote-1",
+        params: {
+          thread_id: remoteThread.thread_id,
+          turn_id: "turn-r",
+          request_id: 1,
+          tool_name: "bash",
+          tool_input: { command: "ls" },
+          prefix_suggestion: null,
+          kind: "Normal",
+        },
+      });
+    });
+    await waitFor(() =>
+      expect(document.querySelector("[data-remote-approval-dot]")).not.toBeNull(),
+    );
+    expect(document.querySelector("[data-approval-dot]")).not.toBeNull();
+  });
+
+  it("resets the draft slot when a remote draft picks a local workspace", async () => {
+    state.remote.enabled = true;
+    state.remote.servers = [{ ...GPU, workspaces: [REMOTE_PATH] }];
+    state.dataSources["workspace/list"] = () => ({
+      workspaces: [{ path: LOCAL_PATH, exists: true }],
+    });
+    await ready();
+    const row = await waitRow();
+
+    fireEvent.contextMenu(row);
+    fireEvent.click(document.querySelector("[data-remote-menu-new]")!);
+    await waitFor(() => expect(document.querySelector('[data-remote-badge="构建机"]')).not.toBeNull());
+
+    const bubble = await screen.findByTestId("workspace-bubble");
+    expect(within(bubble).getByRole("button").getAttribute("title")).toBe(REMOTE_PATH);
+    fireEvent.click(within(bubble).getByRole("button"));
+    const matching = await screen.findAllByRole("menuitemradio", { name: /local-proj/ });
+    const localItem = matching.find((el) => el.querySelector("[data-remote-server-badge]") === null);
+    expect(localItem).toBeTruthy();
+    fireEvent.click(localItem!);
+
+    await waitFor(() => expect(document.querySelector("[data-remote-badge]")).toBeNull());
+    await waitFor(() =>
+      expect(
+        JSON.parse(localStorage.getItem("yi-agent.newThreadDefaults:local") ?? "{}").cwd,
+      ).toBe(LOCAL_PATH),
+    );
+    expect(within(bubble).getByRole("button").getAttribute("title")).toBe(LOCAL_PATH);
+  });
+
+  it("routes WorkspaceBubble local browse to the local slot from a remote draft", async () => {
+    state.remote.enabled = true;
+    state.remote.servers = [{ ...GPU, workspaces: [REMOTE_PATH] }];
+    await ready();
+    const row = await waitRow();
+
+    fireEvent.contextMenu(row);
+    fireEvent.click(document.querySelector("[data-remote-menu-new]")!);
+    await waitFor(() => expect(document.querySelector('[data-remote-badge="构建机"]')).not.toBeNull());
+
+    const bubble = await screen.findByTestId("workspace-bubble");
+    fireEvent.click(within(bubble).getByRole("button"));
+    state.picks = ["/local-browse"];
+    fireEvent.click(await screen.findByRole("menuitem", { name: "浏览其他文件夹…" }));
+
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "workspace/add",
+        params: { path: "/local-browse" },
+      }),
+    );
+    await waitFor(() => expect(document.querySelector("[data-remote-badge]")).toBeNull());
+    await waitFor(() =>
+      expect(
+        JSON.parse(localStorage.getItem("yi-agent.newThreadDefaults:local") ?? "{}").cwd,
+      ).toBe("/local-browse"),
+    );
+    expect(
+      clients.slice(1).every((c) => !c.requests.some((r) => r.method === "workspace/add")),
+    ).toBe(true);
+  });
+
+  it("routes local sidebar new/remove/browse to the local slot while a remote slot is active", async () => {
+    state.remote.enabled = true;
+    state.remote.servers = [{ ...GPU, workspaces: [REMOTE_PATH] }];
+    await ready();
+    await waitFor(() => expect(document.querySelector('[data-ws-header="/w"]')).not.toBeNull());
+    const row = await waitRow();
+
+    async function enterRemoteDraft() {
+      fireEvent.contextMenu(row);
+      await waitFor(() =>
+        expect(document.querySelector("[data-remote-menu-new]")).not.toBeNull(),
+      );
+      fireEvent.click(document.querySelector("[data-remote-menu-new]")!);
+      await waitFor(() =>
+        expect(document.querySelector('[data-remote-badge="构建机"]')).not.toBeNull(),
+      );
+    }
+
+    await enterRemoteDraft();
+
+    // 本地工作区右键 New thread here：应切回本地草稿，而不是落在活动远端槽位。
+    const localHeader = () => document.querySelector('[data-ws-header="/w"]') as HTMLElement;
+    fireEvent.contextMenu(localHeader());
+    fireEvent.click(screen.getByText("New thread here"));
+    await waitFor(() => expect(document.querySelector("[data-remote-badge]")).toBeNull());
+
+    // 再次回到远端草稿，测试本地工作区 Remove from list 仍发给本机。
+    await enterRemoteDraft();
+    const remoteClient = clients[clients.length - 1];
+    fireEvent.contextMenu(localHeader());
+    fireEvent.click(screen.getByText("Remove from list"));
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "workspace/remove",
+        params: { path: "/w" },
+      }),
+    );
+    expect(remoteClient.requests).not.toContainEqual({
+      method: "workspace/remove",
+      params: { path: "/w" },
+    });
+
+    // 侧栏 + 的「添加本地文件夹…」在远端草稿激活时仍选本机目录、发给本机。
+    await enterRemoteDraft();
+    state.picks = ["/local-new"];
+    fireEvent.click(document.querySelector("[data-sidebar-add-workspace]")!);
+    await waitFor(() =>
+      expect(document.querySelector("[data-sidebar-add-local]")).not.toBeNull(),
+    );
+    fireEvent.click(document.querySelector("[data-sidebar-add-local]")!);
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "workspace/add",
+        params: { path: "/local-new" },
+      }),
+    );
+    expect(remoteClient.requests).not.toContainEqual({
+      method: "workspace/add",
+      params: { path: "/local-new" },
+    });
+    await waitFor(() =>
+      expect(
+        JSON.parse(localStorage.getItem("yi-agent.newThreadDefaults:local") ?? "{}").cwd,
+      ).toBe("/local-new"),
+    );
+  });
+});
+
+/**
+ * Task 7：设置页联动（RemoteSettings 自动展开新增表单 / 配置模型跳转到指定
+ * 服务器目标）。断言落在可观察行为：DOM 锚点、壳命令留痕与远端 client 收到的
+ * `model/list`。
+ */
+describe("App 设置页联动（Task 7）", () => {
+  const GPU = { id: "gpu-1", label: "构建机", host: "dev@build-box" };
+  const REMOTE_PATH = "/srv/app";
+
+  async function ready() {
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+  }
+
+  it("adding a remote workspace with no servers opens Settings remote tab with the add form", async () => {
+    state.remote.enabled = true;
+    state.remote.servers = [];
+    await ready();
+
+    fireEvent.click(await screen.findByRole("button", { name: /新建会话/ }));
+    await screen.findByTestId("workspace-bubble");
+    fireEvent.click(screen.getByRole("button", { name: "选择工作区" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "添加远程工作区…" }));
+
+    await waitFor(() =>
+      expect(document.querySelector("#settings-tab-remote")?.getAttribute("aria-selected")).toBe(
+        "true",
+      ),
+    );
+    // autoOpenAddForm：直接展开新增表单，不必再点「新增」。
+    expect(await screen.findByLabelText(/显示名/)).toBeTruthy();
+
+    // 关闭设置会清掉跳转状态：再次正常打开时表单不再自动展开。
+    fireEvent.click(screen.getByRole("button", { name: "关闭设置" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "设置" })).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    await screen.findByRole("dialog", { name: "设置" });
+    await waitFor(() =>
+      expect(document.querySelector("#settings-tab-remote")?.getAttribute("aria-selected")).toBe(
+        "true",
+      ),
+    );
+    expect(screen.queryByLabelText(/显示名/)).toBeNull();
+  });
+
+  it("Configure models jumps to the models tab targeted at that remote server", async () => {
+    state.remote.enabled = true;
+    state.remote.servers = [{ ...GPU, workspaces: [REMOTE_PATH] }];
+    state.dataSources["model/list"] = () => ({
+      models: [
+        {
+          name: "m",
+          provider: "anthropic",
+          api_url: "u",
+          model: "m",
+          has_key: true,
+          api_key_masked: "••••",
+        },
+      ],
+      default_model: "m",
+      subagent_model: null,
+      subagent_role_models: {},
+      effective: null,
+    });
+    await ready();
+
+    let row: HTMLElement | null = null;
+    await waitFor(() => {
+      row = document.querySelector(
+        `[data-remote-workspace="remote:gpu-1:${REMOTE_PATH}"]`,
+      ) as HTMLElement | null;
+      expect(row).not.toBeNull();
+    });
+    fireEvent.click(row!.querySelector("button")!);
+    await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
+    await waitFor(() => expect(clients.length).toBeGreaterThan(1));
+    const remoteClient = clients[clients.length - 1];
+    const localModelCalls = clients[0].requests.filter((r) => r.method === "model/list").length;
+
+    const addBtn = document.querySelector("[data-sidebar-add-workspace]")!;
+    await waitFor(() => expect(addBtn.getAttribute("aria-haspopup")).toBe("menu"));
+    fireEvent.click(addBtn);
+    await waitFor(() =>
+      expect(document.querySelector("[data-sidebar-manage-remote]")).not.toBeNull(),
+    );
+    fireEvent.click(document.querySelector("[data-sidebar-manage-remote]")!);
+
+    fireEvent.click(await screen.findByRole("button", { name: "配置模型" }));
+    await waitFor(() =>
+      expect(document.querySelector("#settings-tab-models")?.getAttribute("aria-selected")).toBe(
+        "true",
+      ),
+    );
+    await waitFor(() =>
+      expect(remoteClient.requests.some((r) => r.method === "model/list")).toBe(true),
+    );
+    expect(await screen.findByText(/正在为服务器 构建机 \(dev@build-box\) 配置/)).toBeTruthy();
+    // 本机 client 没有被误用来读远端目标。
+    expect(clients[0].requests.filter((r) => r.method === "model/list").length).toBe(
+      localModelCalls,
+    );
+  });
+
+  it("Add folder in RemoteSettings closes settings and opens the remote dir picker", async () => {
+    state.remote.enabled = true;
+    state.remote.servers = [{ ...GPU, workspaces: [REMOTE_PATH] }];
+    state.dataSources["fs/listDir"] = () => ({
+      path: "/srv",
+      parent: "/",
+      entries: [],
+    });
+    await ready();
+
+    let row: HTMLElement | null = null;
+    await waitFor(() => {
+      row = document.querySelector(
+        `[data-remote-workspace="remote:gpu-1:${REMOTE_PATH}"]`,
+      ) as HTMLElement | null;
+      expect(row).not.toBeNull();
+    });
+    // 先展开远程工作区完成建连，之后「添加文件夹」才会直接弹选择器。
+    fireEvent.click(row!.querySelector("button")!);
+    await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
+    await waitFor(() => expect(clients.length).toBeGreaterThan(1));
+
+    const addBtn = document.querySelector("[data-sidebar-add-workspace]")!;
+    await waitFor(() => expect(addBtn.getAttribute("aria-haspopup")).toBe("menu"));
+    fireEvent.click(addBtn);
+    await waitFor(() =>
+      expect(document.querySelector("[data-sidebar-manage-remote]")).not.toBeNull(),
+    );
+    fireEvent.click(document.querySelector("[data-sidebar-manage-remote]")!);
+    await waitFor(() => expect(screen.getByRole("dialog", { name: "设置" })).toBeTruthy());
+
+    fireEvent.click(await screen.findByRole("button", { name: "添加文件夹" }));
+    // 设置先关闭；否则同 z-50 且先渲染的 RemoteDirPicker 会被设置弹窗完全遮住。
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "设置" })).toBeNull());
+    expect(await screen.findByRole("dialog", { name: "选择远端目录" })).toBeTruthy();
   });
 });

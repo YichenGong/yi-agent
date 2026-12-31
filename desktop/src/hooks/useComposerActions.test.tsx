@@ -7,6 +7,7 @@ import { ThreadStore } from "../lib/threadStore";
 import { REMOTE_STORAGE_KEY } from "../lib/remoteConfig";
 import type { ThreadSummary } from "../lib/protocol";
 import type { RpcClient } from "../lib/rpc";
+import type { Slot } from "../lib/slots";
 import type { PendingAttachment } from "../lib/attachmentLimits";
 import type { PendingQuote } from "../lib/textQuoteAnchor";
 import { DRAFT_ATTACHMENT_KEY, type DraftThread } from "../lib/draftThread";
@@ -2152,5 +2153,103 @@ describe("useComposerActions quote attachments", () => {
     expect(requestSpy(deps)).not.toHaveBeenCalled();
     expect(store.peek("t1")?.session.lastError).toBe("app.sendBlockedAttachment");
     expect(quotes.current.t1).toEqual([quote]);
+  });
+});
+
+describe("useComposerActions remote draft submit", () => {
+  const remoteDraft = () => ({
+    slot: "remote-a" as const,
+    cwd: "/srv/app",
+    mode: "normal" as const,
+    modelRef: null,
+    reasoningEffort: null,
+    text: "",
+    links: [],
+  });
+
+  it("awaits the slot connection before submitting a remote draft", async () => {
+    const store = new ThreadStore();
+    store.clearSelection();
+    const remoteRequest = vi.fn().mockResolvedValueOnce({}).mockResolvedValueOnce({});
+    const clientRef: { current: RpcClient | null } = { current: null };
+    const ensureSlotConnected = vi.fn(async (slot: Slot) => {
+      expect(slot).toBe("remote-a");
+      clientRef.current = { request: remoteRequest } as unknown as RpcClient;
+      return clientRef.current;
+    });
+    const newThread = vi.fn(async () => "t-new");
+    const deps = makeDeps({
+      store,
+      clientRef,
+      draftThread: remoteDraft(),
+      ensureSlotConnected,
+      newThread,
+      updateDraft: vi.fn(),
+      persistNewThreadDefaults: vi.fn(),
+      clearDraft: vi.fn(),
+      setDraftError: vi.fn(),
+    });
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    let ok = false;
+    await act(async () => {
+      ok = await result.current.send("hello remote");
+    });
+
+    expect(ensureSlotConnected).toHaveBeenCalledWith("remote-a");
+    expect(ok).toBe(true);
+    expect(newThread).toHaveBeenCalledWith(expect.objectContaining({ cwd: "/srv/app" }));
+    expect(remoteRequest).toHaveBeenCalledWith("turn/start", expect.anything());
+  });
+
+  it("surfaces an inline draft error when the remote slot cannot connect", async () => {
+    const store = new ThreadStore();
+    store.clearSelection();
+    const newThread = vi.fn(async () => "t-new");
+    const setDraftError = vi.fn();
+    const deps = makeDeps({
+      store,
+      clientRef: { current: null },
+      draftThread: remoteDraft(),
+      ensureSlotConnected: vi.fn(async () => null),
+      newThread,
+      updateDraft: vi.fn(),
+      persistNewThreadDefaults: vi.fn(),
+      clearDraft: vi.fn(),
+      setDraftError,
+    });
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    let ok = true;
+    await act(async () => {
+      ok = await result.current.send("hello remote");
+    });
+
+    expect(ok).toBe(false);
+    expect(setDraftError).toHaveBeenCalledWith("app.remoteDraftOffline");
+    expect(newThread).not.toHaveBeenCalled();
+  });
+
+  it("passes the draft slot to ensureDraftCwd when cwd is missing", async () => {
+    const store = new ThreadStore();
+    store.clearSelection();
+    const ensureDraftCwd = vi.fn(async () => null);
+    const deps = makeDeps({
+      store,
+      draftThread: { ...remoteDraft(), cwd: null },
+      ensureDraftCwd,
+      newThread: vi.fn(async () => "t-new"),
+      updateDraft: vi.fn(),
+      persistNewThreadDefaults: vi.fn(),
+      clearDraft: vi.fn(),
+      setDraftError: vi.fn(),
+    });
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    await act(async () => {
+      await result.current.send("hello");
+    });
+
+    expect(ensureDraftCwd).toHaveBeenCalledWith("remote-a");
   });
 });

@@ -108,18 +108,25 @@ export function useWorkspaceActions({
   const { selectThread } = selection;
 
   const impl: WorkspaceActions = {
-    onSelect: selectThread,
-    onRename: renameThread,
-    onDelete: deleteThread,
-    onFork: (id) => void forkThread(id),
-    onTogglePin,
+    onSelect: (id, opts) => {
+      void selectThread(id, opts);
+    },
+    // 末尾 `slot` 原样转发：远端会话的动作要发给它自己那台机器。
+    onRename: (id, title, slot) => {
+      void renameThread(id, title, slot);
+    },
+    onDelete: (id, slot) => {
+      void deleteThread(id, slot);
+    },
+    onFork: (id, slot) => void forkThread(id, slot),
+    onTogglePin: (id, pinned, slot) => onTogglePin(id, pinned, slot),
     onReorderPinned,
-    onSetTag,
-    onSetLeadAvatar: handleSetLeadAvatar,
-    onBatchDelete: batchDeleteThreads,
-    onBatchFork: (ids) => void batchForkThreads(ids),
-    onBatchTogglePin: batchTogglePin,
-    onBatchSetTag: batchSetTag,
+    onSetTag: (id, tag, slot) => onSetTag(id, tag, slot),
+    onSetLeadAvatar: (id, avatar, slot) => handleSetLeadAvatar(id, avatar, slot),
+    onBatchDelete: (ids, slot) => batchDeleteThreads(ids, slot),
+    onBatchFork: (ids, slot) => void batchForkThreads(ids, slot),
+    onBatchTogglePin: (ids, pinned, slot) => batchTogglePin(ids, pinned, slot),
+    onBatchSetTag: (ids, tag, slot) => batchSetTag(ids, tag, slot),
     onCreateGroup: sess.createGroup,
     onUpdateGroup: sess.updateGroup,
     onSetGroupMembers: sess.setGroupMembers,
@@ -150,21 +157,26 @@ export function useWorkspaceActions({
   // 逐字段包装，只为让 Context value 的身份稳定在首帧；读值一律走 ref。
   return useMemo<WorkspaceActions>(
     () => ({
-      onSelect: (id) => implRef.current.onSelect(id),
-      onRename: (id, title) => implRef.current.onRename(id, title),
-      onDelete: (id) => implRef.current.onDelete(id),
-      onFork: (id) => implRef.current.onFork(id),
-      onTogglePin: (id, pinned) => implRef.current.onTogglePin(id, pinned),
+      onSelect: (id, opts) =>
+        opts === undefined
+          ? implRef.current.onSelect(id)
+          : implRef.current.onSelect(id, opts),
+      onRename: (id, title, slot) => implRef.current.onRename(id, title, slot),
+      onDelete: (id, slot) => implRef.current.onDelete(id, slot),
+      onFork: (id, slot) => implRef.current.onFork(id, slot),
+      onTogglePin: (id, pinned, slot) =>
+        implRef.current.onTogglePin(id, pinned, slot),
       onReorderPinned: (orderedIds) =>
         implRef.current.onReorderPinned(orderedIds),
-      onSetTag: (id, tag) => implRef.current.onSetTag(id, tag),
-      onSetLeadAvatar: (id, avatar) =>
-        implRef.current.onSetLeadAvatar?.(id, avatar),
-      onBatchDelete: (ids) => implRef.current.onBatchDelete?.(ids),
-      onBatchTogglePin: (ids, pinned) =>
-        implRef.current.onBatchTogglePin?.(ids, pinned),
-      onBatchSetTag: (ids, tag) => implRef.current.onBatchSetTag?.(ids, tag),
-      onBatchFork: (ids) => implRef.current.onBatchFork?.(ids),
+      onSetTag: (id, tag, slot) => implRef.current.onSetTag(id, tag, slot),
+      onSetLeadAvatar: (id, avatar, slot) =>
+        implRef.current.onSetLeadAvatar?.(id, avatar, slot),
+      onBatchDelete: (ids, slot) => implRef.current.onBatchDelete?.(ids, slot),
+      onBatchTogglePin: (ids, pinned, slot) =>
+        implRef.current.onBatchTogglePin?.(ids, pinned, slot),
+      onBatchSetTag: (ids, tag, slot) =>
+        implRef.current.onBatchSetTag?.(ids, tag, slot),
+      onBatchFork: (ids, slot) => implRef.current.onBatchFork?.(ids, slot),
       onCreateGroup: (workspace, name, description, threadIds) =>
         implRef.current.onCreateGroup(workspace, name, description, threadIds),
       onUpdateGroup: (workspace, groupId, patch) =>
@@ -174,15 +186,18 @@ export function useWorkspaceActions({
       onDeleteGroup: (workspace, groupId) =>
         implRef.current.onDeleteGroup(workspace, groupId),
       onError: (msg) => implRef.current.onError(msg),
-      onNew: (cwd) => implRef.current.onNew(cwd),
-      onRemoveWorkspace: (cwd) => implRef.current.onRemoveWorkspace(cwd),
+      onNew: (cwd, slot) =>
+        slot === undefined
+          ? implRef.current.onNew(cwd)
+          : implRef.current.onNew(cwd, slot),
+      onRemoveWorkspace: (cwd, slot) => implRef.current.onRemoveWorkspace(cwd, slot),
       onBrowse: () => implRef.current.onBrowse(),
       onOpenKanban: (cwd) => implRef.current.onOpenKanban?.(cwd),
       onAddKanban: (cwd) => implRef.current.onAddKanban?.(cwd),
       onRemoveKanban: (cwd) => implRef.current.onRemoveKanban?.(cwd),
       onOpenSettings: () => implRef.current.onOpenSettings(),
-      onLinkFolder: (primary) => implRef.current.onLinkFolder(primary),
-      onUnlinkFolder: (child) => implRef.current.onUnlinkFolder(child),
+      onLinkFolder: (primary, slot) => implRef.current.onLinkFolder(primary, slot),
+      onUnlinkFolder: (child, slot) => implRef.current.onUnlinkFolder(child, slot),
     }),
     [],
   );

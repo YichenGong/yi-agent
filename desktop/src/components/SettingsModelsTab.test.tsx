@@ -1,8 +1,9 @@
 /** @vitest-environment jsdom */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { SettingsModelsTab } from "./SettingsModelsTab";
 import type { ModelEntryView, ModelList } from "../lib/models";
+import type { RpcClient } from "../lib/rpc";
 import { I18nProvider } from "../lib/i18n";
 
 afterEach(cleanup);
@@ -1056,6 +1057,238 @@ describe("SettingsModelsTab copy from existing", () => {
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("模型「A」已存在");
     expect(callsTo(call, "model/upsert")).toHaveLength(0);
+  });
+});
+
+describe("SettingsModelsTab remote target selector", () => {
+  const GPU = { id: "gpu-1", label: "构建机", host: "dev@build-box" };
+  const EDGE = { id: "edge-1", label: "边缘机", host: "dev@edge" };
+
+  function fakeClient(call: (...args: [string, unknown]) => Promise<unknown>): RpcClient {
+    return { request: call } as unknown as RpcClient;
+  }
+
+  it("renders Local + each server and routes model/list to the connected remote client", async () => {
+    const localCall = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list" ? payload() : { ok: true },
+    );
+    const remoteCall = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list"
+        ? payload({ models: [{ ...ENTRY, name: "RemoteA", model: "remote-m" }], default_model: "RemoteA" })
+        : { ok: true },
+    );
+    const clients: Record<string, RpcClient> = { "gpu-1": fakeClient(remoteCall) };
+    render(
+      <SettingsModelsTab
+        call={localCall}
+        remoteEnabled
+        remoteServers={[GPU, EDGE]}
+        getClientForSlot={(slot) => clients[slot] ?? null}
+        onConnectServer={vi.fn(async () => null)}
+      />,
+    );
+    await screen.findByText("m");
+
+    // 「本机」+ 每台服务器都在。
+    expect(screen.getByRole("button", { name: "本机" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "构建机" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "边缘机" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "构建机" }));
+    await waitFor(() => expect(remoteCall).toHaveBeenCalledWith("model/list", {}));
+    // 本机清单不再被重读；远端横幅说明读写的是哪台服务器。
+    expect(callsTo(localCall, "model/list")).toHaveLength(1);
+    expect(await screen.findByText(/正在为服务器 构建机 \(dev@build-box\) 配置/)).toBeTruthy();
+    expect(await screen.findByText("remote-m")).toBeTruthy();
+
+    // 切回本机：又走 localCall。
+    fireEvent.click(screen.getByRole("button", { name: "本机" }));
+    await waitFor(() => expect(callsTo(localCall, "model/list")).toHaveLength(2));
+    expect(screen.queryByText(/正在为服务器 构建机/)).toBeNull();
+  });
+
+  it("shows the connect prompt for a disconnected server and loads models after connecting", async () => {
+    const localCall = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list" ? payload() : { ok: true },
+    );
+    const remoteCall = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list"
+        ? payload({ models: [{ ...ENTRY, name: "RemoteA", model: "remote-m" }], default_model: "RemoteA" })
+        : { ok: true },
+    );
+    const onConnectServer = vi.fn(async (slot: string) =>
+      slot === "gpu-1" ? fakeClient(remoteCall) : null,
+    );
+    render(
+      <SettingsModelsTab
+        call={localCall}
+        remoteEnabled
+        remoteServers={[GPU]}
+        getClientForSlot={() => null}
+        onConnectServer={onConnectServer}
+      />,
+    );
+    await screen.findByText("m");
+
+    fireEvent.click(screen.getByRole("button", { name: "构建机" }));
+    expect(await screen.findByText(/尚未连接/)).toBeTruthy();
+    // 没连上之前不发 model/list，也不谎报远端清单。
+    expect(remoteCall).not.toHaveBeenCalled();
+    expect(screen.queryByText(/正在为服务器 构建机/)).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "连接并加载模型配置" }));
+    await waitFor(() => expect(onConnectServer).toHaveBeenCalledWith("gpu-1"));
+    await waitFor(() => expect(remoteCall).toHaveBeenCalledWith("model/list", {}));
+    expect(await screen.findByText(/正在为服务器 构建机/)).toBeTruthy();
+    expect(await screen.findByText("remote-m")).toBeTruthy();
+  });
+
+  it("preselects initialTargetSlot and ignores targetServer when the selector is active", async () => {
+    const localCall = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list" ? payload() : { ok: true },
+    );
+    const remoteCall = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list"
+        ? payload({ models: [{ ...ENTRY, name: "RemoteA", model: "remote-m" }], default_model: "RemoteA" })
+        : { ok: true },
+    );
+    const clients: Record<string, RpcClient> = { "gpu-1": fakeClient(remoteCall) };
+    render(
+      <SettingsModelsTab
+        call={localCall}
+        targetServer={{ label: "旧目标", host: "old" }}
+        remoteEnabled
+        remoteServers={[GPU]}
+        initialTargetSlot="gpu-1"
+        getClientForSlot={(slot) => clients[slot] ?? null}
+      />,
+    );
+    await waitFor(() => expect(remoteCall).toHaveBeenCalledWith("model/list", {}));
+    // 选择器存在时以所选目标为准，不再用旧的 targetServer 横幅。
+    expect(await screen.findByText(/正在为服务器 构建机 \(dev@build-box\) 配置/)).toBeTruthy();
+    expect(screen.queryByText(/旧目标/)).toBeNull();
+    expect(callsTo(localCall, "model/list")).toHaveLength(0);
+  });
+
+  it("ignores a stale connect result after switching targets mid-connect", async () => {
+    const localCall = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list" ? payload() : { ok: true },
+    );
+    let rejectGpu!: (error: unknown) => void;
+    const gpuConnect = new Promise<RpcClient | null>((_, reject) => {
+      rejectGpu = reject;
+    });
+    const onConnectServer = vi.fn((slot: string) =>
+      slot === "gpu-1" ? gpuConnect : Promise.resolve(null),
+    );
+    render(
+      <SettingsModelsTab
+        call={localCall}
+        remoteEnabled
+        remoteServers={[GPU, EDGE]}
+        getClientForSlot={() => null}
+        onConnectServer={onConnectServer}
+      />,
+    );
+    await screen.findByText("m");
+
+    fireEvent.click(screen.getByRole("button", { name: "构建机" }));
+    await screen.findByText(/尚未连接/);
+    fireEvent.click(screen.getByRole("button", { name: "连接并加载模型配置" }));
+    await waitFor(() => expect(onConnectServer).toHaveBeenCalledWith("gpu-1"));
+
+    // A 机连接还在飞行中切到 B 机：B 机的连接按钮不能被 A 的 connecting 锁死。
+    fireEvent.click(screen.getByRole("button", { name: "边缘机" }));
+    const edgeButton = await screen.findByRole("button", { name: "连接并加载模型配置" });
+    expect((edgeButton as HTMLButtonElement).disabled).toBe(false);
+
+    // A 机的失败回包不得写到 B 机界面上。
+    rejectGpu(new Error("gpu boom"));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.queryByText("gpu boom")).toBeNull();
+  });
+
+  it("falls back to local when initialTargetSlot becomes null", async () => {
+    const localCall = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list" ? payload() : { ok: true },
+    );
+    const remoteCall = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list" ? payload() : { ok: true },
+    );
+    const clients: Record<string, RpcClient> = { "gpu-1": fakeClient(remoteCall) };
+    const { rerender } = render(
+      <SettingsModelsTab
+        call={localCall}
+        remoteEnabled
+        remoteServers={[GPU]}
+        initialTargetSlot="gpu-1"
+        getClientForSlot={(slot) => clients[slot] ?? null}
+      />,
+    );
+    await waitFor(() => expect(remoteCall).toHaveBeenCalledWith("model/list", {}));
+
+    rerender(
+      <SettingsModelsTab
+        call={localCall}
+        remoteEnabled
+        remoteServers={[GPU]}
+        initialTargetSlot={null}
+        getClientForSlot={(slot) => clients[slot] ?? null}
+      />,
+    );
+    await waitFor(() => expect(callsTo(localCall, "model/list")).toHaveLength(1));
+    expect(screen.getByRole("button", { name: "本机" }).getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+  });
+
+  it("falls back to local and notifies the host when the selected server disappears", async () => {
+    const localCall = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list" ? payload() : { ok: true },
+    );
+    const remoteCall = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list" ? payload() : { ok: true },
+    );
+    const onTargetChange = vi.fn();
+    const clients: Record<string, RpcClient> = { "gpu-1": fakeClient(remoteCall) };
+    const { rerender } = render(
+      <SettingsModelsTab
+        call={localCall}
+        remoteEnabled
+        remoteServers={[GPU, EDGE]}
+        initialTargetSlot="gpu-1"
+        getClientForSlot={(slot) => clients[slot] ?? null}
+        onTargetChange={onTargetChange}
+      />,
+    );
+    await waitFor(() => expect(remoteCall).toHaveBeenCalledWith("model/list", {}));
+
+    rerender(
+      <SettingsModelsTab
+        call={localCall}
+        remoteEnabled
+        remoteServers={[EDGE]}
+        initialTargetSlot="gpu-1"
+        getClientForSlot={(slot) => clients[slot] ?? null}
+        onTargetChange={onTargetChange}
+      />,
+    );
+    await waitFor(() => expect(onTargetChange).toHaveBeenCalledWith("local"));
+    expect(screen.getByRole("button", { name: "本机" }).getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+  });
+
+  it("hides the selector when no servers are configured and keeps the local view", async () => {
+    const localCall = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list" ? payload() : { ok: true },
+    );
+    render(<SettingsModelsTab call={localCall} remoteEnabled remoteServers={[]} />);
+    await screen.findByText("m");
+    expect(screen.queryByRole("button", { name: "本机" })).toBeNull();
+    expect(screen.getByText("管理本机全局模型清单及默认分配。")).toBeTruthy();
   });
 });
 

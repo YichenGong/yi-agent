@@ -14,17 +14,22 @@ v2 把「远端」从「每个项目一个进程 + 一条 relay session」收敛
 槽位」：
 
 - **一个槽位一台服务器**：槽位 id 就是服务器 id（`^[a-z0-9][a-z0-9-]{0,31}$`，
-  且不得为 `local`）。`remote.json` v2 只存
-  `{version:2, servers:[{id,label,host,port?,remote_arch?,binary_version?}]}`。
+  且不得为 `local`）。`remote.json` v2 存
+  `{version:2, servers:[{id,label,host,port?,remote_arch?,binary_version?,workspaces?}]}`
+  （`workspaces` 为可选字段：旧 v2 无此字段反序列化为空数组，空数组不写盘）。
 - **一条 SSH 通道**：`ssh -o BatchMode=yes -o ConnectTimeout=20
   -o StrictHostKeyChecking=yes [-p <port>] <host>
   'exec "$HOME/.yi-agent/bin/<version>/yi-agent" app-server --listen stdio://'`
   — 没有 `--relay`、没有 `cd`、不设 `YI_AGENT_HOME`。帧仍走
   `app-server://message/<slot>`。
-- **槽位只按需连接**：挂载时只读清单与状态；用户点选才拉 ssh 通道。
+- **槽位只按需连接、隐式路由**：挂载时只读清单与状态；展开远程工作区、
+  选中远程会话/草稿工作区、或点「选择文件夹」「配置模型」才
+  `ensureSlotConnected` 拉 ssh 通道。全局环境切换器已移除；选中会话或切换
+  草稿工作区时自动对齐焦点槽位，侧边栏本机数据固定走 `local` 槽位。
 - **前端按槽位一套读法**：`build/info`、`flags/*`、`ui/settings/*` 恒为本机；
   `workspace/*`、`thread/*`、`turn/*`、`model/*`、`onboarding/*`、`fs/listDir`、
-  `agent/*`、`side/*` 走活动槽位；审批带 `sourceSlot`，回包发回来源槽位。
+  `fs/createDir`、`agent/*`、`side/*` 走目标/活动槽位（「设置 → 模型」可切换目标
+  服务器）；审批带 `sourceSlot`，回包发回来源槽位。
 
 ## 完成情况（12 项验收 + Windows 客户端适配）
 
@@ -106,18 +111,32 @@ v2 把「远端」从「每个项目一个进程 + 一条 relay session」收敛
   一致；由 `default_binary_version_matches_tauri_conf` 在编译产物里断言守住
   （2026-12-05 曾停在 `0.1.19`，导致 0.1.20 才发布的 `fs/listDir` 在远端
   `method not found`）。
-- 默认版本指向的发布版本必须真的带 `fs/listDir`：远端目录选择器依赖它。
+- 默认版本指向的发布版本必须真的带 `fs/listDir` 与 `fs/createDir`：远端目录选择器
+  依赖它们（`fs/createDir` 缺失时选择器内联提示升级远端组件）。
+
+## 统一工作区模型与可折叠远程目录选择器（spec 2026-12-31-remote-ssh-workspace-and-dir-picker-design）
+
+设计见 [统一工作区模型与可折叠远程目录选择器设计](../superpowers/specs/2026-12-31-remote-ssh-workspace-and-dir-picker-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-31-remote-ssh-workspace-and-dir-picker.md)。
+
+- [x] **`remote.json` v2 扩展 `workspaces` + 两条门禁命令** — `RemoteServer.workspaces`（`desktop/src-tauri/src/remote/profile.rs:84`，`serde(default, skip_serializing_if = "Vec::is_empty")`）；`remote_workspace_add`/`remote_workspace_remove` 首句 `remote_gate()?`（`desktop/src-tauri/src/bridge.rs:1684`/`:1702`），走 `flock` + 原子写；`remote_upsert` 编辑保留既有 `workspaces`。判据：`cd desktop/src-tauri && cargo test --lib remote::config`（含 `v2_without_workspaces_field_loads_as_empty_vec`、`add_and_remove_server_workspace_dedupes_and_is_idempotent`）与 `cargo test --lib remote_commands_deny_when_gate_closed`
+- [x] **后端 RPC `fs/createDir`** — `yi-agent-rs/crates/yi-agent-app-server/src/rpc/fs.rs:108`（`create_dir_entry`）、`:192`（路由），要求 `Scope::Admin`、`spawn_blocking` 执行 `std::fs::create_dir`，拒绝空名 / `.` / `..` / 含 `/` `\` `\0` / 已存在。判据：`cd yi-agent-rs && cargo test -p yi-agent-app-server --lib rpc::fs`（11 passed）
+- [x] **前端纯模型 `unifiedWorkspace`** — `desktop/src/lib/unifiedWorkspace.ts:50`（`remoteWorkspaceKey`）、`:54`（`parseWorkspaceKey`）、`:135`（`mergeUnifiedWorkspaces`）：本机在前、远程在后、持久化名单与 `workspace/list` 并集去重、`remoteEnabled === false` 零远程项。判据：`cd desktop && npx vitest run src/lib/unifiedWorkspace.test.ts`
+- [x] **可折叠树形 `RemoteDirPicker` + 行内新建文件夹** — `desktop/src/components/RemoteDirPicker.tsx:747`（`role="tree"`）、`:431`（`fs/createDir`）；仅展示目录、单击选中、双击/箭头展开、空目录提示、路径重定根与「显示隐藏项」重拉（失效折叠目录缓存 `cdf7e4d3f`）、`-32601` 内联升级提示（`:105`）、`generationRef` 丢弃过期响应、`client === null` 内联未连接状态。判据：`npx vitest run src/components/RemoteDirPicker.test.tsx`（24 tests）
+- [x] **移除全局 `EnvironmentSwitcher` 与「切换到此服务器」** — 删除 `desktop/src/components/EnvironmentSwitcher.tsx` 及其测试；`RemoteSettings.tsx` 移除 switch-to/`onSwitchSlot`；`ThreadSidebar`/`MainLayout` 不再挂载，`settings.remoteServer.switchTo` 文案同步删除。
+- [x] **统一侧边栏 + 隐式槽位路由 + 按需建连** — `desktop/src/hooks/useSessionState.ts:684`（`localWorkspaces` 独立于活动槽位）、按槽位 `groupsBySlot`；`desktop/src/App.tsx:3287`（`selectSeqRef` 保证最新跨槽选择胜出）、`:917`（`mergeUnifiedWorkspaces` 使用 `sess.localWorkspaces`）；远程行含服务器徽标/状态点/后台审批红点（`desktop/src/components/ThreadSidebar.tsx:2511`/`:2519`/`:2527`）；本地数据固定走 `LOCAL_SLOT`。判据：`npx vitest run src/hooks/useSessionState.test.tsx src/hooks/useSlotSwitching.test.tsx src/components/ThreadSidebar.remote.test.tsx src/App.test.tsx`
+- [x] **`WorkspaceBubble` 与侧边栏 `+` 合并本机/远程入口** — `WorkspaceBubble.tsx` 合并列出本机与远程工作区；「浏览本地文件夹…」固定走 `LOCAL_SLOT`（`desktop/src/hooks/useDraftThreadLifecycle.ts:348`）；无服务器跳「设置 → 远程」并自动展开新增表单；有服务器逐台 `RemoteDirPicker`；远程草稿提交先 `ensureSlotConnected`、失败内联 `app.remoteDraftOffline`。判据：`npx vitest run src/components/WorkspaceBubble.test.tsx src/hooks/useDraftThreadLifecycle.test.tsx src/hooks/useComposerActions.test.tsx`
+- [x] **设置页联动：`RemoteSettings` 工作区/添加文件夹/配置模型 + `SettingsModelsTab` 目标选择器** — `SettingsDialog.tsx:506`（添加文件夹先关设置再开 `RemoteDirPicker`）、`:518`（配置模型切到 models Tab 并预选该服务器）；`RemoteSettings.tsx` 展示已保存远程工作区并可一键移除；`SettingsModelsTab.tsx:153`（`selectorActive` 时渲染本机+各远程目标）、未连接显示一键「连接并加载模型配置」（`:245` `connectSeqRef` 防切目标竞态）；`OnboardingWizard` 远端缺模型提供「配置模型」跳转。判据：`npx vitest run src/RemoteSettings.test.tsx src/components/SettingsDialog.test.tsx src/components/SettingsModelsTab.test.tsx src/components/OnboardingWizard.test.tsx`
 
 ## 验证命令
 
 ```bash
-# app-server（含 fs/listDir 与 relay 客户端）
+# app-server（含 fs/listDir / fs/createDir 与 relay 客户端）
 cd yi-agent-rs && cargo test -p yi-agent-app-server --lib
 
 # Tauri 壳（远端模型、安装器、桥接状态机、灵动岛）
 cd desktop && ./scripts/test-tauri-rust.sh
 
-# 前端（槽位切换、切换器、目录选择器、灵动岛）
+# 前端（统一工作区、隐式槽位路由、树形目录选择器、设置联动、灵动岛）
 cd desktop && npx tsc --noEmit && npx vitest run
 
 # 全量门禁

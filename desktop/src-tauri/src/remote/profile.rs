@@ -66,7 +66,9 @@ impl fmt::Display for ProfileError {
     }
 }
 
-/// 一台远端服务器。**不含项目路径**：v2 模型里项目由用户在远端自己挑。
+/// 一台远端服务器。`workspaces` 是用户在这台机器上添加过的远端工作区目录
+/// （只在本机 `remote.json` 里记账，由 `remote_workspace_add/remove` 维护；
+/// 远端 `workspaces.json` 仍归远端 app-server 管）。旧文件缺这个字段时按空列表读。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteServer {
     pub id: String,
@@ -78,6 +80,8 @@ pub struct RemoteServer {
     pub remote_arch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspaces: Vec<String>,
 }
 
 /// 未配置或空白时对齐本机版本。

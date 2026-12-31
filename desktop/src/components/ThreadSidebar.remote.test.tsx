@@ -1,0 +1,513 @@
+/** @vitest-environment jsdom */
+import { describe, it, expect, vi, afterEach } from "vitest";
+import { render, fireEvent, cleanup, screen } from "@testing-library/react";
+import type { ComponentProps } from "react";
+import { ThreadSidebar } from "./ThreadSidebar";
+import { DEFAULT_TAG_NAMES } from "../lib/threadTags";
+import type { ThreadSummary, WorkspaceGroup } from "../lib/protocol";
+import type { EnvironmentServer, StatusRow } from "../hooks/useRemoteEnvironments";
+import type { UnifiedWorkspace } from "../lib/unifiedWorkspace";
+import { saveExpandedWorkspaces } from "../lib/workspaceExpansion";
+import { LOCAL_SLOT } from "../lib/slots";
+
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+});
+
+const SERVER: EnvironmentServer = {
+  id: "gpu-1",
+  label: "构建机",
+  host: "dev@build-box",
+  workspaces: ["/srv/remote"],
+};
+
+const REMOTE_KEY = "remote:gpu-1:/srv/remote";
+
+function remoteWorkspace(overrides: Partial<UnifiedWorkspace> = {}): UnifiedWorkspace {
+  return {
+    kind: "remote",
+    key: REMOTE_KEY,
+    slot: "gpu-1",
+    serverId: "gpu-1",
+    serverLabel: "构建机",
+    serverHost: "dev@build-box",
+    path: "/srv/remote",
+    exists: true,
+    connectionState: "disconnected",
+    ...overrides,
+  } as UnifiedWorkspace;
+}
+
+const remoteThread: ThreadSummary = {
+  thread_id: "r1",
+  cwd: "/srv/remote",
+  model: "m",
+  created_at: 0,
+  updated_at: 0,
+  title: "remote-thread",
+};
+
+const remoteGroups: Record<string, WorkspaceGroup[]> = {
+  "gpu-1": [
+    {
+      workspace: "/srv/remote",
+      exists: true,
+      threads: [remoteThread],
+    },
+  ],
+};
+
+function props(
+  overrides: Partial<ComponentProps<typeof ThreadSidebar>> = {},
+): ComponentProps<typeof ThreadSidebar> {
+  return {
+    groups: [],
+    workspaces: [],
+    currentId: null,
+    pinned: [],
+    statuses: new Map(),
+    unread: new Map(),
+    onSelect: vi.fn(),
+    onRename: vi.fn(),
+    onDelete: vi.fn(),
+    onFork: vi.fn(),
+    onTogglePin: vi.fn(),
+    onReorderPinned: vi.fn(),
+    onNew: vi.fn(),
+    onRemoveWorkspace: vi.fn(),
+    onBrowse: vi.fn(),
+    onOpenSettings: vi.fn(),
+    onLinkFolder: vi.fn(),
+    onUnlinkFolder: vi.fn(),
+    tagNames: DEFAULT_TAG_NAMES,
+    onSetTag: vi.fn(),
+    onCreateGroup: vi.fn().mockResolvedValue(true),
+    onUpdateGroup: vi.fn().mockResolvedValue(true),
+    onSetGroupMembers: vi.fn().mockResolvedValue(true),
+    onDeleteGroup: vi.fn().mockResolvedValue(true),
+    onError: vi.fn(),
+    ...overrides,
+  };
+}
+
+function renderSidebar(
+  overrides: Partial<ComponentProps<typeof ThreadSidebar>> = {},
+  seedExpanded = false,
+) {
+  const p = props(overrides);
+  if (seedExpanded) {
+    saveExpandedWorkspaces(new Set([REMOTE_KEY]));
+  }
+  return render(<ThreadSidebar {...p} />);
+}
+
+describe("ThreadSidebar remote workspaces", () => {
+  it("renders remote workspaces with server badge and status dot when remoteEnabled", () => {
+    const { container } = renderSidebar({
+      remoteEnabled: true,
+      unifiedWorkspaces: [remoteWorkspace()],
+      environmentServers: [SERVER],
+      environmentStatuses: { "gpu-1": { status: "disconnected" } },
+    });
+
+    const row = container.querySelector(`[data-remote-workspace="${REMOTE_KEY}"]`);
+    expect(row).not.toBeNull();
+    expect(row!.textContent).toContain("remote");
+    expect(row!.textContent).toContain("构建机");
+    expect(row!.querySelector("[data-remote-server-badge]")).not.toBeNull();
+    expect(
+      row!.querySelector("[data-remote-status-dot]")?.getAttribute("data-status"),
+    ).toBe("disconnected");
+  });
+
+  it("renders no remote workspaces when remoteEnabled is false", () => {
+    const { container } = renderSidebar({
+      remoteEnabled: false,
+      unifiedWorkspaces: [remoteWorkspace()],
+      environmentServers: [SERVER],
+    });
+    expect(container.querySelector("[data-remote-workspace]")).toBeNull();
+  });
+
+  it("expanding an unconnected remote workspace requests connection and shows inline status", () => {
+    const onConnectRemoteWorkspace = vi.fn();
+    const { container } = renderSidebar({
+      remoteEnabled: true,
+      unifiedWorkspaces: [remoteWorkspace()],
+      environmentServers: [SERVER],
+      onConnectRemoteWorkspace,
+    });
+
+    const caret = container.querySelector(
+      `[data-remote-workspace="${REMOTE_KEY}"] button`,
+    )!;
+    fireEvent.click(caret);
+
+    expect(onConnectRemoteWorkspace).toHaveBeenCalledWith("gpu-1");
+    expect(
+      container.querySelector(`[data-remote-status-row="connecting"]`),
+    ).not.toBeNull();
+    expect(container.textContent).toContain("正在连接 构建机");
+  });
+
+  it("renders an offline row with a connect button for a persisted-expanded disconnected workspace", () => {
+    const onConnectRemoteWorkspace = vi.fn();
+    const { container } = renderSidebar(
+      {
+        remoteEnabled: true,
+        unifiedWorkspaces: [remoteWorkspace({ connectionState: "disconnected" })],
+        environmentServers: [SERVER],
+        onConnectRemoteWorkspace,
+      },
+      true,
+    );
+
+    const row = container.querySelector(`[data-remote-status-row="disconnected"]`);
+    expect(row).not.toBeNull();
+    expect(row!.textContent).toContain("未连接到 构建机");
+    // 不再卡在「正在连接…」：持久化的展开态在重启后服务器是断开的。
+    expect(container.textContent).not.toContain("正在连接 构建机");
+    const connect = container.querySelector("[data-remote-connect]")!;
+    expect(connect).not.toBeNull();
+    fireEvent.click(connect);
+    expect(onConnectRemoteWorkspace).toHaveBeenCalledWith("gpu-1");
+  });
+
+  it("clears the optimistic connecting row once the workspace leaves disconnected", () => {
+    const onConnectRemoteWorkspace = vi.fn();
+    saveExpandedWorkspaces(new Set([REMOTE_KEY]));
+    const base = props({
+      remoteEnabled: true,
+      unifiedWorkspaces: [remoteWorkspace({ connectionState: "disconnected" })],
+      environmentServers: [SERVER],
+      onConnectRemoteWorkspace,
+    });
+    const { container, rerender } = render(<ThreadSidebar {...base} />);
+
+    fireEvent.click(container.querySelector("[data-remote-connect]")!);
+    expect(container.querySelector('[data-remote-status-row="connecting"]')).not.toBeNull();
+
+    rerender(
+      <ThreadSidebar
+        {...base}
+        unifiedWorkspaces={[remoteWorkspace({ connectionState: "connected" })]}
+      />,
+    );
+    rerender(
+      <ThreadSidebar
+        {...base}
+        unifiedWorkspaces={[remoteWorkspace({ connectionState: "disconnected" })]}
+      />,
+    );
+
+    expect(container.querySelector('[data-remote-status-row="disconnected"]')).not.toBeNull();
+    expect(container.querySelector("[data-remote-connect]")).not.toBeNull();
+    expect(container.textContent).not.toContain("正在连接 构建机");
+  });
+
+  it("shows installing stage text from status row", () => {
+    const statuses: Record<string, StatusRow> = {
+      "gpu-1": { status: "installing", stage: "download" },
+    };
+    const { container } = renderSidebar(
+      {
+        remoteEnabled: true,
+        unifiedWorkspaces: [remoteWorkspace({ connectionState: "installing", stage: "download" })],
+        environmentServers: [SERVER],
+        environmentStatuses: statuses,
+      },
+      true,
+    );
+    expect(container.querySelector(`[data-remote-status-row="installing"]`)).not.toBeNull();
+    expect(container.textContent).toContain("正在安装远端组件");
+  });
+
+  it("shows error with retry, trust host (only for host_key_untrusted) and settings", () => {
+    const onRetryRemoteConnect = vi.fn();
+    const onTrustRemoteHost = vi.fn();
+    const onOpenRemoteSettings = vi.fn();
+    const { container } = renderSidebar(
+      {
+        remoteEnabled: true,
+        unifiedWorkspaces: [
+          remoteWorkspace({
+            connectionState: "error",
+            errorCode: "host_key_untrusted",
+            lastError: "fingerprint changed",
+          }),
+        ],
+        environmentServers: [SERVER],
+        onRetryRemoteConnect,
+        onTrustRemoteHost,
+        onOpenRemoteSettings,
+      },
+      true,
+    );
+
+    const row = container.querySelector(`[data-remote-status-row="error"]`);
+    expect(row).not.toBeNull();
+    expect(row!.textContent).toContain("fingerprint changed");
+
+    fireEvent.click(container.querySelector("[data-remote-retry]")!);
+    expect(onRetryRemoteConnect).toHaveBeenCalledWith("gpu-1");
+
+    fireEvent.click(container.querySelector("[data-remote-trust-host]")!);
+    expect(onTrustRemoteHost).toHaveBeenCalledWith("gpu-1");
+
+    fireEvent.click(container.querySelector("[data-remote-open-settings]")!);
+    expect(onOpenRemoteSettings).toHaveBeenCalledWith(false);
+  });
+
+  it("hides trust host button when errorCode is not host_key_untrusted", () => {
+    const { container } = renderSidebar(
+      {
+        remoteEnabled: true,
+        unifiedWorkspaces: [
+          remoteWorkspace({ connectionState: "error", errorCode: "auth_failed", lastError: "auth" }),
+        ],
+        environmentServers: [SERVER],
+      },
+      true,
+    );
+    expect(container.querySelector("[data-remote-trust-host]")).toBeNull();
+    expect(container.querySelector("[data-remote-retry]")).not.toBeNull();
+  });
+
+  it("remote context menu: new thread here, disconnect, remove from list", () => {
+    const onNew = vi.fn();
+    const onDisconnectRemoteServer = vi.fn();
+    const onRemoveRemoteWorkspace = vi.fn();
+    const { container } = renderSidebar({
+      remoteEnabled: true,
+      unifiedWorkspaces: [remoteWorkspace({ connectionState: "connected" })],
+      environmentServers: [SERVER],
+      onNew,
+      onDisconnectRemoteServer,
+      onRemoveRemoteWorkspace,
+    });
+
+    fireEvent.contextMenu(
+      container.querySelector(`[data-remote-workspace="${REMOTE_KEY}"]`)!,
+    );
+    const menu = container.querySelector("[data-remote-menu]")!;
+    expect(menu).not.toBeNull();
+
+    fireEvent.click(container.querySelector("[data-remote-menu-new]")!);
+    expect(onNew).toHaveBeenCalledWith("/srv/remote", "gpu-1");
+
+    fireEvent.contextMenu(
+      container.querySelector(`[data-remote-workspace="${REMOTE_KEY}"]`)!,
+    );
+    fireEvent.click(container.querySelector("[data-remote-menu-disconnect]")!);
+    expect(onDisconnectRemoteServer).toHaveBeenCalledWith("gpu-1");
+
+    fireEvent.contextMenu(
+      container.querySelector(`[data-remote-workspace="${REMOTE_KEY}"]`)!,
+    );
+    fireEvent.click(container.querySelector("[data-remote-menu-remove]")!);
+    expect(onRemoveRemoteWorkspace).toHaveBeenCalledWith("gpu-1", "/srv/remote");
+  });
+
+  it("hides disconnect item when server is disconnected", () => {
+    const { container } = renderSidebar({
+      remoteEnabled: true,
+      unifiedWorkspaces: [remoteWorkspace({ connectionState: "disconnected" })],
+      environmentServers: [SERVER],
+    });
+    fireEvent.contextMenu(
+      container.querySelector(`[data-remote-workspace="${REMOTE_KEY}"]`)!,
+    );
+    expect(container.querySelector("[data-remote-menu-disconnect]")).toBeNull();
+  });
+
+  it("renders remote threads and selects them with their slot", () => {
+    const onSelect = vi.fn();
+    const { container } = renderSidebar(
+      {
+        remoteEnabled: true,
+        unifiedWorkspaces: [remoteWorkspace({ connectionState: "connected" })],
+        environmentServers: [SERVER],
+        groupsBySlot: remoteGroups,
+        onSelect,
+        activeSlot: "gpu-1",
+      },
+      true,
+    );
+    const row = container.querySelector('[data-thread-row="r1"]')!;
+    expect(row).not.toBeNull();
+    fireEvent.click(row);
+    expect(onSelect).toHaveBeenCalledWith("r1", { slot: "gpu-1" });
+  });
+
+  it("routes thread context-menu actions to the thread's own slot", () => {
+    const onDelete = vi.fn();
+    const onFork = vi.fn();
+    const { container } = renderSidebar(
+      {
+        remoteEnabled: true,
+        unifiedWorkspaces: [remoteWorkspace({ connectionState: "connected" })],
+        environmentServers: [SERVER],
+        groupsBySlot: remoteGroups,
+        activeSlot: "gpu-1",
+        onDelete,
+        onFork,
+      },
+      true,
+    );
+
+    const row = container.querySelector('[data-thread-row="r1"]')!;
+    fireEvent.contextMenu(row);
+    fireEvent.click(container.querySelector("[data-fork-thread]")!);
+    expect(onFork).toHaveBeenCalledWith("r1", "gpu-1");
+
+    fireEvent.contextMenu(row);
+    fireEvent.click(screen.getByText("删除"));
+    expect(onDelete).toHaveBeenCalledWith("r1", "gpu-1");
+  });
+});
+
+describe("ThreadSidebar add menu", () => {
+  it("opens add menu when remoteEnabled and dispatches local/remote/manage actions", () => {
+    const onBrowse = vi.fn();
+    const onBrowseRemoteServer = vi.fn();
+    const onOpenRemoteSettings = vi.fn();
+    const { container } = renderSidebar({
+      remoteEnabled: true,
+      environmentServers: [SERVER],
+      onBrowse,
+      onBrowseRemoteServer,
+      onOpenRemoteSettings,
+    });
+
+    const add = container.querySelector("[data-sidebar-add-workspace]")!;
+    fireEvent.click(add);
+    expect(container.querySelector("[data-sidebar-add-menu]")).not.toBeNull();
+
+    fireEvent.click(container.querySelector("[data-sidebar-add-local]")!);
+    expect(onBrowse).toHaveBeenCalledTimes(1);
+    expect(onBrowseRemoteServer).not.toHaveBeenCalled();
+
+    fireEvent.click(add);
+    fireEvent.click(container.querySelector('[data-sidebar-add-remote="gpu-1"]')!);
+    expect(onBrowseRemoteServer).toHaveBeenCalledWith("gpu-1");
+
+    fireEvent.click(add);
+    fireEvent.click(container.querySelector("[data-sidebar-manage-remote]")!);
+    expect(onOpenRemoteSettings).toHaveBeenCalledWith(false);
+  });
+
+  it("keeps direct local browse when remoteEnabled is false", () => {
+    const onBrowse = vi.fn();
+    const { container } = renderSidebar({ onBrowse });
+    fireEvent.click(container.querySelector("[data-sidebar-add-workspace]")!);
+    expect(onBrowse).toHaveBeenCalledTimes(1);
+    expect(container.querySelector("[data-sidebar-add-menu]")).toBeNull();
+  });
+});
+
+describe("ThreadSidebar unified sidebar fixes", () => {
+  const localThread: ThreadSummary = {
+    thread_id: "l1",
+    cwd: "/local/proj",
+    model: "m",
+    created_at: 0,
+    updated_at: 0,
+    title: "local-thread",
+  };
+  const localGroups: WorkspaceGroup[] = [
+    { workspace: "/local/proj", exists: true, threads: [localThread] },
+  ];
+
+  it("shows pending-approval dots on background remote workspace and thread rows", () => {
+    const { container } = renderSidebar(
+      {
+        remoteEnabled: true,
+        unifiedWorkspaces: [remoteWorkspace({ connectionState: "connected" })],
+        groupsBySlot: remoteGroups,
+        activeSlot: LOCAL_SLOT,
+        environmentServers: [SERVER],
+        pendingApprovalsBySlot: {
+          "gpu-1": [
+            {
+              id: "a1",
+              params: {
+                thread_id: "r1",
+                turn_id: "turn-1",
+                request_id: 1,
+                tool_name: "bash",
+                tool_input: { command: "ls" },
+                prefix_suggestion: null,
+                kind: "Normal",
+              },
+            },
+          ],
+        },
+      },
+      true,
+    );
+
+    expect(container.querySelector("[data-remote-approval-dot]")).not.toBeNull();
+    expect(container.querySelector("[data-approval-dot]")).not.toBeNull();
+  });
+
+  it("hides the pending-approval dot when the remote slot is the active view", () => {
+    const { container } = renderSidebar(
+      {
+        remoteEnabled: true,
+        unifiedWorkspaces: [remoteWorkspace({ connectionState: "connected" })],
+        groupsBySlot: remoteGroups,
+        activeSlot: "gpu-1",
+        environmentServers: [SERVER],
+        pendingApprovalsBySlot: {
+          "gpu-1": [
+            {
+              id: "a1",
+              params: {
+                thread_id: "r1",
+                turn_id: "turn-1",
+                request_id: 1,
+                tool_name: "bash",
+                tool_input: {},
+                prefix_suggestion: null,
+                kind: "Normal",
+              },
+            },
+          ],
+        },
+      },
+      true,
+    );
+
+    expect(container.querySelector("[data-remote-approval-dot]")).toBeNull();
+    expect(container.querySelector("[data-approval-dot]")).toBeNull();
+  });
+
+  it("routes local workspace actions to LOCAL_SLOT while a remote slot is active", () => {
+    const onNew = vi.fn();
+    const onRemoveWorkspace = vi.fn();
+    const onLinkFolder = vi.fn();
+    const { container } = renderSidebar({
+      remoteEnabled: true,
+      activeSlot: "gpu-1",
+      groups: localGroups,
+      workspaces: [{ path: "/local/proj", exists: true }],
+      onNew,
+      onRemoveWorkspace,
+      onLinkFolder,
+    });
+
+    const header = container.querySelector('[data-ws-header="/local/proj"]')!;
+    fireEvent.contextMenu(header);
+    fireEvent.click(screen.getByText("New thread here"));
+    expect(onNew).toHaveBeenCalledWith("/local/proj", LOCAL_SLOT);
+
+    fireEvent.contextMenu(header);
+    fireEvent.click(screen.getByText("关联文件夹…"));
+    expect(onLinkFolder).toHaveBeenCalledWith("/local/proj", LOCAL_SLOT);
+
+    fireEvent.contextMenu(header);
+    fireEvent.click(screen.getByText("Remove from list"));
+    expect(onRemoveWorkspace).toHaveBeenCalledWith("/local/proj", LOCAL_SLOT);
+  });
+});

@@ -64,6 +64,7 @@ mod tests {
             port: None,
             remote_arch: Some("x86_64-unknown-linux-gnu".into()),
             binary_version: Some("0.1.19".into()),
+            workspaces: Vec::new(),
         }
     }
 

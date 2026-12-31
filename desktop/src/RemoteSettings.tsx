@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { getActiveLocale, t as translate, useI18n } from "./lib/i18n";
 
 /**
- * 「远程服务器」设置面板：增删 SSH 服务器、看连接/安装状态、手动连接与切换。
+ * 「远程服务器」设置面板：增删 SSH 服务器、看连接/安装状态、手动连接、管理远程工作区与模型配置入口。
  *
  * 三条设计约束都来自 spec：
  * 1. **闸门关时整个面板不渲染**（§5.3.1）——`remote_enabled` 为 false 就
@@ -27,6 +27,8 @@ export interface RemoteServerView {
   port?: number | null;
   remote_arch?: string | null;
   binary_version?: string | null;
+  /** 该服务器已添加的远程工作区绝对路径（`remote.json` 的 `workspaces`）。 */
+  workspaces?: string[];
 }
 
 /** 用户可编辑的字段。新增时 `id` 缺省（由宿主生成），编辑时带上原 `id` 以便原位更新。 */
@@ -189,16 +191,28 @@ function stageLabel(stage: string, locale = getActiveLocale()): string {
 export function RemoteSettings({
   invoke,
   listen = defaultStatusListener,
-  onSwitchSlot = () => {},
-  onClose = () => {},
+  onServerRemoved = () => {},
+  autoOpenAddForm = false,
+  onAddFolder = () => {},
+  onConfigureModels = () => {},
+  onRemoveRemoteWorkspace = () => {},
 }: {
   invoke: RemoteInvoke;
   /** 状态事件订阅接缝（测试注入）。 */
   listen?: RemoteStatusListener;
-  /** 切到这台服务器对应的槽位。宿主负责真正的切换动作。 */
-  onSwitchSlot?: (slot: string) => void;
-  /** 关闭承载本面板的对话框（「切换到此服务器」之后调用）。 */
-  onClose?: () => void;
+  /** 删除服务器成功后通知宿主摘连接并清掉该槽位的数据（spec §7）。 */
+  onServerRemoved?: (slot: string) => void;
+  /**
+   * 从新建会话的「添加远程工作区…」跳入（没有服务器时）：挂载即展开新增表单。
+   * 已开着表单时不覆盖用户输入。
+   */
+  autoOpenAddForm?: boolean;
+  /** 该服务器的「添加文件夹」：宿主按需建连后打开绑定该槽位的目录选择器。 */
+  onAddFolder?: (serverId: string) => void | Promise<void>;
+  /** 该服务器的「配置模型」：宿主把设置页切到「模型」并预选该服务器。 */
+  onConfigureModels?: (serverId: string) => void;
+  /** 移除该服务器已保存的远程工作区（宿主负责持久化与远端同步并刷新列表）。 */
+  onRemoveRemoteWorkspace?: (serverId: string, path: string) => void | Promise<void>;
 }) {
   const { t } = useI18n();
   const [enabled, setEnabled] = useState<boolean | null>(null);
@@ -247,6 +261,11 @@ export function RemoteSettings({
   useEffect(() => {
     void refresh().catch((e) => setError(String(e)));
   }, [refresh]);
+
+  // 从「添加远程工作区…」跳入时自动展开新增表单；已经在编辑时不覆盖草稿。
+  useEffect(() => {
+    if (autoOpenAddForm) setDraft((current) => current ?? emptyDraft());
+  }, [autoOpenAddForm]);
 
   /**
    * 实时状态订阅（spec §6.2）。
@@ -308,11 +327,6 @@ export function RemoteSettings({
       setDraft(null);
     });
 
-  const switchTo = (id: string) => {
-    onSwitchSlot(id);
-    onClose();
-  };
-
   const setFromPath = (id: string, path: string | null) =>
     setFromPaths((prev) => {
       // 取消 = 移除该键，而不是存一个 null：「有没有键」就是「是否走路径 3」。
@@ -368,6 +382,7 @@ export function RemoteSettings({
               onRemove={() =>
                 act(t("settings.remoteServer.action.remove"), async () => {
                   await invoke("remote_remove", { serverId: server.id });
+                  onServerRemoved(server.id);
                 })
               }
               onConnect={() =>
@@ -396,7 +411,15 @@ export function RemoteSettings({
                   await invoke("remote_connect", { serverId: server.id });
                 })
               }
-              onSwitch={() => switchTo(server.id)}
+              onAddFolder={() => {
+                void onAddFolder(server.id);
+              }}
+              onConfigureModels={() => onConfigureModels(server.id)}
+              onRemoveWorkspace={(path) =>
+                act(t("settings.remoteServer.action.removeWorkspace"), async () => {
+                  await onRemoveRemoteWorkspace(server.id, path);
+                })
+              }
             />
           ))}
         </ul>
@@ -426,7 +449,9 @@ function ServerRow({
   onConnect,
   onDisconnect,
   onTrustAndRetry,
-  onSwitch,
+  onAddFolder,
+  onConfigureModels,
+  onRemoveWorkspace,
 }: {
   server: RemoteServerView;
   slot: RemoteSlotState | undefined;
@@ -438,7 +463,9 @@ function ServerRow({
   onConnect: () => void;
   onDisconnect: () => void;
   onTrustAndRetry: () => void;
-  onSwitch: () => void;
+  onAddFolder: () => void;
+  onConfigureModels: () => void;
+  onRemoveWorkspace: (path: string) => void;
 }) {
   const { t } = useI18n();
   const status = slot?.status ?? "disconnected";
@@ -523,6 +550,37 @@ function ServerRow({
         <p className="mt-2 text-xs text-fg-subtle">{stageLabel(stage)}</p>
       ) : null}
 
+      {/*
+       * 这台服务器已添加到本机列表的远程工作区（`remote.json` 的 workspaces）：
+       * 支持一键移除。移除的真实动作交给宿主（持久化 + 已连接时同步远端
+       * `workspace/remove` + 刷新列表），这里只负责展示与触发。
+       */}
+      {(server.workspaces ?? []).length > 0 ? (
+        <div className="mt-2">
+          <p className="text-xs text-fg-subtle">
+            {t("settings.remoteServer.workspaces")}
+          </p>
+          <ul className="mt-1 flex flex-col gap-1">
+            {(server.workspaces ?? []).map((path) => (
+              <li key={path} className="flex items-center justify-between gap-2">
+                <span className="min-w-0 flex-1 truncate text-xs" title={path}>
+                  {path}
+                </span>
+                <button
+                  type="button"
+                  aria-label={t("settings.remoteServer.removeWorkspaceAria", { path })}
+                  className="shrink-0 rounded border border-line px-2 py-1 text-xs"
+                  disabled={busy}
+                  onClick={() => onRemoveWorkspace(path)}
+                >
+                  {t("settings.remoteServer.removeWorkspace")}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
       <div className="mt-2 flex flex-wrap gap-2">
         {status === "connected" ? (
           <button
@@ -547,9 +605,17 @@ function ServerRow({
           type="button"
           className="rounded border border-line px-2 py-1 text-xs"
           disabled={busy}
-          onClick={onSwitch}
+          onClick={onAddFolder}
         >
-          {t("settings.remoteServer.switchTo")}
+          {t("settings.remoteServer.addFolder")}
+        </button>
+        <button
+          type="button"
+          className="rounded border border-line px-2 py-1 text-xs"
+          disabled={busy}
+          onClick={onConfigureModels}
+        >
+          {t("settings.remoteServer.configureModels")}
         </button>
         <button
           type="button"

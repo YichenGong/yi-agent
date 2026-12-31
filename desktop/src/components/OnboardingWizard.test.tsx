@@ -152,6 +152,21 @@ describe("OnboardingWizard", () => {
     expect(body.textContent).toContain("~/.yi-agent/models.json");
   });
 
+  it("offers a configure-in-settings entry for a remote target server", () => {
+    const call = vi.fn(async () => ({ ok: true }));
+    const onConfigureInSettings = vi.fn();
+    render(
+      <OnboardingWizard
+        call={call as OnboardingRpc}
+        onDone={vi.fn()}
+        targetServer={{ label: "dev-box", host: "10.0.0.5" }}
+        onConfigureInSettings={onConfigureInSettings}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "配置模型" }));
+    expect(onConfigureInSettings).toHaveBeenCalledTimes(1);
+  });
+
   it("dismisses and finishes when the user chooses 'later'", async () => {
     const call = vi.fn(async () => ({ ok: true }));
     const { onDone } = renderWizard(call);

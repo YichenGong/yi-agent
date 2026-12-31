@@ -83,6 +83,8 @@ pub fn run() {
             bridge::remote_list,
             bridge::remote_upsert,
             bridge::remote_remove,
+            bridge::remote_workspace_add,
+            bridge::remote_workspace_remove,
             bridge::remote_trust_host,
             island::island_report,
             island::island_open_thread,

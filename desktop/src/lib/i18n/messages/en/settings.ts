@@ -212,13 +212,15 @@ export const enSettings: Record<keyof typeof zhSettings, string> = {
   "settings.remoteServer.cancel": "Cancel",
   "settings.remoteServer.connect": "Connect",
   "settings.remoteServer.disconnect": "Disconnect",
-  "settings.remoteServer.switchTo": "Switch to this server",
+  "settings.remoteServer.addFolder": "Add folder",
+  "settings.remoteServer.configureModels": "Configure models",
   "settings.remoteServer.edit": "Edit",
   "settings.remoteServer.remove": "Delete",
   "settings.remoteServer.action.save": "Save",
   "settings.remoteServer.action.remove": "Delete",
   "settings.remoteServer.action.connect": "Connect",
   "settings.remoteServer.action.disconnect": "Disconnect",
+  "settings.remoteServer.action.removeWorkspace": "Remove folder",
   "settings.remoteServer.action.trust": "Trust host",
   "settings.remoteServer.actionFailed": "{action} failed: {message}",
   "settings.remoteServer.form.label": "Display name",
@@ -227,6 +229,9 @@ export const enSettings: Record<keyof typeof zhSettings, string> = {
   "settings.remoteServer.form.port": "Port (leave empty to use ssh's default 22)",
   "settings.remoteServer.form.binaryVersion":
     "Remote binary version (leave empty to match this machine)",
+  "settings.remoteServer.workspaces": "Saved folders",
+  "settings.remoteServer.removeWorkspace": "Remove",
+  "settings.remoteServer.removeWorkspaceAria": "Remove workspace {path}",
 
   // ─── Models ─────────────────────────────────────────────────────────────
   "settings.models.title": "Models",
@@ -261,6 +266,13 @@ export const enSettings: Record<keyof typeof zhSettings, string> = {
   "settings.models.empty": "No models configured yet",
   "settings.models.missingV1Hint":
     "OpenAI-compatible API URLs usually end with /v1; please confirm",
+  "settings.models.target.label": "Configuration target",
+  "settings.models.target.local": "Local",
+  "settings.models.remoteConnectTitle": "Not connected to {label}",
+  "settings.models.remoteConnectBody":
+    "Connect to read and edit the model configuration on server {label} ({host}).",
+  "settings.models.remoteConnectAction": "Connect & load models",
+  "settings.models.remoteConnectFailed": "Failed to connect to the server",
   "settings.models.targetBanner.prefix": "Configuring for server {label} ({host})",
   "settings.models.targetBanner.suffix": "— writes to the remote only and does not copy local keys.",
   "settings.models.targetBanner.note":

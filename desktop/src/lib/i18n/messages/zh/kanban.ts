@@ -269,6 +269,7 @@ export const zhKanban = {
   "onboarding.target.introSuffix": " —— 仅写入远端，不会复制本机密钥。",
   "onboarding.target.body":
     "本机已有的模型配置与密钥不会同步到这台服务器，需要在这里单独填写一组。",
+  "onboarding.target.configureInSettings": "配置模型",
   "onboarding.welcome.body":
     "配置一个模型就能开始对话。所有信息存在本机，写入 `~/.yi-agent/models.json`。",
   "onboarding.start": "开始",
@@ -326,4 +327,15 @@ export const zhKanban = {
   "remote.file": "文件",
   "remote.notLoaded": "尚未读取目录",
   "remote.select": "选择此目录",
+  "remote.newFolder": "新建文件夹",
+  "remote.newFolderName": "文件夹名称",
+  "remote.createFolder": "创建",
+  "remote.creating": "正在创建…",
+  "remote.cancelCreate": "取消新建",
+  "remote.emptySubdir": "空目录",
+  "remote.createUnsupported":
+    "当前远端版本不支持新建文件夹，请在设置中更新远端组件",
+  "remote.createFailed": "新建文件夹失败：{reason}",
+  "remote.expand": "展开",
+  "remote.collapse": "折叠",
 } as const;

@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type SetStateAction } from "react";
 import { isRemoteClient } from "../lib/platform";
+import { LOCAL_SLOT, type Slot } from "../lib/slots";
 import { DESKTOP_THREAD_LIST_CACHE_KEY, writeListCache, type ThreadListCache } from "../lib/sessionCache";
 import { formatError } from "../lib/errorMessage";
 import { readSidebarCollapsed, writeSidebarCollapsed } from "../lib/shortcuts";
@@ -14,6 +15,11 @@ import type { RpcClient } from "../lib/rpc";
 import type { SubagentRailStore } from "../lib/subagents";
 import type { ThreadStore } from "../lib/threadStore";
 import type { ViewAnchor } from "../lib/viewAnchor";
+
+/** 稳定的空数组：没有该槽位数据时对外返回同一个引用，避免无谓重渲染。 */
+const EMPTY_GROUPS: WorkspaceGroup[] = [];
+const EMPTY_PINNED: ThreadSummary[] = [];
+const EMPTY_WORKSPACES: Workspace[] = [];
 
 /**
  * 构造 `thread/listAll` 请求参数：仅远端客户端在内存已有非空列表且持有有效
@@ -34,8 +40,13 @@ export function buildListAllParams(
 }
 
 /**
- * 会话关注点：会话列表（分组 + 置顶）、最近目录、侧栏抽屉、右侧详情栏的开合，
- * 以及维持这些状态所需的 ref 影子与读取器。
+ * 会话关注点：会话列表（按槽位分组 + 置顶）、最近目录、侧栏抽屉、右侧详情栏的
+ * 开合，以及维持这些状态所需的 ref 影子与读取器。
+ *
+ * 多槽位（spec §3.3）：`groupsBySlot` / `pinnedBySlot` 是权威数据，按槽位索引；
+ * 对外的 `groups` / `pinned` / `workspaces` 是**当前活动槽位**的派生视图。
+ * 非活动槽位的刷新只写自己的槽位，不 seed 当前 `store`、不改运行中 subagent
+ * 计数，也不把列表写进本机桌面缓存。会话列表缓存只持久化 `"local"` 槽位。
  *
  * 归属是这里唯一的硬约束：分组、置顶、最近目录、栏的开合都必须答得出
  * 「这是**哪条**会话 / 哪个视图的」，故它们与 `currentId` 同属一处。`currentId`
@@ -47,23 +58,11 @@ export function buildListAllParams(
  * `hooks/useSubagentTrace.ts` 的控制器。放回本 hook 就必然要在这里再存一份
  * 「当前打开的任务」，而两份状态一旦不同步，通知就会落进错误的视图。
  *
- * `rpc` 是 4a/4b 那条「取客户端」的 getter：未连接时返回 null，动作**静默返回**。
- * 这条语义逐字保留自搬移前（原为 `const c = clientRef.current; if (!c) return;`）：
+ * `rpc` 是 4a/4b 那条「取当前活动客户端」的 getter；未连接时返回 null，动作
+ * **静默返回**。`getClient(slot)` 取**指定槽位**的客户端；省略时退化为 `rpc()`。
  * 列表是附属视图，断线读不到不该在对话里留一条红字，更不该漏出一个没人 catch 的
  * rejection；`refreshThreads` 另把 null 用作「未知」的返回值，调用方必须按未知
  * 处理（见它的注释）。
- *
- * `setCurrentError`/`railStore` 都不是本关注点的状态，而是 `refreshSubagents`
- * 落回 App 层的那几笔写入（对话里的红字、子 agent 暂留区），故由调用方注入，
- * 不在这里另起影子。二者现在都会自行广播（`store.setSessionError` 与
- * `railStore.set`），故不再需要 App 层再补一次手动刷新。`initialListCache` 同理：
- * 它是首屏缓存，本 hook 只拿它给 `groups`/`pinned` 播种（`useRef(...).current`
- * 仍在 App，因为它同时喂给那个跨关注点的预填 effect）。
- *
- * 跨关注点的编排留在 App（R6''）：`selectThread`/`newThread`/`deleteThread`/`send`/
- * `removeWorkspace`/`renameThread`/`onTogglePin`/`onReorderPinned`/`setThreadMode` 等
- * 动作，以及生命周期 effect（通知回调、握手建列表）都留在那里，只把引用改成
- * `sess.*`——它们要同时动看板、diff、进程与内容缓存，不属于会话这一处。
  */
 export function useSessionState({
   rpc,
@@ -73,8 +72,11 @@ export function useSessionState({
   initialListCache,
   cacheLocal,
   pairingVersion,
+  activeSlot: activeSlotProp = LOCAL_SLOT,
+  activeSlotRef,
+  getClient,
 }: {
-  /** 取当前的 RPC 客户端；未连接即 null（各动作据此静默返回）。 */
+  /** 取当前活动槽位的 RPC 客户端；未连接即 null（各动作据此静默返回）。 */
   rpc: () => RpcClient | null;
   /** 会话存储：列表刷新要按全集 seed，写入缓存要读当前会话 id。 */
   store: ThreadStore;
@@ -88,12 +90,37 @@ export function useSessionState({
   cacheLocal?: () => boolean;
   /** 配对版本号；每次成功配对/重配自增。用于丢弃上一个服务端的会话列表。 */
   pairingVersion: number;
+  /** 当前活动槽位（渲染影子；若给了 `activeSlotRef` 以 ref 为准）。 */
+  activeSlot?: Slot;
+  /** 活动槽位的 live 影子（逻辑判据一律读它）。 */
+  activeSlotRef?: { current: Slot };
+  /** 取指定槽位的客户端；省略时使用 `rpc()`。 */
+  getClient?: (slot: Slot) => RpcClient | null;
 }) {
   const [currentId, setCurrentId] = useState<string | null>(null);
-  const [groups, setGroups] = useState<WorkspaceGroup[]>(initialListCache?.groups ?? []);
-  // 服务端排好序的全部置顶会话（从顶到底）。置顶项仍留在各自的分组内，侧栏
-  // 渲染分组时需自行过滤，否则会重复渲染。
-  const [pinned, setPinned] = useState<ThreadSummary[]>(initialListCache?.pinned ?? []);
+
+  const activeSlot: Slot = activeSlotRef?.current ?? activeSlotProp ?? LOCAL_SLOT;
+  const activeSlotGetterRef = useRef<() => Slot>(
+    () => activeSlotRef?.current ?? activeSlotProp ?? LOCAL_SLOT,
+  );
+  activeSlotGetterRef.current = () =>
+    activeSlotRef?.current ?? activeSlotProp ?? LOCAL_SLOT;
+  const resolveActiveSlot = () => activeSlotGetterRef.current();
+  const getClientRef = useRef<(slot: Slot) => RpcClient | null>(() => rpc());
+  getClientRef.current = getClient ?? (() => rpc());
+  const getClientForSlot = (slot: Slot): RpcClient | null =>
+    getClientRef.current(slot);
+
+  const [groupsBySlot, setGroupsBySlot] = useState<Record<Slot, WorkspaceGroup[]>>(
+    () => ({ [LOCAL_SLOT]: initialListCache?.groups ?? [] }),
+  );
+  const [pinnedBySlot, setPinnedBySlot] = useState<Record<Slot, ThreadSummary[]>>(
+    () => ({ [LOCAL_SLOT]: initialListCache?.pinned ?? [] }),
+  );
+  // 远端槽位已连接后 `workspace/list` 的 live 结果（本机最近目录仍走 `workspaces`）。
+  const [remoteWorkspacesBySlot, setRemoteWorkspacesBySlot] = useState<
+    Record<Slot, Workspace[]>
+  >({});
   // 全局运行中的 subagent 总数（与「会话数」分开：一个会话可以跑多个 subagent）。
   // 冷启缺省 0；`thread/listAll` 全量响应与 `agent/runningCount/updated` 都会更新它。
   const [runningSubagents, setRunningSubagents] = useState(0);
@@ -109,10 +136,43 @@ export function useSessionState({
       return next;
     });
   }, []);
-  // 服务端上一次全量 `listAll` 返回的 ETag。远端客户端在内存已有非空列表时可
-  // 带上它做条件请求（命中 304 就跳过重播种）。首屏来自 `initialListCache` 的
-  // ETag，冷启第一次刷新即可命中；重配后必须清空（见下方 pairingVersion effect）。
-  const listEtagRef = useRef<string | null>(initialListCache?.etag ?? null);
+
+  // 活动槽位的派生视图：对外 `groups` / `pinned` / `workspaces` 都取它。
+  const groups = groupsBySlot[activeSlot] ?? EMPTY_GROUPS;
+  const pinned = pinnedBySlot[activeSlot] ?? EMPTY_PINNED;
+  const activeWorkspaces =
+    activeSlot === LOCAL_SLOT
+      ? workspaces
+      : (remoteWorkspacesBySlot[activeSlot] ?? EMPTY_WORKSPACES);
+
+  // 按槽位的 live 影子：通知回调在 `wireClient` 的一次性闭包里读不到渲染期最新
+  // state，故每组 state 各维护一份 ref。
+  const groupsBySlotRef = useRef(groupsBySlot);
+  groupsBySlotRef.current = groupsBySlot;
+  const pinnedBySlotRef = useRef(pinnedBySlot);
+  pinnedBySlotRef.current = pinnedBySlot;
+
+  // 服务端上一次全量 `listAll` 返回的 ETag（按槽位）。远端客户端在内存已有非空
+  // 列表时可带上它做条件请求（命中 304 就跳过重播种）。首屏来自
+  // `initialListCache` 的 ETag（仅本机槽位），重配后必须清空（见下方 pairingVersion effect）。
+  const etagBySlotRef = useRef<Record<Slot, string | null>>({
+    [LOCAL_SLOT]: initialListCache?.etag ?? null,
+  });
+  // `handshakeRecovery` 通过 `sess.listEtagRef.current` 读写**活动槽位**的 ETag。
+  // 用一个带 getter/setter 的代理对象把访问落到活动槽位对应的表项上。
+  const listEtagHolderRef = useRef<{ current: string | null } | null>(null);
+  if (listEtagHolderRef.current === null) {
+    listEtagHolderRef.current = {
+      get current() {
+        return etagBySlotRef.current[activeSlotGetterRef.current()] ?? null;
+      },
+      set current(v: string | null) {
+        etagBySlotRef.current[activeSlotGetterRef.current()] = v;
+      },
+    };
+  }
+  const listEtagRef = listEtagHolderRef.current;
+
   // 通知回调在 `wireClient` 的闭包里只注册一次，读不到渲染期最新的 currentId；
   // 通知里 `threadId` 为 null（"当前会话"）时需要知道此刻选中的是谁，故与
   // `groupsRef` 一样放进 ref。
@@ -121,15 +181,13 @@ export function useSessionState({
     currentIdRef.current = currentId;
   }, [currentId]);
   // 同上：`thread/titleChanged` 的处理也在 `wireClient` 的一次性闭包里，读不到最新
-  // 的 groups/pinned。标题就地更新需要「当前列表」做底，故各放一个 ref 影子。
+  // 的 groups/pinned。标题就地更新需要「当前列表」做底，故各放一个 ref 影子，
+  // 且始终镜像**活动槽位**的最新数组。
   const groupsRef = useRef<WorkspaceGroup[]>(groups);
   const pinnedRef = useRef<ThreadSummary[]>(pinned);
-  useEffect(() => {
-    groupsRef.current = groups;
-  }, [groups]);
-  useEffect(() => {
-    pinnedRef.current = pinned;
-  }, [pinned]);
+  groupsRef.current = groups;
+  pinnedRef.current = pinned;
+
   // 右侧会话详情栏的开合。栏由主区顶部拖拽条右端那颗图标开合；面板里的标签状态
   // （浏览器式多标签）由 `useWorkspaceTabs` 按会话独立维护，不在这里。
   const [panelOpen, setPanelOpen] = useState(false);
@@ -142,6 +200,127 @@ export function useSessionState({
    * 天然不需要驱动渲染。
    */
   const viewAnchors = useRef(new Map<string, ViewAnchor | null>());
+
+  /**
+   * 写某槽位的列表/置顶。同步更新 ref 影子：通知路由的下一次读取立刻能看见，
+   * 不必等 React 重渲染；若该槽位正是活动槽位，`groupsRef`/`pinnedRef` 也一起
+   * 跟上（标题/标签的就地落笔只服务活动槽位）。
+   */
+  const setGroupsForSlot = useCallback(
+    (slot: Slot, updater: SetStateAction<WorkspaceGroup[]>) => {
+      const prev = groupsBySlotRef.current[slot] ?? EMPTY_GROUPS;
+      const next =
+        typeof updater === "function"
+          ? (updater as (prev: WorkspaceGroup[]) => WorkspaceGroup[])(prev)
+          : updater;
+      groupsBySlotRef.current = { ...groupsBySlotRef.current, [slot]: next };
+      if (slot === activeSlotGetterRef.current()) groupsRef.current = next;
+      setGroupsBySlot((state) => ({ ...state, [slot]: next }));
+    },
+    [],
+  );
+
+  const setPinnedForSlot = useCallback(
+    (slot: Slot, updater: SetStateAction<ThreadSummary[]>) => {
+      const prev = pinnedBySlotRef.current[slot] ?? EMPTY_PINNED;
+      const next =
+        typeof updater === "function"
+          ? (updater as (prev: ThreadSummary[]) => ThreadSummary[])(prev)
+          : updater;
+      pinnedBySlotRef.current = { ...pinnedBySlotRef.current, [slot]: next };
+      if (slot === activeSlotGetterRef.current()) pinnedRef.current = next;
+      setPinnedBySlot((state) => ({ ...state, [slot]: next }));
+    },
+    [],
+  );
+
+  const setGroups = useCallback(
+    (updater: SetStateAction<WorkspaceGroup[]>) =>
+      setGroupsForSlot(activeSlotGetterRef.current(), updater),
+    [setGroupsForSlot],
+  );
+  const setPinned = useCallback(
+    (updater: SetStateAction<ThreadSummary[]>) =>
+      setPinnedForSlot(activeSlotGetterRef.current(), updater),
+    [setPinnedForSlot],
+  );
+
+  /**
+   * 丢弃一个槽位的全部缓存数据（服务器被删除 / 开关关闭）。清掉列表、ETag 与
+   * 在飞请求记录；不影响其他槽位。
+   */
+  const clearSlot = useCallback((slot: Slot) => {
+    groupsBySlotRef.current = (() => {
+      const next = { ...groupsBySlotRef.current };
+      delete next[slot];
+      return next;
+    })();
+    pinnedBySlotRef.current = (() => {
+      const next = { ...pinnedBySlotRef.current };
+      delete next[slot];
+      return next;
+    })();
+    setGroupsBySlot((prev) => {
+      if (!(slot in prev)) return prev;
+      const next = { ...prev };
+      delete next[slot];
+      return next;
+    });
+    setPinnedBySlot((prev) => {
+      if (!(slot in prev)) return prev;
+      const next = { ...prev };
+      delete next[slot];
+      return next;
+    });
+    setRemoteWorkspacesBySlot((prev) => {
+      if (!(slot in prev)) return prev;
+      const next = { ...prev };
+      delete next[slot];
+      return next;
+    });
+    delete etagBySlotRef.current[slot];
+    delete inFlightRefreshRef.current[slot];
+    if (slot === activeSlotGetterRef.current()) {
+      groupsRef.current = EMPTY_GROUPS;
+      pinnedRef.current = EMPTY_PINNED;
+    }
+  }, []);
+
+  /**
+   * 丢弃所有非本机槽位的数据（关闭 `remote_ssh` 实验开关）。
+   */
+  const clearRemoteSlots = useCallback(() => {
+    const dropNonLocal = <T,>(prev: Record<Slot, T>): Record<Slot, T> => {
+      const next: Record<Slot, T> = {};
+      for (const key of Object.keys(prev)) {
+        if (key === LOCAL_SLOT) next[key] = prev[key];
+      }
+      return next;
+    };
+    groupsBySlotRef.current = dropNonLocal(groupsBySlotRef.current);
+    pinnedBySlotRef.current = dropNonLocal(pinnedBySlotRef.current);
+    setGroupsBySlot((prev) => {
+      const next = dropNonLocal(prev);
+      return Object.keys(next).length === Object.keys(prev).length ? prev : next;
+    });
+    setPinnedBySlot((prev) => {
+      const next = dropNonLocal(prev);
+      return Object.keys(next).length === Object.keys(prev).length ? prev : next;
+    });
+    setRemoteWorkspacesBySlot((prev) =>
+      Object.keys(prev).length === 0 ? prev : {},
+    );
+    for (const key of Object.keys(etagBySlotRef.current)) {
+      if (key !== LOCAL_SLOT) delete etagBySlotRef.current[key];
+    }
+    for (const key of Object.keys(inFlightRefreshRef.current)) {
+      if (key !== LOCAL_SLOT) delete inFlightRefreshRef.current[key];
+    }
+    if (activeSlotGetterRef.current() !== LOCAL_SLOT) {
+      groupsRef.current = groupsBySlotRef.current[LOCAL_SLOT] ?? EMPTY_GROUPS;
+      pinnedRef.current = pinnedBySlotRef.current[LOCAL_SLOT] ?? EMPTY_PINNED;
+    }
+  }, []);
 
   // 重配后必须丢掉上一个服务端的列表：这是同一个 App 实例续跑，不是冷启动，
   // `store` 换成新的了，但这些 state 属于本 hook，跟着一起清。
@@ -162,20 +341,26 @@ export function useSessionState({
   useEffect(() => {
     if (lastPairingVersion.current === pairingVersion) return;
     lastPairingVersion.current = pairingVersion;
-    // 列表与选中项。`workspaces` 是最近目录，同样属于上一台机器。
+    // 列表与选中项。所有槽位的列表/ETag 都属于上一台机器。
     setCurrentId(null);
-    setGroups([]);
-    setPinned([]);
+    setGroupsBySlot({});
+    setPinnedBySlot({});
+    setRemoteWorkspacesBySlot({});
+    groupsBySlotRef.current = {};
+    pinnedBySlotRef.current = {};
+    groupsRef.current = EMPTY_GROUPS;
+    pinnedRef.current = EMPTY_PINNED;
+    etagBySlotRef.current = {};
+    inFlightRefreshRef.current = {};
     setRunningSubagents(0);
     setWorkspaces([]);
     setPanelOpen(false);
     // 阅读位置按 thread_id 记，A 的 id 在 B 上没有意义，留着只是占内存。
     viewAnchors.current.clear();
-    // ETag 属于上一台服务端，带到新连接上只会误命中或误用。
-    listEtagRef.current = null;
     // 上一台服务端的挂起落盘也必须作废：写下去会把旧列表塞给新主机。
     pendingListCacheRef.current = null;
     clearListCacheTimer();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pairingVersion]);
 
   // 列表快照落盘：唯一出口 + 延迟合并。
@@ -184,10 +369,10 @@ export function useSessionState({
   // 约 248–352 KB JSON），以及 `refreshThreads` 回包后立即再写一遍。现在：
   // 1. 依赖里**没有** `currentId`：切会话只写轻量的 `selectedThread` 键
   //    （`useThreadSelection` 已独立完成），不再把整份列表重新序列化。
-  // 2. `groups`/`pinned` 变更与 `refreshThreads` 全量回包都汇入同一个
-  //    `scheduleListCache`，在 150 ms 空闲窗口里合并写出一次；同一批变更只会
-  //    落盘一次（重复调用复用同一个 timer，payload 取最新值）。
+  // 2. 列表变更与 `refreshThreads` 全量回包都汇入同一个 `scheduleListCache`，
+  //    在 150 ms 空闲窗口里合并写出一次；同一批变更只会落盘一次。
   // 3. 页面隐藏/卸载时同步 flush，不丢最后一次列表快照。
+  // 4. **只持久化本机槽位**：活动槽位切到远端时，远端列表不进桌面缓存。
   const pendingListCacheRef = useRef<{
     groups: WorkspaceGroup[];
     pinned: ThreadSummary[];
@@ -243,13 +428,24 @@ export function useSessionState({
       flushListCacheRef.current();
     }, LIST_CACHE_WRITE_DELAY_MS);
   };
-  // 桌面本地列表变更：只随 `groups`/`pinned` 变化调度，不依赖 `currentId`，
-  // 也不依赖 `cacheLocal` 的函数身份（见上面的 ref 说明）。
+  // 桌面本地列表变更：只随**本机槽位**的 groups/pinned 变化调度，不依赖
+  // `currentId`，也不依赖 `cacheLocal` 的函数身份（见上面的 ref 说明）。
+  // 记录上次调度过的本机数组引用：远端槽位变化时本地数组引用不变，跳过重写。
+  const lastLocalScheduledRef = useRef<{
+    groups: WorkspaceGroup[];
+    pinned: ThreadSummary[];
+  } | null>(null);
   useEffect(() => {
-    if (isRemoteClient() || !cacheLocalRef.current?.() || (!groups.length && !pinned.length)) return;
-    scheduleListCache(groups, pinned, null);
+    if (isRemoteClient() || !cacheLocalRef.current?.()) return;
+    const localGroups = groupsBySlot[LOCAL_SLOT] ?? EMPTY_GROUPS;
+    const localPinned = pinnedBySlot[LOCAL_SLOT] ?? EMPTY_PINNED;
+    if (!localGroups.length && !localPinned.length) return;
+    const prev = lastLocalScheduledRef.current;
+    if (prev && prev.groups === localGroups && prev.pinned === localPinned) return;
+    lastLocalScheduledRef.current = { groups: localGroups, pinned: localPinned };
+    scheduleListCache(localGroups, localPinned, null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [groups, pinned]);
+  }, [groupsBySlot, pinnedBySlot]);
   // 切后台 / 关页：同步 flush 挂起的快照（等定时器会丢最后一次列表）。
   useEffect(() => {
     const onVisibility = () => {
@@ -266,61 +462,74 @@ export function useSessionState({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // 同一个客户端上正在飞的 `thread/listAll` 请求（只合并并发中的请求，不跨
-  // 客户端复用）。发起端在写 RPC 返回后自己会调一次 `refreshThreads()`，紧接着
-  // 服务端广播的 `thread/listChanged` 又会触发一次——两条撞在一起时直接复用同一
-  // 个在飞 promise，只发一次 RPC，同时避免后回来的旧响应覆盖新列表。
-  // 如果当前请求已结束，下一次调用正常发新请求（不会用旧快照挡住真正的二次变更）。
-  const inFlightRefreshRef = useRef<{
-    client: RpcClient;
-    promise: Promise<WorkspaceGroup[] | null>;
-  } | null>(null);
+  // 每个槽位上正在飞的 `thread/listAll` 请求（只合并并发中的请求，不跨客户端
+  // 或跨槽位复用）。发起端在写 RPC 返回后自己会调一次 `refreshThreads(slot)`，
+  // 紧接着服务端广播的 `thread/listChanged` 又会触发一次——两条撞在一起时直接
+  // 复用同一个在飞 promise，只发一次 RPC，同时避免后回来的旧响应覆盖新列表。
+  const inFlightRefreshRef = useRef<
+    Record<
+      Slot,
+      { client: RpcClient; promise: Promise<WorkspaceGroup[] | null> } | undefined
+    >
+  >({});
 
-  const refreshThreads = (): Promise<WorkspaceGroup[] | null> => {
-    const c = rpc();
+  const refreshThreads = (slot?: Slot): Promise<WorkspaceGroup[] | null> => {
+    const targetSlot = slot ?? resolveActiveSlot();
+    const c = getClientForSlot(targetSlot);
     if (!c) return Promise.resolve(null);
-    if (inFlightRefreshRef.current?.client === c) {
-      return inFlightRefreshRef.current.promise;
+    const inFlight = inFlightRefreshRef.current[targetSlot];
+    if (inFlight?.client === c) {
+      return inFlight.promise;
     }
     const promise = (async (): Promise<WorkspaceGroup[] | null> => {
       try {
+        const slotGroups = groupsBySlotRef.current[targetSlot] ?? EMPTY_GROUPS;
+        const slotPinned = pinnedBySlotRef.current[targetSlot] ?? EMPTY_PINNED;
+        const remoteMode = targetSlot !== LOCAL_SLOT || isRemoteClient();
         const params = buildListAllParams(
-          isRemoteClient(),
-          groupsRef.current,
-          pinnedRef.current,
-          listEtagRef.current,
+          remoteMode,
+          slotGroups,
+          slotPinned,
+          etagBySlotRef.current[targetSlot] ?? null,
         );
         const r = await c.request<ListAllResponse>("thread/listAll", params);
         // A late list belongs to the connection that requested it, not whichever
         // host is active now. Never render or persist another host's response.
-        if (rpc() !== c) return null;
+        if (getClientForSlot(targetSlot) !== c) return null;
         if (r.unchanged === true) {
           if (typeof r.etag === "string" && r.etag.length > 0) {
-            listEtagRef.current = r.etag;
+            etagBySlotRef.current[targetSlot] = r.etag;
           }
           // 列表未变：内存里的 groups/pinned 已是权威值，跳过重播种与重写缓存，
           // 避免无意义的重渲染。返回值与全量响应一致，调用方无感。
-          return groupsRef.current;
+          return groupsBySlotRef.current[targetSlot] ?? EMPTY_GROUPS;
         }
         const nextEtag = typeof r.etag === "string" && r.etag.length > 0 ? r.etag : null;
-        listEtagRef.current = nextEtag;
-        setGroups(r.groups);
-        setPinned(r.pinned ?? []);
-        // 全量响应携带全局 subagent 运行数；旧服务端没有该字段时保持现值。
-        if (typeof r.running_subagents === "number") {
-          setRunningSubagents(r.running_subagents);
+        etagBySlotRef.current[targetSlot] = nextEtag;
+        const nextGroups = r.groups;
+        const nextPinned = r.pinned ?? [];
+        setGroupsForSlot(targetSlot, nextGroups);
+        setPinnedForSlot(targetSlot, nextPinned);
+        // 只有活动槽位才更新「当前视图」的计数与 store 元信息；非活动槽位
+        // 刷新不该污染眼前这个槽位的数字。
+        if (targetSlot === resolveActiveSlot()) {
+          // 全量响应携带全局 subagent 运行数；旧服务端没有该字段时保持现值。
+          if (typeof r.running_subagents === "number") {
+            setRunningSubagents(r.running_subagents);
+          }
+          // seed 喂全集：置顶项仍在分组里，所以不会漏；store 的视图与侧栏的分区
+          // 划分无关（状态徽章、未读点都按 thread_id 查 store）。
+          store.seed(nextGroups.flatMap((g) => g.threads));
         }
-        // seed 喂全集：置顶项仍在分组里，所以不会漏；store 的视图与侧栏的分区
-        // 划分无关（状态徽章、未读点都按 thread_id 查 store）。
-        store.seed(r.groups.flatMap((g) => g.threads));
-        // 统一走异步合并落盘：与上面 `groups`/`pinned` 变化 effect 共用同一个
-        // pending/timer，不会双写。
-        if (isRemoteClient()) {
-          scheduleListCache(r.groups, r.pinned ?? [], nextEtag);
-        } else if (cacheLocal?.()) {
-          scheduleListCache(r.groups, r.pinned ?? [], null);
+        // 统一走异步合并落盘：只持久化本机槽位，远端槽位的列表不进桌面缓存。
+        if (targetSlot === LOCAL_SLOT) {
+          if (isRemoteClient()) {
+            scheduleListCache(nextGroups, nextPinned, nextEtag);
+          } else if (cacheLocal?.()) {
+            scheduleListCache(nextGroups, nextPinned, null);
+          }
         }
-        return r.groups;
+        return nextGroups;
       } catch {
         // 列表刷新失败不打断对话。返回 null 表示"未知":调用方必须把 null
         // 当作未知处理,不得回退成 normal。注意权限模式不会因此自动恢复——
@@ -329,21 +538,30 @@ export function useSessionState({
       }
     })();
     const entry = { client: c, promise };
-    inFlightRefreshRef.current = entry;
+    inFlightRefreshRef.current[targetSlot] = entry;
     void promise.finally(() => {
-      if (inFlightRefreshRef.current === entry) {
-        inFlightRefreshRef.current = null;
+      if (inFlightRefreshRef.current[targetSlot] === entry) {
+        delete inFlightRefreshRef.current[targetSlot];
       }
     });
     return promise;
   };
 
-  const refreshWorkspaces = async () => {
-    const c = rpc();
+  const refreshWorkspaces = async (slot?: Slot) => {
+    const targetSlot = slot ?? resolveActiveSlot();
+    const c = getClientForSlot(targetSlot);
     if (!c) return;
     try {
       const r = await c.request<{ workspaces: Workspace[] }>("workspace/list", {});
-      setWorkspaces(r.workspaces);
+      if (getClientForSlot(targetSlot) !== c) return;
+      if (targetSlot === LOCAL_SLOT) {
+        setWorkspaces(r.workspaces);
+      } else {
+        setRemoteWorkspacesBySlot((prev) => ({
+          ...prev,
+          [targetSlot]: r.workspaces,
+        }));
+      }
     } catch {
       // 最近目录刷新失败不影响当前对话。
     }
@@ -379,7 +597,7 @@ export function useSessionState({
    * 闪一下。
    */
   const groupCall = async (method: string, params: Record<string, unknown>): Promise<boolean> => {
-    const c = rpc();
+    const c = getClientForSlot(resolveActiveSlot());
     if (!c) return false;
     try {
       await c.request(method, params);
@@ -402,7 +620,7 @@ export function useSessionState({
     description: string,
     threadIds: string[],
   ): Promise<string | null> => {
-    const c = rpc();
+    const c = getClientForSlot(resolveActiveSlot());
     if (!c) return null;
     try {
       const r = await c.request<{ group: { id: string } }>("thread/group/create", {
@@ -453,9 +671,17 @@ export function useSessionState({
     currentId,
     groups,
     pinned,
+    // 按槽位的权威数据（侧栏统一工作区 / 远端槽位列表用）。
+    groupsBySlot,
+    pinnedBySlot,
+    remoteWorkspacesBySlot,
     // 全局运行中的 subagent 总数（侧栏指示器与「会话数」并列展示）。
     runningSubagents,
-    workspaces,
+    // 当前活动槽位的最近目录（旧调用方沿用）。
+    workspaces: activeWorkspaces,
+    // LOCAL_SLOT 的最近目录：统一工作区视图（本机 + 远端）永远只把这份当
+    // 「本机」；活动槽位切到远端时不能用 `workspaces`（那是远端那份）冒充。
+    localWorkspaces: workspaces,
     sidebarOpen,
     sidebarCollapsed,
     // 当前对话的子 agent 行。状态栏入口（数量徽标、是否有内容）与右侧面板共用同一份，
@@ -466,19 +692,23 @@ export function useSessionState({
     setCurrentId,
     setGroups,
     setPinned,
+    setGroupsForSlot,
+    setPinnedForSlot,
     setRunningSubagents,
     setWorkspaces,
     setSidebarOpen,
     toggleSidebarCollapsed,
     setPanelOpen,
+    clearSlot,
+    clearRemoteSlots,
     // refs：App 的一次性通知闭包直接读——通知里的空 `threadId` 认领当前会话，
     // `thread/titleChanged` 认领当前列表。子 agent 详情不再经过这里：它的归属
     // 判据在 `useSubagentTrace` 的控制器里，闭包读不到 React state 也照样安全。
     currentIdRef,
     groupsRef,
     pinnedRef,
-    // 最近一次全量 listAll 的 ETag。App 的握手恢复（`handshakeRecovery`）要读
-    // 它做条件请求，故随 hook 一并返回。
+    // 最近一次全量 listAll 的 ETag（活动槽位）。App 的握手恢复
+    // （`handshakeRecovery`）要读它做条件请求，故随 hook 一并返回。
     listEtagRef,
     // readers：App 的动作与生命周期 effect 都要调（切会话刷新、进详情、拉目录）。
     refreshThreads,

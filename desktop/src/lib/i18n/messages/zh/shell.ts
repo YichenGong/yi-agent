@@ -71,6 +71,7 @@ export const zhShell = {
 
   // —— 发送前的闸门 ——
   "app.connectingWait": "正在连接，请稍候",
+  "app.remoteDraftOffline": "远程服务器尚未连接，请稍后重试",
   "app.syncingWait": "正在同步，请稍候",
   "app.preparingSend": "运行环境正在准备，完成后发送；切换会话或修改草稿将取消本次发送",
   "app.sendCancelledNotReady": "运行环境仍未就绪，本次发送已取消；草稿已保留，请稍后重新发送",
@@ -533,6 +534,22 @@ export const zhShell = {
   "home.workspace.pick": "选择工作区…",
   "home.workspace.aria": "选择工作区",
   "home.workspace.browse": "浏览其他文件夹…",
+  "home.workspace.remoteBadgeAria": "远程服务器 {label}",
+  "sidebar.addLocalFolder": "添加本地文件夹…",
+  "sidebar.browseRemoteServer": "从 {label} 选择文件夹…",
+  "sidebar.manageRemoteServers": "管理远程服务器…",
+  "sidebar.addRemoteWorkspace": "添加远程工作区…",
+  "sidebar.disconnectServer": "断开服务器连接",
+  "sidebar.remoteConnecting": "正在连接 {label}…",
+  "sidebar.remoteOffline": "未连接到 {label}",
+  "sidebar.remoteConnect": "连接",
+  "sidebar.remoteInstalling": "正在安装远端组件（{label}）…",
+  "sidebar.remoteError": "连接失败：{error}",
+  "sidebar.remoteErrorGeneric": "连接失败",
+  "sidebar.remoteRetry": "重试",
+  "sidebar.remoteTrustHost": "信任主机",
+  "sidebar.remoteOpenSettings": "打开远程设置",
+  "sidebar.remoteWorkspaceAria": "{label} 上的远程工作区 {name}",
   "home.draftRemoteImageUnsupported":
     "新建会话草稿态暂不支持从手机上传图片，请先发送消息创建会话后再添加图片",
 
