@@ -1,7 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { ApprovalRequest } from "./lib/protocol";
-import type { Transport } from "./lib/rpc";
+import type { ReverseRequestFrame, Transport } from "./lib/rpc";
 import { LOCAL_SLOT, type Slot, eventName } from "./lib/slots";
 
 /**
@@ -61,7 +60,9 @@ export function tauriTransport(slot: Slot = LOCAL_SLOT): Transport {
           }
         }),
       ),
-    onRequest: (cb) => track(subscribe<ApprovalRequest>(eventName("request", slot), cb)),
+    // 反向请求（工具审批，以及跨环境会话互通的 `peer/*`）都走 `request` 事件：
+    // 桥接原样转发 JSON-RPC 帧，故这里交出的就是带 `method`/`id` 的原始帧。
+    onRequest: (cb) => track(subscribe<ReverseRequestFrame>(eventName("request", slot), cb)),
     onStatus: (cb) =>
       track(subscribe<{ state: string; code?: number | null }>(eventName("status", slot), cb)),
     dispose: () => {
