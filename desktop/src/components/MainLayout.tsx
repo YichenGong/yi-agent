@@ -1322,305 +1322,315 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                 React 因此复用同一份 DOM：切布局不会重挂 `MessageInput`，已输入的
                 文字、光标、输入法组合态与焦点都不会丢。
               */
-              <div
-                // 主会话列容器（转录区 + 输入区）：侧栏文件树拖入这里松手即转为
-                // 附件。不挂 `.app-main`——那会把右侧详情栏（含文件树本身）也算进去。
-                ref={fsDrag?.mainSessionDropRef}
-                className={
-                  isHomeEmpty
-                    ? "relative flex min-h-0 flex-1 flex-col items-center overflow-y-auto px-6 pt-6 pb-12"
-                    : "relative flex min-h-0 min-w-0 flex-1 flex-col"
-                }
-              >
-                {isHomeEmpty ? (
-                  /*
-                   * 空主会话首页：hero，加上（仅在 Cmd+F 后出现的）搜索栏与输入卡。
-                   * 没有历史可显示，故不渲染转录容器；`isHomeEmpty` 已含
-                   * `approval === null`，审批弹窗也不必进来。hero 只活在这一支里，
-                   * 主壳内因此只有一个 `<h1>`。
-                   */
-                  <HomeHero />
-                ) : (
-                  <>
-                    {sess.currentId !== null &&
-                      ((offline && cachedAt.current.has(sess.currentId)) ||
-                        mainSyncing ||
-                        mainSyncError !== null) && (
-                        <CacheNotice
-                          savedAt={cachedAt.current.get(sess.currentId) ?? null}
-                          // 不再要求 !offline：冷启动时 offline 为真只是因为握手还没
-                          // 走完（status 尚未置 connected），而 syncState 是更强的证据。
-                          syncing={mainSyncing}
-                          failed={mainSyncError !== null}
-                        />
-                      )}
-                    {/*
-                    转录区是审批弹窗的定位作用域：弹窗只盖住历史内容，不盖输入卡片。
-                    它曾经挂在 `.app-main`（整个主列）下，`absolute inset-0` 于是连
-                    Stop 一起涂黑——一个正在等审批的 turn 在用户眼里变成「点不动」，
-                    只能先答审批才能打断。作用域收到这一层后，弹窗的 `inset-0` 只覆盖
-                    `flex-1` 的转录列，输入区仍在它下面可用。
-                  */}
-                    <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-                      {/*
-                       旁支的返回出口。此前只有 `/back` 一条路，而提示只写在
-                       placeholder 与状态栏里——placeholder 一被打字遮住，GUI 上就
-                       等于没有出口（用户报的「没有返回按钮」）。
-
-                       放在转录区**之上**而不是给它自己的整行：返回条与消息列共享
-                       同一条垂直流，标题栏不让会话内容整体下移一个系统栏的高度。
-                       返回是纯本地动作，不停旁支也不发 RPC（spec §1 第 7 条）。
-                      */}
-                      {conversation.kind === "side" && (
-                        <SideBackBar
-                          parentTitle={sideParentTitle}
-                          onBack={() => sideSessionRef.current.closeSide("back")}
-                        />
-                      )}
-                      {/*
-                       会话内搜索只覆盖**父**的转录：旁支正文不在搜索索引里
-                       （不进 ThreadStore/搜索/未读/排序，spec §5.1）。在旁支里
-                       还显示一条父的搜索栏会让用户以为在搜旁支。
-
-                       放在转录 scroller **之上**的文档流里（不是 absolute 浮在
-                       正文上），窄主区下不会遮住消息文字。
-                      */}
-                      {searchBar}
-                      <ErrorBoundary
-                        // 切会话必须清掉错误位，否则切到好会话仍是错误页。
-                        // 用 resetKey 而不是 key：key 会连 ChatView 一起重挂，
-                        // 每次切会话丢滚动位置与展开的 reasoning 块。
-                        resetKey={`${sess.currentId ?? "none"}:${transcriptEpoch}`}
-                        onError={(e) => console.error("transcript render failed", e)}
-                        fallback={
-                          <TranscriptPlaceholder
-                            kind="crashed"
-                            reason={tr("app.transcriptUnrenderable")}
-                            // 换 resetKey 才能真的清掉 hasError；只让父组件重渲染
-                            // 的话 boundary 会一直停在 fallback 上。
-                            onRetry={() => setTranscriptEpoch((n) => n + 1)}
-                          />
-                        }
-                      >
-                        {conversation.kind === "side" ? (
-                          <ChatView
-                            // 旁支的正文是服务端的只读快照，**剥掉**图片与附件：
-                            // 旁支不能调 `image/read`，也不该把父的字节流进来。
-                            items={sideItemsForChat(conversation.view.items)}
-                            // 只放**这一轮**的失败（服务端在帧里给的）；UI 展示已统一
-                            // 停靠在输入框上方（SessionErrorBanner），此处不再在转录流末尾重复渲染。
-                            error={null}
-                            // 旁支没有「重试」语义：它的正文来自快照，失败只说明
-                            // 这一轮没答完，没有可以重放的请求。
-                            retrying={null}
-                            // 合成一个稳定 id：`ChatView` 用它做滚动采集的归属判定，
-                            // 而旁支根本不是一条 thread。旁支的媒体已被剥离，所以
-                            // 这个 id 不会被当成宿主去读图。
-                            threadId={`side:${conversation.view.sideId}`}
-                            // 稳定的**拒绝**函数：绝不传父 `rpcCall`。
-                            call={rejectImageRead}
-                            structuralVersion={
-                              sideStructuralVersion.current.get(composerConversationKey) ?? 0
-                            }
-                            // 搜索只覆盖父会话的转录（旁支正文不在搜索索引里）。
-                            query=""
-                            anchor={sideAnchors.current.get(composerConversationKey)}
-                            onRememberView={(_owner, next) => {
-                              // 只存内存、不落盘（spec §5.1）。
-                              if (next === null) sideAnchors.current.delete(composerConversationKey);
-                              else sideAnchors.current.set(composerConversationKey, next);
-                            }}
-                            syncing={false}
-                            syncError={null}
-                            isRemote={isRemoteClient()}
-                            scrollerRef={transcriptRef}
-                            captureViewRef={captureTranscriptRef}
-                          />
-                        ) : (
-                          <ThreadContentBoundary store={store} threadId={sess.currentId}>
-                            {(view) => (
-                              <ChatView
-                                items={view?.session.items ?? []}
-                                error={null}
-                                retrying={view?.session.retrying ?? null}
-                                threadId={sess.currentId}
-                                // 稳定的 `rpcCall`（见上），别在这里内联箭头：它会进
-                                // `useImageData` 的依赖数组，换身份即等于每次渲染重拉图片。
-                                call={rpcCall}
-                                // 展开被 `compactToolCalls` 截断的工具卡时按 id 补全文。
-                                // 只给主视图：旁支是只读快照，不能调 `thread/readItem`。
-                                onLoadFullItem={loadFullToolItem}
-                                // 跨会话来信气泡的来源徽标：点击切到来源会话并定位。
-                                onOpenThread={handleOpenIncomingThread}
-                                structuralVersion={view?.session.structuralVersion ?? 0}
-                                // 折叠态 CoT 走马灯只驱动「仍在流式思考」的那一块：只有尾部
-                                // 且 id 命中 activeReasoningId 的块会拿到 streaming=true，
-                                // 历史块恒为 false，保持 HistoryWindow 冻结不重绘。
-                                activeReasoningId={view?.session.activeReasoningId ?? null}
-                                // 纯文本增长（流式 delta / CoT 摘要）不会动结构版本，但
-                                // 跟随贴底必须知道它：回答被 CoT 块或工具卡顶到非尾部时，
-                                // 「尾部文本」信号恒为空，视口会冻住（真机可复现）。
-                                textVersion={view?.session.textVersion ?? 0}
-                                query={searchQuery}
-                                windowApiRef={transcriptWindowRef}
-                                activeHit={search.activeHit}
-                                anchor={
-                                  sess.currentId
-                                    ? sess.anchorFor(sess.currentId)
-                                    : undefined
-                                }
-                                // 内容是否仍在从服务端补齐：冷会话回放分帧到达，恢复要能分清
-                                // "还没到"（继续等）与"真的没了"（回退到底部）。
-                                // 向上翻页入口（spec §3.4）：仅主视图透传；旁支快照没有分页。
-                                hasOlder={view?.hasOlder}
-                                loadingOlder={view?.loadingOlder}
-                                olderError={view?.olderError}
-                                onLoadOlder={() => {
-                                  const id = sess.currentId;
-                                  if (id) void loadOlderItems(id);
-                                }}
-                                // 与 `isHomeEmpty` 同源（见上）：两处各写一遍同一段 `store.peek`
-                                // 就会漂移——表现为「会话还在同步，却先闪了一下空首页」。
-                                syncing={mainSyncing}
-                                // 失败原因：非 null 即失败态。有内容时不渲染占位（ChatView 内判）。
-                                syncError={mainSyncError}
-                                onRetrySync={() => {
-                                  const id = sess.currentId;
-                                  // `forceResume` 跳过 selectThread 的全部早退，是唯一可靠的
-                                  // 强制重同步路径（设计 §4.3）。
-                                  if (id) void selectThread(id, { forceResume: true });
-                                }}
-                                // 只有远端才渲染骨架屏：桌面端不加任何新视觉元素（设计 §6.1）。
-                                isRemote={isRemoteClient()}
-                                // 每次采集都按**当时屏幕上那条**会话归属（见 ChatView 的属性
-                                // 注释），所以直接透传，不在闭包里另读 currentId。
-                                onRememberView={sess.rememberView}
-                                // 失败卡上的「重试」：按当前会话原地重跑同一条 `runCompact`。
-                                onRetryCompact={handleRetryCompact}
-                                // 用与 `runCompact` 内部那道门**完全一致**的判据禁用重试：只要它会拒绝，
-                                // 按钮就必须变灰，避免留下点了毫无反馈的死按钮。
-                                compactRetryDisabled={Boolean(
-                                  view && (view.compacting || isCompactBlockedByTurn(view)),
-                                )}
-                                // 主对话流默认开启可折叠执行过程；旁支 SideChatPanel 刻意不传（保持平铺）。
-                                collapsibleTurnProcess
-                                turnActive={view?.session.turnActive ?? false}
-                                activeTurnId={view?.session.activeTurnId ?? null}
-                                turnTimings={view?.session.turnTimings}
-                                scrollerRef={transcriptRef}
-                                captureViewRef={captureTranscriptRef}
-                                // 桌面端主会话划词引用（侧边聊天内不启用）。
-                                enableTextSelection={!isMobile}
-                                canAskSide={!isMobile && sideCanControl}
-                                pendingQuotes={
-                                  draftActive
-                                    ? (pendingQuotes[DRAFT_ATTACHMENT_KEY] ?? [])
-                                    : sess.currentId
-                                      ? (pendingQuotes[sess.currentId] ?? [])
-                                      : []
-                                }
-                                activeQuoteId={activeQuoteId}
-                                onAddQuote={onAddQuote}
-                                onAskSideQuote={onAskSideQuote}
-                                onUpdateQuoteComment={onUpdateQuoteComment}
-                                onDeleteQuote={onDeleteQuote}
-                                onCloseQuoteComment={onCloseQuoteComment}
-                                quoteFocusRequest={quoteFocusRequest}
-                              />
-                            )}
-                          </ThreadContentBoundary>
-                        )}
-                      </ErrorBoundary>
-                      {/*
-                       左侧空白区时间线（spec §2.1）：作为 `absolute` 兄弟挂在转录区
-                       `relative` 容器内，不参与文档流，不影响居中列宽 / 滚动条槽位 /
-                       输入框对齐。仅主对话视图挂载；显隐（leftSlack < 48 / 移动端 /
-                       无里程碑）由 `TurnMilestoneRail` 自身判定。
-                      */}
-                      {conversation.kind === "main" && (
-                        <ThreadContentBoundary store={store} threadId={sess.currentId}>
-                          {(view) => {
-                            const items = view?.session.items ?? EMPTY_ITEMS;
-                            const milestones = extractTurnMilestones(items, {
-                              turnTimings: view?.session.turnTimings,
-                              activeTurnId: view?.session.activeTurnId ?? null,
-                            });
-                            return (
-                              <TurnMilestoneRail
-                                milestones={milestones}
-                                scrollerRef={transcriptRef}
-                                isMobile={isMobile}
-                                hasOlder={view?.hasOlder ?? false}
-                                onJump={(milestone) => {
-                                  transcriptWindowRef.current?.requestFocus({
-                                    index: milestone.index,
-                                    before: DEFAULT_LIMITS.buffer,
-                                    after: 3 * DEFAULT_LIMITS.buffer,
-                                  });
-                                }}
-                              />
-                            );
-                          }}
-                        </ThreadContentBoundary>
-                      )}
-                      {/*
-                       父审批的**操作 UI 只在父视图**（spec §4.1）。旁支里显示它
-                       会让一次批准落到错误的线程上——approval id 属于父会话。
-                       父等待审批这件事由状态栏那句简述提示，详情只能回父看。
-                      */}
-                      {approval && conversation.kind === "main" && (
-                        <ApprovalDialog
-                          key={approval.id}
-                          request={approval}
-                          onDecide={async (decision) => {
-                            try {
-                              // 审批响应必须回到**发出它的那条连接**：审批 id 只在
-                              // 那个 app-server 里有意义。发到别的槽位是一个必然被拒
-                              // 的请求。`sourceSlot` 由路由在收到时盖上；老路径（没有
-                              // 来源戳）按当前活动槽位兜底。
-                              const target =
-                                registryRef.get(
-                                  approval.sourceSlot ?? activeSlotRef.current,
-                                ) ?? rpc();
-                              await target?.respond(approval.id, decision);
-                            } catch (e) {
-                              store.setSessionError(
-                                approval.params.thread_id,
-                                formatError(e),
-                              );
-                            } finally {
-                              store.clearApproval(approval.params.thread_id);
-                            }
-                          }}
-                        />
-                      )}
-                    </div>
-                  </>
-                )}
+              <>
+                {/*
+                  空会话首页的搜索栏挂在滚动容器**之上**的文档流里：
+                  下面那个容器在空首页分支带 `overflow-y-auto`（hero 与输入卡
+                  都随之滚动）与 `px-6` 左右内边距，若把整宽带底边框的搜索栏
+                  塞进容器，会跟着 hero 一起滚、还被缩进一截。`app-main` 是
+                  flex-col，`shrink-0` 的搜索栏因此稳稳占住滚动区上方一行。
+                  对话态的搜索栏则挂在转录 scroller 之上（见下方转录分支）。
+                */}
                 {isHomeEmpty ? searchBar : null}
                 <div
-                  key="composer"
-                  className={isHomeEmpty ? "mb-auto w-full max-w-3xl shrink-0" : "w-full px-4"}
+                  // 主会话列容器（转录区 + 输入区）：侧栏文件树拖入这里松手即转为
+                  // 附件。不挂 `.app-main`——那会把右侧详情栏（含文件树本身）也算进去。
+                  ref={fsDrag?.mainSessionDropRef}
+                  className={
+                    isHomeEmpty
+                      ? "relative flex min-h-0 flex-1 flex-col items-center overflow-y-auto px-6 pt-6 pb-12"
+                      : "relative flex min-h-0 min-w-0 flex-1 flex-col"
+                  }
                 >
-                  <div
-                    data-composer-inner=""
-                    className={isHomeEmpty ? "w-full" : "mx-auto w-full max-w-3xl"}
-                  >
-                    {isHomeEmpty && draftActive ? (
-                      <div className="mb-2 flex justify-start">
-                        <WorkspaceBubble
-                          cwd={draftThread.cwd}
-                          workspaces={sess.workspaces}
-                          onSelect={(cwd) => onDraftWorkspaceSelect?.(cwd)}
-                          onBrowse={() => onDraftWorkspaceBrowse?.()}
-                          disabled={false}
-                        />
+                  {isHomeEmpty ? (
+                    /*
+                     * 空主会话首页：hero，加上（仅在 Cmd+F 后出现的）搜索栏与输入卡。
+                     * 没有历史可显示，故不渲染转录容器；`isHomeEmpty` 已含
+                     * `approval === null`，审批弹窗也不必进来。hero 只活在这一支里，
+                     * 主壳内因此只有一个 `<h1>`。
+                     */
+                    <HomeHero />
+                  ) : (
+                    <>
+                      {sess.currentId !== null &&
+                        ((offline && cachedAt.current.has(sess.currentId)) ||
+                          mainSyncing ||
+                          mainSyncError !== null) && (
+                          <CacheNotice
+                            savedAt={cachedAt.current.get(sess.currentId) ?? null}
+                            // 不再要求 !offline：冷启动时 offline 为真只是因为握手还没
+                            // 走完（status 尚未置 connected），而 syncState 是更强的证据。
+                            syncing={mainSyncing}
+                            failed={mainSyncError !== null}
+                          />
+                        )}
+                      {/*
+                      转录区是审批弹窗的定位作用域：弹窗只盖住历史内容，不盖输入卡片。
+                      它曾经挂在 `.app-main`（整个主列）下，`absolute inset-0` 于是连
+                      Stop 一起涂黑——一个正在等审批的 turn 在用户眼里变成「点不动」，
+                      只能先答审批才能打断。作用域收到这一层后，弹窗的 `inset-0` 只覆盖
+                      `flex-1` 的转录列，输入区仍在它下面可用。
+                    */}
+                      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+                        {/*
+                         旁支的返回出口。此前只有 `/back` 一条路，而提示只写在
+                         placeholder 与状态栏里——placeholder 一被打字遮住，GUI 上就
+                         等于没有出口（用户报的「没有返回按钮」）。
+
+                         放在转录区**之上**而不是给它自己的整行：返回条与消息列共享
+                         同一条垂直流，标题栏不让会话内容整体下移一个系统栏的高度。
+                         返回是纯本地动作，不停旁支也不发 RPC（spec §1 第 7 条）。
+                        */}
+                        {conversation.kind === "side" && (
+                          <SideBackBar
+                            parentTitle={sideParentTitle}
+                            onBack={() => sideSessionRef.current.closeSide("back")}
+                          />
+                        )}
+                        {/*
+                         会话内搜索只覆盖**父**的转录：旁支正文不在搜索索引里
+                         （不进 ThreadStore/搜索/未读/排序，spec §5.1）。在旁支里
+                         还显示一条父的搜索栏会让用户以为在搜旁支。
+
+                         放在转录 scroller **之上**的文档流里（不是 absolute 浮在
+                         正文上），窄主区下不会遮住消息文字。
+                        */}
+                        {searchBar}
+                        <ErrorBoundary
+                          // 切会话必须清掉错误位，否则切到好会话仍是错误页。
+                          // 用 resetKey 而不是 key：key 会连 ChatView 一起重挂，
+                          // 每次切会话丢滚动位置与展开的 reasoning 块。
+                          resetKey={`${sess.currentId ?? "none"}:${transcriptEpoch}`}
+                          onError={(e) => console.error("transcript render failed", e)}
+                          fallback={
+                            <TranscriptPlaceholder
+                              kind="crashed"
+                              reason={tr("app.transcriptUnrenderable")}
+                              // 换 resetKey 才能真的清掉 hasError；只让父组件重渲染
+                              // 的话 boundary 会一直停在 fallback 上。
+                              onRetry={() => setTranscriptEpoch((n) => n + 1)}
+                            />
+                          }
+                        >
+                          {conversation.kind === "side" ? (
+                            <ChatView
+                              // 旁支的正文是服务端的只读快照，**剥掉**图片与附件：
+                              // 旁支不能调 `image/read`，也不该把父的字节流进来。
+                              items={sideItemsForChat(conversation.view.items)}
+                              // 只放**这一轮**的失败（服务端在帧里给的）；UI 展示已统一
+                              // 停靠在输入框上方（SessionErrorBanner），此处不再在转录流末尾重复渲染。
+                              error={null}
+                              // 旁支没有「重试」语义：它的正文来自快照，失败只说明
+                              // 这一轮没答完，没有可以重放的请求。
+                              retrying={null}
+                              // 合成一个稳定 id：`ChatView` 用它做滚动采集的归属判定，
+                              // 而旁支根本不是一条 thread。旁支的媒体已被剥离，所以
+                              // 这个 id 不会被当成宿主去读图。
+                              threadId={`side:${conversation.view.sideId}`}
+                              // 稳定的**拒绝**函数：绝不传父 `rpcCall`。
+                              call={rejectImageRead}
+                              structuralVersion={
+                                sideStructuralVersion.current.get(composerConversationKey) ?? 0
+                              }
+                              // 搜索只覆盖父会话的转录（旁支正文不在搜索索引里）。
+                              query=""
+                              anchor={sideAnchors.current.get(composerConversationKey)}
+                              onRememberView={(_owner, next) => {
+                                // 只存内存、不落盘（spec §5.1）。
+                                if (next === null) sideAnchors.current.delete(composerConversationKey);
+                                else sideAnchors.current.set(composerConversationKey, next);
+                              }}
+                              syncing={false}
+                              syncError={null}
+                              isRemote={isRemoteClient()}
+                              scrollerRef={transcriptRef}
+                              captureViewRef={captureTranscriptRef}
+                            />
+                          ) : (
+                            <ThreadContentBoundary store={store} threadId={sess.currentId}>
+                              {(view) => (
+                                <ChatView
+                                  items={view?.session.items ?? []}
+                                  error={null}
+                                  retrying={view?.session.retrying ?? null}
+                                  threadId={sess.currentId}
+                                  // 稳定的 `rpcCall`（见上），别在这里内联箭头：它会进
+                                  // `useImageData` 的依赖数组，换身份即等于每次渲染重拉图片。
+                                  call={rpcCall}
+                                  // 展开被 `compactToolCalls` 截断的工具卡时按 id 补全文。
+                                  // 只给主视图：旁支是只读快照，不能调 `thread/readItem`。
+                                  onLoadFullItem={loadFullToolItem}
+                                  // 跨会话来信气泡的来源徽标：点击切到来源会话并定位。
+                                  onOpenThread={handleOpenIncomingThread}
+                                  structuralVersion={view?.session.structuralVersion ?? 0}
+                                  // 折叠态 CoT 走马灯只驱动「仍在流式思考」的那一块：只有尾部
+                                  // 且 id 命中 activeReasoningId 的块会拿到 streaming=true，
+                                  // 历史块恒为 false，保持 HistoryWindow 冻结不重绘。
+                                  activeReasoningId={view?.session.activeReasoningId ?? null}
+                                  // 纯文本增长（流式 delta / CoT 摘要）不会动结构版本，但
+                                  // 跟随贴底必须知道它：回答被 CoT 块或工具卡顶到非尾部时，
+                                  // 「尾部文本」信号恒为空，视口会冻住（真机可复现）。
+                                  textVersion={view?.session.textVersion ?? 0}
+                                  query={searchQuery}
+                                  windowApiRef={transcriptWindowRef}
+                                  activeHit={search.activeHit}
+                                  anchor={
+                                    sess.currentId
+                                      ? sess.anchorFor(sess.currentId)
+                                      : undefined
+                                  }
+                                  // 内容是否仍在从服务端补齐：冷会话回放分帧到达，恢复要能分清
+                                  // "还没到"（继续等）与"真的没了"（回退到底部）。
+                                  // 向上翻页入口（spec §3.4）：仅主视图透传；旁支快照没有分页。
+                                  hasOlder={view?.hasOlder}
+                                  loadingOlder={view?.loadingOlder}
+                                  olderError={view?.olderError}
+                                  onLoadOlder={() => {
+                                    const id = sess.currentId;
+                                    if (id) void loadOlderItems(id);
+                                  }}
+                                  // 与 `isHomeEmpty` 同源（见上）：两处各写一遍同一段 `store.peek`
+                                  // 就会漂移——表现为「会话还在同步，却先闪了一下空首页」。
+                                  syncing={mainSyncing}
+                                  // 失败原因：非 null 即失败态。有内容时不渲染占位（ChatView 内判）。
+                                  syncError={mainSyncError}
+                                  onRetrySync={() => {
+                                    const id = sess.currentId;
+                                    // `forceResume` 跳过 selectThread 的全部早退，是唯一可靠的
+                                    // 强制重同步路径（设计 §4.3）。
+                                    if (id) void selectThread(id, { forceResume: true });
+                                  }}
+                                  // 只有远端才渲染骨架屏：桌面端不加任何新视觉元素（设计 §6.1）。
+                                  isRemote={isRemoteClient()}
+                                  // 每次采集都按**当时屏幕上那条**会话归属（见 ChatView 的属性
+                                  // 注释），所以直接透传，不在闭包里另读 currentId。
+                                  onRememberView={sess.rememberView}
+                                  // 失败卡上的「重试」：按当前会话原地重跑同一条 `runCompact`。
+                                  onRetryCompact={handleRetryCompact}
+                                  // 用与 `runCompact` 内部那道门**完全一致**的判据禁用重试：只要它会拒绝，
+                                  // 按钮就必须变灰，避免留下点了毫无反馈的死按钮。
+                                  compactRetryDisabled={Boolean(
+                                    view && (view.compacting || isCompactBlockedByTurn(view)),
+                                  )}
+                                  // 主对话流默认开启可折叠执行过程；旁支 SideChatPanel 刻意不传（保持平铺）。
+                                  collapsibleTurnProcess
+                                  turnActive={view?.session.turnActive ?? false}
+                                  activeTurnId={view?.session.activeTurnId ?? null}
+                                  turnTimings={view?.session.turnTimings}
+                                  scrollerRef={transcriptRef}
+                                  captureViewRef={captureTranscriptRef}
+                                  // 桌面端主会话划词引用（侧边聊天内不启用）。
+                                  enableTextSelection={!isMobile}
+                                  canAskSide={!isMobile && sideCanControl}
+                                  pendingQuotes={
+                                    draftActive
+                                      ? (pendingQuotes[DRAFT_ATTACHMENT_KEY] ?? [])
+                                      : sess.currentId
+                                        ? (pendingQuotes[sess.currentId] ?? [])
+                                        : []
+                                  }
+                                  activeQuoteId={activeQuoteId}
+                                  onAddQuote={onAddQuote}
+                                  onAskSideQuote={onAskSideQuote}
+                                  onUpdateQuoteComment={onUpdateQuoteComment}
+                                  onDeleteQuote={onDeleteQuote}
+                                  onCloseQuoteComment={onCloseQuoteComment}
+                                  quoteFocusRequest={quoteFocusRequest}
+                                />
+                              )}
+                            </ThreadContentBoundary>
+                          )}
+                        </ErrorBoundary>
+                        {/*
+                         左侧空白区时间线（spec §2.1）：作为 `absolute` 兄弟挂在转录区
+                         `relative` 容器内，不参与文档流，不影响居中列宽 / 滚动条槽位 /
+                         输入框对齐。仅主对话视图挂载；显隐（leftSlack < 48 / 移动端 /
+                         无里程碑）由 `TurnMilestoneRail` 自身判定。
+                        */}
+                        {conversation.kind === "main" && (
+                          <ThreadContentBoundary store={store} threadId={sess.currentId}>
+                            {(view) => {
+                              const items = view?.session.items ?? EMPTY_ITEMS;
+                              const milestones = extractTurnMilestones(items, {
+                                turnTimings: view?.session.turnTimings,
+                                activeTurnId: view?.session.activeTurnId ?? null,
+                              });
+                              return (
+                                <TurnMilestoneRail
+                                  milestones={milestones}
+                                  scrollerRef={transcriptRef}
+                                  isMobile={isMobile}
+                                  hasOlder={view?.hasOlder ?? false}
+                                  onJump={(milestone) => {
+                                    transcriptWindowRef.current?.requestFocus({
+                                      index: milestone.index,
+                                      before: DEFAULT_LIMITS.buffer,
+                                      after: 3 * DEFAULT_LIMITS.buffer,
+                                    });
+                                  }}
+                                />
+                              );
+                            }}
+                          </ThreadContentBoundary>
+                        )}
+                        {/*
+                         父审批的**操作 UI 只在父视图**（spec §4.1）。旁支里显示它
+                         会让一次批准落到错误的线程上——approval id 属于父会话。
+                         父等待审批这件事由状态栏那句简述提示，详情只能回父看。
+                        */}
+                        {approval && conversation.kind === "main" && (
+                          <ApprovalDialog
+                            key={approval.id}
+                            request={approval}
+                            onDecide={async (decision) => {
+                              try {
+                                // 审批响应必须回到**发出它的那条连接**：审批 id 只在
+                                // 那个 app-server 里有意义。发到别的槽位是一个必然被拒
+                                // 的请求。`sourceSlot` 由路由在收到时盖上；老路径（没有
+                                // 来源戳）按当前活动槽位兜底。
+                                const target =
+                                  registryRef.get(
+                                    approval.sourceSlot ?? activeSlotRef.current,
+                                  ) ?? rpc();
+                                await target?.respond(approval.id, decision);
+                              } catch (e) {
+                                store.setSessionError(
+                                  approval.params.thread_id,
+                                  formatError(e),
+                                );
+                              } finally {
+                                store.clearApproval(approval.params.thread_id);
+                              }
+                            }}
+                          />
+                        )}
                       </div>
-                    ) : null}
-                    {composerSection}
+                    </>
+                  )}
+                  <div
+                    key="composer"
+                    className={isHomeEmpty ? "mb-auto w-full max-w-3xl shrink-0" : "w-full px-4"}
+                  >
+                    <div
+                      data-composer-inner=""
+                      className={isHomeEmpty ? "w-full" : "mx-auto w-full max-w-3xl"}
+                    >
+                      {isHomeEmpty && draftActive ? (
+                        <div className="mb-2 flex justify-start">
+                          <WorkspaceBubble
+                            cwd={draftThread.cwd}
+                            workspaces={sess.workspaces}
+                            onSelect={(cwd) => onDraftWorkspaceSelect?.(cwd)}
+                            onBrowse={() => onDraftWorkspaceBrowse?.()}
+                            disabled={false}
+                          />
+                        </div>
+                      ) : null}
+                      {composerSection}
+                    </div>
                   </div>
                 </div>
-              </div>
+              </>
             )}
             <ApprovalBanner
               items={bannerItems}
