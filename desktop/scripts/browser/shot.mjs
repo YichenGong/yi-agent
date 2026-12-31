@@ -40,6 +40,7 @@ const PAGES = {
   "island-mixed": "/scripts/browser/island.html",
   "quote-side-chat": "/scripts/browser/quote-side-chat.html",
   "turn-process-fold": "/scripts/browser/turn-process-fold.html",
+  "remote-install-progress": "/scripts/browser/remote-install-progress.html",
 };
 
 const USAGE = `Usage: npm run shot -- (--page <name> | --url <url>) [options]

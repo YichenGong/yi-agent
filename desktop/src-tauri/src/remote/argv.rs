@@ -7,6 +7,8 @@
 //! 用户自己挑（`workspace/*` 走绝对路径）。因此这里既没有 `cd`，也没有
 //! `env YI_AGENT_HOME`，更没有 `--relay`。
 
+use std::path::Path;
+
 use super::profile::{host_is_safe, version_is_safe, ProfileError, RemoteServer};
 
 /// 远端二进制的 shell 表达式（未加引号，`$HOME` 需要由远端 shell 展开）。
@@ -14,11 +16,41 @@ pub fn remote_binary_expr(version: &str) -> String {
     format!("$HOME/.yi-agent/bin/{version}/yi-agent")
 }
 
+/// Unix `ControlMaster` 连接复用的三个 `-o` 选项（纯函数）。
+///
+/// - `ControlMaster=auto`：已有 master 就复用它，没有就顺手起一个；
+/// - `ControlPath=<mux>`：Unix domain socket 路径（由 `install::mux_socket_path` 生成）；
+/// - `ControlPersist=60`：最后一次会话结束后 master 还能再撑 60 秒，
+///   让「探测 → 上传 → 解压 → 启动」这一串几乎必然连续的 ssh 共用同一条连接。
+///
+/// 只拼参数，不碰文件系统：`argv.rs` 保持纯函数。
+pub(crate) fn control_master_options(mux: &Path) -> Vec<String> {
+    vec![
+        "-o".to_string(),
+        "ControlMaster=auto".to_string(),
+        "-o".to_string(),
+        format!("ControlPath={}", mux.to_string_lossy()),
+        "-o".to_string(),
+        "ControlPersist=60".to_string(),
+    ]
+}
+
 /// 拼出**传给 `ssh` 的参数**（不含 `ssh` 本身）。
 ///
 /// 最后一个是完整的远端命令串：ssh 会把 host 之后的所有 argv 用空格拼起来交给
 /// 远端 shell，所以这里刻意只放**一个**元素，避免参数被重复分词。
 pub fn remote_argv(server: &RemoteServer, version: &str) -> Result<Vec<String>, ProfileError> {
+    remote_argv_with_mux(server, version, None)
+}
+
+/// 同 [`remote_argv`]，但给了 `mux` 就追加 `ControlMaster` 连接复用选项。
+///
+/// Windows 调用方传 `None`（`mux_socket_path` 在 Windows 返回 `None`）。
+pub fn remote_argv_with_mux(
+    server: &RemoteServer,
+    version: &str,
+    mux: Option<&Path>,
+) -> Result<Vec<String>, ProfileError> {
     if !host_is_safe(&server.host) {
         return Err(ProfileError::Host(server.host.clone()));
     }
@@ -40,6 +72,9 @@ pub fn remote_argv(server: &RemoteServer, version: &str) -> Result<Vec<String>, 
         "-o".to_string(),
         "StrictHostKeyChecking=yes".to_string(),
     ];
+    if let Some(mux) = mux {
+        args.extend(control_master_options(mux));
+    }
     if let Some(port) = server.port {
         args.push("-p".to_string());
         args.push(port.to_string());
@@ -186,5 +221,44 @@ mod tests {
             remote_binary_expr("0.1.19"),
             "$HOME/.yi-agent/bin/0.1.19/yi-agent"
         );
+    }
+
+    #[test]
+    fn remote_argv_with_mux_appends_control_master_options() {
+        let argv =
+            remote_argv_with_mux(&server(), "0.1.30", Some(Path::new("/tmp/m.sock"))).unwrap();
+        assert!(argv
+            .windows(2)
+            .any(|p| p[0] == "-o" && p[1] == "ControlMaster=auto"));
+        assert!(argv
+            .windows(2)
+            .any(|p| p[0] == "-o" && p[1] == "ControlPath=/tmp/m.sock"));
+        assert!(argv
+            .windows(2)
+            .any(|p| p[0] == "-o" && p[1] == "ControlPersist=60"));
+    }
+
+    /// 既有签名不带 mux；安全校验在带 mux 的版本里同样生效。
+    #[test]
+    fn remote_argv_defaults_to_no_mux_and_keeps_safety_checks() {
+        let plain = remote_argv(&server(), "0.1.30").unwrap();
+        assert!(
+            !plain.iter().any(|arg| arg.contains("Control")),
+            "{plain:?}"
+        );
+        let mut bad = server();
+        bad.host = "dev@10.0.0.5;id".into();
+        assert!(matches!(
+            remote_argv_with_mux(&bad, "0.1.30", Some(Path::new("/tmp/m.sock"))),
+            Err(ProfileError::Host(_))
+        ));
+        assert!(matches!(
+            remote_argv_with_mux(
+                &server(),
+                "../../etc/passwd",
+                Some(Path::new("/tmp/m.sock"))
+            ),
+            Err(ProfileError::Version(_))
+        ));
     }
 }

@@ -223,6 +223,49 @@ describe("ThreadSidebar remote workspaces", () => {
     expect(container.textContent).toContain("正在安装远端组件");
   });
 
+  it("renders a compact install progress bar from workspace progress", () => {
+    const progress = {
+      transferredBytes: 6400000,
+      totalBytes: 15200000,
+      bytesPerSec: 327680,
+      resumed: true,
+    };
+    const statuses: Record<string, StatusRow> = {
+      "gpu-1": { status: "installing", stage: "uploading", progress },
+    };
+    const { container } = renderSidebar(
+      {
+        remoteEnabled: true,
+        unifiedWorkspaces: [
+          remoteWorkspace({
+            connectionState: "installing",
+            stage: "uploading",
+            progress,
+          }),
+        ],
+        environmentServers: [SERVER],
+        environmentStatuses: statuses,
+      },
+      true,
+    );
+    const row = container.querySelector(`[data-remote-status-row="installing"]`);
+    expect(row).not.toBeNull();
+    const bar = row!.querySelector('[role="progressbar"]');
+    expect(bar).not.toBeNull();
+    expect(bar!.getAttribute("aria-valuenow")).toBe("42");
+    expect(row!.textContent).toContain("42%");
+    // Stage is localized (no raw `uploading` suffix), and the pinned percent
+    // detail lives outside the truncating label node.
+    expect(row!.textContent).toContain("正在上传到远端…");
+    expect(row!.textContent).not.toContain("uploading");
+    const labelEl = row!.querySelector(".truncate");
+    expect(labelEl).not.toBeNull();
+    expect(labelEl!.textContent).toContain("正在安装远端组件");
+    expect(labelEl!.textContent).not.toContain("42%");
+    const detailEl = row!.querySelector(".shrink-0.tabular-nums, .tabular-nums > .shrink-0");
+    expect(detailEl?.textContent).toBe("42% · 320 KB/s");
+  });
+
   it("shows error with retry, trust host (only for host_key_untrusted) and settings", () => {
     const onRetryRemoteConnect = vi.fn();
     const onTrustRemoteHost = vi.fn();

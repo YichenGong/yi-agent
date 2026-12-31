@@ -9,13 +9,15 @@
 //! 「先写临时名再 `mv -f`」是关键：同名 `scp` 直接覆盖正在运行的二进制会得到
 //! `Text file busy`，而 `mv -f` 是 rename，正在运行的 inode 不受影响。
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::argv::remote_binary_expr;
+use sha2::{Digest, Sha256};
+
+use super::argv::control_master_options;
 use super::profile::{version_is_safe, RemoteServer};
 
 /// ssh 命令的 watchdog。`ConnectTimeout=20` 只盖住建连；host 可达但远端卡住
@@ -23,6 +25,7 @@ use super::profile::{version_is_safe, RemoteServer};
 const SSH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// scp 的 watchdog。十几 MB 在慢链路上需要时间，但 3 分钟仍不结束就是坏了。
+#[allow(dead_code)]
 const SCP_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// ssh-keyscan 自身的 `-T`（秒）。
@@ -62,14 +65,17 @@ fn temp_path(prefix: &str, suffix: &str) -> String {
     )
 }
 
+#[allow(dead_code)]
 pub(crate) fn tar_temp_path() -> String {
     temp_path("", "tar.gz")
 }
 
+#[allow(dead_code)]
 pub(crate) fn stage_temp_path() -> String {
     temp_path("stage-", "d")
 }
 
+#[allow(dead_code)]
 pub(crate) fn from_temp_path() -> String {
     temp_path("from-", "bin")
 }
@@ -118,10 +124,83 @@ fn base_options(port: Option<u16>, port_flag: &str) -> Vec<String> {
 
 /// `ssh` 的参数（不含 `ssh` 本身）：选项、host、一条完整远端命令。
 pub fn ssh_args(host: &str, port: Option<u16>, command: &str) -> Vec<String> {
+    ssh_args_with_mux(host, port, None, command)
+}
+
+/// 同 [`ssh_args`]，但给了 `mux`（ControlMaster socket 路径）就追加连接复用选项。
+///
+/// 复用的价值在安装流程：探测、上传、解压、启动会连续起多次 ssh，每次重新
+/// 握手（TCP + 密钥交换 + 认证）要几百毫秒到几秒；`ControlMaster` 把它们
+/// 压到同一条连接上。
+pub fn ssh_args_with_mux(
+    host: &str,
+    port: Option<u16>,
+    mux: Option<&Path>,
+    command: &str,
+) -> Vec<String> {
     let mut args = base_options(port, "-p");
+    if let Some(mux) = mux {
+        args.extend(control_master_options(mux));
+    }
     args.push(host.to_string());
     args.push(command.to_string());
     args
+}
+
+// ---- Unix ControlMaster socket 路径 ----
+
+/// ControlMaster socket 路径的 UTF-8 长度上限。
+///
+/// Unix domain socket 的 `sun_path` 是 104 字节（含结尾 NUL），超过就 `bind`
+/// 失败；留出余量定 95，宁可提前换短路径，也不要等到 ssh 报错。
+const MUX_SOCKET_PATH_LIMIT: usize = 95;
+
+/// Unix 上的 ControlMaster socket 路径；Windows 返回 `None`（不启用连接复用）。
+///
+/// 路径确定性地由 `(host, port)` 派生：同一台机器上的多次 ssh 必须算出**同一个**
+/// socket 才能复用同一条连接。目录用 0700——socket 可被同机其他用户连上就等于
+/// 借用已认证会话。
+pub fn mux_socket_path(home: &Path, host: &str, port: Option<u16>) -> Option<PathBuf> {
+    mux_socket_path_for(cfg!(windows), home, host, port)
+}
+
+/// 参数化版本：Unix 单测也能钉住 Windows 分支。
+pub(crate) fn mux_socket_path_for(
+    windows: bool,
+    home: &Path,
+    host: &str,
+    port: Option<u16>,
+) -> Option<PathBuf> {
+    if windows {
+        return None;
+    }
+    let key = mux_key(host, port);
+    let candidate = home.join("ssh-mux").join(format!("mux-{key}.sock"));
+    if candidate.to_string_lossy().len() < MUX_SOCKET_PATH_LIMIT && prepare_mux_dir(&candidate) {
+        return Some(candidate);
+    }
+    // 超长 home（或目录建不出来）：退回 temp_dir，不能让 socket 路径本身把连接堵死。
+    Some(std::env::temp_dir().join(format!("yi-ssh-mux-{key}.sock")))
+}
+
+/// `(host, port)` 的 16 位 hex 摘要：只取前 16 位（64 bit）已足够区分主机，
+/// 又保住整个路径长度可控。
+fn mux_key(host: &str, port: Option<u16>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(format!("{host}:{}", port.unwrap_or(22)).as_bytes());
+    let hex = format!("{:x}", hasher.finalize());
+    hex.chars().take(16).collect()
+}
+
+/// 把 socket 的父目录建出来并设成 0700。失败只是回退到 temp_dir，绝不阻塞连接。
+fn prepare_mux_dir(socket: &Path) -> bool {
+    let Some(dir) = socket.parent() else {
+        return false;
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    set_mode(dir, 0o700).is_ok()
 }
 
 /// `scp` 的参数（不含 `scp` 本身）。注意 scp 的端口是**大写** `-P`。
@@ -252,7 +331,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// 给子进程加 `CREATE_NO_WINDOW`（仅 Windows 生效）。所有 `Command::new` 站点
 /// 都必须调用它，否则用户每点一次连接/信任/安装都会看到一个控制台窗口闪一下。
-fn configure_no_window(cmd: &mut Command) {
+pub(crate) fn configure_no_window(cmd: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -270,6 +349,13 @@ fn decode_lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// 已通过 `-V` 检查的客户端程序名缓存。
+///
+/// 每次 ssh 调用前都起一个子进程跑 `-V`，一次安装流程会多出好几次进程启动；
+/// 缓存后只查一次。**只缓存成功**：失败往往是「用户刚装完 OpenSSH」这类
+/// 可恢复状态，记住失败会让程序永远连不上直到重启。
+static AVAILABLE_CLIENTS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
 /// Windows 上 `ssh` / `scp` / `ssh-keyscan` 来自「可选功能 -> OpenSSH 客户端」，
 /// 缺失是常见状态；在这里给出结构化、可操作的错误，而不是让调用方只看到一句
 /// `program not found`。
@@ -279,6 +365,14 @@ pub fn ensure_ssh_client_available(program: &str) -> Result<(), String> {
 
 /// 参数化版本：Unix 单测也能验证 Windows 指引文案。
 pub(crate) fn ensure_ssh_client_available_for(program: &str, windows: bool) -> Result<(), String> {
+    let cache = AVAILABLE_CLIENTS.get_or_init(|| Mutex::new(HashSet::new()));
+    if cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(program)
+    {
+        return Ok(());
+    }
     let mut cmd = Command::new(program);
     configure_no_window(&mut cmd);
     match cmd
@@ -290,7 +384,13 @@ pub(crate) fn ensure_ssh_client_available_for(program: &str, windows: bool) -> R
     {
         // 能启动就算可用：`ssh -V` 退出 0，而 `scp -V` / `ssh-keyscan -V` 可能
         // 打印 usage 并以非零退出，这不代表二进制缺失。
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(program.to_string());
+            Ok(())
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(format!(
             "`{program}` was not found; {}",
             missing_client_hint(windows)
@@ -299,7 +399,21 @@ pub(crate) fn ensure_ssh_client_available_for(program: &str, windows: bool) -> R
     }
 }
 
+/// 安装过程事件：阶段切换与结构化进度。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallEvent {
+    Stage(&'static str),
+    Progress(crate::remote::transfer::TransferProgress),
+}
+
 /// 执行安装，成功返回 `Ok(())`（远端路径由 `argv::remote_binary_expr` 唯一给出）。
+///
+/// - `mux`：Unix ControlMaster socket，`None` 表示不复用连接。
+/// - `probe`：合并探测结果（工具 / 旧版本）。`None` 是兼容旧调用方的降级形态：
+///   工具全视为不可用、无旧版本基线，走最保守的 gzip / raw 路径。
+/// - `local_sidecar`：本机同架构二进制（任务 6 传入）；给了就跳过下载，按原始二进制选路。
+/// - `progress`：阶段与字节进度回调（节流由桥接层负责）。
+#[allow(clippy::too_many_arguments)]
 pub fn install_for_server(
     fetcher: &dyn crate::remote::fetch::Fetcher,
     home: &Path,
@@ -307,16 +421,19 @@ pub fn install_for_server(
     version: &str,
     target: &str,
     from: Option<&Path>,
-    progress: Option<&dyn Fn(&str)>,
+    mux: Option<&Path>,
+    probe: Option<&crate::remote::probe::RemoteProbe>,
+    local_sidecar: Option<&Path>,
+    progress: Option<&dyn Fn(InstallEvent)>,
 ) -> Result<(), String> {
     if !version_is_safe(version) {
         return Err(format!(
             "binary version `{version}` is not a safe path segment"
         ));
     }
-    let report = |stage: &str| {
+    let report_stage = |stage: &'static str| {
         if let Some(callback) = progress {
-            callback(stage);
+            callback(InstallEvent::Stage(stage));
         }
     };
 
@@ -325,68 +442,117 @@ pub fn install_for_server(
         .lock()
         .map_err(|poisoned| format!("install lock poisoned: {poisoned}"))?;
 
-    let install_dir = format!("\"$HOME/.yi-agent/bin/{version}\"");
-    let binary = format!("\"{}\"", remote_binary_expr(version));
+    // 来源：`from` / 本地 sidecar 是原始二进制（免下载）；否则用本地缓存的 .tar.gz。
+    let (source_path, is_raw_source) = if let Some(path) = from {
+        (path.to_path_buf(), true)
+    } else if let Some(path) = local_sidecar {
+        (path.to_path_buf(), true)
+    } else {
+        let cached = crate::remote::cache::cache_path(home, version, target);
+        if !cached.exists() {
+            report_stage("downloading");
+            let download_progress = |down: crate::remote::fetch::DownloadProgress| {
+                if let Some(callback) = progress {
+                    callback(InstallEvent::Progress(
+                        crate::remote::transfer::TransferProgress {
+                            transferred_bytes: down.transferred_bytes,
+                            total_bytes: down.total_bytes,
+                            bytes_per_sec: None,
+                            resumed: down.resumed,
+                            mode: crate::remote::transfer::DOWNLOAD_MODE,
+                        },
+                    ));
+                }
+            };
+            crate::remote::fetch::download_verified_with_progress(
+                fetcher,
+                &crate::remote::fetch::resolve_release_base(),
+                target,
+                version,
+                &cached,
+                Some(&download_progress),
+            )?;
+        }
+        (cached, false)
+    };
 
-    match choose_route(from) {
-        InstallRoute::FromFile => {
-            let source = from.expect("route implies a source");
-            let remote_tmp = from_temp_path();
-            report("uploading");
-            scp_to_remote(source, &server.host, server.port, &remote_tmp)?;
-            report("unpacking");
-            run_remote(
-                &server.host,
-                server.port,
-                &format!(
-                    "trap 'rm -f {tmp}' EXIT; \
-                     mkdir -p {install_dir} && chmod +x {tmp} && mv -f {tmp} {binary}",
-                    tmp = sh_quote(&remote_tmp),
-                ),
-            )?;
+    let tools = probe.map(|probe| probe.tools.clone()).unwrap_or_default();
+    let prev_version = probe.and_then(|probe| probe.prev_version.clone());
+    let source = if is_raw_source {
+        crate::remote::transfer::TransferSource::RawBinary(&source_path)
+    } else {
+        crate::remote::transfer::TransferSource::CachedTar(&source_path)
+    };
+    let transfer_progress = |event: crate::remote::transfer::TransferProgress| {
+        if let Some(callback) = progress {
+            callback(InstallEvent::Progress(event));
         }
-        InstallRoute::LocalDownload => {
-            let cached = crate::remote::cache::cache_path(home, version, target);
-            if !cached.exists() {
-                report("downloading");
-                crate::remote::fetch::download_verified(
-                    fetcher,
-                    crate::remote::fetch::RELEASE_BASE,
-                    target,
-                    version,
-                    &cached,
-                )?;
-            }
-            let remote_tar = tar_temp_path();
-            let remote_stage = stage_temp_path();
-            report("uploading");
-            scp_to_remote(&cached, &server.host, server.port, &remote_tar)?;
-            report("unpacking");
-            run_remote(
-                &server.host,
-                server.port,
-                &format!(
-                    "trap 'rm -rf {tar} {stage}' EXIT; \
-                     mkdir -p {install_dir} && mkdir -p {stage} && \
-                     tar -xzf {tar} -C {stage} && chmod +x {stage}/yi-agent && \
-                     mv -f {stage}/yi-agent {binary}",
-                    stage = sh_quote(&remote_stage),
-                    tar = sh_quote(&remote_tar),
-                ),
-            )?;
-            // 装完清掉旧版本缓存，避免每次升级多留十几 MB。
-            let _ = crate::remote::cache::prune(home, version);
-        }
-    }
+    };
+    let stage_callback = |stage: &'static str| report_stage(stage);
+
+    report_stage("uploading");
+    crate::remote::transfer::upload_resumable_and_install(
+        &crate::remote::transfer::UploadRequest {
+            home,
+            host: &server.host,
+            port: server.port,
+            mux,
+            version,
+            target,
+            source,
+            tools: &tools,
+            prev_version: prev_version.as_deref(),
+            progress: Some(&transfer_progress),
+            on_stage: Some(&stage_callback),
+        },
+    )?;
+
+    // 装完只留当前版本 + 最近 1 个旧版本缓存，避免每次升级多留十几 MB。
+    let _ = crate::remote::cache::prune_keeping_recent(home, version, 2);
     Ok(())
 }
 
 /// 跑一条远端命令，失败时带上 stderr。
 pub fn run_remote(host: &str, port: Option<u16>, command: &str) -> Result<String, String> {
+    run_remote_with_mux(host, port, None, command)
+}
+
+/// 同 [`run_remote`]，但给了 `mux` 就走 ControlMaster 连接复用。
+///
+/// 复用选项在某些环境会被 ssh 拒绝（别处的 `ControlMaster`/`ControlPath` 配置、
+/// 只读的 HOME 等），这时自动**去掉 mux 重试一次**：连接复用只是加速，不能
+/// 因为它让本来能连的主机连不上。
+pub fn run_remote_with_mux(
+    host: &str,
+    port: Option<u16>,
+    mux: Option<&Path>,
+    command: &str,
+) -> Result<String, String> {
     ensure_ssh_client_available("ssh")?;
+    match run_remote_once(host, port, mux, command) {
+        Err(error) if mux.is_some() && is_mux_failure(&error) => {
+            run_remote_once(host, port, None, command)
+        }
+        other => other,
+    }
+}
+
+/// ssh 的失败信息是否与 mux 选项有关（去掉 mux 重试才可能救回来）。
+pub(crate) fn is_mux_failure(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("controlpath") || lower.contains("controlmaster") || lower.contains("mux")
+}
+
+/// 真正起一次 ssh：不重试，参数里带什么就是什么。
+fn run_remote_once(
+    host: &str,
+    port: Option<u16>,
+    mux: Option<&Path>,
+    command: &str,
+) -> Result<String, String> {
     let mut builder = Command::new("ssh");
     configure_no_window(&mut builder);
-    builder.args(ssh_args(host, port, command));
+    builder.args(ssh_args_with_mux(host, port, mux, command));
     let label = match port {
         Some(port) => format!("ssh `{host}`:{port}"),
         None => format!("ssh `{host}`"),
@@ -394,6 +560,8 @@ pub fn run_remote(host: &str, port: Option<u16>, command: &str) -> Result<String
     run_guarded("ssh", builder, &label, SSH_TIMEOUT)
 }
 
+/// 旧 scp 上传路径。安装链路已改走 [`super::transfer`]，保留该函数仅作备用/对照。
+#[allow(dead_code)]
 pub fn scp_to_remote(
     local: &Path,
     host: &str,
@@ -1057,7 +1225,11 @@ mod tests {
     fn a_cold_install_reports_download_before_upload() {
         let dir = tempfile::TempDir::new().unwrap();
         let seen = std::sync::Mutex::new(Vec::new());
-        let record = |stage: &str| seen.lock().unwrap().push(stage.to_string());
+        let record = |event: InstallEvent| {
+            if let InstallEvent::Stage(stage) = event {
+                seen.lock().unwrap().push(stage.to_string());
+            }
+        };
 
         // 一个必然失败的 fetcher：我们只关心失败前报过的阶段，不关心 ssh。
         struct EmptyFetch;
@@ -1072,6 +1244,9 @@ mod tests {
             &server(),
             "0.1.19",
             "x86_64-unknown-linux-gnu",
+            None,
+            None,
+            None,
             None,
             Some(&record),
         );
@@ -1094,11 +1269,14 @@ mod tests {
     fn an_unsafe_version_is_refused_before_any_io() {
         let dir = tempfile::TempDir::new().unwrap();
         let result = install_for_server(
-            &crate::remote::fetch::HttpFetcher,
+            &crate::remote::fetch::HttpFetcher::default(),
             dir.path(),
             &server(),
             "../../etc",
             "x86_64-unknown-linux-gnu",
+            None,
+            None,
+            None,
             None,
             None,
         );
@@ -1446,5 +1624,125 @@ mod tests {
         if let Err(error) = ensure_ssh_client_available("ssh") {
             eprintln!("skipping: ssh is not installed on this machine ({error})");
         }
+    }
+
+    // ---- Unix ControlMaster 连接复用 ----
+
+    #[test]
+    fn mux_socket_path_is_short_and_deterministic() {
+        let short_home = Path::new("/tmp/yi");
+        let a = mux_socket_path_for(false, short_home, "dev@10.0.0.5", Some(2222)).unwrap();
+        let b = mux_socket_path_for(false, short_home, "dev@10.0.0.5", Some(2222)).unwrap();
+        assert_eq!(a, b);
+        assert!(a.to_string_lossy().len() < 95, "{}", a.display());
+
+        // 超长 home 路径自动回退到 temp_dir，避免触发 Unix sun_path 104 字节上限。
+        let long_home = PathBuf::from(format!("/{}", "a".repeat(120)));
+        let fallback = mux_socket_path_for(false, &long_home, "dev@host", None).unwrap();
+        assert!(
+            fallback.to_string_lossy().len() < 95,
+            "{}",
+            fallback.display()
+        );
+
+        // Windows 不启用 ControlMaster。
+        assert!(mux_socket_path_for(true, short_home, "dev@host", None).is_none());
+    }
+
+    #[test]
+    fn ssh_args_with_mux_injects_control_master_options() {
+        let sock = Path::new("/tmp/yi-mux.sock");
+        let args = ssh_args_with_mux("dev@host", Some(2222), Some(sock), "true");
+        for expected in [
+            "ControlMaster=auto",
+            "ControlPath=/tmp/yi-mux.sock",
+            "ControlPersist=60",
+        ] {
+            assert!(
+                args.windows(2).any(|p| p[0] == "-o" && p[1] == expected),
+                "missing `-o {expected}`: {args:?}"
+            );
+        }
+    }
+
+    /// 不传 mux 时保持原样：既有调用方（以及 Windows）不该凭空多出 Control* 选项。
+    #[test]
+    fn ssh_args_without_mux_stay_plain() {
+        let args = ssh_args("dev@host", None, "true");
+        assert!(!args.iter().any(|arg| arg.contains("Control")), "{args:?}");
+        assert!(ssh_args_with_mux("dev@host", None, None, "true")
+            .iter()
+            .all(|arg| !arg.contains("Control")));
+    }
+
+    /// socket 目录必须 0700：同机其他用户连上 socket 就等于借用已认证的会话。
+    #[cfg(unix)]
+    #[test]
+    fn mux_socket_dir_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let sock = mux_socket_path_for(false, dir.path(), "dev@host", None).unwrap();
+        let mux_dir = dir.path().join("ssh-mux");
+        assert!(sock.starts_with(&mux_dir), "{}", sock.display());
+        let mode = std::fs::metadata(&mux_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o700,
+            "the mux socket dir must not be group/world writable"
+        );
+    }
+
+    /// mux 相关失败要能被认出来（去掉 mux 重试）；网络/指纹失败不该重试。
+    #[test]
+    fn mux_failures_are_recognized_for_retry_without_mux() {
+        for mux_error in [
+            "ssh `dev@host` failed (exit status: 255): controlpath too long",
+            "muxserver_listen: ControlMaster failed",
+            "could not bind to mux socket",
+        ] {
+            assert!(is_mux_failure(mux_error), "{mux_error}");
+        }
+        for other in [
+            "Host key verification failed.",
+            "Permission denied (publickey).",
+            "ssh: connect to host port 22: Connection refused",
+        ] {
+            assert!(!is_mux_failure(other), "{other}");
+        }
+    }
+
+    /// 成功的 `-V` 检查要缓存（只起一次子进程）；失败绝不能缓存。
+    #[cfg(unix)]
+    #[test]
+    fn ssh_client_check_caches_only_successes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let counter = dir.path().join("count");
+        let script = dir.path().join("fake-ssh-client");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho x >> {}\nexit 0\n",
+                sh_quote(&counter.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let program = script.to_string_lossy().to_string();
+        ensure_ssh_client_available_for(&program, false).unwrap();
+        ensure_ssh_client_available_for(&program, false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&counter).unwrap().lines().count(),
+            1,
+            "a passing -V check must be cached"
+        );
+
+        // 缺失客户端每次都要重新报错（用户可能刚装上，不能让失败被记住）。
+        let missing = "yi-agent-definitely-missing-ssh-client-binary";
+        assert!(ensure_ssh_client_available_for(missing, false).is_err());
+        assert!(
+            ensure_ssh_client_available_for(missing, false).is_err(),
+            "a failed check must never be cached as available"
+        );
     }
 }

@@ -53,6 +53,7 @@ import { Popover } from "../ui/Popover";
 import { LeadAvatar } from "./LeadAvatar";
 import { LeadAvatarPicker } from "./LeadAvatarPicker";
 import { UpdateButton } from "./UpdateButton";
+import { InstallProgressBar } from "./InstallProgressBar";
 import type { UpdaterState } from "../lib/appUpdater";
 import { TAG_DOT_CLASS, TAG_IDS, isValidTagId, tagLabel, type TagId } from "../lib/threadTags";
 import { useOptionalWorkspaceActions } from "../contexts/WorkspaceActionsContext";
@@ -60,7 +61,7 @@ import { buildThreadMenuState, resolveContextMenuTargets } from "../lib/threadCo
 import { LOCAL_SLOT, type Slot } from "../lib/slots";
 import type { EnvironmentServer, StatusRow } from "../hooks/useRemoteEnvironments";
 import type { UnifiedWorkspace } from "../lib/unifiedWorkspace";
-import { useI18n } from "../lib/i18n";
+import { useI18n, type TranslateFn } from "../lib/i18n";
 import { isMacOS, isTauriRuntime, modKeyLabel } from "../lib/platform";
 import { t as translate } from "../lib/i18n";
 
@@ -72,6 +73,27 @@ function unreadDotClass(status: TurnStatus): string {
   if (status === "failed") return "bg-red-400";
   if (status === "interrupted") return "bg-fg-muted";
   return "bg-blue-400";
+}
+
+/**
+ * 安装阶段标识 → 本地化短文案（侧边栏紧凑行用）。
+ *
+ * 后端推的是 `uploading` 这类英文标识，不能直接拼进中文文案；已知阶段复用
+ * 设置页的 i18n key，未知值原样回退（旧服务端/测试夹具可能发 `download`）。
+ */
+function remoteStageLabel(stage: string, t: TranslateFn): string {
+  switch (stage) {
+    case "probing":
+      return t("settings.remoteServer.stage.probing");
+    case "downloading":
+      return t("settings.remoteServer.stage.downloading");
+    case "uploading":
+      return t("settings.remoteServer.stage.uploading");
+    case "unpacking":
+      return t("settings.remoteServer.stage.unpacking");
+    default:
+      return stage;
+  }
 }
 
 /**
@@ -2772,10 +2794,15 @@ export const ThreadSidebar = memo(function ThreadSidebar({
                 </div>
               </>
             ) : viewState === "installing" ? (
-              <span>
-                {t("sidebar.remoteInstalling", { label: ws.serverLabel })}
-                {ws.stage ? ` · ${ws.stage}` : ""}
-              </span>
+              <InstallProgressBar
+                compact
+                label={
+                  ws.stage
+                    ? `${t("sidebar.remoteInstalling", { label: ws.serverLabel })} · ${remoteStageLabel(ws.stage, t)}`
+                    : t("sidebar.remoteInstalling", { label: ws.serverLabel })
+                }
+                progress={ws.progress}
+              />
             ) : viewState === "disconnected" ? (
               <>
                 <span className="min-w-0 truncate">

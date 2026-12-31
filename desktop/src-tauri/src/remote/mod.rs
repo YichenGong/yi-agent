@@ -12,5 +12,6 @@ pub mod install;
 pub mod probe;
 pub mod profile;
 pub mod rpc;
+pub mod transfer;
 
 pub use install::{is_host_key_error, run_remote, trust_host_key};
