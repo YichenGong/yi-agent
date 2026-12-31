@@ -278,6 +278,13 @@ fn upsert(path: &Path, params: &Value) -> Result<Value, RpcError> {
     // `name` 相等时一律视为未重命名，行为与旧 clients 逐字一致。
     let original_name = optional_string_field(params, "original_name")
         .filter(|s| s != &name && !s.trim().is_empty());
+    let copy_key_from =
+        optional_string_field(params, "copy_key_from").filter(|s| !s.trim().is_empty());
+    if original_name.is_some() && copy_key_from.is_some() {
+        return Err(RpcError::invalid_model(
+            "copy_key_from cannot be combined with original_name",
+        ));
+    }
     // 校验失败的原因在锁外记录：`update_catalog_if` 闭包返回 `None` 时它必须
     // 已被写入，这样校验与落盘在同一把文件锁内原子完成，失败零写盘。
     enum UpsertReject {
@@ -306,6 +313,16 @@ fn upsert(path: &Path, params: &Value) -> Result<Value, RpcError> {
                 return None;
             }
             Some(orig_idx)
+        } else if copy_key_from.is_some() {
+            if catalog.models.iter().any(|m| m.name == name) {
+                reject = Some(UpsertReject::AlreadyExists(name.clone()));
+                return None;
+            }
+            if has_overlay_model(path, &name) {
+                reject = Some(UpsertReject::ManagedExternally(name.clone()));
+                return None;
+            }
+            None
         } else {
             let existing = catalog.models.iter().position(|m| m.name == name);
             if existing.is_none() && has_overlay_model(path, &name) {
@@ -315,9 +332,32 @@ fn upsert(path: &Path, params: &Value) -> Result<Value, RpcError> {
             existing
         };
         let api_key = match key_input {
-            KeyInput::Keep => existing
-                .map(|i| catalog.models[i].api_key.clone())
-                .unwrap_or_default(),
+            KeyInput::Keep => {
+                if let Some(source) = &copy_key_from {
+                    let copied = catalog
+                        .models
+                        .iter()
+                        .find(|m| &m.name == source)
+                        .map(|m| m.api_key.clone())
+                        .or_else(|| {
+                            load_overlay_models_for(path)
+                                .into_iter()
+                                .find(|m| &m.name == source)
+                                .map(|m| m.api_key)
+                        });
+                    match copied {
+                        Some(key) => key,
+                        None => {
+                            reject = Some(UpsertReject::NotFound(source.clone()));
+                            return None;
+                        }
+                    }
+                } else {
+                    existing
+                        .map(|i| catalog.models[i].api_key.clone())
+                        .unwrap_or_default()
+                }
+            }
             KeyInput::Clear => String::new(),
             KeyInput::Set(key) => key,
         };
@@ -2713,5 +2753,184 @@ mod tests {
             before,
             "a rejected rename must not rewrite models.json"
         );
+    }
+
+    /// `copy_key_from` 复制已有条目的明文 key 创建新条目：源条目不动，新条目能力缓存为空。
+    #[test]
+    fn upsert_with_copy_key_from_copies_key_and_keeps_source_intact() {
+        let (_dir, path) = catalog_path();
+        call(&path, "model/upsert", entry_json("A")).unwrap();
+        set_capabilities(&path, "A");
+        let source_key = load_catalog_from(&path).models[0].api_key.clone();
+
+        call(
+            &path,
+            "model/upsert",
+            json!({
+                "name": "A-copy",
+                "copy_key_from": "A",
+                "provider": "anthropic",
+                "api_url": "https://a",
+                "model": "m-new",
+            }),
+        )
+        .unwrap();
+
+        let catalog = load_catalog_from(&path);
+        assert_eq!(catalog.models.len(), 2);
+        let src = catalog.models.iter().find(|m| m.name == "A").unwrap();
+        let dup = catalog.models.iter().find(|m| m.name == "A-copy").unwrap();
+        assert_eq!(src.api_key, source_key);
+        assert!(src.reasoning_capabilities.is_some());
+        assert_eq!(dup.api_key, source_key);
+        assert_eq!(dup.model, "m-new");
+        assert!(
+            dup.reasoning_capabilities.is_none(),
+            "duplicated entry must not inherit source capabilities"
+        );
+        assert!(dup.limits.is_none());
+    }
+
+    /// `copy_key_from` 指向 `magpie.models.json` 叠加层条目也能拷贝 key。
+    #[test]
+    fn upsert_with_copy_key_from_copies_key_from_overlay_entry() {
+        let (_dir, path) = catalog_path();
+        let overlay_path = path.with_file_name("magpie.models.json");
+        std::fs::create_dir_all(overlay_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &overlay_path,
+            serde_json::to_string(&json!({
+                "models": [{
+                    "name": "OverlayModel",
+                    "provider": "openai",
+                    "api_url": "https://overlay.example/v1",
+                    "model": "gpt-overlay",
+                    "api_key": "sk-overlay-secret",
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        call(
+            &path,
+            "model/upsert",
+            json!({
+                "name": "OverlayModel-copy",
+                "copy_key_from": "OverlayModel",
+                "provider": "openai",
+                "api_url": "https://overlay.example/v1",
+                "model": "gpt-overlay-2",
+            }),
+        )
+        .unwrap();
+
+        let primary = try_load_catalog_from(&path).unwrap();
+        assert_eq!(primary.models.len(), 1);
+        assert_eq!(primary.models[0].name, "OverlayModel-copy");
+        assert_eq!(primary.models[0].api_key, "sk-overlay-secret");
+    }
+
+    /// 同时提供 `copy_key_from` 与显式 `api_key` 时，显式 `api_key` 优先。
+    #[test]
+    fn upsert_with_copy_key_from_allows_explicit_api_key_override() {
+        let (_dir, path) = catalog_path();
+        call(&path, "model/upsert", entry_json("A")).unwrap();
+
+        call(
+            &path,
+            "model/upsert",
+            json!({
+                "name": "A-copy",
+                "copy_key_from": "A",
+                "provider": "anthropic",
+                "api_url": "https://a",
+                "model": "m",
+                "api_key": "sk-explicit-override",
+            }),
+        )
+        .unwrap();
+
+        let catalog = load_catalog_from(&path);
+        let dup = catalog.models.iter().find(|m| m.name == "A-copy").unwrap();
+        assert_eq!(dup.api_key, "sk-explicit-override");
+    }
+
+    /// `copy_key_from` 源条目不存在时返回 `model_not_found` 且零写盘。
+    #[test]
+    fn upsert_with_copy_key_from_rejects_missing_source() {
+        let (_dir, path) = catalog_path();
+        call(&path, "model/upsert", entry_json("A")).unwrap();
+
+        let err = call(
+            &path,
+            "model/upsert",
+            json!({
+                "name": "Ghost-copy",
+                "copy_key_from": "Ghost",
+                "provider": "anthropic",
+                "api_url": "https://a",
+                "model": "m",
+            }),
+        )
+        .unwrap_err();
+
+        assert_eq!(err.code, RpcError::model_not_found("Ghost").code);
+        let catalog = load_catalog_from(&path);
+        assert_eq!(catalog.models.len(), 1);
+        assert_eq!(catalog.models[0].name, "A");
+    }
+
+    /// `copy_key_from` 模式下目标名与已有条目撞名：`invalid_model` 且零写盘。
+    #[test]
+    fn upsert_with_copy_key_from_rejects_duplicate_target_name() {
+        let (_dir, path) = catalog_path();
+        call(&path, "model/upsert", entry_json("A")).unwrap();
+        call(&path, "model/upsert", entry_json("B")).unwrap();
+
+        let err = call(
+            &path,
+            "model/upsert",
+            json!({
+                "name": "B",
+                "copy_key_from": "A",
+                "provider": "anthropic",
+                "api_url": "https://other",
+                "model": "m-other",
+            }),
+        )
+        .unwrap_err();
+
+        assert_eq!(err.code, RpcError::invalid_model("").code);
+        assert!(err.message.contains("already exists"));
+        let catalog = load_catalog_from(&path);
+        let b = catalog.models.iter().find(|m| m.name == "B").unwrap();
+        assert_eq!(b.api_url, "https://a");
+    }
+
+    /// `original_name` 与 `copy_key_from` 互斥：同时传入返回 `invalid_model` 且零写盘。
+    #[test]
+    fn upsert_rejects_copy_key_from_combined_with_original_name() {
+        let (_dir, path) = catalog_path();
+        call(&path, "model/upsert", entry_json("A")).unwrap();
+
+        let err = call(
+            &path,
+            "model/upsert",
+            json!({
+                "original_name": "A",
+                "copy_key_from": "A",
+                "name": "A-new",
+                "provider": "anthropic",
+                "api_url": "https://a",
+                "model": "m",
+            }),
+        )
+        .unwrap_err();
+
+        assert_eq!(err.code, RpcError::invalid_model("").code);
+        let catalog = load_catalog_from(&path);
+        assert_eq!(catalog.models.len(), 1);
+        assert_eq!(catalog.models[0].name, "A");
     }
 }
