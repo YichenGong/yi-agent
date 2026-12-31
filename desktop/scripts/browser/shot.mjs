@@ -26,6 +26,7 @@ const PAGES = {
   "session-completeness": "/scripts/browser/session-completeness.html",
   "turn-milestone-rail": "/scripts/browser/turn-milestone-rail.html",
   "runtime-settings": "/scripts/browser/runtime-settings.html",
+  "settings-dialog": "/scripts/browser/settings-dialog.html",
   "process-panel": "/scripts/browser/process-panel.html",
   workspace: "/scripts/browser/workspace.html",
   "inference-panel": "/scripts/browser/inference-panel.html",

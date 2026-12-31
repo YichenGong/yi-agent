@@ -40,6 +40,17 @@ npm run shot -- --page transcript-window --viewport 900x932,1280x800 --full-page
 | `live-stage` | `window.liveStageProbe` |
 | `turn-milestone-rail` | `window.railProbe` |
 | `workspace` | `window.workspaceProbe` |
+| `settings-dialog` | `window.probe` |
+
+`settings-dialog` 的 `probe`：`select(id)`（切设置分类：`general` / `features` /
+`runtime` / `remote` / `models` / `skills` / `mcp` / `websearch` / `kanban` / `tags` /
+`flags`）、`mobile(true|false)`（同时切 `isMobile` 与 `<html data-mobile>`）、
+`page("settings"|"pairing")`（独立配对页）、`scenario("servers"|"empty")`（SSH 列表为空
+且自动展开新增表单）、`pairing("repair"|"fresh")`、`mint()`（点「生成配对码」并等到
+二维码 `<img>` 出现）、`focus(selector)`（截输入框聚焦态）、`scrollTo(selector)`（把面板
+滚到目标卡片）、`align(selectors)`（断言若干卡片左边缘对齐，偏差 >1px 抛错）、
+`measure(selectors)`（抛出各卡片实测盒模型 JSON）、`state()`。
+主题不用探针：`--theme` 写的 `<html data-theme>` 会被 fixture 镜像进 `theme` prop。
 
 `turn-milestone-rail` 的 `railProbe`：`open()`（聚焦首个刻度触发 `onFocus` 展开浮层）、
 `close()`（失焦收起）、`click(id)`（点击浮层里某条里程碑，走真实的 `onJump` + 自动收起）、
