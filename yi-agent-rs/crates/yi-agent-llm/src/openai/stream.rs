@@ -272,10 +272,16 @@ impl FrameParser for OpenaiParser {
                     if let Some(content) = delta.get("content").and_then(Value::as_str)
                         && !content.is_empty()
                     {
+                        // 先 flush 已累积的思考块，保证 `ThinkingBlock` 严格早于正文
+                        // `TextDelta`，否则下游会把 CoT 排在回复之后。
+                        self.flush_reasoning_block(&mut events);
                         events.push(ProviderEvent::TextDelta(content.to_string()));
                     }
 
-                    if let Some(tool_calls) = delta.get("tool_calls").and_then(|t| t.as_array()) {
+                    if let Some(tool_calls) = delta.get("tool_calls").and_then(|t| t.as_array())
+                        && !tool_calls.is_empty()
+                    {
+                        self.flush_reasoning_block(&mut events);
                         for tc in tool_calls {
                             let index =
                                 tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -305,8 +311,8 @@ impl FrameParser for OpenaiParser {
                         }
                         "tool_calls" => {
                             self.stopped = true;
-                            self.finish_tool_calls(&mut events);
                             self.flush_reasoning_block(&mut events);
+                            self.finish_tool_calls(&mut events);
                             events.push(ProviderEvent::Stop {
                                 reason: StopReason::EndTurn,
                             });
@@ -841,6 +847,106 @@ mod tests {
             thinking_pos < stop_pos,
             "ThinkingBlock (idx {thinking_pos}) must be emitted before Stop (idx {stop_pos})"
         );
+        let text_pos = events
+            .iter()
+            .position(|e| matches!(e, ProviderEvent::TextDelta(t) if t == "answer"))
+            .expect("TextDelta must be present");
+        assert!(
+            thinking_pos < text_pos,
+            "ThinkingBlock (idx {thinking_pos}) must be emitted before TextDelta (idx {text_pos})"
+        );
+    }
+
+    #[tokio::test]
+    async fn thinking_block_is_flushed_before_text_delta_and_same_chunk_text() {
+        let body = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"plan \"}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"done\",\"content\":\"reply\"}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+             data: [DONE]\n\n";
+        let bytes = body.to_string().into_bytes();
+        let events: Vec<ProviderEvent> = collect_events(vec![bytes.as_slice()])
+            .await
+            .into_iter()
+            .filter_map(|r| r.ok())
+            .collect();
+
+        let last_reasoning_pos = events
+            .iter()
+            .rposition(|e| matches!(e, ProviderEvent::ReasoningDelta { .. }))
+            .expect("ReasoningDelta must be present");
+        let thinking_pos = events
+            .iter()
+            .position(
+                |e| matches!(e, ProviderEvent::ThinkingBlock { text, .. } if text == "plan done"),
+            )
+            .expect("ThinkingBlock must be present");
+        let text_pos = events
+            .iter()
+            .position(|e| matches!(e, ProviderEvent::TextDelta(t) if t == "reply"))
+            .expect("TextDelta must be present");
+        assert!(
+            last_reasoning_pos < thinking_pos && thinking_pos < text_pos,
+            "expected ReasoningDelta ({last_reasoning_pos}) < ThinkingBlock ({thinking_pos}) < TextDelta ({text_pos}): {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn thinking_block_is_flushed_before_tool_use_start() {
+        let body = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"check file\"}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n\
+             data: [DONE]\n\n";
+        let bytes = body.to_string().into_bytes();
+        let events: Vec<ProviderEvent> = collect_events(vec![bytes.as_slice()])
+            .await
+            .into_iter()
+            .filter_map(|r| r.ok())
+            .collect();
+
+        let thinking_pos = events
+            .iter()
+            .position(
+                |e| matches!(e, ProviderEvent::ThinkingBlock { text, .. } if text == "check file"),
+            )
+            .expect("ThinkingBlock must be present");
+        let tool_start_pos = events
+            .iter()
+            .position(|e| matches!(e, ProviderEvent::ToolUseStart { id, name } if id == "call_1" && name == "read"))
+            .expect("ToolUseStart must be present");
+        assert!(
+            thinking_pos < tool_start_pos,
+            "expected ThinkingBlock ({thinking_pos}) < ToolUseStart ({tool_start_pos}): {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reasoning_only_truncated_stream_still_flushes_thinking_block_before_stop() {
+        let body = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"still thinking\"}}]}\n\n\
+             data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n\
+             data: [DONE]\n\n";
+        let bytes = body.to_string().into_bytes();
+        let events: Vec<ProviderEvent> = collect_events(vec![bytes.as_slice()])
+            .await
+            .into_iter()
+            .filter_map(|r| r.ok())
+            .collect();
+
+        let thinking_pos = events
+            .iter()
+            .position(|e| matches!(e, ProviderEvent::ThinkingBlock { text, .. } if text == "still thinking"))
+            .expect("ThinkingBlock must be present");
+        let stop_pos = events
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    ProviderEvent::Stop {
+                        reason: StopReason::MaxTokens
+                    }
+                )
+            })
+            .expect("Stop(MaxTokens) must be present");
+        assert!(thinking_pos < stop_pos);
     }
 
     /// vLLM (and several other OpenAI-compatible servers) stream the chain of

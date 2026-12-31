@@ -244,6 +244,15 @@ export class Session {
    */
   private openReasoning: ReasoningItem | null = null;
 
+  /**
+   * 当前 step 中曾打开并接收过 `thread/reasoningDelta`、随后被 `agentMessage` 或
+   * `toolCall` 打断但尚未被服务端 `thinking` 项接管的本地推理块。
+   *
+   * 上游（如 Responses 网关）晚发 `ThinkingBlock` 时，用它就地认领该本地块，
+   * 避免「回复前一个本地块 + 回复后一个服务端块」的重复与乱序。
+   */
+  private unclaimedReasoning: ReasoningItem | null = null;
+
   /** 当前仍在流式接收 `thread/reasoningDelta` 的思考块 id；无进行中思考时为 `null`。 */
   get activeReasoningId(): string | null {
     return this.openReasoning?.id ?? null;
@@ -426,6 +435,7 @@ export class Session {
       this.items = [];
       this.lastServerItemId = null;
       this.openReasoning = null;
+      this.unclaimedReasoning = null;
       this.epochInvalidated = true;
       return true;
     }
@@ -720,7 +730,15 @@ export class Session {
     // 任何服务端项一旦插到推理块之后，就该由**它**来承载这一轮的正文：推理块
     // 到此为止（下一段 CoT 另起一块）。不打断的话，`reasoning[上一轮]` 会一直
     // 留在末尾，把下一轮 delta 吸进上一轮的块里。
-    this.breakReasoningRun();
+    //
+    // 例外是 `agentMessage`：它是本 step 的助手输出，会先于服务端 `thinking` 项
+    // 到达；此时不能丢掉尚未被认领的本地推理块（见 `stashReasoningRun`），否则
+    // 晚到的服务端块只能在回复之后另起一块。归位由 `thinking` 项自己完成。
+    if (item.type === "agentMessage") {
+      this.stashReasoningRun();
+    } else {
+      this.breakReasoningRun();
+    }
     let last = -1;
     for (let i = this.items.length - 1; i >= 0; i -= 1) {
       const held = this.items[i];
@@ -743,9 +761,55 @@ export class Session {
    *
    * 站在「合并成一块」的反面——它只让**连续**的 delta 合并，别的任何条目（服务端
    * 正文/工具/用户气泡，或本地 notice）落进来就断开。
+   *
+   * 同时丢弃尚未被认领的暂存块：走到这里说明已越过当前 step（新的用户气泡、
+   * 已完成的工具卡、notice、换轮……），那一块不该再被后到的服务端项认领。
    */
   private breakReasoningRun(): void {
     this.openReasoning = null;
+    this.unclaimedReasoning = null;
+  }
+
+  /**
+   * 当前 step 的助手输出（agentMessage / running toolCall）到来时断开实时推理流，
+   * 但把未接管的本地块暂存到 `unclaimedReasoning`，以便同一 step 晚到的服务端
+   * `thinking` 项能就地认领，避免回复前后各出现一块。
+   */
+  private stashReasoningRun(): void {
+    if (this.openReasoning !== null) {
+      this.unclaimedReasoning = this.openReasoning;
+      this.openReasoning = null;
+    }
+  }
+
+  /**
+   * 实时流式期间把一个没有本地块可认领的服务端 `thinking` 项归位到当前 step 的
+   * 助手输出之前。
+   *
+   * 只向前跳过末尾连续的 `agentMessage` 与仍在 `running` 的 `toolCall`：它们属于
+   * 当前 step 且由本项之前到达。遇到任何其他项（上一 step 已完成的 `toolCall`、
+   * `userMessage`、已有 `thinking`、`notice`）即停下，绝不跨 step。末尾没有本 step
+   * 的输出项时退回常规的服务端项锚定（与回放同一路径）。
+   */
+  private insertLateThinkingBeforeCurrentStep(item: Item): void {
+    let insertAt = this.items.length;
+    while (insertAt > 0) {
+      const prev = this.items[insertAt - 1];
+      if (
+        prev.type === "agentMessage" ||
+        (prev.type === "toolCall" && prev.status === "running")
+      ) {
+        insertAt -= 1;
+      } else {
+        break;
+      }
+    }
+    if (insertAt < this.items.length) {
+      this.items.splice(insertAt, 0, item);
+      this.structuralVersion += 1;
+    } else {
+      this.insertAfterLastServerItem(item);
+    }
   }
 
   /**
@@ -1140,8 +1204,37 @@ export class Session {
             break;
           }
         }
+        // 本 step 的助手输出（agentMessage / running toolCall）已把本地推理块打断，
+        // 但块还在原槽位上：服务端 `thinking` 项晚到时就地认领它（位置不变、换成
+        // 服务端项），而不是在回复之后另起一块（否则回复前后各一块）。
+        //
+        // 只在非回放期认领：回放期的服务端落盘顺序是权威，不做猜测。
+        if (
+          item.type === "thinking" &&
+          this.replayIds === null &&
+          this.unclaimedReasoning &&
+          this.items.findIndex((i) => i.id === item.id) < 0
+        ) {
+          const held = this.items.findIndex((i) => i.id === this.unclaimedReasoning!.id);
+          this.unclaimedReasoning = null;
+          if (held >= 0) {
+            this.items[held] = Session.mergeThinkingText(this.items[held], item);
+            this.structuralVersion += 1;
+            this.lastServerItemId = item.id;
+            break;
+          }
+        }
         // 任何服务端项都断开推理块的合并运行：正文/工具/用户气泡一到，当前块结束。
-        this.breakReasoningRun();
+        // 当前 step 的助手输出只把本地块「暂存」起来供上面认领；其余项（用户气泡、
+        // 已完成的工具卡、换轮……）意味着已越过本 step，暂存块一并丢弃。
+        if (
+          item.type === "agentMessage" ||
+          (item.type === "toolCall" && item.status === "running")
+        ) {
+          this.stashReasoningRun();
+        } else {
+          this.breakReasoningRun();
+        }
         const index = this.items.findIndex((i) => i.id === item.id);
         if (index >= 0) {
           this.items[index] = Session.mergeThinkingText(this.items[index], item);
@@ -1161,9 +1254,15 @@ export class Session {
           // (否则同一轮的 agent 回复会排到用户气泡前面)。
           this.insertAfterLastServerItem(item);
         } else if (item.type === "thinking") {
-          // 回放/未接管的服务端思考条目:与其他服务端项同样锚定在最后一个服务端项
-          // 之后——它必须停在自己那一轮的答案之前(design §6.1 位于正文之前)。
-          this.insertAfterLastServerItem(item);
+          // 回放/未接管的服务端思考条目：实时流式期归位到当前 step 的助手输出
+          // 之前（它必须停在自己那一轮的答案之前，design §6.1 位于正文之前）；
+          // 历史回放期尊重服务端落盘顺序，与其他服务端项同样锚定在最后一个
+          // 服务端项之后。
+          if (this.replayIds === null) {
+            this.insertLateThinkingBeforeCurrentStep(item);
+          } else {
+            this.insertAfterLastServerItem(item);
+          }
         } else {
           this.items.push(item);
         }
@@ -1193,8 +1292,9 @@ export class Session {
         if (this.replayIds !== null) this.replayIds.add(item_id);
         this.lastServerItemId = item_id;
         // 正文增量同样打断推理块：一旦 agent 文本开始流，当前 CoT 块就结束了，
-        // 块不会因此移位（正文会插到它之后）。
-        this.breakReasoningRun();
+        // 块不会因此移位（正文会插到它之后）。暂存而非丢弃该块，以便同一 step
+        // 晚到的服务端 `thinking` 项仍能就地认领它。
+        this.stashReasoningRun();
         const index = this.indexOfItem(item_id);
         if (index < 0) {
           this.insertAfterLastServerItem({ type: "agentMessage", id: item_id, text: delta });
@@ -1239,6 +1339,9 @@ export class Session {
         } else {
           const block: ReasoningItem = { type: "reasoning", id: nextLocalId(), text };
           this.openReasoning = block;
+          // 新块出现即代表又开始了新一轮推理：上一块（即便还暂存着未认领）
+          // 不再是被晚到服务端项认领的对象。
+          this.unclaimedReasoning = null;
           this.items.push(block);
         }
         visible = true;

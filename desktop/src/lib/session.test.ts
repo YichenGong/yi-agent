@@ -2552,3 +2552,174 @@ describe("adoptReadItems turnTimings wiring", () => {
     expect(v.session.turnTimings.size).toBe(0);
   });
 });
+
+describe("late thinking ordering", () => {
+  it("claims stashed local reasoning block when server thinking arrives after agentMessage", () => {
+    const s = new Session();
+    s.apply({
+      method: "item/completed",
+      params: { thread_id: "t", item: { type: "userMessage", id: "u1", text: "hi" } },
+    });
+    s.apply({
+      method: "thread/reasoningDelta",
+      params: { thread_id: "t", text: "thinking...", kind: "Content" },
+    });
+    s.apply({
+      method: "item/started",
+      params: { thread_id: "t", item: { type: "agentMessage", id: "a1", text: "" } },
+    });
+    s.apply({
+      method: "item/delta",
+      params: { thread_id: "t", item_id: "a1", delta: "answer" },
+    });
+    s.apply({
+      method: "item/started",
+      params: {
+        thread_id: "t",
+        item: { type: "thinking", id: "th1", text: "thinking...", redacted: false },
+      },
+    });
+    s.apply({
+      method: "item/completed",
+      params: {
+        thread_id: "t",
+        item: { type: "thinking", id: "th1", text: "thinking...", redacted: false },
+      },
+    });
+
+    expect(s.items.map((i) => `${i.type}:${i.id}`)).toEqual([
+      "userMessage:u1",
+      "thinking:th1",
+      "agentMessage:a1",
+    ]);
+  });
+
+  it("places late thinking without deltas before current-step agentMessage and running toolCall", () => {
+    const s = new Session();
+    s.apply({
+      method: "item/completed",
+      params: { thread_id: "t", item: { type: "userMessage", id: "u1", text: "check" } },
+    });
+    s.apply({
+      method: "item/started",
+      params: { thread_id: "t", item: { type: "agentMessage", id: "a1", text: "" } },
+    });
+    s.apply({
+      method: "item/delta",
+      params: { thread_id: "t", item_id: "a1", delta: "reading..." },
+    });
+    s.apply({
+      method: "item/completed",
+      params: { thread_id: "t", item: { type: "agentMessage", id: "a1", text: "reading..." } },
+    });
+    s.apply({
+      method: "item/started",
+      params: {
+        thread_id: "t",
+        item: { type: "toolCall", id: "tc1", call_id: "c1", name: "read", input: {}, status: "running" },
+      },
+    });
+    s.apply({
+      method: "item/started",
+      params: {
+        thread_id: "t",
+        item: { type: "thinking", id: "th1", text: "plan", redacted: false },
+      },
+    });
+    s.apply({
+      method: "item/completed",
+      params: {
+        thread_id: "t",
+        item: { type: "thinking", id: "th1", text: "plan", redacted: false },
+      },
+    });
+
+    expect(s.items.map((i) => `${i.type}:${i.id}`)).toEqual([
+      "userMessage:u1",
+      "thinking:th1",
+      "agentMessage:a1",
+      "toolCall:tc1",
+    ]);
+  });
+
+  it("does not move step-2 late thinking across step-1 completed toolCall", () => {
+    const s = new Session();
+    s.apply({
+      method: "item/completed",
+      params: { thread_id: "t", item: { type: "userMessage", id: "u1", text: "multi" } },
+    });
+    s.apply({
+      method: "item/completed",
+      params: { thread_id: "t", item: { type: "thinking", id: "th1", text: "s1", redacted: false } },
+    });
+    s.apply({
+      method: "item/completed",
+      params: { thread_id: "t", item: { type: "agentMessage", id: "a1", text: "step 1" } },
+    });
+    s.apply({
+      method: "item/completed",
+      params: {
+        thread_id: "t",
+        item: {
+          type: "toolCall",
+          id: "tc1",
+          call_id: "c1",
+          name: "read",
+          input: {},
+          status: "completed",
+          result: "ok",
+        },
+      },
+    });
+    // Step 2: agentMessage + running toolCall arrive before thinking
+    s.apply({
+      method: "item/completed",
+      params: { thread_id: "t", item: { type: "agentMessage", id: "a2", text: "step 2" } },
+    });
+    s.apply({
+      method: "item/started",
+      params: {
+        thread_id: "t",
+        item: { type: "toolCall", id: "tc2", call_id: "c2", name: "grep", input: {}, status: "running" },
+      },
+    });
+    s.apply({
+      method: "item/completed",
+      params: { thread_id: "t", item: { type: "thinking", id: "th2", text: "s2", redacted: false } },
+    });
+
+    expect(s.items.map((i) => `${i.type}:${i.id}`)).toEqual([
+      "userMessage:u1",
+      "thinking:th1",
+      "agentMessage:a1",
+      "toolCall:tc1",
+      "thinking:th2",
+      "agentMessage:a2",
+      "toolCall:tc2",
+    ]);
+  });
+
+  it("preserves server order during history replay", () => {
+    const s = new Session();
+    s.beginReplay();
+    s.apply({
+      method: "item/completed",
+      params: { thread_id: "t", item: { type: "userMessage", id: "u1", text: "old" } },
+    });
+    s.apply({
+      method: "item/completed",
+      params: { thread_id: "t", item: { type: "agentMessage", id: "a1", text: "reply" } },
+    });
+    s.apply({
+      method: "item/completed",
+      params: { thread_id: "t", item: { type: "thinking", id: "th1", text: "old cot", redacted: false } },
+    });
+    s.endReplay();
+
+    expect(s.items.map((i) => `${i.type}:${i.id}`)).toEqual([
+      "userMessage:u1",
+      "agentMessage:a1",
+      "thinking:th1",
+    ]);
+  });
+});
