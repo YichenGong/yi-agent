@@ -2011,17 +2011,12 @@ async fn wait_for_worker_recovering(
     ctx: &RunContext<'_>,
     turn: u32,
     attempt: u16,
-    max: u16,
+    delay: std::time::Duration,
+    waited: std::time::Duration,
     retry_after_secs: Option<u64>,
     policy: &RetryPolicy,
 ) -> RetryWait {
-    let delay = worker_recovering_delay(
-        attempt,
-        &policy.worker_recovering_backoff_secs,
-        policy.worker_recovering_max_delay_secs,
-        retry_after_secs,
-        worker_recovering_jitter(),
-    );
+    let max = policy.worker_recovering_retries;
     tracing::warn!(
         turn,
         worker_recovering = true,
@@ -2029,6 +2024,8 @@ async fn wait_for_worker_recovering(
         max,
         delay_ms = delay.as_millis() as u64,
         delay_secs = delay.as_secs(),
+        waited_ms = waited.as_millis() as u64,
+        max_total_wait_secs = policy.worker_recovering_max_total_wait_secs,
         retry_after_secs = ?retry_after_secs,
         "provider is recovering a worker; retrying after dedicated backoff"
     );
@@ -2992,6 +2989,7 @@ async fn think_phase(
     // `worker_recovering` (gateway 503 / SSE code) has its own budget so a
     // restarting worker never burns the shared stall/provider-error retries.
     let mut worker_recovering_retries: u16 = 0;
+    let mut worker_recovering_waited = std::time::Duration::ZERO;
     // Time-resilience corrective retries (guard trip / malformed tool output).
     let mut corrective_retries: u16 = 0;
     // A short `invalid_model_tool_output` stream gets one plain retry before
@@ -3066,25 +3064,39 @@ async fn think_phase(
                 // keeps the original operation snapshot.
                 drop(lease);
 
-                // 1. `worker_recovering`: dedicated budget, never touches
-                //    `stall_retries`.
+                // 1. `worker_recovering`: dedicated budget (count + cumulative
+                //    wait cap), never touches `stall_retries`.
                 if let StreamEnd::Failed(ProviderError::WorkerRecovering {
                     retry_after_secs, ..
                 }) = &attempt.end
-                    && worker_recovering_retries < policy.worker_recovering_retries
+                    && let Some(delay) = worker_recovering_next_delay(
+                        worker_recovering_retries.saturating_add(1),
+                        policy.worker_recovering_retries,
+                        worker_recovering_waited,
+                        &policy.worker_recovering_backoff_secs,
+                        policy.worker_recovering_max_delay_secs,
+                        policy.worker_recovering_max_total_wait_secs,
+                        *retry_after_secs,
+                        worker_recovering_jitter(),
+                    )
                 {
                     worker_recovering_retries += 1;
                     match wait_for_worker_recovering(
                         ctx,
                         turn,
                         worker_recovering_retries,
-                        policy.worker_recovering_retries,
+                        delay,
+                        worker_recovering_waited,
                         *retry_after_secs,
                         &policy,
                     )
                     .await
                     {
-                        RetryWait::Retry => continue,
+                        RetryWait::Retry => {
+                            worker_recovering_waited =
+                                worker_recovering_waited.saturating_add(delay);
+                            continue;
+                        }
                         RetryWait::Stopped => return ThinkOutcome::Stopped,
                     }
                 }
@@ -3181,7 +3193,16 @@ async fn think_phase(
                 if let ProviderError::WorkerRecovering {
                     retry_after_secs, ..
                 } = &error
-                    && worker_recovering_retries < policy.worker_recovering_retries
+                    && let Some(delay) = worker_recovering_next_delay(
+                        worker_recovering_retries.saturating_add(1),
+                        policy.worker_recovering_retries,
+                        worker_recovering_waited,
+                        &policy.worker_recovering_backoff_secs,
+                        policy.worker_recovering_max_delay_secs,
+                        policy.worker_recovering_max_total_wait_secs,
+                        *retry_after_secs,
+                        worker_recovering_jitter(),
+                    )
                 {
                     drop(lease);
                     worker_recovering_retries += 1;
@@ -3189,13 +3210,18 @@ async fn think_phase(
                         ctx,
                         turn,
                         worker_recovering_retries,
-                        policy.worker_recovering_retries,
+                        delay,
+                        worker_recovering_waited,
                         *retry_after_secs,
                         &policy,
                     )
                     .await
                     {
-                        RetryWait::Retry => continue,
+                        RetryWait::Retry => {
+                            worker_recovering_waited =
+                                worker_recovering_waited.saturating_add(delay);
+                            continue;
+                        }
                         RetryWait::Stopped => return ThinkOutcome::Stopped,
                     }
                 }
@@ -13321,6 +13347,117 @@ mod tests {
                 .iter()
                 .any(|m| matches!(m.role, Role::Assistant)),
             "a failed stream must not commit a partial assistant message"
+        );
+    }
+
+    /// When `worker_recovering_max_total_wait_secs` is `0`, `think_phase`
+    /// terminates immediately without emitting `ProviderRetry` or consuming
+    /// the shared `stall_retries` budget.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn worker_recovering_zero_total_wait_budget_terminates_immediately() {
+        let worker_error = || ProviderError::WorkerRecovering {
+            retry_after_secs: Some(5),
+            message: "503: worker_recovering".into(),
+        };
+        let provider = Arc::new(ScriptedResultProvider::new(vec![
+            Err(worker_error()),
+            Ok(vec![
+                ProviderEvent::TextDelta("should-not-run".into()),
+                ProviderEvent::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ]),
+        ]));
+        let calls = provider.clone();
+        let config = AgentConfig {
+            worker_recovering_retries: 10,
+            worker_recovering_backoff_secs: vec![0],
+            worker_recovering_max_total_wait_secs: 0,
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(provider, Arc::new(ToolRegistry::new()), config);
+
+        let events = collect_events_async(agent.run("hi".into()).await.unwrap()).await;
+
+        assert_eq!(calls.calls(), 1, "no retry when total wait budget is 0s");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::ProviderRetry { .. })),
+            "must not announce ProviderRetry when total wait budget is 0s: {events:?}"
+        );
+        assert!(
+            matches!(
+                events.last(),
+                Some(AgentEvent::Error(AgentError::Provider(
+                    ProviderError::WorkerRecovering { .. }
+                )))
+            ),
+            "must terminate with the original WorkerRecovering error: {events:?}"
+        );
+    }
+
+    /// Once cumulative `worker_recovering` sleep reaches
+    /// `worker_recovering_max_total_wait_secs`, further `WorkerRecovering`
+    /// failures (whether pre-stream or mid-stream) terminate immediately even
+    /// when `worker_recovering_retries` still has remaining count.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn worker_recovering_total_wait_cap_stops_retries_before_count_limit() {
+        let worker_error = || ProviderError::WorkerRecovering {
+            retry_after_secs: Some(5),
+            message: "503: worker_recovering".into(),
+        };
+        let provider = Arc::new(ScriptedResultProvider::new(vec![
+            // Attempt 1: pre-stream 503 — clamped to max_total_wait_secs (1s).
+            Err(worker_error()),
+            // Attempt 2: mid-stream 503 — cumulative wait is now 1s == cap,
+            // so this must terminate immediately.
+            Ok(vec![ProviderEvent::StreamError(worker_error())]),
+            // Never reached.
+            Ok(vec![
+                ProviderEvent::TextDelta("should-not-run".into()),
+                ProviderEvent::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ]),
+        ]));
+        let calls = provider.clone();
+        let config = AgentConfig {
+            worker_recovering_retries: 10,
+            worker_recovering_backoff_secs: vec![5, 10, 15],
+            worker_recovering_max_delay_secs: 60,
+            worker_recovering_max_total_wait_secs: 1,
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(provider, Arc::new(ToolRegistry::new()), config);
+
+        let events = collect_events_async(agent.run("hi".into()).await.unwrap()).await;
+
+        assert_eq!(
+            calls.calls(),
+            2,
+            "1 clamped retry then terminal once total wait budget is exhausted"
+        );
+        let retries: Vec<(u16, u16)> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ProviderRetry { attempt, max, .. } => Some((*attempt, *max)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            retries,
+            vec![(1, 10)],
+            "only one retry before 1s total wait budget runs out: {retries:?}"
+        );
+        assert!(
+            matches!(
+                events.last(),
+                Some(AgentEvent::Error(AgentError::Provider(
+                    ProviderError::WorkerRecovering { .. }
+                )))
+            ),
+            "must terminate with WorkerRecovering once total wait cap is hit: {events:?}"
         );
     }
 
