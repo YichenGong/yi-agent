@@ -1206,29 +1206,35 @@ describe("useDraftThreadLifecycle remote slots", () => {
 });
 
 describe("useDraftThreadLifecycle remote slot routing fixes", () => {
-  it("browseDraftWorkspace asks ensureDraftCwd for the draft's own slot", async () => {
+  it("browseDraftWorkspace always browses the local folder picker and returns the draft to local", async () => {
     const h = makeHarness({
-      slot: LOCAL_SLOT,
+      slot: "remote-a",
+      workspaces: [{ path: "/local-proj", exists: true }],
       initialDraft: {
         slot: "remote-a",
         cwd: "/srv/old",
         mode: "normal",
         modelRef: null,
         reasoningEffort: null,
-        text: "",
+        text: "keep me",
         links: [],
       },
     });
-    h.ensureDraftCwd.mockResolvedValueOnce("/srv/new");
+    h.ensureDraftCwd.mockResolvedValueOnce("/local/picked");
     const { result } = renderHook(() => useDraftThreadLifecycle(h.deps));
 
     act(() => result.current.browseDraftWorkspace());
     await flush();
 
-    expect(h.ensureDraftCwd).toHaveBeenCalledWith("remote-a");
-    expect(h.draftThreadRef.current).toMatchObject({ slot: "remote-a", cwd: "/srv/new" });
-    expect(readDefaults("remote-a")).toMatchObject({ cwd: "/srv/new" });
-    expect(readDefaults(LOCAL_SLOT)).toBeNull();
+    expect(h.ensureDraftCwd).toHaveBeenCalledWith(LOCAL_SLOT);
+    expect(h.focusSlot).toHaveBeenCalledWith(LOCAL_SLOT);
+    expect(h.draftThreadRef.current).toMatchObject({
+      slot: LOCAL_SLOT,
+      cwd: "/local/picked",
+      text: "keep me",
+    });
+    expect(readDefaults(LOCAL_SLOT)).toMatchObject({ cwd: "/local/picked" });
+    expect(readDefaults("remote-a")).toBeNull();
   });
 
   it("enterDraftThread without slot does not reuse a draft belonging to another slot", () => {

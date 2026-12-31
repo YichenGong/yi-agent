@@ -822,4 +822,27 @@ describe("useThreadMutations slot routing fixes", () => {
     });
     expect(remoteRequests).toEqual([]);
   });
+
+  it("passes LOCAL_SLOT to onWorkspaceBrowsed when the local picker confirms while a remote slot is active", async () => {
+    const registry = new ClientRegistry<RpcClient>();
+    const onWorkspaceBrowsed = vi.fn();
+    const deps = makeDeps({
+      activeSlotRef: { current: "gpu-1" },
+      remotePickerSlotRef: { current: LOCAL_SLOT },
+      onWorkspaceBrowsed,
+    });
+    deps.registryRef.current = registry;
+    registry.put(LOCAL_SLOT, deps.clientRef.current as RpcClient);
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    await act(async () => {
+      await result.current.selectRemoteDir("/local/picked");
+    });
+
+    expect(requestSpy(deps)).toHaveBeenCalledWith("workspace/add", {
+      path: "/local/picked",
+    });
+    expect(deps.sess.refreshWorkspaces).toHaveBeenCalledWith(LOCAL_SLOT);
+    expect(onWorkspaceBrowsed).toHaveBeenCalledWith("/local/picked", LOCAL_SLOT);
+  });
 });

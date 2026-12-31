@@ -338,19 +338,17 @@ export function useDraftThreadLifecycle({
   };
 
   /**
-   * 草稿态从 WorkspaceBubble 浏览目录或提交时补 cwd：走目录选择（本机原生 /
-   * 远端 picker），选中后加入工作区、刷新列表并更新草稿。
+   * 草稿态从 WorkspaceBubble 的「浏览本地文件夹…」补 cwd：固定走本机槽位
+   * 的目录选择（原生对话框 / 本地 `RemoteDirPicker`），选中后加入本机工作区、
+   * 刷新列表并让草稿回到本机槽位（spec §6.1）。
+   *
+   * 远端服务器的浏览由 `WorkspaceBubble` 的 `onBrowseRemoteServer` 另行路由；
+   * 草稿提交时若缺目录则走 `ensureDraftCwd(draftSlot)`（`useComposerActions`）。
    */
   const browseDraftWorkspace = (): void => {
-    // 草稿在哪个槽位，目录选择就面向哪个槽位：本机草稿不能因活动槽位在远端
-    // 而弹出那台服务器的 `RemoteDirPicker`。
-    const slot =
-      draftThreadRef.current !== null
-        ? draftSlot(draftThreadRef.current)
-        : activeSlotRef.current;
-    void ensureDraftCwdRef.current(slot).then((picked) => {
+    void ensureDraftCwdRef.current(LOCAL_SLOT).then((picked) => {
       if (picked === null) return;
-      changeDraftWorkspace(picked, slot);
+      changeDraftWorkspace(picked, LOCAL_SLOT);
     });
   };
 

@@ -15317,6 +15317,38 @@ describe("App unified sidebar review fixes", () => {
     expect(within(bubble).getByRole("button").getAttribute("title")).toBe(LOCAL_PATH);
   });
 
+  it("routes WorkspaceBubble local browse to the local slot from a remote draft", async () => {
+    state.remote.enabled = true;
+    state.remote.servers = [{ ...GPU, workspaces: [REMOTE_PATH] }];
+    await ready();
+    const row = await waitRow();
+
+    fireEvent.contextMenu(row);
+    fireEvent.click(document.querySelector("[data-remote-menu-new]")!);
+    await waitFor(() => expect(document.querySelector('[data-remote-badge="构建机"]')).not.toBeNull());
+
+    const bubble = await screen.findByTestId("workspace-bubble");
+    fireEvent.click(within(bubble).getByRole("button"));
+    state.picks = ["/local-browse"];
+    fireEvent.click(await screen.findByRole("menuitem", { name: "浏览其他文件夹…" }));
+
+    await waitFor(() =>
+      expect(clients[0].requests).toContainEqual({
+        method: "workspace/add",
+        params: { path: "/local-browse" },
+      }),
+    );
+    await waitFor(() => expect(document.querySelector("[data-remote-badge]")).toBeNull());
+    await waitFor(() =>
+      expect(
+        JSON.parse(localStorage.getItem("yi-agent.newThreadDefaults:local") ?? "{}").cwd,
+      ).toBe("/local-browse"),
+    );
+    expect(
+      clients.slice(1).every((c) => !c.requests.some((r) => r.method === "workspace/add")),
+    ).toBe(true);
+  });
+
   it("routes local sidebar new/remove/browse to the local slot while a remote slot is active", async () => {
     state.remote.enabled = true;
     state.remote.servers = [{ ...GPU, workspaces: [REMOTE_PATH] }];

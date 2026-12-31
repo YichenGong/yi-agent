@@ -597,7 +597,9 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     } else {
       await sess.refreshWorkspaces(slot);
     }
-    const slotArg = isRemote ? slot : undefined;
+    // 本机槽位的选择要显式带槽位：活动槽位可能是远端服务器，`undefined` 会让
+    // `adoptBrowsedWorkspace` 回落到活动（远端）槽位。
+    const slotArg = isRemote || slot !== activeSlotRef.current ? slot : undefined;
     // 草稿提交在等目录：把选中路径交回调用方，不在此处另起草稿/会话。
     const resolver = pendingDirPickRef.current;
     if (resolver) {
