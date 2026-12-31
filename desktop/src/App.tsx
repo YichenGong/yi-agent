@@ -3229,11 +3229,18 @@ export default function App() {
    */
   const selectThreadBaseRef = useRef(selectThreadBase);
   selectThreadBaseRef.current = selectThreadBase;
+  // 单调序号：每次槽位感知选择（含同槽直通）都自增。三个导航信号快照判不出
+  // 「两次点击落在同一个正在建连的槽位上」——它们等的是同一个去重后的建连
+  // promise，先发起的旧点击会先恢复并通过快照检查，从而盖掉后点的目标。序号
+  // 保证只有最后一次点击能落地；建连本身仍共享，失败时不提前推进
+  // `selectionRevision`，不会干扰当前线程上在途的导航。
+  const selectSeqRef = useRef(0);
   const selectThread = useCallback(
     async (
       id: string,
       opts?: SelectThreadOptions & { slot?: Slot },
     ): Promise<Awaited<ReturnType<typeof selectThreadBase>>> => {
+      const seq = ++selectSeqRef.current;
       const slot = opts?.slot;
       if (slot === undefined || slot === activeSlotRef.current) {
         return selectThreadBaseRef.current(id, opts);
@@ -3244,6 +3251,7 @@ export default function App() {
       const client = await ensureSlotConnected(slot);
       if (client === null) return "unknown";
       if (
+        selectSeqRef.current !== seq ||
         selectionRevision.current !== originRevision ||
         activeSlotRef.current !== originSlot ||
         store.currentId !== originThread

@@ -12631,6 +12631,47 @@ describe("App 远端槽位隐式路由接线", () => {
     expect(remote.requests.some((r) => r.method === "thread/resume")).toBe(false);
   });
 
+  it("lets the latest overlapping cross-slot selectThread win on the same connecting slot", async () => {
+    state.remote.enabled = true;
+    state.remote.servers = [GPU];
+    state.threads = [
+      { thread_id: "r1", title: "remote one", permission_mode: "normal" },
+      { thread_id: "r2", title: "remote two", permission_mode: "normal" },
+    ];
+    let release!: () => void;
+    state.remote.connectGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await ready();
+    await waitFor(() => expect(selectionCapture.selectThread).not.toBeNull());
+
+    // 两次点击落在同一台正在建连的服务器上：它们共享同一个去重后的建连
+    // promise。先发起的旧请求不能在后点的那次之前落地。
+    let first!: Promise<unknown>;
+    let second!: Promise<unknown>;
+    act(() => {
+      first = selectionCapture.selectThread!("r1", { slot: "gpu-1" });
+      second = selectionCapture.selectThread!("r2", { slot: "gpu-1" });
+    });
+    await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
+
+    let firstOutcome: unknown;
+    let secondOutcome: unknown;
+    await act(async () => {
+      release();
+      [firstOutcome, secondOutcome] = await Promise.all([first, second]);
+    });
+
+    expect(firstOutcome).toBe("unknown");
+    expect(secondOutcome).not.toBe("unknown");
+    expect(document.querySelector("[data-remote-badge]")).not.toBeNull();
+    const selectedRows = () =>
+      [...document.querySelectorAll("[data-thread-row]")]
+        .filter((e) => e.getAttribute("aria-current") === "true")
+        .map((e) => e.getAttribute("data-thread-row"));
+    expect(selectedRows()).toEqual(["r2"]);
+  });
+
   it("writes a global preference to the local sidecar even on a remote slot", async () => {
     // 主题/字号属于**这台电脑**。切到远端之后若用活动槽位的连接去写，写进去的
     // 就是构建机的 preferences.json——用户在本机调主题，结果改的是别人机器。
