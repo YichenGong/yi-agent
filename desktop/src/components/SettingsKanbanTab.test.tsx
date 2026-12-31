@@ -246,11 +246,37 @@ describe("SettingsKanbanTab", () => {
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("读取看板并发设置失败");
     expect(alert.textContent).not.toContain("Error: ");
+    // 读取失败也是错误态：横幅必须用语义危险色。
+    expect(alert.className).toContain("text-trace-danger");
 
     expect(screen.queryByLabelText("默认并发数")).toBeNull();
     expect(screen.queryByRole("button", { name: "保存" })).toBeNull();
     expect(screen.queryByText("当前生效上限")).toBeNull();
     expect(screen.getByRole("button", { name: "重新读取" })).toBeTruthy();
+  });
+
+  it("renders cards with surface elevation and semantic error banner", async () => {
+    // 卡片底色用 `bg-surface/55`（SettingsSection）才能从 `bg-panel` 弹窗里浮起来；
+    // 错误横幅走 `SettingsBanner tone="danger"`，即 `text-trace-danger`。
+    // 沿用既有「读取失败」用例的 mock 写法：首次读成功，刷新时再失败。
+    const call = vi
+      .fn()
+      .mockResolvedValueOnce(makeSettings({ effective_limit: 5, running_sessions: 2 }))
+      .mockRejectedValueOnce(new Error("daemon 未就绪"));
+
+    const view = render(<SettingsKanbanTab call={call} />);
+    await screen.findByText("当前生效上限");
+
+    const liveCard = view.container.querySelector<HTMLElement>(
+      '[data-settings-section="kanban-live"]',
+    );
+    expect(liveCard?.innerHTML).toContain("bg-surface/55");
+
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe("刷新负载失败：daemon 未就绪");
+    expect(alert.className).toContain("text-trace-danger");
   });
 
   it("reseeds the form from the server values when retrying after a failed load", async () => {

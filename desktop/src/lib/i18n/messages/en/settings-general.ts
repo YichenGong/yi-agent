@@ -1,6 +1,7 @@
 import type { zhSettingsGeneral } from "../zh/settings-general";
 
 export const enSettingsGeneral: Record<keyof typeof zhSettingsGeneral, string> = {
+  "settings.general.appearance": "Appearance",
   "settings.general.theme": "Theme",
   "settings.general.theme.auto": "System",
   "settings.general.theme.dark": "Dark",

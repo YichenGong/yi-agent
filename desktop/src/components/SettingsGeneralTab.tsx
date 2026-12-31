@@ -3,6 +3,12 @@ import { FONT_SCALES, type FontScale } from "../lib/fontScale";
 import type { Language } from "../lib/language";
 import { useI18n, type MessageKey } from "../lib/i18n";
 import { formatAppVersion } from "../lib/appVersion";
+import {
+  SettingsPageContainer,
+  SettingsRow,
+  SettingsSection,
+  SettingsSegmentedControl,
+} from "./settings/SettingsPrimitives";
 
 // 顺序即优先级：默认档排最前，用户第一眼看到的就是自己现在的状态。
 const THEME_CHOICES: Array<{ value: Theme; key: MessageKey }> = [
@@ -39,6 +45,9 @@ const LANGUAGE_CHOICES: readonly LanguageChoice[] = [
  * 字号与语言都是**可选能力**：宿主没装（例如老壳）时对应小节整段不渲染，
  * 而不是渲染一组点了没反应的按钮。既有只传主题的调用方因此不受影响。
  * 版本号同理：宿主没给（或给了空白）时「关于」小节整段不渲染。
+ *
+ * 布局走 `settings/SettingsPrimitives`：外观（主题 + 字号）、语言、关于三张卡片，
+ * 分段控件统一用 `SettingsSegmentedControl`（保留逐按钮的 `aria-pressed`）。
  */
 export function SettingsGeneralTab({
   theme,
@@ -53,7 +62,7 @@ export function SettingsGeneralTab({
   theme: Theme;
   onThemeChange: (theme: Theme) => void;
   /**
-   * 当前字号档位。缺省 `undefined` 表示宿主没提供该能力——此时不渲染这一节。
+   * 当前字号档位。缺省 `undefined` 表示宿主没提供该能力——此时不渲染这一档。
    */
   fontScale?: FontScale;
   onFontScaleChange?: (scale: FontScale) => void;
@@ -71,116 +80,67 @@ export function SettingsGeneralTab({
   const showLanguage = language !== undefined && onLanguageChange !== undefined;
   const formattedVersion = formatAppVersion(appVersion);
   return (
-    <section className="p-5">
+    <SettingsPageContainer dataPage="general">
       {/* `data-settings-section` 是给测试定位用的锚点：页面上有多处同名按钮
-          （主题与语言都叫「跟随系统」），按文字查会撞车。外层 section 不带它——
-          带了就会把后面几节的按钮也圈进来。 */}
-      <div data-settings-section="theme">
-        <h2 className="text-sm font-medium text-fg">
-          {t("settings.general.theme")}
-        </h2>
-        <div className="mt-3 inline-flex rounded-md border border-line overflow-hidden">
-          {THEME_CHOICES.map((c) => {
-            const active = c.value === theme;
-            return (
-              <button
-                key={c.value}
-                type="button"
-                aria-pressed={active}
-                onClick={() => onThemeChange(c.value)}
-                className={`px-4 py-1.5 text-sm ${
-                  active
-                    ? "bg-raised text-fg"
-                    : "text-fg-muted hover:bg-raised/50"
-                }`}
-              >
-                {t(c.key)}
-              </button>
-            );
-          })}
-        </div>
-        <p className="mt-4 text-xs text-fg-subtle">
-          {t("settings.general.theme.hint")}
-        </p>
-      </div>
-      {showFontScale && (
-        <div
-          data-settings-section="font-size"
-          className="mt-8 border-t border-line pt-6"
+          （主题与语言都叫「跟随系统」），按文字查会撞车。 */}
+      <SettingsSection
+        dataSection="theme"
+        title={t("settings.general.appearance")}
+        bodyClassName="divide-y divide-line"
+      >
+        <SettingsRow
+          label={t("settings.general.theme")}
+          description={t("settings.general.theme.hint")}
         >
-          <h2 className="text-sm font-medium text-fg">
-            {t("settings.general.fontSize")}
-          </h2>
-          <div className="mt-3 inline-flex rounded-md border border-line overflow-hidden">
-            {FONT_SCALES.map((c) => {
-              const active = c.value === fontScale;
-              return (
-                <button
-                  key={c.value}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => onFontScaleChange(c.value)}
-                  className={`px-4 py-1.5 text-sm ${
-                    active
-                      ? "bg-raised text-fg"
-                      : "text-fg-muted hover:bg-raised/50"
-                  }`}
-                >
-                  {t(FONT_SIZE_KEYS[c.value])}
-                </button>
-              );
-            })}
-          </div>
-          <p className="mt-4 text-xs text-fg-subtle">
-            {t("settings.general.fontSize.hint")}
-          </p>
-        </div>
-      )}
+          <SettingsSegmentedControl
+            value={theme}
+            ariaLabel={t("settings.general.theme")}
+            options={THEME_CHOICES.map((c) => ({ value: c.value, label: t(c.key) }))}
+            onChange={onThemeChange}
+          />
+        </SettingsRow>
+        {showFontScale && (
+          <SettingsRow
+            label={t("settings.general.fontSize")}
+            description={t("settings.general.fontSize.hint")}
+          >
+            <SettingsSegmentedControl
+              value={fontScale}
+              ariaLabel={t("settings.general.fontSize")}
+              options={FONT_SCALES.map((c) => ({
+                value: c.value,
+                label: t(FONT_SIZE_KEYS[c.value]),
+              }))}
+              onChange={onFontScaleChange}
+            />
+          </SettingsRow>
+        )}
+      </SettingsSection>
       {showLanguage && (
-        <div
-          data-settings-section="language"
-          className="mt-8 border-t border-line pt-6"
+        <SettingsSection
+          dataSection="language"
+          title={t("settings.general.language")}
+          description={t("settings.general.language.hint")}
         >
-          <h2 className="text-sm font-medium text-fg">
-            {t("settings.general.language")}
-          </h2>
-          <div className="mt-3 inline-flex rounded-md border border-line overflow-hidden">
-            {LANGUAGE_CHOICES.map((c) => {
-              const active = c.value === language;
-              return (
-                <button
-                  key={c.value}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => onLanguageChange(c.value)}
-                  className={`px-4 py-1.5 text-sm ${
-                    active
-                      ? "bg-raised text-fg"
-                      : "text-fg-muted hover:bg-raised/50"
-                  }`}
-                >
-                  {"key" in c ? t(c.key) : c.label}
-                </button>
-              );
-            })}
+          <div className="px-4 py-3.5">
+            <SettingsSegmentedControl
+              value={language}
+              ariaLabel={t("settings.general.language")}
+              options={LANGUAGE_CHOICES.map((c) => ({
+                value: c.value,
+                label: "key" in c ? t(c.key) : c.label,
+              }))}
+              onChange={onLanguageChange}
+            />
           </div>
-          <p className="mt-4 text-xs text-fg-subtle">
-            {t("settings.general.language.hint")}
-          </p>
-        </div>
+        </SettingsSection>
       )}
       {formattedVersion !== null && (
-        <div
-          data-settings-section="about"
-          className="mt-8 border-t border-line pt-6"
+        <SettingsSection
+          dataSection="about"
+          title={t("settings.general.about")}
         >
-          <h2 className="text-sm font-medium text-fg">
-            {t("settings.general.about")}
-          </h2>
-          <div className="mt-3 flex items-center justify-between gap-4">
-            <span className="text-sm text-fg-muted">
-              {t("settings.general.version")}
-            </span>
+          <SettingsRow label={t("settings.general.version")}>
             <div className="flex items-center gap-2">
               <span className="font-mono text-sm tabular-nums text-fg select-text">
                 {formattedVersion}
@@ -191,9 +151,9 @@ export function SettingsGeneralTab({
                 </span>
               )}
             </div>
-          </div>
-        </div>
+          </SettingsRow>
+        </SettingsSection>
       )}
-    </section>
+    </SettingsPageContainer>
   );
 }
