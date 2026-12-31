@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import {
   EMPTY_INFERENCE_SNAPSHOT,
   INFERENCE_TELEMETRY_KEY,
+  LIVE_WINDOW_MS,
+  MIN_LIVE_WINDOW_MS,
   InferenceTelemetryStore,
   inferenceTelemetryFromSettings,
   parseInferenceTelemetry,
@@ -18,9 +20,12 @@ function makeStore(clock: { now: number }) {
 }
 
 describe("InferenceTelemetryStore", () => {
-  it("estimates live tok/s over a 1000ms sliding window and moves prefill -> decode", () => {
+  it("estimates live tok/s over a 5000ms adaptive sliding window and moves prefill -> decode", () => {
     const clock = { now: 0 };
     const store = makeStore(clock).store;
+
+    expect(LIVE_WINDOW_MS).toBe(5000);
+    expect(MIN_LIVE_WINDOW_MS).toBe(500);
 
     store.onTurnStarted("t1");
     store.onCallStarted("t1", { model: "gpt-test" });
@@ -28,14 +33,26 @@ describe("InferenceTelemetryStore", () => {
     expect(store.snapshot("t1").liveTokPerSec).toBeNull();
     expect(store.snapshot("t1").model).toBe("gpt-test");
 
-    // 100 ASCII chars => 25 heuristic tokens. 25 / 1.0s = 25 tok/s.
-    store.onDelta("t1", "decode", "x".repeat(100));
-    const snap = store.snapshot("t1");
+    // t=0: first delta flips phase to decode, but < 500ms warmup keeps liveTokPerSec null
+    // and does not push a bogus 0-rate sample to the waveform.
+    store.onDelta("t1", "decode", "x".repeat(40)); // 10 tokens
+    let snap = store.snapshot("t1");
     expect(snap.phase).toBe("decode");
-    expect(snap.liveTokPerSec).toBeCloseTo(25, 6);
+    expect(snap.liveTokPerSec).toBeNull();
+    expect(snap.samples).toHaveLength(0);
 
-    // Nothing arrived for >1000ms => window empty => null.
-    clock.now = 1100;
+    // t=499ms: still in warmup (< 500ms).
+    clock.now = 499;
+    store.onDelta("t1", "decode", "x".repeat(40)); // +10 => 20 tokens
+    expect(store.snapshot("t1").liveTokPerSec).toBeNull();
+
+    // t=500ms: reaches warmup; effective window = 0.5s => 20 / 0.5 = 40 tok/s.
+    clock.now = 500;
+    snap = store.snapshot("t1");
+    expect(snap.liveTokPerSec).toBeCloseTo(40, 6);
+
+    // Nothing arrived for >5000ms after last arrival (t=499) => window expired => null.
+    clock.now = 5500;
     expect(store.snapshot("t1").liveTokPerSec).toBeNull();
   });
 
@@ -394,52 +411,61 @@ describe("InferenceTelemetryStore snapshot immutability", () => {
 });
 
 describe("InferenceTelemetryStore live rate 1s throttle", () => {
-  it("shows the first live rate immediately, holds steady within 1000ms, and updates at 1000ms", () => {
+  it("shows the first live rate at 500ms warmup, holds steady for 1000ms, uses adaptive <5s window, and caps at 5s", () => {
     const clock = { now: 0 };
     const { store } = makeStore(clock);
 
     store.onTurnStarted("t1");
     store.onCallStarted("t1", { model: "m" });
 
-    // t=0: 100 ASCII chars => 25 tokens / 1.0s = 25 tok/s (shown immediately).
-    store.onDelta("t1", "decode", "a".repeat(100));
-    expect(store.snapshot("t1").liveTokPerSec).toBeCloseTo(25, 6);
-
-    // t=300ms (< 1000ms): 300 more ASCII chars arrive (75 tokens), but displayed
-    // rate stays held at 25 tok/s.
-    clock.now = 300;
-    store.onDelta("t1", "decode", "b".repeat(300));
-    expect(store.snapshot("t1").liveTokPerSec).toBeCloseTo(25, 6);
-
-    // t=999ms (still < 1000ms): still held at 25 tok/s.
-    clock.now = 999;
-    store.onDelta("t1", "decode", "c".repeat(200));
-    expect(store.snapshot("t1").liveTokPerSec).toBeCloseTo(25, 6);
-
-    // t=1000ms (>= 1000ms): refreshes to current 1000ms window rate.
-    // Arrivals in (0, 1000]: t=300 has 75 tokens + t=999 has 50 tokens + t=1000 has 50 tokens = 175 tokens / 1.0s = 175 tok/s.
-    clock.now = 1000;
-    store.onDelta("t1", "decode", "d".repeat(200));
-    expect(store.snapshot("t1").liveTokPerSec).toBeCloseTo(175, 6);
-  });
-
-  it("clears displayed live rate immediately when the 1000ms window expires", () => {
-    const clock = { now: 0 };
-    const { store } = makeStore(clock);
-
-    store.onTurnStarted("t1");
-    store.onCallStarted("t1", { model: "m" });
-    store.onDelta("t1", "decode", "a".repeat(100));
-    expect(store.snapshot("t1").liveTokPerSec).toBeCloseTo(25, 6);
-
-    // Even though < 1000ms since last display update, > 1000ms with no delta clears liveTokPerSec.
-    clock.now = 1100;
+    // t=0: 40 ASCII chars => 10 tokens (in warmup, null).
+    store.onDelta("t1", "decode", "a".repeat(40));
     expect(store.snapshot("t1").liveTokPerSec).toBeNull();
 
-    // Next delta after expiry shows immediately without waiting another 1000ms.
-    clock.now = 1200;
-    store.onDelta("t1", "decode", "b".repeat(200));
-    expect(store.snapshot("t1").liveTokPerSec).toBeCloseTo(50, 6);
+    // t=500ms: +40 ASCII chars => 20 tokens / 0.5s = 40 tok/s (shown immediately).
+    clock.now = 500;
+    store.onDelta("t1", "decode", "b".repeat(40));
+    expect(store.snapshot("t1").liveTokPerSec).toBeCloseTo(40, 6);
+
+    // t=1000ms (only 500ms since last display refresh): still held at 40 tok/s.
+    clock.now = 1000;
+    store.onDelta("t1", "decode", "c".repeat(120)); // +30 => 50 tokens total
+    expect(store.snapshot("t1").liveTokPerSec).toBeCloseTo(40, 6);
+
+    // t=1500ms (1000ms since 500ms refresh): refreshes with adaptive 1.5s window.
+    // Total tokens = 10 + 10 + 30 + 40 = 90 tokens / 1.5s = 60 tok/s.
+    clock.now = 1500;
+    store.onDelta("t1", "decode", "d".repeat(160)); // +40 => 90 tokens total
+    expect(store.snapshot("t1").liveTokPerSec).toBeCloseTo(60, 6);
+
+    // t=6000ms: elapsed = 6s >= 5s, window capped at 5s.
+    // Arrivals in (1000, 6000]: t=1500 (40 tok) + t=6000 (60 tok) = 100 tokens / 5.0s = 20 tok/s.
+    // (t=0, t=500, t=1000 are <= 1000 and pruned.)
+    clock.now = 6000;
+    store.onDelta("t1", "decode", "e".repeat(240)); // +60 tokens
+    expect(store.snapshot("t1").liveTokPerSec).toBeCloseTo(20, 6);
+  });
+
+  it("clears displayed live rate immediately when the 5000ms window expires", () => {
+    const clock = { now: 0 };
+    const { store } = makeStore(clock);
+
+    store.onTurnStarted("t1");
+    store.onCallStarted("t1", { model: "m" });
+    store.onDelta("t1", "decode", "a".repeat(40)); // 10 tokens at t=0
+    clock.now = 500;
+    store.onDelta("t1", "decode", "a".repeat(40)); // 10 tokens at t=500 => 20 / 0.5 = 40
+    expect(store.snapshot("t1").liveTokPerSec).toBeCloseTo(40, 6);
+
+    // t=5500 (5000ms after last arrival at t=500): boundary still valid (5500 - 500 === 5000).
+    // t=5501 (> 5000ms with no delta): clears liveTokPerSec immediately.
+    clock.now = 5501;
+    expect(store.snapshot("t1").liveTokPerSec).toBeNull();
+
+    // Next delta after expiry shows immediately with full 5s window (elapsed > 5000ms).
+    clock.now = 6000;
+    store.onDelta("t1", "decode", "b".repeat(200)); // 50 tokens / 5.0s = 10 tok/s
+    expect(store.snapshot("t1").liveTokPerSec).toBeCloseTo(10, 6);
   });
 
   it("clears liveTokPerSec immediately on onCallCompleted so settled turnAvg takes over", () => {
@@ -448,11 +474,13 @@ describe("InferenceTelemetryStore live rate 1s throttle", () => {
 
     store.onTurnStarted("t1");
     store.onCallStarted("t1", { model: "m" });
-    store.onDelta("t1", "decode", "a".repeat(100));
-    expect(store.snapshot("t1").liveTokPerSec).toBeCloseTo(25, 6);
+    store.onDelta("t1", "decode", "a".repeat(40));
+    clock.now = 500;
+    store.onDelta("t1", "decode", "a".repeat(40));
+    expect(store.snapshot("t1").liveTokPerSec).toBeCloseTo(40, 6);
 
-    // Complete call only 200ms later: liveTokPerSec must clear immediately (no stale 25 tok/s).
-    clock.now = 200;
+    // Complete call 200ms later: liveTokPerSec must clear immediately (no stale 40 tok/s).
+    clock.now = 700;
     store.onCallCompleted("t1", {
       outputTokens: 300,
       decodeMs: 1500,
@@ -505,22 +533,29 @@ describe("InferenceTelemetryStore live rate 1s throttle", () => {
     expect(nextCall.waterfall.length).toBeGreaterThan(waterfallBefore);
   });
 
-  it("resets throttle timestamp on onCallStarted so a new call displays its first delta immediately", () => {
+  it("resets decodeStartedAt and throttle timestamp on onCallStarted so a new call warms up cleanly", () => {
     const clock = { now: 0 };
     const { store } = makeStore(clock);
 
     store.onTurnStarted("t1");
     store.onCallStarted("t1", { model: "m" });
-    store.onDelta("t1", "decode", "a".repeat(100));
-    expect(store.snapshot("t1").liveTokPerSec).toBeCloseTo(25, 6);
+    store.onDelta("t1", "decode", "a".repeat(40));
+    clock.now = 500;
+    store.onDelta("t1", "decode", "a".repeat(40));
+    expect(store.snapshot("t1").liveTokPerSec).toBeCloseTo(40, 6);
 
-    clock.now = 200;
+    clock.now = 700;
     store.onCallStarted("t1", { model: "m" });
     expect(store.snapshot("t1").liveTokPerSec).toBeNull();
 
-    clock.now = 250;
-    store.onDelta("t1", "decode", "b".repeat(200));
-    expect(store.snapshot("t1").liveTokPerSec).toBeCloseTo(50, 6);
+    // First delta of new call starts a fresh 500ms warmup (not inheriting t=0).
+    clock.now = 750;
+    store.onDelta("t1", "decode", "b".repeat(80)); // 20 tokens
+    expect(store.snapshot("t1").liveTokPerSec).toBeNull();
+
+    clock.now = 1250; // 500ms into new call's decode
+    store.onDelta("t1", "decode", "b".repeat(80)); // +20 => 40 tokens / 0.5s = 80 tok/s
+    expect(store.snapshot("t1").liveTokPerSec).toBeCloseTo(80, 6);
   });
 
   it("excludes oversized single-frame burst deltas from liveTokPerSec and samples while keeping waterfall output", () => {
@@ -556,6 +591,57 @@ describe("InferenceTelemetryStore live rate 1s throttle", () => {
     expect(duringBurst.decodeTokPerSec).toBeCloseTo(200, 6);
     expect(duringBurst.samples.length).toBe(baselineSamples);
     expect(duringBurst.waterfall.length).toBeGreaterThan(0);
+  });
+
+  it("settles short calls (<500ms) cleanly via authoritative usage without warmup spike or zero waveform sample", () => {
+    const clock = { now: 0 };
+    const { store } = makeStore(clock);
+
+    store.onTurnStarted("t1");
+    store.onCallStarted("t1", { model: "m" });
+    // Prefill takes 1000ms (> SAMPLE_INTERVAL_MS), then decode finishes in 200ms.
+    clock.now = 1000;
+    store.onDelta("t1", "text", "hi");
+    expect(store.snapshot("t1").liveTokPerSec).toBeNull();
+    expect(store.snapshot("t1").samples).toHaveLength(0);
+
+    clock.now = 1200;
+    store.onCallCompleted("t1", {
+      outputTokens: 10,
+      decodeMs: 200,
+      ttftMs: 1000,
+      totalMs: 1200,
+      aborted: false,
+    });
+
+    const snap = store.snapshot("t1");
+    expect(snap.liveTokPerSec).toBeNull();
+    expect(snap.turnAvgTokPerSec).toBeCloseTo(50, 6);
+    expect(snap.decodeTokPerSec).toBeCloseTo(50, 6);
+    expect(snap.samples).toHaveLength(1);
+    expect(snap.samples[0].tokPerSec).toBeCloseTo(50, 6);
+    expect(snap.samples[0].settled).toBe(true);
+  });
+
+  it("does not anchor decodeStartedAt on an excluded oversized burst delta", () => {
+    const clock = { now: 0 };
+    const { store } = makeStore(clock);
+
+    store.onTurnStarted("t1");
+    store.onCallStarted("t1", { model: "m" });
+    clock.now = 100;
+    // Burst delta (> 128 est tokens) is excluded from arrivals and must not set decodeStartedAt.
+    store.onDelta("t1", "decode", "a".repeat(600));
+    expect(store.snapshot("t1").liveTokPerSec).toBeNull();
+
+    // First normal delta at t=1000 starts the 500ms warmup at t=1000 (not t=100).
+    clock.now = 1000;
+    store.onDelta("t1", "decode", "b".repeat(40)); // 10 tokens
+    expect(store.snapshot("t1").liveTokPerSec).toBeNull();
+
+    clock.now = 1500;
+    store.onDelta("t1", "decode", "b".repeat(40)); // +10 => 20 tokens / 0.5s = 40 tok/s
+    expect(store.snapshot("t1").liveTokPerSec).toBeCloseTo(40, 6);
   });
 });
 
