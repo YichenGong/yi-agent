@@ -11313,6 +11313,268 @@ describe("App 项目看板入口", () => {
 
 });
 
+/**
+ * 远程工作区看板支持（spec 2026-12-31-remote-workspace-kanban-design）的端到端接线。
+ *
+ * 断言全部落在可观察行为：远端 client 实际收到的 RPC（而不是本机 client）、
+ * 侧栏/看板/设置页的 DOM 锚点，以及断开服务器后的清理。夹具沿用本文件既有的
+ * 远端假宿主：`remote_list`/`remote_status` 由壳命令 mock 回答，状态推进由
+ * `app-server://status/gpu-1` 事件驱动。
+ */
+describe("App 远程工作区看板支持", () => {
+  const GPU = { id: "gpu-1", label: "构建机", host: "dev@build-box" };
+  const REMOTE_PATH = "/srv/app";
+  const REMOTE_KEY = `remote:gpu-1:${REMOTE_PATH}`;
+  const REMOTE_KANBAN_ROW = `[data-kanban-row="${REMOTE_KEY}"]`;
+
+  async function ready() {
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+  }
+
+  const remoteRow = () =>
+    document.querySelector(`[data-remote-workspace="${REMOTE_KEY}"]`) as HTMLElement | null;
+
+  /**
+   * 远端槽位的假宿主：
+   * - `workspace/list` 给出该槽位的 live 工作区（`refreshKanbanAddedForSlot` 的
+   *   projects 来源之一；不设的话 mock 默认回空数组，远端槽位就没有项目可问）；
+   * - `kanban/installed` 按 `projects` 是否含远端路径分流：远端槽位回 `installed`，
+   *   本机槽位恒为空（`dataSource` 只拿 params，拿不到 client，故按项目名分流）。
+   *
+   * `installed` 由用例持有，可被 `kanban/add` 的 dataSource 就地修改。
+   */
+  function stubRemoteHost(installed: string[]) {
+    state.dataSources["workspace/list"] = () => ({
+      workspaces: [{ path: REMOTE_PATH, exists: true }],
+    });
+    state.dataSources["kanban/installed"] = (params) => {
+      const projects = (params as { projects?: string[] } | undefined)?.projects ?? [];
+      return { installed: projects.includes(REMOTE_PATH) ? [...installed] : [] };
+    };
+  }
+
+  /** 展开远程工作区、等建连并推一条 `connected` 状态事件。 */
+  async function connectRemote() {
+    const row = await waitFor(() => {
+      const el = remoteRow();
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    fireEvent.click(row.querySelector("button")!);
+    await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
+    await waitFor(() => expect(clients.length).toBeGreaterThan(1));
+    await waitFor(() =>
+      expect(tauriEvents.handlers.has("app-server://status/gpu-1")).toBe(true),
+    );
+    act(() => {
+      tauriEvents.handlers.get("app-server://status/gpu-1")!({ payload: { state: "connected" } });
+    });
+    await waitFor(() =>
+      expect(
+        remoteRow()?.querySelector("[data-remote-status-dot]")?.getAttribute("data-status"),
+      ).toBe("connected"),
+    );
+  }
+
+  /** 远端 client：本机是 `clients[0]`，建连后最后一条连接就是 `gpu-1` 的。 */
+  const remoteClient = () => clients[clients.length - 1];
+
+  const mentionsRemoteKanbanInstalled = (requests: { method: string; params: unknown }[]) =>
+    requests.some(
+      (r) =>
+        r.method === "kanban/installed" &&
+        ((r.params as { projects?: string[] } | undefined)?.projects ?? []).includes(REMOTE_PATH),
+    );
+
+  it("连接远程服务器后自动发现已装看板并渲染常驻行", async () => {
+    state.remote.enabled = true;
+    state.remote.servers = [{ ...GPU, workspaces: [REMOTE_PATH] }];
+    stubRemoteHost([REMOTE_PATH]);
+    await ready();
+    await connectRemote();
+
+    // 自动发现：`kanban/installed` 问的是远端槽位（本机 client 不该被问到这条路
+    // 径——本机项目来自 listAll 的分组，只有 `/w`）。
+    await waitFor(() => expect(mentionsRemoteKanbanInstalled(remoteClient().requests)).toBe(true));
+    expect(mentionsRemoteKanbanInstalled(clients[0].requests)).toBe(false);
+
+    // 远端回 `{ installed: ["/srv/app"] }` 之后，展开的远程工作区下方出现常驻行。
+    await waitFor(() => expect(document.querySelector(REMOTE_KANBAN_ROW)).not.toBeNull());
+  });
+
+  it("远程工作区右键「添加看板」只发给远端 client 并刷新该槽位的已装列表", async () => {
+    state.remote.enabled = true;
+    state.remote.servers = [{ ...GPU, workspaces: [REMOTE_PATH] }];
+    const installed: string[] = [];
+    stubRemoteHost(installed);
+    state.dataSources["kanban/add"] = (params) => {
+      installed.push((params as { project: string }).project);
+    };
+    // 引导已读：否则添加成功后会自动弹新手引导并打开看板，与本条断言无关。
+    localStorage.setItem("yi-agent.kanban.guide.seen", "v1");
+    await ready();
+    await connectRemote();
+
+    // 未装看板：没有常驻行，右键给「添加看板」。
+    expect(document.querySelector(REMOTE_KANBAN_ROW)).toBeNull();
+    fireEvent.contextMenu(remoteRow()!);
+    await waitFor(() =>
+      expect(document.querySelector("[data-remote-menu-add-kanban]")).not.toBeNull(),
+    );
+    const before = remoteClient().requests.filter((r) => r.method === "kanban/installed").length;
+    fireEvent.click(document.querySelector("[data-remote-menu-add-kanban]")!);
+
+    await waitFor(() =>
+      expect(remoteClient().requests).toContainEqual({
+        method: "kanban/add",
+        params: { project: REMOTE_PATH },
+      }),
+    );
+    // 本机 client 不该收到这条远端项目的装配请求。
+    expect(clients[0].requests).not.toContainEqual({
+      method: "kanban/add",
+      params: { project: REMOTE_PATH },
+    });
+    // 装配成功后刷新该槽位的已装列表（远端 client 上多出一次 `kanban/installed`），
+    // 常驻行随之出现。
+    await waitFor(() =>
+      expect(
+        remoteClient().requests.filter((r) => r.method === "kanban/installed").length,
+      ).toBeGreaterThan(before),
+    );
+    await waitFor(() => expect(document.querySelector(REMOTE_KANBAN_ROW)).not.toBeNull());
+  });
+
+  /** 打开远端看板的前置：展开建连、点常驻行、等远端板面渲染出一张卡片。 */
+  async function openRemoteBoard() {
+    state.remote.enabled = true;
+    state.remote.servers = [{ ...GPU, workspaces: [REMOTE_PATH] }];
+    stubRemoteHost([REMOTE_PATH]);
+    state.dataSources["kanban/board"] = () => ({
+      state: "ok",
+      board: {
+        cards: [{ id: "p1", title: "远程卡", state: "queued", thread_id: "t-remote" }],
+      },
+    });
+    // 引导已读：引导弹窗是模态，会挡住后面的顶栏与卡片按钮。
+    localStorage.setItem("yi-agent.kanban.guide.seen", "v1");
+    await ready();
+    await connectRemote();
+
+    const row = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(REMOTE_KANBAN_ROW);
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    fireEvent.click(row);
+    expect(await screen.findByText("远程卡")).toBeTruthy();
+  }
+
+  it("打开远端看板：走远端 RPC、带服务器徽标，「并发设置」预选该服务器", async () => {
+    await openRemoteBoard();
+
+    // 板面来自远端：`kanban/board` 点名该项目，且只发给远端 client。
+    await waitFor(() =>
+      expect(remoteClient().requests).toContainEqual({
+        method: "kanban/board",
+        params: { project: REMOTE_PATH },
+      }),
+    );
+    expect(clients[0].requests).not.toContainEqual({
+      method: "kanban/board",
+      params: { project: REMOTE_PATH },
+    });
+    // 顶栏徽标标出这是哪台机器的板。
+    expect(
+      document.querySelector("[data-kanban-server-badge]")?.textContent,
+    ).toBe("构建机");
+
+    // 顶栏「并发设置」：一次性跳到 设置 → 看板，并预选该服务器。
+    fireEvent.click(screen.getByRole("button", { name: "并发设置" }));
+    await waitFor(() =>
+      expect(document.querySelector("#settings-tab-kanban")?.getAttribute("aria-selected")).toBe(
+        "true",
+      ),
+    );
+    const selector = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>("[data-kanban-settings-target]");
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    expect(
+      within(selector).getByRole("button", { name: "构建机" }).getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(
+      within(selector).getByRole("button", { name: "本机" }).getAttribute("aria-pressed"),
+    ).toBe("false");
+    await waitFor(() =>
+      expect(document.querySelector("[data-kanban-target-banner]")).not.toBeNull(),
+    );
+    // 设置的读写走远端目标：`kanban/settingsRead` 落在远端 client，本机 client 没有。
+    await waitFor(() =>
+      expect(remoteClient().requests.some((r) => r.method === "kanban/settingsRead")).toBe(true),
+    );
+    expect(clients[0].requests.some((r) => r.method === "kanban/settingsRead")).toBe(false);
+  });
+
+  it("远端看板卡片「打开会话」关闭看板、切到远端槽位并从远端 resume", async () => {
+    await openRemoteBoard();
+    const board = screen.queryByRole("region", { name: "项目看板" });
+
+    fireEvent.click(await screen.findByRole("button", { name: "打开会话" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("region", { name: "项目看板" })).toBeNull(),
+    );
+    expect(board).not.toBeNull();
+    expect(document.querySelector("[data-kanban-server-badge]")).toBeNull();
+    await waitFor(() =>
+      expect(document.querySelector('[data-remote-badge="构建机"]')).not.toBeNull(),
+    );
+    await waitFor(() =>
+      expect(
+        remoteClient().requests.some(
+          (r) =>
+            r.method === "thread/resume" &&
+            (r.params as { threadId?: string } | undefined)?.threadId === "t-remote",
+        ),
+      ).toBe(true),
+    );
+    expect(
+      clients[0].requests.some(
+        (r) =>
+          r.method === "thread/resume" &&
+          (r.params as { threadId?: string } | undefined)?.threadId === "t-remote",
+      ),
+    ).toBe(false);
+  });
+
+  it("查看远端看板时点「断开服务器」会关闭看板并清掉该槽位的看板常驻行", async () => {
+    await openRemoteBoard();
+    expect(document.querySelector("[data-kanban-server-badge]")).not.toBeNull();
+
+    // 远程工作区右键「断开服务器」：摘连接 + 清该槽位的看板状态。
+    fireEvent.contextMenu(remoteRow()!);
+    await waitFor(() =>
+      expect(document.querySelector("[data-remote-menu-disconnect]")).not.toBeNull(),
+    );
+    fireEvent.click(document.querySelector("[data-remote-menu-disconnect]")!);
+
+    await waitFor(() =>
+      expect(screen.queryByRole("region", { name: "项目看板" })).toBeNull(),
+    );
+    expect(document.querySelector("[data-kanban-server-badge]")).toBeNull();
+    // 常驻行随之消失：断开后不该还留着指向死连接的看板入口。
+    await waitFor(() => expect(document.querySelector(REMOTE_KANBAN_ROW)).toBeNull());
+    expect(runtimeNative.calls).toContainEqual({
+      cmd: "remote_disconnect",
+      args: { serverId: "gpu-1" },
+    });
+  });
+});
+
 describe("App 模块收集", () => {
   it("App 模块可导入", async () => {
     const module = await import("./App");

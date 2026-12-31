@@ -59,6 +59,7 @@ import { TAG_DOT_CLASS, TAG_IDS, isValidTagId, tagLabel, type TagId } from "../l
 import { useOptionalWorkspaceActions } from "../contexts/WorkspaceActionsContext";
 import { buildThreadMenuState, resolveContextMenuTargets } from "../lib/threadContextMenu";
 import { LOCAL_SLOT, type Slot } from "../lib/slots";
+import type { KanbanTarget } from "../lib/kanbanTarget";
 import type { EnvironmentServer, StatusRow } from "../hooks/useRemoteEnvironments";
 import type { UnifiedWorkspace } from "../lib/unifiedWorkspace";
 import { useI18n, type TranslateFn } from "../lib/i18n";
@@ -410,9 +411,11 @@ export const ThreadSidebar = memo(function ThreadSidebar({
   onBrowse: onBrowseProp,
   onOpenKanban: onOpenKanbanProp,
   kanbanAdded = [],
+  kanbanAddedBySlot,
   onAddKanban: onAddKanbanProp,
   onRemoveKanban: onRemoveKanbanProp,
   activeKanbanProject = null,
+  activeKanban,
   onOpenSettings: onOpenSettingsProp,
   onLinkFolder: onLinkFolderProp,
   onUnlinkFolder: onUnlinkFolderProp,
@@ -512,13 +515,15 @@ export const ThreadSidebar = memo(function ThreadSidebar({
    * 下的一组会话」，没有自己的看板。缺省不传即整项不渲染——这让既有的侧栏
    * 用例与不带看板的宿主行为完全不变。
    */
-  onOpenKanban?: (cwd: string) => void;
+  onOpenKanban?: (cwd: string, slot?: Slot) => void;
   /** 哪些项目装了看板（`added.json` 存在）。为空即没有任何看板入口。 */
   kanbanAdded?: string[];
+  /** 按槽位的已装看板项目列表（远端看板入口）；缺省时回落 `kanbanAdded`。 */
+  kanbanAddedBySlot?: Record<Slot, string[]>;
   /** 为某个项目装配看板。缺省即不渲染「添加看板」。 */
-  onAddKanban?: (cwd: string) => void;
+  onAddKanban?: (cwd: string, slot?: Slot) => void;
   /** 移除某个项目的看板。缺省即不渲染「移除看板」。 */
-  onRemoveKanban?: (cwd: string) => void;
+  onRemoveKanban?: (cwd: string, slot?: Slot) => void;
   /**
    * 当前正打开着哪个项目的看板（绝对路径）。
    *
@@ -526,6 +531,11 @@ export const ThreadSidebar = memo(function ThreadSidebar({
    * 一眼可辨：主区域整页换成看板之后，侧栏是唯一的定位参照。
    */
   activeKanbanProject?: string | null;
+  /**
+   * 显式槽位绑定的当前看板目标。同一路径可能同时存在于本机与远端，必须按
+   * `{ slot, project }` 区分高亮；缺省回落到 `activeKanbanProject`（本机槽位）。
+   */
+  activeKanban?: KanbanTarget | null;
   onOpenSettings?: () => void;
   /** 把某个主根与用户选中的目录关联（由 App 弹原生目录选择器）。 */
   onLinkFolder?: (primary: string) => void;
@@ -658,6 +668,15 @@ export const ThreadSidebar = memo(function ThreadSidebar({
   // 「新建 / 移除 / 关联」必须仍发给本机，不能跟着活动槽位漂到远端。
   // `remoteEnabled` 关闭时保持只传首参的旧调用形态（既有单测按单参断言）。
   const localSlotArg = remoteEnabled ? LOCAL_SLOT : undefined;
+  // 多槽位看板：远端项目按槽位分桶；未提供新 props 的旧调用方回落到单槽位的
+  // `kanbanAdded` / `activeKanbanProject`，既有行为不变。
+  const localKanbanAdded = kanbanAddedBySlot?.[LOCAL_SLOT] ?? kanbanAdded;
+  const resolvedActiveKanban: KanbanTarget | null =
+    activeKanban !== undefined
+      ? activeKanban
+      : activeKanbanProject
+        ? { slot: LOCAL_SLOT, project: activeKanbanProject }
+        : null;
   // 选会话的槽位感知包装：本机槽位且宿主未传 `activeSlot`（旧单测）时只传 id，
   // 保持既有 `onSelect(id)` 断言不变；否则带上 `{ slot }` 走隐式槽位路由。
   const selectThreadInSlot = (id: string, slot: Slot): void => {
@@ -2608,6 +2627,10 @@ export const ThreadSidebar = memo(function ThreadSidebar({
     const threads = (groupsBySlot?.[ws.serverId] ?? [])
       .filter((g) => g.workspace === ws.path)
       .flatMap((g) => g.threads);
+    const remoteKanbanAdded = (kanbanAddedBySlot?.[ws.slot] ?? []).includes(ws.path);
+    const isRemoteKanbanActive =
+      resolvedActiveKanban?.slot === ws.slot &&
+      resolvedActiveKanban.project === ws.path;
     return (
       <div key={ws.key} className="relative">
         <div
@@ -2714,6 +2737,55 @@ export const ThreadSidebar = memo(function ThreadSidebar({
             >
               {t("sidebar.newThreadHere")}
             </button>
+            {isConnected && ws.exists && (() => {
+              if (remoteKanbanAdded) {
+                return (
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-remote-menu-open-kanban=""
+                      onClick={() => {
+                        closeMenus();
+                        onOpenKanban?.(ws.path, ws.slot);
+                      }}
+                      className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
+                    >
+                      {t("sidebar.openKanban")}
+                    </button>
+                    {onRemoveKanban && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-remote-menu-remove-kanban=""
+                        onClick={() => {
+                          closeMenus();
+                          onRemoveKanban(ws.path, ws.slot);
+                        }}
+                        className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg-muted hover:bg-raised"
+                      >
+                        {t("sidebar.removeKanban")}
+                      </button>
+                    )}
+                  </>
+                );
+              }
+              if (!onAddKanban) return null;
+              return (
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-remote-menu-add-kanban=""
+                  onClick={() => {
+                    closeMenus();
+                    onAddKanban(ws.path, ws.slot);
+                  }}
+                  className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
+                >
+                  {t("sidebar.addKanban")}
+                </button>
+              );
+            })()}
             {(state === "connected" || state === "connecting") && (
               <button
                 type="button"
@@ -2824,6 +2896,25 @@ export const ThreadSidebar = memo(function ThreadSidebar({
             )}
           </div>
         )}
+        {!isCollapsed && isConnected && remoteKanbanAdded && (
+          <button
+            type="button"
+            data-kanban-row={ws.key}
+            aria-label={t("sidebar.openKanbanAria", { name: basename(ws.path) })}
+            aria-current={isRemoteKanbanActive ? "page" : undefined}
+            onClick={() => onOpenKanban?.(ws.path, ws.slot)}
+            className={`mx-1 flex w-[calc(100%-0.5rem)] items-center gap-1 rounded-lg py-1 pl-7 pr-2 text-left text-xs hover:bg-raised/50 focus:bg-raised/50 focus:outline-none ${
+              isRemoteKanbanActive
+                ? "bg-raised/40 text-fg"
+                : "text-fg-subtle"
+            }`}
+          >
+            <span className="shrink-0 px-0.5" aria-hidden="true">
+              ▦
+            </span>
+            <span className="min-w-0 flex-1 truncate">{t("sidebar.kanbanRow")}</span>
+          </button>
+        )}
         {!isCollapsed &&
           isConnected &&
           threads.map((thread) =>
@@ -2856,6 +2947,10 @@ export const ThreadSidebar = memo(function ThreadSidebar({
     const isCollapsed = searching ? false : !expanded.has(g.workspace);
     const menuKind: "group" | "child" = isChild ? "child" : "group";
     const menuOpen = menu?.kind === menuKind && menu.ws === g.workspace;
+    const added = localKanbanAdded.includes(g.workspace);
+    const isLocalKanbanActive =
+      resolvedActiveKanban?.slot === LOCAL_SLOT &&
+      resolvedActiveKanban.project === g.workspace;
     return (
       <div key={g.workspace} className={isChild ? "relative pl-3" : "relative"}>
         <div
@@ -2953,7 +3048,6 @@ export const ThreadSidebar = memo(function ThreadSidebar({
               </button>
             )}
             {!isChild && (() => {
-              const added = kanbanAdded.includes(g.workspace);
               if (!added && !onAddKanban) return null;
               return (
                 <>
@@ -3051,7 +3145,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
 
           这一行由 `kanbanAdded` 决定：添加过看板的项目就要露出入口。
         */}
-        {!isChild && kanbanAdded.includes(g.workspace) && !isCollapsed && (
+        {!isChild && added && !isCollapsed && (
           <button
             type="button"
             data-kanban-row={g.workspace}
@@ -3061,10 +3155,10 @@ export const ThreadSidebar = memo(function ThreadSidebar({
               ——会话页那条折叠看板栏已于 2026-11-26 删除，现在只剩这一处入口。
             */
             aria-label={t("sidebar.openKanbanAria", { name: basename(g.workspace) })}
-            aria-current={activeKanbanProject === g.workspace ? "page" : undefined}
+            aria-current={isLocalKanbanActive ? "page" : undefined}
             onClick={() => onOpenKanban?.(g.workspace)}
             className={`mx-1 flex w-[calc(100%-0.5rem)] items-center gap-1 rounded-lg py-1 pl-7 pr-2 text-left text-xs hover:bg-raised/50 focus:bg-raised/50 focus:outline-none ${
-              activeKanbanProject === g.workspace
+              isLocalKanbanActive
                 ? "bg-raised/40 text-fg"
                 : "text-fg-subtle"
             }`}

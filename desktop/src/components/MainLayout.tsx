@@ -31,6 +31,8 @@ import type { RpcClient } from "../lib/rpc";
 import type { RpcCall } from "../lib/rpcCall";
 import type { ApprovalRequest } from "../lib/protocol";
 import { LOCAL_SLOT, type Slot } from "../lib/slots";
+import { ConnectionError } from "../lib/connectionError";
+import type { KanbanTarget } from "../lib/kanbanTarget";
 import type { TagId } from "../lib/threadTags";
 import type { ImageReadCall } from "../lib/useImageData";
 import type { PendingAttachment } from "../lib/attachmentLimits";
@@ -259,14 +261,19 @@ export interface MainLayoutModel {
 
   /** 看板与设置。 */
   kanban: {
-    project: string | null;
-    setProject: (cwd: string | null) => void;
-    added: string[];
+    /** 正在看的看板目标（槽位 + 项目路径）；`null` = 主视图照常显示会话。 */
+    target: KanbanTarget | null;
+    setTarget: (target: KanbanTarget | null) => void;
+    /** 按槽位的已装看板项目列表（本机 + 各远端槽位）。 */
+    addedBySlot: Record<Slot, string[]>;
     guideOpen: boolean;
     setGuideOpen: (open: boolean) => void;
     closeKanbanGuide: () => void;
     settingsInitialTab: SettingsTabId | undefined;
     setSettingsInitialTab: (tab: SettingsTabId | undefined) => void;
+    /** 设置页跳转：看板 Tab 预选的目标槽位（`null` = 不指定）。 */
+    settingsInitialKanbanSlot: Slot | null;
+    setSettingsInitialKanbanSlot: (slot: Slot | null) => void;
   };
 
   /** 推理遥测开关与入口。 */
@@ -501,6 +508,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     groupsBySlot,
     unifiedWorkspaces,
     ensureSlotConnected,
+    focusSlot,
     remotePickerOpen,
     remotePickerSlot,
     onRemoteServerRemoved,
@@ -518,14 +526,16 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     refreshKanbanAdded,
   } = model.environments;
   const {
-    project: kanbanProject,
-    setProject: setKanbanProject,
-    added: kanbanAdded,
+    target: kanbanTarget,
+    setTarget: setKanbanTarget,
+    addedBySlot: kanbanAddedBySlot,
     guideOpen: kanbanGuideOpen,
     setGuideOpen: setKanbanGuideOpen,
     closeKanbanGuide,
     settingsInitialTab,
     setSettingsInitialTab,
+    settingsInitialKanbanSlot,
+    setSettingsInitialKanbanSlot,
   } = model.kanban;
   const {
     enabled: inferenceTelemetryEnabled,
@@ -655,12 +665,54 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
    * （`App.tsx` 的 `useMemo(..., [])`），不再经 `misc` 逐字段透传——两者都是
    * 整应用共享的稳定句柄，正是那份上下文存在的理由。
    */
-  const { store, registry: registryRef, rpc } = useAppServices();
+  const { store, registry: registryRef, rpc, localRpc } = useAppServices();
   /*
    * `clientRef.current` 的读取口同样是共享服务里的 `rpc()`（`App.tsx` 里它就是
    * `() => clientRef.current`）：同一份 ref，经 Context 取比再透传一个
    * `{ current }` 字段更符合「稳定句柄走 Context」的约定。
    */
+
+  /*
+   * 看板的 RPC 接缝按**看板目标所属槽位**路由，而不是走 `rpcCall`（`rpcCall`
+   * 转发到当前活动槽位）：远端看板的项目在另一台机器上，用活动槽位的连接去问
+   * 只会问错机器（同一路径可能在本机与多台服务器上都存在）。
+   *
+   * 没有目标或该槽位没连上时抛结构化的 `ConnectionError("disconnected")`：
+   * `ProjectKanban` 按错误种类分流文案（冷启动等待 / 去设置里连 / 已断开），
+   * 抛普通 `Error` 会被归到「看板不可用」那一类，用户不知道该做什么。
+   */
+  const kanbanCall = useCallback<RpcCall>(
+    <T,>(method: string, params: unknown): Promise<T> => {
+      if (!kanbanTarget) {
+        return Promise.reject(
+          new ConnectionError("disconnected", "no kanban target"),
+        );
+      }
+      const c =
+        kanbanTarget.slot === LOCAL_SLOT
+          ? (registryRef.get(LOCAL_SLOT) ?? localRpc() ?? null)
+          : (registryRef.get(kanbanTarget.slot) ?? null);
+      if (!c) {
+        return Promise.reject(
+          new ConnectionError("disconnected", "slot not connected"),
+        );
+      }
+      return c.request<T>(method, params);
+    },
+    [kanbanTarget, registryRef, localRpc],
+  );
+  /*
+   * 看板顶栏的服务器徽章文案：**只有远端看板**才标出来（本机看板不标，旧行为
+   * 不变）。取服务器清单里的显示名，缺省回落到主机名与槽位 id——徽章宁可粗糙，
+   * 也不能空着：用户必须一眼看出这块板是哪台机器上的。
+   */
+  const kanbanServerLabel =
+    kanbanTarget && kanbanTarget.slot !== LOCAL_SLOT
+      ? (() => {
+          const srv = environmentServers.find((s) => s.id === kanbanTarget.slot);
+          return srv ? srv.label?.trim() || srv.host || srv.id : kanbanTarget.slot;
+        })()
+      : null;
 
   /*
    * 右侧详情栏的**常驻**入口：收起动作够不着的地方必须
@@ -1240,9 +1292,13 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                   clientInterrupted={clientInterrupted}
                   tagNames={tagNames}
                   // 已添加的项目才显示「打开看板」与常驻行；未添加的只给「添加看板」。
-                  kanbanAdded={kanbanAdded}
-                  // 侧栏那行要能标出「当前看的就是这个项目的板」。
-                  activeKanbanProject={kanbanProject}
+                  // 按槽位传（远端工作区行按自己槽位查），本机那一份同时走旧字段
+                  // 回落，保持既有调用形态不变。
+                  kanbanAddedBySlot={kanbanAddedBySlot}
+                  kanbanAdded={kanbanAddedBySlot[LOCAL_SLOT] ?? []}
+                  // 侧栏那行要能标出「当前看的就是这个项目的板」（带槽位，避免
+                  // 同名路径在不同机器上被一起点亮）。
+                  activeKanban={kanbanTarget}
                   effectiveWidth={isMobile ? undefined : layoutBudget.sidebarWidth}
                   isMobile={isMobile}
                   onCollapseSidebar={isMobile ? undefined : sess.toggleSidebarCollapsed}
@@ -1370,27 +1426,37 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
              点击任意会话即离开看板（见 `selectThread` 开头）：用户点了会话就是想看
              会话。板头的「关闭看板」按钮用于"不切会话、只想退出看板"的情形。
             */}
-            {kanbanProject !== null ? (
+            {kanbanTarget !== null ? (
               // 看板顶栏（项目名、筛选、刷新、关闭）由 `ProjectKanban` 内部的
               // `KanbanHeader` 负责，这里不再套一层「项目名 + 关闭看板」。
+              // `key` 带上槽位：同一路径在不同机器上是两块不同的板，切槽位必须
+              // 重挂（否则会沿用上一台机器的板面与刷新定时器）。
               <ProjectKanban
+                key={`${kanbanTarget.slot}:${kanbanTarget.project}`}
                 enabled
                 isMobile={isMobile}
-                project={kanbanProject}
-                call={rpcCall}
+                project={kanbanTarget.project}
+                serverLabel={kanbanServerLabel}
+                call={kanbanCall}
                 onOpenThread={(threadId) => {
-                  setKanbanProject(null);
-                  void selectThread(threadId, { reveal: true });
+                  // 看板卡片指向的是**看板所属槽位**上的会话：先关板、把活动槽位
+                  // 对齐过去，再按槽位路由选择（与隐式槽位路由同一入口）。
+                  const targetSlot = kanbanTarget.slot;
+                  setKanbanTarget(null);
+                  focusSlot(targetSlot);
+                  void selectThread(threadId, { reveal: true, slot: targetSlot });
                 }}
                 // 「使用说明」是用户主动重看引导的入口，与「首次自动弹出」
                 // 无关：看过一次之后，自动弹窗不会再出现，只能从这里回来。
-                // 「并发设置」：一步进到设置的「看板」页，比让人自己找分类快。
+                // 「并发设置」：一步进到设置的「看板」页（并落到同一台机器），
+                // 比让人自己找分类快。
                 onOpenSettings={() => {
+                  setSettingsInitialKanbanSlot(kanbanTarget.slot);
                   setSettingsInitialTab("kanban");
                   prefs.setSettingsOpen(true);
                 }}
                 onOpenGuide={() => setKanbanGuideOpen(true)}
-                onClose={() => setKanbanProject(null)}
+                onClose={() => setKanbanTarget(null)}
               />
             ) : (
               /*
@@ -1951,8 +2017,13 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
         open={kanbanGuideOpen}
         // 检测 superpowers 时问的是「这个项目下装了哪些 skill」：项目级与用户级
         // 根都要算，所以带上当前看板项目（没有看板时回落到当前会话的 cwd）。
-        project={kanbanProject ?? current?.info?.cwd ?? null}
-        rpcCall={rpcCall}
+        project={kanbanTarget?.project ?? current?.info?.cwd ?? null}
+        // 检测必须问**看板目标所属槽位**那台机器：`rpcCall` 走的是活动槽位，远端
+        // 板上的项目路径在本机并不存在（反之亦然），问错机器会把「装了」判成
+        // 「没装」，引导于是永远弹给已经装好的用户。没有看板目标（引导讲的是通用
+        // 用法，跟着当前会话走）时仍用 `rpcCall`——`kanbanCall` 在没有目标时会直接
+        // 抛「已断开」，不能用。
+        rpcCall={kanbanTarget ? kanbanCall : rpcCall}
         onClose={closeKanbanGuide}
         onInstallSuperpowers={installSuperpowers}
       />
@@ -1988,9 +2059,11 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
         // 「特色功能」页的 CES Demo 模式开关：与实时演播台同一口径，手机端整项不传。
         cesDemoEnabled={isMobile ? undefined : cesDemoEnabled}
         onToggleCesDemo={isMobile ? undefined : onToggleCesDemo}
-        // 看板顶栏来时落到「看板」页；关闭时清掉，下次普通打开仍回通用页。
+        // 看板顶栏来时落到「看板」页（并预选看板所属槽位）；关闭时清掉，下次
+        // 普通打开仍回通用页、且不再拽到远端目标。
         initialTab={settingsInitialTab}
         initialModelsSlot={settingsInitialModelsSlot}
+        initialKanbanSlot={settingsInitialKanbanSlot}
         autoAddRemoteServer={settingsAutoAddRemoteServer}
         remoteEnabled={remoteEnabled}
         remoteServers={environmentServers}
@@ -1998,10 +2071,11 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
         onRemoveRemoteWorkspace={onRemoveRemoteWorkspace}
         onConnectServer={ensureSlotConnected}
         onClose={() => {
-          // 三条跳转状态一并清掉：否则下次普通打开会莫名落到上次的 Tab/目标，
+          // 跳转状态一并清掉：否则下次普通打开会莫名落到上次的 Tab/目标，
           // 或（autoAdd）又弹出一张新增服务器表单。
           setSettingsInitialTab(undefined);
           setSettingsInitialModelsSlot(null);
+          setSettingsInitialKanbanSlot(null);
           setSettingsAutoAddRemoteServer(false);
           prefs.setSettingsOpen(false);
         }}

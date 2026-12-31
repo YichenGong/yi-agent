@@ -1130,6 +1130,46 @@ describe("SettingsDialog kanban settings tab", () => {
       screen.getByRole("tab", { name: "通用" }).getAttribute("aria-selected"),
     ).toBe("true");
   });
+
+  it("preselects initialKanbanSlot and routes kanban reads to the remote client", async () => {
+    const GPU = { id: "gpu-1", label: "构建机", host: "dev@build-box" };
+    const remoteCall = vi.fn(async (method: string) =>
+      method === "kanban/settingsRead"
+        ? { ...kanbanSettings, default_max_tasks: 7, effective_limit: 4 }
+        : { ...kanbanSettings, default_max_tasks: 7 },
+    );
+    const registry = new ClientRegistry<RpcClient>();
+    registry.put("gpu-1", {
+      request: remoteCall,
+      dispose: () => {},
+    } as unknown as RpcClient);
+    const kanbanSettingsCall = vi.fn(async () => kanbanSettings);
+    renderS(
+      <SettingsDialog
+        open
+        theme="dark"
+        onThemeChange={() => {}}
+        onClose={() => {}}
+        initialTab="kanban"
+        initialKanbanSlot="gpu-1"
+        remoteEnabled
+        remoteServers={[GPU]}
+        onConnectServer={async () => null}
+      />,
+      { registry, kanbanSettingsCall },
+    );
+
+    await waitFor(() =>
+      expect(remoteCall).toHaveBeenCalledWith("kanban/settingsRead", {}),
+    );
+    expect(
+      (await screen.findByRole("button", { name: "构建机" })).getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(document.querySelector("[data-kanban-target-banner]")).toBeTruthy();
+    expect((await screen.findByLabelText("默认并发数") as HTMLInputElement).value).toBe("7");
+    // 预选远端后不再走本机接缝读设置。
+    expect(kanbanSettingsCall).not.toHaveBeenCalledWith("kanban/settingsRead", {});
+  });
 });
 
 describe("SettingsDialog AppServicesContext wiring", () => {

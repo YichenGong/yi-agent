@@ -92,6 +92,7 @@ const COLUMN_DOT: Record<KanbanColumn, string> = {
 export function ProjectKanban({
   enabled,
   project,
+  serverLabel,
   call,
   onOpenThread,
   onOpenSettings,
@@ -102,6 +103,8 @@ export function ProjectKanban({
   enabled: boolean;
   /** 哪个项目的看板（项目根绝对路径）。 */
   project: string;
+  /** 远端服务器显示名；非空时顶栏渲染服务器徽章，本机看板不传。 */
+  serverLabel?: string | null;
   call: RpcCall;
   onOpenThread?: (threadId: string) => void;
   /**
@@ -558,6 +561,7 @@ export function ProjectKanban({
       */}
       <KanbanHeader
         project={project}
+        serverLabel={serverLabel}
         totalCount={cards.length}
         filteredCount={filteredCards.length}
         attentionCount={attentionCount}

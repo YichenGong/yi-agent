@@ -1,9 +1,10 @@
 /** @vitest-environment jsdom */
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SettingsKanbanTab } from "./SettingsKanbanTab";
-import { I18nProvider, setActiveLocale } from "../lib/i18n";
+import { I18nProvider, setActiveLocale, t } from "../lib/i18n";
 import type { KanbanConcurrencySettings } from "../lib/kanbanSettings";
+import type { RpcClient } from "../lib/rpc";
 
 const BASE_WINDOW = {
   days: "Mon-Fri",
@@ -603,5 +604,190 @@ describe("SettingsKanbanTab", () => {
     // 中文一个不剩。
     expect(screen.queryByText("当前负载")).toBeNull();
     expect(screen.queryByText("保存")).toBeNull();
+  });
+});
+
+describe("SettingsKanbanTab remote server switching", () => {
+  const GPU = { id: "gpu-1", label: "构建机", host: "dev@build-box" };
+
+  function fakeClient(
+    call: (method: string, params: unknown) => Promise<unknown>,
+  ): RpcClient {
+    return { request: call } as unknown as RpcClient;
+  }
+
+  function callsTo(fn: { mock: { calls: unknown[][] } }, method: string): unknown[][] {
+    return fn.mock.calls.filter(([m]) => m === method);
+  }
+
+  it("renders no target selector when remote support is disabled or there are no servers", async () => {
+    const call = vi.fn(async () => makeSettings());
+
+    const { rerender } = render(<SettingsKanbanTab call={call} />);
+    await screen.findByLabelText("默认并发数");
+    expect(document.querySelector("[data-kanban-settings-target]")).toBeNull();
+
+    rerender(<SettingsKanbanTab call={call} remoteEnabled remoteServers={[]} />);
+    expect(document.querySelector("[data-kanban-settings-target]")).toBeNull();
+
+    rerender(<SettingsKanbanTab call={call} remoteServers={[GPU]} />);
+    expect(document.querySelector("[data-kanban-settings-target]")).toBeNull();
+  });
+
+  it("switches to a connected remote server and routes reads and writes to it", async () => {
+    const localCall = vi.fn(async () =>
+      makeSettings({ effective_limit: 9, default_max_tasks: 3 }),
+    );
+    const remoteCall = vi.fn(async (method: string) =>
+      method === "kanban/settingsRead"
+        ? makeSettings({ effective_limit: 4, default_max_tasks: 7, auto_merge: false })
+        : makeSettings({ effective_limit: 3, default_max_tasks: 7, auto_merge: true }),
+    );
+    const remoteClient = fakeClient(remoteCall);
+    render(
+      <SettingsKanbanTab
+        call={localCall}
+        remoteEnabled
+        remoteServers={[GPU]}
+        getClientForSlot={(slot) => (slot === "gpu-1" ? remoteClient : null)}
+        onConnectServer={vi.fn(async () => null)}
+      />,
+    );
+    await screen.findByLabelText("默认并发数");
+
+    const targetGroup = document.querySelector(
+      "[data-kanban-settings-target]",
+    ) as HTMLElement;
+    expect(targetGroup).toBeTruthy();
+    expect(
+      within(targetGroup).getByRole("button", { name: t("settings.models.target.local") }),
+    ).toBeTruthy();
+    expect(within(targetGroup).getByRole("button", { name: "构建机" })).toBeTruthy();
+
+    fireEvent.click(within(targetGroup).getByRole("button", { name: "构建机" }));
+    await waitFor(() =>
+      expect(remoteCall).toHaveBeenCalledWith("kanban/settingsRead", {}),
+    );
+    expect(document.querySelector("[data-kanban-target-banner]")).toBeTruthy();
+    expect((await screen.findByLabelText("默认并发数") as HTMLInputElement).value).toBe("7");
+    expect(screen.getByTestId("kanban-effective-limit").textContent).toBe("4");
+    // 本机只在初始加载时读过一次。
+    expect(callsTo(localCall, "kanban/settingsRead")).toHaveLength(1);
+
+    const checkbox = screen.getByRole("checkbox", { name: "自动合并" }) as HTMLInputElement;
+    fireEvent.click(checkbox);
+    await waitFor(() =>
+      expect(remoteCall).toHaveBeenCalledWith("kanban/settingsWrite", { auto_merge: true }),
+    );
+    expect(callsTo(localCall, "kanban/settingsWrite")).toHaveLength(0);
+  });
+
+  it("shows the disconnected placeholder and loads settings after connecting", async () => {
+    const localCall = vi.fn(async () => makeSettings({ effective_limit: 9 }));
+    const remoteCall = vi.fn(async (method: string) =>
+      method === "kanban/settingsRead"
+        ? makeSettings({ effective_limit: 4, default_max_tasks: 7, auto_merge: true })
+        : makeSettings({ effective_limit: 4, default_max_tasks: 7, auto_merge: false }),
+    );
+    const onConnectServer = vi.fn(async (slot: string) =>
+      slot === "gpu-1" ? fakeClient(remoteCall) : null,
+    );
+    render(
+      <SettingsKanbanTab
+        call={localCall}
+        remoteEnabled
+        remoteServers={[GPU]}
+        getClientForSlot={() => null}
+        onConnectServer={onConnectServer}
+      />,
+    );
+    await screen.findByLabelText("默认并发数");
+
+    fireEvent.click(screen.getByRole("button", { name: "构建机" }));
+    const placeholder = document.querySelector(
+      "[data-kanban-remote-disconnected]",
+    ) as HTMLElement;
+    expect(placeholder).toBeTruthy();
+    expect(screen.queryByLabelText("默认并发数")).toBeNull();
+    expect(remoteCall).not.toHaveBeenCalled();
+
+    fireEvent.click(
+      within(placeholder).getByRole("button", {
+        name: t("settings.kanban.remoteConnectAction"),
+      }),
+    );
+    await waitFor(() => expect(onConnectServer).toHaveBeenCalledWith("gpu-1"));
+    await waitFor(() =>
+      expect(remoteCall).toHaveBeenCalledWith("kanban/settingsRead", {}),
+    );
+    expect((await screen.findByLabelText("默认并发数") as HTMLInputElement).value).toBe("7");
+    expect(document.querySelector("[data-kanban-target-banner]")).toBeTruthy();
+  });
+
+  it("preselects initialTargetSlot on mount", async () => {
+    const localCall = vi.fn(async () => makeSettings({ effective_limit: 9 }));
+    const remoteCall = vi.fn(async () =>
+      makeSettings({ effective_limit: 4, default_max_tasks: 7 }),
+    );
+    const remoteClient = fakeClient(remoteCall);
+    render(
+      <SettingsKanbanTab
+        call={localCall}
+        remoteEnabled
+        remoteServers={[GPU]}
+        initialTargetSlot="gpu-1"
+        getClientForSlot={(slot) => (slot === "gpu-1" ? remoteClient : null)}
+      />,
+    );
+
+    await waitFor(() =>
+      expect(remoteCall).toHaveBeenCalledWith("kanban/settingsRead", {}),
+    );
+    expect(
+      (await screen.findByRole("button", { name: "构建机" })).getAttribute("aria-pressed"),
+    ).toBe("true");
+    expect(document.querySelector("[data-kanban-target-banner]")).toBeTruthy();
+    expect(callsTo(localCall, "kanban/settingsRead")).toHaveLength(0);
+  });
+
+  it("ignores an in-flight remote read after switching back to local", async () => {
+    let resolveRemote: (value: KanbanConcurrencySettings) => void = () => {};
+    const remoteRead = new Promise<KanbanConcurrencySettings>((resolve) => {
+      resolveRemote = resolve;
+    });
+    const localCall = vi.fn(async () =>
+      makeSettings({ default_max_tasks: 2, auto_merge: false, effective_limit: 9 }),
+    );
+    const remoteCall = vi.fn(async () => remoteRead);
+    const remoteClient = fakeClient(remoteCall);
+    render(
+      <SettingsKanbanTab
+        call={localCall}
+        remoteEnabled
+        remoteServers={[GPU]}
+        initialTargetSlot="gpu-1"
+        getClientForSlot={(slot) => (slot === "gpu-1" ? remoteClient : null)}
+      />,
+    );
+    await waitFor(() =>
+      expect(remoteCall).toHaveBeenCalledWith("kanban/settingsRead", {}),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: t("settings.models.target.local") }));
+    await waitFor(() =>
+      expect(localCall).toHaveBeenCalledWith("kanban/settingsRead", {}),
+    );
+    expect((await screen.findByLabelText("默认并发数") as HTMLInputElement).value).toBe("2");
+
+    resolveRemote(makeSettings({ default_max_tasks: 8, auto_merge: true, effective_limit: 4 }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect((screen.getByLabelText("默认并发数") as HTMLInputElement).value).toBe("2");
+    expect(screen.getByTestId("kanban-effective-limit").textContent).toBe("9");
+    expect(
+      (screen.getByRole("checkbox", { name: "自动合并" }) as HTMLInputElement).checked,
+    ).toBe(false);
+    expect(document.querySelector("[data-kanban-target-banner]")).toBeNull();
   });
 });

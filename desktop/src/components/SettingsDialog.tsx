@@ -79,6 +79,7 @@ export function SettingsDialog({
   onServerRemoved,
   modelsTargetServer,
   initialModelsSlot,
+  initialKanbanSlot,
   autoAddRemoteServer,
   remoteEnabled,
   remoteServers,
@@ -153,6 +154,8 @@ export function SettingsDialog({
   modelsTargetServer?: ModelsTargetServer | null;
   /** 打开时「模型」Tab 预选的目标槽位（`"local"` 或 server id）。 */
   initialModelsSlot?: Slot | null;
+  /** 打开时「看板」Tab 预选的目标槽位（`"local"` 或 server id）。 */
+  initialKanbanSlot?: Slot | null;
   /** 打开「远程」Tab 时自动展开新增服务器表单（来自「添加远程工作区…」）。 */
   autoAddRemoteServer?: boolean;
   /** 远端环境闸门：关闭时远程相关入口不出现。 */
@@ -261,6 +264,11 @@ export function SettingsDialog({
    * 用户在页内切换目标后由 `onTargetChange` 回写，切走再回来仍保持选择。
    */
   const [modelsSlot, setModelsSlot] = useState<Slot | null>(initialModelsSlot ?? null);
+  /**
+   * 「看板」Tab 当前预选的目标槽位，与 {@link modelsSlot} 同构：`initialKanbanSlot`
+   * 只在本次打开时生效，用户在页内切换后由 `onTargetChange` 回写。
+   */
+  const [kanbanSlot, setKanbanSlot] = useState<Slot | null>(null);
   /** 从子页返回后要重新落焦的分类。`null` = 无需落焦。 */
   const [pendingFocus, setPendingFocus] = useState<TabId | null>(null);
   /** 分类行的 DOM 句柄，返回时把焦点还给对应行。 */
@@ -279,12 +287,14 @@ export function SettingsDialog({
 
   useEffect(() => {
     if (!open) {
-      // 关闭时清掉本次打开期间的选择：否则下次正常打开「模型」页仍停在
+      // 关闭时清掉本次打开期间的选择：否则下次正常打开「模型」/「看板」页仍停在
       // 上次看过的远端服务器上（`initialTargetSlot` 为 null 时尤其明显）。
       setModelsSlot(null);
+      setKanbanSlot(null);
       return;
     }
     setModelsSlot(initialModelsSlot ?? null);
+    setKanbanSlot(initialKanbanSlot ?? null);
     // 桌面端恒为 "panel"（从不渲染分类列表）；手机端每次打开都从分类列表起步——
     // 上次停在哪个子页与本次打开无关，留着会让人以为设置只有那一页。
     const requested =
@@ -304,8 +314,8 @@ export function SettingsDialog({
     // 关闭（open 转 false）或卸载时把焦点还给来处。
     return () => restoreRef.current?.focus();
     // `visibleTabs` 由 props 推导、无独立身份，故依赖表只列输入本身。
-    // `initialModelsSlot` 同属「本次打开」的快照，一并列出。
-  }, [open, isMobile, initialTab, initialModelsSlot]);
+    // `initialModelsSlot` / `initialKanbanSlot` 同属「本次打开」的快照，一并列出。
+  }, [open, isMobile, initialTab, initialModelsSlot, initialKanbanSlot]);
   // 手机端进子页后落焦在「返回」：这是该页唯一的导航控件，键盘/读屏用户一进来就能
   // 退回去。桌面端没有返回按钮，该 effect 自然不生效。
   useEffect(() => {
@@ -564,7 +574,16 @@ export function SettingsDialog({
             ) : active === "websearch" ? (
               <SettingsWebSearchTab call={rpcCall} />
             ) : active === "kanban" ? (
-              <SettingsKanbanTab call={kanbanSettingsCall} isMobile={isMobile} />
+              <SettingsKanbanTab
+                call={kanbanSettingsCall}
+                isMobile={isMobile}
+                remoteEnabled={remoteEnabled}
+                remoteServers={remoteServers}
+                initialTargetSlot={kanbanSlot ?? initialKanbanSlot ?? null}
+                getClientForSlot={getClientForSlot}
+                onConnectServer={onConnectServer}
+                onTargetChange={setKanbanSlot}
+              />
             ) : active === "tags" ? (
               <SettingsTagsTab
                 // 兜底也按当前 locale 取：模块加载时的常量会把中文默认名冻到英文界面里。

@@ -110,10 +110,10 @@ export interface WorkspaceActions {
    * 也是**能力项**（`?`）：侧栏那一行由数据（`kanbanAdded` 是否包含该项目）
    * 决定是否出现，回调缺失时该入口整体不渲染。`App` 生产路径恒提供它。
    */
-  onOpenKanban?: (cwd: string) => void;
+  onOpenKanban?: (cwd: string, slot?: Slot) => void;
   /** 看板装配/移除：缺省即隐藏「添加看板」/「移除看板」菜单项（见上方能力项说明）。 */
-  onAddKanban?: (cwd: string) => Promise<void> | void;
-  onRemoveKanban?: (cwd: string) => Promise<void> | void;
+  onAddKanban?: (cwd: string, slot?: Slot) => Promise<void> | void;
+  onRemoveKanban?: (cwd: string, slot?: Slot) => Promise<void> | void;
   onOpenSettings: () => void;
   onLinkFolder: (parentCwd: string, slot?: Slot) => Promise<void> | void;
   /**

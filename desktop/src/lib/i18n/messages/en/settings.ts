@@ -454,6 +454,15 @@ export const enSettings: Record<keyof typeof zhSettings, string> = {
   "settings.kanban.refreshFailed": "Failed to refresh load: {message}",
   "settings.kanban.saved": "Saved",
   "settings.kanban.saveFailed": "Save failed: {message}",
+  "settings.kanban.target.label": "Kanban settings target",
+  "settings.kanban.targetBanner":
+    "Managing kanban concurrency and auto-merge settings on {label} ({host}). Time windows follow that server's local time.",
+  "settings.kanban.remoteDisconnected":
+    "Not connected to {label} ({host}). Connect to view and edit its kanban settings.",
+  "settings.kanban.remoteConnectAction": "Connect now",
+  "settings.kanban.remoteConnecting": "Connecting…",
+  "settings.kanban.remoteConnectFailed":
+    "Failed to connect to server. Check remote settings and try again.",
   "settings.kanban.live.title": "Current load",
   "settings.kanban.live.effective": "Effective limit",
   "settings.kanban.live.running": "Active sessions",

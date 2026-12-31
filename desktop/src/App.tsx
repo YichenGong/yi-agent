@@ -59,6 +59,7 @@ import { useAppUpdater } from "./hooks/useAppUpdater";
 import { parseSideCapability, SideCapabilityRegistry } from "./lib/sideCapability";
 import { describeCloseReason } from "./lib/sideCommands";
 import { LOCAL_SLOT, type Slot } from "./lib/slots";
+import { isSameKanbanTarget, type KanbanTarget } from "./lib/kanbanTarget";
 import type { ApprovalRequest as ApprovalRequest_ } from "./lib/protocol";
 
 import { transportFactory } from "./transportFactory";
@@ -341,6 +342,12 @@ export default function App() {
    * `EnvironmentSwitcher`，与 App 其余状态没有交集。
    */
   const remoteEnvironments = useRemoteEnvironments();
+  // `refreshKanbanAdded` / 生命周期回调要保持稳定身份并读最新状态，故把远端
+  // 开关与状态行镜像进 ref（与下面 `kanbanAddedBySlot` 同口径）。
+  const remoteEnabledRef = useRef(remoteEnvironments.enabled);
+  remoteEnabledRef.current = remoteEnvironments.enabled;
+  const remoteStatusesRef = useRef(remoteEnvironments.statuses);
+  remoteStatusesRef.current = remoteEnvironments.statuses;
   // 闸门未读到（`null`）与「关着」在界面上等价：都不渲染环境 UI。
   const remoteEnabled = remoteEnvironments.enabled === true;
   const environmentServers = remoteEnvironments.servers;
@@ -663,24 +670,35 @@ export default function App() {
    */
   const cesDemoTouchedRef = useRef(false);
   /**
-   * 正在看的项目看板（项目根绝对路径）。`null` = 主视图照常显示会话。
+   * 正在看的项目看板（槽位 + 项目根绝对路径）。`null` = 主视图照常显示会话。
    *
    * 由用户从侧栏右键（或项目下方那条常驻行）点名打开，占满主区域（会话页里
    * 那条折叠看板栏已于 2026-11-26 删除，这是桌面端唯一的看板视图）。看板是
    * 项目级队列，用户想看的是一个项目的板，不是某条会话的板。
+   *
+   * 带 `slot` 而不是裸路径：同一路径可能同时存在于本机与多台远端服务器上，
+   * 只按路径记会串台（看板 RPC 打到错误的机器上）。
    */
-  const [kanbanProject, setKanbanProject] = useState<string | null>(null);
+  const [kanbanTarget, setKanbanTarget] = useState<KanbanTarget | null>(null);
   /**
-   * 哪些项目装了看板（`<项目>/.yi-agent/superpowers-kanban/added.json` 存在）。
+   * 按槽位记录哪些项目装了看板（`<项目>/.yi-agent/superpowers-kanban/added.json`
+   * 存在）。
    *
    * 这是**唯一**的入口判据：未添加的项目不该有任何看板痕迹，也不该起进程。
    * 从宿主读，不在前端自己推断——推断会与磁盘真相分叉。
    */
-  const [kanbanAdded, setKanbanAdded] = useState<string[]>([]);
+  const [kanbanAddedBySlot, setKanbanAddedBySlot] = useState<
+    Record<Slot, string[]>
+  >({});
+  /**
+   * 每槽位 `kanban/installed` 请求的单调序号：晚到的旧响应不得覆盖新结果
+   * （慢请求与刷新交错时，否则会把刚加上的项目又判成未添加）。
+   */
+  const kanbanInstalledSeqRef = useRef<Map<Slot, number>>(new Map());
   /**
    * 新手引导弹窗是否打开。
    *
-   * 它有自己的开关而不是挂在 `kanbanProject` 上：引导讲的是「看板怎么用」，
+   * 它有自己的开关而不是挂在 `kanbanTarget` 上：引导讲的是「看板怎么用」，
    * 用户关掉引导时往往还想继续看着板；反过来，看板开着时用户也能随时从顶栏
    * 「使用说明」把引导调回来。两者生命周期不同，合在一起就会互相牵连。
    */
@@ -702,6 +720,14 @@ export default function App() {
    * 的「配置模型」→ 当前活动远端槽位。关闭时清掉，普通入口不再被拽到远端目标。
    */
   const [settingsInitialModelsSlot, setSettingsInitialModelsSlot] =
+    useState<Slot | null>(null);
+  /**
+   * 本次打开设置时「看板」Tab 预选的目标槽位。
+   *
+   * 从远端看板顶栏的「并发设置」进来时记下当前看板所属槽位，让设置页的
+   * 「看板」页直接落到同一台机器上（本机看板记 `local`）。关闭时清掉。
+   */
+  const [settingsInitialKanbanSlot, setSettingsInitialKanbanSlot] =
     useState<Slot | null>(null);
   /**
    * 打开「远程」设置 Tab 时是否自动展开新增服务器表单（从新建会话的
@@ -908,6 +934,12 @@ export default function App() {
     activeSlotRef,
     getClient: (slot) => registryRef.current.get(slot) ?? null,
   });
+  // 按槽位的列表/工作区镜像：`refreshKanbanAddedForSlot` 需要稳定身份且读最新
+  // 值（`groupsBySlotRef` 在 `useSessionState` 内部未对外暴露，这里自留一份）。
+  const groupsBySlotRef = useRef(sess.groupsBySlot);
+  groupsBySlotRef.current = sess.groupsBySlot;
+  const remoteWorkspacesBySlotRef = useRef(sess.remoteWorkspacesBySlot);
+  remoteWorkspacesBySlotRef.current = sess.remoteWorkspacesBySlot;
 
   // 统一工作区视图模型（spec §3.3）：本机最近目录 + 远端服务器的持久化工作区
   // 与已连接槽位的 `workspace/list` 取并集。顺序与键隔离由纯函数负责，这里
@@ -1385,58 +1417,155 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [workspaceTabs.activeTab.kind]);
   /**
-   * 重读「哪些项目装了看板」。
+   * 取某槽位用于看板 RPC 的客户端。
    *
-   * 只问**侧栏里真实存在的项目**（`sess.groups` 的 workspace），不自行推断（推断
-   * 会与磁盘真相分叉）。用 `groups` 而不是 `workspaces`：看板入口挂在项目组头
-   * 上，而组头来自 `thread/listAll`；`workspace/list` 只是「最近目录」，可能为空
-   * 或缺少登记在册的项目，用它会让入口凭空不出现。
+   * 本机槽位沿用旧路径的回落（注册表里没有时退回 `clientRef`）；远端槽位只看
+   * 注册表，没连上就是 `null`。
+   */
+  const getKanbanClientForSlot = useCallback((slot: Slot): RpcClient | null => {
+    if (slot === LOCAL_SLOT) {
+      return registryRef.current.get(LOCAL_SLOT) ?? clientRef.current ?? null;
+    }
+    return registryRef.current.get(slot) ?? null;
+  }, []);
+
+  /**
+   * 作废某槽位在途的 `kanban/installed` 响应。
+   *
+   * 必须**自增**序号，不能把键删掉：删掉后该槽位下一次刷新又从 1 开始计数，
+   * 而作废之前发出的那条（seq 1）若在重连之后才回来，就会与新连接发出的 seq 1
+   * 撞号，把新结果覆盖成旧机器的答案（远端开关关掉再打开、服务器删了再加回、
+   * 工作区移除后重新添加都会踩到）。自增保证任何在途请求的序号都追不上新值。
+   */
+  const invalidateKanbanInstalled = useCallback((slot: Slot) => {
+    kanbanInstalledSeqRef.current.set(
+      slot,
+      (kanbanInstalledSeqRef.current.get(slot) ?? 0) + 1,
+    );
+  }, []);
+
+  /**
+   * 重读某槽位「哪些项目装了看板」。
+   *
+   * 只问**该槽位侧栏里真实存在的项目**，不自行推断（推断会与磁盘真相分叉）。
+   * 用 `groupsBySlot` 而不是 `workspaces`：看板入口挂在项目组头上，而组头来自
+   * `thread/listAll`；`workspace/list` 只是「最近目录」，可能为空或缺少登记在册
+   * 的项目，用它会让入口凭空不出现。远端槽位还要并上 live 工作区列表（远端项目
+   * 可能还没有会话，组头根本不存在，但侧栏的远程工作区行上就有看板入口）。
    *
    * 读失败就当没有：不显示一个未确认的入口，比显示一个点了会失败的入口好。
    *
-   * 读的是 `sess.groupsRef` 而不是 `sess.groups`，因此本函数依赖数组为空、身份
-   * 稳定。这一点是必须的：它被 `addKanban` / `removeKanban` 以稳定身份引用，
-   * 也被下面那条「分组变化即重读」的 effect 依赖。若这里闭包的是渲染期的
-   * `sess.groups`，就会捕获首帧那一版（那时分组通常还是空数组），把已添加项目
+   * 读的是 ref 镜像（本函数依赖数组只有稳定回调，身份稳定）：它被 `addKanban` /
+   * `removeKanban` 引用，也被下面那条「分组变化即重读」的 effect 依赖。若闭包的是
+   * 渲染期 state，就会捕获首帧那一版（那时分组通常还是空数组），把已添加项目
    * 全部判成未添加——右键菜单清一色「添加看板」。
+   *
+   * 每个槽位带单调序号：晚到的旧响应不得覆盖新结果（刷新交错时否则会把刚加上
+   * 的项目又判成未添加）。
+   */
+  const refreshKanbanAddedForSlot = useCallback(
+    async (slot: Slot) => {
+      const unique = new Set<string>();
+      if (slot === LOCAL_SLOT) {
+        for (const group of groupsBySlotRef.current[LOCAL_SLOT] ?? []) {
+          unique.add(group.workspace);
+        }
+      } else {
+        for (const workspace of remoteWorkspacesBySlotRef.current[slot] ?? []) {
+          if (workspace.exists !== false) unique.add(workspace.path);
+        }
+        for (const group of groupsBySlotRef.current[slot] ?? []) {
+          unique.add(group.workspace);
+        }
+      }
+      const projects = [...unique];
+      const seq = (kanbanInstalledSeqRef.current.get(slot) ?? 0) + 1;
+      kanbanInstalledSeqRef.current.set(slot, seq);
+      const apply = (next: string[]) => {
+        if (kanbanInstalledSeqRef.current.get(slot) !== seq) return;
+        setKanbanAddedBySlot((prev) => {
+          const current = prev[slot] ?? [];
+          if (
+            current.length === next.length &&
+            current.every((project, i) => project === next[i])
+          ) {
+            return prev;
+          }
+          return { ...prev, [slot]: next };
+        });
+      };
+      if (projects.length === 0) {
+        apply([]);
+        return;
+      }
+      const c = getKanbanClientForSlot(slot);
+      if (!c) {
+        apply([]);
+        return;
+      }
+      try {
+        const result = await c.request<{ installed?: string[] }>(
+          "kanban/installed",
+          { projects },
+        );
+        apply(result.installed ?? []);
+      } catch {
+        apply([]);
+      }
+    },
+    [getKanbanClientForSlot],
+  );
+
+  /**
+   * 重读本机 + 所有已连接远端槽位的看板安装状态。
+   *
+   * 远端开关/状态行经 ref 读取，故本函数身份稳定（与 `refreshKanbanAddedForSlot`
+   * 一起满足旧调用方对稳定身份的依赖）。远端槽位只有 `connected` 才问：没连上
+   * 时问也只会失败。
    */
   const refreshKanbanAdded = useCallback(async () => {
-    const projects = sess.groupsRef.current.map((group) => group.workspace);
-    if (projects.length === 0) {
-      setKanbanAdded([]);
-      return;
-    }
-    const c = clientRef.current;
-    if (!c) {
-      setKanbanAdded([]);
-      return;
-    }
-    try {
-      const result = await c.request<{ installed?: string[] }>("kanban/installed", {
-        projects,
-      });
-      setKanbanAdded(result.installed ?? []);
-    } catch {
-      setKanbanAdded([]);
-    }
-  }, []);
+    const remoteSlots =
+      remoteEnabledRef.current === true
+        ? Object.entries(remoteStatusesRef.current)
+            .filter(
+              ([slot, row]) => slot !== LOCAL_SLOT && row.status === "connected",
+            )
+            .map(([slot]) => slot)
+        : [];
+    await Promise.all([
+      refreshKanbanAddedForSlot(LOCAL_SLOT),
+      ...remoteSlots.map((slot) => refreshKanbanAddedForSlot(slot)),
+    ]);
+  }, [refreshKanbanAddedForSlot]);
 
   /**
    * 给某个项目装配看板。
    *
    * 宿主负责落 `added.json`、写监督清单并拉起该项目的看板进程——**只这一个
    * 项目**。失败要把原因原样给用户看，否则点了没反应。
+   *
+   * 远端槽位先确保该项目已在远端 `workspace/list` 里（否则看板挂在一个侧栏
+   * 根本不列出的目录上）：不在就补一次 `workspace/add` 并刷新该槽位列表。
    */
-  const addKanban = async (cwd: string) => {
-    const c = clientRef.current;
+  const addKanban = async (cwd: string, slot: Slot = LOCAL_SLOT) => {
+    const c = getKanbanClientForSlot(slot);
     if (!c) return;
     try {
+      if (
+        slot !== LOCAL_SLOT &&
+        !(remoteWorkspacesBySlotRef.current[slot] ?? []).some(
+          (workspace) => workspace.path === cwd,
+        )
+      ) {
+        await c.request("workspace/add", { path: cwd });
+        await sess.refreshWorkspaces(slot);
+      }
       await c.request("kanban/add", { project: cwd });
-      await refreshKanbanAdded();
+      await refreshKanbanAddedForSlot(slot);
       // 首次装配看板是最自然的上手时机：板子刚建好、下一眼就要看到四列。
       // 只在**成功之后**弹，失败时用户该先看错误，不该再叠一层引导。
       if (!hasSeenKanbanGuide()) {
-        setKanbanProjectSafe(cwd);
+        setKanbanTargetSafe({ slot, project: cwd });
         setKanbanGuideOpen(true);
       }
     } catch (e) {
@@ -1451,14 +1580,16 @@ export default function App() {
    * 宿主拒绝时（还有卡在跑）必须把它的说明原样展示：只说「失败」的话，用户
    * 不知道是卡在跑还是别的原因，也就无从处理。
    */
-  const removeKanban = async (cwd: string) => {
-    const c = clientRef.current;
+  const removeKanban = async (cwd: string, slot: Slot = LOCAL_SLOT) => {
+    const c = getKanbanClientForSlot(slot);
     if (!c) return;
     try {
       await c.request("kanban/remove", { project: cwd });
       // 移除的正是当前打开的那个项目时，把看板关掉，别留一块读不到数据的空板。
-      if (kanbanProject === cwd) setKanbanProject(null);
-      await refreshKanbanAdded();
+      setKanbanTarget((prev) =>
+        isSameKanbanTarget(prev, { slot, project: cwd }) ? null : prev,
+      );
+      await refreshKanbanAddedForSlot(slot);
     } catch (e) {
       // `setCurrentError` 经 `store.setSessionError` 写入并广播。
       setCurrentError(tr("app.kanbanRemoveFailed", { error: formatError(e) }));
@@ -1564,6 +1695,22 @@ export default function App() {
           // 远程槽位的会话列表 / 工作区 / ETag 一并清空（spec §7）。开关关掉后
           // 这些数据不再有任何来源，留着会在重新打开开关时闪出过期列表。
           sess.clearRemoteSlots();
+          // 看板状态跟着按槽位收拾：远端开关关掉后那些槽位不再存在，已装列表
+          // 只留本机；正在看远端看板的话一并关掉（否则板子挂在死连接上）。
+          for (const key of [...kanbanInstalledSeqRef.current.keys()]) {
+            if (key !== LOCAL_SLOT) invalidateKanbanInstalled(key);
+          }
+          setKanbanAddedBySlot((prev) => {
+            const stale = Object.keys(prev).filter((slot) => slot !== LOCAL_SLOT);
+            if (stale.length === 0) return prev;
+            const next: Record<Slot, string[]> = {};
+            const local = prev[LOCAL_SLOT];
+            if (local !== undefined) next[LOCAL_SLOT] = local;
+            return next;
+          });
+          setKanbanTarget((prev) =>
+            prev && prev.slot !== LOCAL_SLOT ? null : prev,
+          );
           // 清单/状态跟着开关走：侧栏远程工作区随之隐藏，而不是留一排灰点。
           void refreshRemoteEnvironments();
           syncActiveClientRef.current();
@@ -1703,7 +1850,10 @@ export default function App() {
     sess,
     setDraftError,
     setDraftThread,
-    setKanbanProject,
+    // 草稿生命周期只认「本机槽位」的看板目标（它返回的 `setKanbanProjectSafe`
+    // 负责「非空先离开草稿」），这里把裸路径映射成 `KanbanTarget`。
+    setKanbanProject: (cwd) =>
+      setKanbanTarget(cwd ? { slot: LOCAL_SLOT, project: cwd } : null),
     setPending,
     setPendingQuotes,
     draftAttachments: pending[DRAFT_ATTACHMENT_KEY],
@@ -1713,6 +1863,24 @@ export default function App() {
     store,
     trace,
   });
+
+  /**
+   * 离开草稿的转发桥：`leaveDraftThread` 由上面这个 hook 产出，而 `addKanban`
+   *（就在本函数更前面定义）也要用它，故与 `ensureRuntimeActiveRef` 同一模式。
+   */
+  const leaveDraftThreadRef = useRef<() => void>(() => {});
+  leaveDraftThreadRef.current = leaveDraftThread;
+  /**
+   * 切换看板目标的安全入口。
+   *
+   * 打开某个项目的看板（非空目标）前先离开草稿视图：看板占满主区，草稿留在
+   * 背后会让「关掉看板后还算不算在写草稿」变得含糊。置 `null`（关看板）不动
+   * 草稿。身份稳定（空依赖 + ref 转发），下游回调可以放心引用它。
+   */
+  const setKanbanTargetSafe = useCallback((target: KanbanTarget | null) => {
+    if (target !== null) leaveDraftThreadRef.current();
+    setKanbanTarget(target);
+  }, []);
 
   const {
     searchOpen,
@@ -1793,20 +1961,71 @@ export default function App() {
   }, []);
 
   /**
-   * `thread/listAll` 的分组变化或连接就绪时重读「哪些项目装了看板」。
+   * `thread/listAll` 的分组变化或连接就绪时重读**本机槽位**「哪些项目装了看板」。
    *
-   * 这里必须显式依赖 `sess.groups`：`refreshKanbanAdded` 读的是 `groupsRef`、
-   * 身份稳定（依赖数组为空），只依赖它是不会在分组变化时重跑的。`sess.workspaces`
-   * （`workspace/list`）不参与：入口挂在组头上，而组头只来自 `thread/listAll`。
+   * 只刷本机：远端槽位由下面那条按连接状态 / 按槽位数据驱动的 effect 负责。曾经
+   * 这里调的是 `refreshKanbanAdded()`（本机 + 全部已连远端），而依赖里又带着整个
+   * `sess.groupsBySlot`——任何一次远端分组更新都会让它重跑，于是每轮远端变化都
+   * 额外打出一次本机 `kanban/installed` 与一次重复的远端请求。
+   *
+   * 这里必须显式依赖 `sess.groupsBySlot[LOCAL_SLOT]`：`refreshKanbanAddedForSlot`
+   * 读的是 `groupsBySlotRef`、身份稳定，只依赖它是不会在分组变化时重跑的。取
+   * **本机那一槽**而不是 `sess.groups`（后者是活动槽位的派生视图）：远端板上本机
+   * 列表更新时本机入口也得跟上，反之看本机时远端变化不该触发本机请求。
+   * `sess.workspaces`（`workspace/list`）不参与：入口挂在组头上，而组头只来自
+   * `thread/listAll`。
    *
    * 同时依赖 `status`：手机冷启动先用本地缓存渲染分组，此时连接尚未就绪，首次
-   * `kanban/installed` 会失败并把 `kanbanAdded` 置空；随后握手成功且 `thread/listAll`
-   * 命中 ETag 返回 `unchanged: true` 时，`sess.groups` 引用不变，若不监听
-   * `status === "connected"`，侧栏看板入口就会一直不出现。
+   * `kanban/installed` 会失败并把 `kanbanAddedBySlot` 里那一槽位置空；随后握手
+   * 成功且 `thread/listAll`
+   * 命中 ETag 返回 `unchanged: true` 时，`sess.groupsBySlot[LOCAL_SLOT]` 引用不变，
+   * 若不监听 `status === "connected"`，侧栏看板入口就会一直不出现。
    */
   useEffect(() => {
-    void refreshKanbanAdded();
-  }, [refreshKanbanAdded, sess.groups, status]);
+    void refreshKanbanAddedForSlot(LOCAL_SLOT);
+  }, [refreshKanbanAddedForSlot, sess.groupsBySlot[LOCAL_SLOT], status]);
+
+  /**
+   * 远端槽位的看板安装状态跟随连接状态与工作区/分组变化。
+   *
+   * - 已连接的远端槽位每次重读 `kanban/installed`（分组或 live 工作区列表变了，
+   *   入口判据也要跟着变）；
+   * - 不再 `connected` 的远端槽位清掉已装列表（断开后不该留着看板入口与常驻行）；
+   * - 未连接槽位的在途序号一律递增作废：按 `kanbanInstalledSeqRef` 的键扫，所以
+   *   首次 `kanban/installed` 还在途（尚未写进 `kanbanAddedBySlot`）就断开的槽位
+   *   也会被 bump，迟到的旧响应不会给已断开的槽位写回过期已装列表。递增写在
+   *   state updater 之外，updater 保持纯函数（只删过期键）。
+   */
+  useEffect(() => {
+    const rows = remoteEnabled ? environmentStatuses : {};
+    const connected: Slot[] = [];
+    for (const [slot, row] of Object.entries(rows)) {
+      if (slot !== LOCAL_SLOT && row.status === "connected") connected.push(slot);
+    }
+    const connectedSet = new Set(connected);
+    for (const slot of connected) void refreshKanbanAddedForSlot(slot);
+    for (const slot of [...kanbanInstalledSeqRef.current.keys()]) {
+      if (slot !== LOCAL_SLOT && !connectedSet.has(slot)) {
+        invalidateKanbanInstalled(slot);
+      }
+    }
+    setKanbanAddedBySlot((prev) => {
+      const stale = Object.keys(prev).filter(
+        (slot) => slot !== LOCAL_SLOT && !connectedSet.has(slot),
+      );
+      if (stale.length === 0) return prev;
+      const next = { ...prev };
+      for (const slot of stale) delete next[slot];
+      return next;
+    });
+  }, [
+    remoteEnabled,
+    environmentStatuses,
+    sess.groupsBySlot,
+    sess.remoteWorkspacesBySlot,
+    refreshKanbanAddedForSlot,
+    invalidateKanbanInstalled,
+  ]);
 
   /**
    * 页面离开：**尽力**通知一次旁问退出（spec §6.4）。
@@ -2015,7 +2234,7 @@ export default function App() {
     failSync,
     isEvictedAndEmpty,
     isMobile,
-    kanbanProject,
+    kanbanProject: kanbanTarget?.project ?? null,
     modeForThread,
     proc,
     revealNonce,
@@ -2148,7 +2367,7 @@ export default function App() {
     setPendingQuotes,
     sess,
     newThread,
-    kanbanProject,
+    kanbanProject: kanbanTarget?.project ?? null,
     current,
     markKanbanGuideSeen,
     setKanbanGuideOpen,
@@ -2164,8 +2383,21 @@ export default function App() {
     persistentModeFlagEnabled,
   });
 
-
-
+  /**
+   * 引导弹窗里的「一键安装 Superpowers」必须落在**看板目标所属槽位**上。
+   *
+   * `useComposerActions` 的 `installSuperpowers` 用的是 `newThread`，而 `newThread`
+   * 打的是**活动槽位**的连接（`clientRef.current`）。看板却可以挂在别的机器上：
+   * 首次给远端项目装配看板（`addKanban(cwd, serverId)`）顺手弹出的引导里，活动
+   * 槽位通常还是本机，直接调用会把安装会话建在本机、还把 cwd 指到只有远端才存在
+   * 的路径上，安装命令注定失败。这里在调用前先用 `focusSlot` 把活动槽位同步对齐
+   * 到看板所属槽位（它会立刻换 `clientRef`），再交给原实现；没有看板目标时保持
+   * 原样（引导讲的是通用用法，跟着当前会话走即可）。
+   */
+  const installSuperpowersForBoard = useCallback((): Promise<void> => {
+    if (kanbanTarget) focusSlotForIslandRef.current(kanbanTarget.slot);
+    return installSuperpowers();
+  }, [installSuperpowers, kanbanTarget]);
 
   useEffect(() => {
     // 浏览器 `?pair=` 兑换仍在进行：不要抢跑建连，等兑换结果决定是否 bump。
@@ -3304,6 +3536,26 @@ export default function App() {
   );
 
   /**
+   * 摘掉某槽位的看板状态（远端服务器被删 / 断开 / 远端开关关掉时共用）。
+   *
+   * 三件事一起做：作废该槽位的在途 `kanban/installed` 序号、删掉按槽位的已装
+   * 列表、以及关掉正看着该槽位项目的那块板（板子挂在死连接上只会整屏报错）。
+   */
+  const clearKanbanSlot = useCallback(
+    (slot: Slot) => {
+      invalidateKanbanInstalled(slot);
+      setKanbanAddedBySlot((prev) => {
+        if (!(slot in prev)) return prev;
+        const next = { ...prev };
+        delete next[slot];
+        return next;
+      });
+      setKanbanTarget((prev) => (prev && prev.slot === slot ? null : prev));
+    },
+    [invalidateKanbanInstalled],
+  );
+
+  /**
    * 删除远端服务器（`remote_remove` 成功后由设置页回调）：摘连接、清该槽位
    * 数据，并把正停在该服务器上的焦点平滑切回本机（spec §7）。
    */
@@ -3311,12 +3563,13 @@ export default function App() {
     (serverId: Slot) => {
       registryRef.current.remove(serverId);
       sess.clearSlot(serverId);
+      clearKanbanSlot(serverId);
       if (activeSlotRef.current === serverId) {
         void switchSlotRef.current(LOCAL_SLOT);
       }
       void refreshRemoteEnvironments();
     },
-    [sess, refreshRemoteEnvironments],
+    [sess, refreshRemoteEnvironments, clearKanbanSlot],
   );
 
   /** 跳转 设置 → 远程；`autoOpenAddForm` 时自动展开新增服务器表单。 */
@@ -3325,6 +3578,7 @@ export default function App() {
       setSettingsInitialTab("remote");
       setSettingsAutoAddRemoteServer(Boolean(autoOpenAddForm));
       setSettingsInitialModelsSlot(null);
+      setSettingsInitialKanbanSlot(null);
       prefs.setSettingsOpen(true);
     },
     [prefs, setSettingsInitialTab],
@@ -3341,13 +3595,14 @@ export default function App() {
           setCurrentError(formatError(e));
         }
         registryRef.current.remove(serverId);
+        clearKanbanSlot(serverId);
         if (activeSlotRef.current === serverId) {
           void switchSlotRef.current(LOCAL_SLOT);
         }
         void refreshRemoteEnvironments();
       })();
     },
-    [refreshRemoteEnvironments, setCurrentError],
+    [refreshRemoteEnvironments, setCurrentError, clearKanbanSlot],
   );
 
   /** 侧栏远程错误行「重试」：摘掉失败留下的死连接后重新建连。 */
@@ -3393,6 +3648,19 @@ export default function App() {
         setCurrentError(formatError(e));
         return;
       }
+      // 移除的项目不再存在于该槽位：把它的看板痕迹一并清掉（已装列表里那一项，
+      // 以及正看着它的那块板——路径都没了，板子只会读空）。在途的
+      // `kanban/installed` 也要作废：它带回来的是「这个项目还在」的旧答案，落到
+      // 已清空的列表上会把刚移除的项目又添回来。
+      invalidateKanbanInstalled(serverId);
+      setKanbanAddedBySlot((prev) => {
+        const list = prev[serverId];
+        if (!list || !list.includes(path)) return prev;
+        return { ...prev, [serverId]: list.filter((p) => p !== path) };
+      });
+      setKanbanTarget((prev) =>
+        isSameKanbanTarget(prev, { slot: serverId, project: path }) ? null : prev,
+      );
       const client = registryRef.current.get(serverId);
       if (client) {
         await client.request("workspace/remove", { path }).catch(() => {});
@@ -3402,7 +3670,7 @@ export default function App() {
         ]);
       }
     },
-    [remoteEnvironments, sess, setCurrentError],
+    [remoteEnvironments, sess, setCurrentError, invalidateKanbanInstalled],
   );
 
   /**
@@ -3438,7 +3706,7 @@ export default function App() {
    */
   const mainHasContent = useThreadHasContent(store, sess.currentId);
   const isHomeEmpty =
-    kanbanProject === null &&
+    kanbanTarget === null &&
     conversation.kind === "main" &&
     !mainHasContent &&
     !mainSyncing &&
@@ -3454,7 +3722,7 @@ export default function App() {
    * 侧栏动作表：**只放回调，不放数据**（整簇装配搬进 `useWorkspaceActions`）。
    *
    * Context value 的身份由 hook 内的 ref 转发固定在首帧，语义永远是本帧实现：
-   * 这些回调有的闭包了会变的渲染态（`selectThread` 读 `kanbanProject`），直接
+   * 这些回调有的闭包了会变的渲染态（`selectThread` 读 `kanbanTarget`），直接
    * 塞进 `useMemo(..., [])` 会被冻在首帧闭包里。
    */
   const workspaceActions = useWorkspaceActions({
@@ -3481,7 +3749,8 @@ export default function App() {
     selection: { selectThread },
     prefs,
     setCurrentError,
-    setKanbanProject: setKanbanProjectSafe,
+    setKanbanProject: (cwd, slot = LOCAL_SLOT) =>
+      setKanbanTargetSafe(cwd ? { slot, project: cwd } : null),
     setKanbanGuideOpen,
     hasSeenKanbanGuide,
     addKanban,
@@ -3543,7 +3812,7 @@ export default function App() {
       handleRetryCompact,
       pickAttachments,
       removePendingAttachment,
-      installSuperpowers,
+      installSuperpowers: installSuperpowersForBoard,
       stopTurn,
       stopping,
     },
@@ -3595,14 +3864,16 @@ export default function App() {
       refreshKanbanAdded,
     },
     kanban: {
-      project: kanbanProject,
-      setProject: setKanbanProjectSafe,
-      added: kanbanAdded,
+      target: kanbanTarget,
+      setTarget: setKanbanTargetSafe,
+      addedBySlot: kanbanAddedBySlot,
       guideOpen: kanbanGuideOpen,
       setGuideOpen: setKanbanGuideOpen,
       closeKanbanGuide,
       settingsInitialTab,
       setSettingsInitialTab,
+      settingsInitialKanbanSlot,
+      setSettingsInitialKanbanSlot,
     },
     inference: {
       enabled: inferenceTelemetryEnabled,

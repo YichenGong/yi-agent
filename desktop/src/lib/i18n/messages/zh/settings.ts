@@ -442,6 +442,14 @@ export const zhSettings = {
   "settings.kanban.refreshFailed": "刷新负载失败：{message}",
   "settings.kanban.saved": "已保存",
   "settings.kanban.saveFailed": "保存失败：{message}",
+  "settings.kanban.target.label": "看板设置目标环境",
+  "settings.kanban.targetBanner":
+    "当前正在管理 {label}（{host}）的看板并发与自动合并配置，时段规则按该服务器本地时间生效。",
+  "settings.kanban.remoteDisconnected":
+    "尚未连接到 {label}（{host}），连接后即可读取并修改该服务器的看板设置。",
+  "settings.kanban.remoteConnectAction": "立即连接",
+  "settings.kanban.remoteConnecting": "正在连接…",
+  "settings.kanban.remoteConnectFailed": "连接服务器失败，请检查远程配置后重试。",
   "settings.kanban.live.title": "当前负载",
   "settings.kanban.live.effective": "当前生效上限",
   "settings.kanban.live.running": "当前活跃会话",
