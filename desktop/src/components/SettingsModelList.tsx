@@ -135,14 +135,14 @@ export function SettingsModelList({
                 ))}
                 {missingV1 && (
                   <span
-                    className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[0.6875rem] leading-tight text-amber-400"
+                    className="rounded border border-trace-warning/35 bg-trace-warning/10 px-1.5 py-0.5 text-[0.6875rem] leading-tight text-trace-warning"
                     title={t("settings.models.missingV1Hint")}
                   >
                     {t("settings.models.badge.missingV1")}
                   </span>
                 )}
                 {!entry.has_key && (
-                  <span className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[0.6875rem] leading-tight text-amber-400">
+                  <span className="rounded border border-trace-warning/35 bg-trace-warning/10 px-1.5 py-0.5 text-[0.6875rem] leading-tight text-trace-warning">
                     {t("settings.models.badge.noKey")}
                   </span>
                 )}
@@ -186,7 +186,7 @@ export function SettingsModelList({
                   type="button"
                   aria-label={t("settings.models.action.deleteAria", { name: entry.name })}
                   onClick={() => onDelete(entry.name)}
-                  className="rounded border border-line-strong px-3 py-2 text-sm text-fg-muted hover:text-red-400"
+                  className="rounded border border-line-strong px-3 py-2 text-sm text-fg-muted hover:text-trace-danger"
                 >
                   {t("settings.models.action.delete")}
                 </button>
@@ -213,7 +213,7 @@ export function SettingsModelList({
                   type="button"
                   aria-label={t("settings.models.action.deleteAria", { name: entry.name })}
                   onClick={() => onDelete(entry.name)}
-                  className="rounded px-2 py-1 text-xs text-fg-muted hover:bg-raised/60 hover:text-red-400"
+                  className="rounded px-2 py-1 text-xs text-fg-muted hover:bg-raised/60 hover:text-trace-danger"
                 >
                   {t("settings.models.action.delete")}
                 </button>

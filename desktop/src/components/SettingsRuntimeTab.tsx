@@ -20,6 +20,11 @@ import { formatError } from "../lib/errorMessage";
 import { getActiveLocale, t as translate, useI18n } from "../lib/i18n";
 import type { Locale } from "../lib/i18n";
 import { RuntimeFieldRow } from "./RuntimeFieldRow";
+import {
+  SETTINGS_BTN_PRIMARY,
+  SETTINGS_BTN_SECONDARY,
+  SettingsBanner,
+} from "./settings/SettingsPrimitives";
 
 /**
  * 按「影响面从大到小」排：agent 是主循环，compact 是它的兜底。
@@ -401,7 +406,7 @@ export function SettingsRuntimeTab({
     setNotice(null);
   };
 
-  if (loading) return <p className="p-5 text-sm text-fg-subtle">{t("settings.runtime.loading")}</p>;
+  if (loading) return <p className="p-6 text-sm text-fg-subtle">{t("settings.runtime.loading")}</p>;
 
   const values = visibleDrafts(draftState);
   const patch = pendingPatch(draftState);
@@ -410,24 +415,17 @@ export function SettingsRuntimeTab({
   const dirtyFieldKeys = new Set(dirtyKeys(draftState));
 
   if (fields.length === 0) {
-    return <p className="p-5 text-sm text-fg-subtle">{t("settings.runtime.empty")}</p>;
+    return <p className="p-6 text-sm text-fg-subtle">{t("settings.runtime.empty")}</p>;
   }
-
-  /** 错误 / 降级 / 冲突共用的提示卡外观：语义 token，双主题都可读。 */
-  const WARNING_CARD_CLASS =
-    "rounded-lg border border-trace-warning/35 bg-amber-500/10 px-3.5 py-2.5 text-xs leading-relaxed text-trace-warning";
 
   return (
     <div className="flex min-h-full flex-col">
-      <div className="flex-1 space-y-6 p-5">
+      <div className="flex-1 space-y-6 p-6">
         {notice ? (
-          <div
+          <SettingsBanner
+            tone={notice.ok ? "info" : "warning"}
             role={notice.ok ? "status" : "alert"}
-            className={`flex items-start gap-2 rounded-lg border px-3.5 py-2.5 text-xs leading-relaxed ${
-              notice.ok
-                ? "border-line bg-raised/60 text-fg-muted"
-                : "border-trace-warning/35 bg-amber-500/10 text-trace-warning"
-            }`}
+            className="flex items-start gap-2"
           >
             <span
               aria-hidden="true"
@@ -436,31 +434,31 @@ export function SettingsRuntimeTab({
               }`}
             />
             <span>{notice.text}</span>
-          </div>
+          </SettingsBanner>
         ) : null}
 
         {view?.health?.state === "degraded" ? (
-          <p role="alert" className={WARNING_CARD_CLASS}>
+          <SettingsBanner tone="warning" role="alert">
             {t(DEGRADED_KEYS[view.snapshot_origin === "startup_fallback" ? "startup_fallback" : "last_known_good"])}
             {view.health.code ? t("settings.runtime.degraded.code", { code: view.health.code }) : ""}
             {view.health.invalid_keys.length > 0
               ? t("settings.runtime.degraded.invalidKeys", { keys: view.health.invalid_keys.join("、") })
               : ""}
-          </p>
+          </SettingsBanner>
         ) : null}
 
         {draftState.conflicts.length > 0 ? (
-          <p role="status" className={WARNING_CARD_CLASS}>
+          <SettingsBanner tone="warning" role="status">
             {t("settings.runtime.conflicts", { keys: draftState.conflicts.join("、") })}
-          </p>
+          </SettingsBanner>
         ) : null}
 
         {grouped.map(({ group, fields: rows }) => {
           const customCount = rows.filter((f) => f.value !== null).length;
           return (
             <section key={group}>
-              <div className="flex items-center gap-2">
-                <h3 className="text-sm font-semibold text-fg">
+              <div className="flex items-center gap-2 px-0.5">
+                <h3 className="text-xs font-semibold tracking-wide text-fg-muted">
                   {groupLabels[group] ?? group}
                 </h3>
                 {customCount > 0 ? (
@@ -470,9 +468,9 @@ export function SettingsRuntimeTab({
                 ) : null}
               </div>
               {groupHints[group] ? (
-                <p className="mt-1 text-xs text-fg-subtle">{groupHints[group]}</p>
+                <p className="mt-1 px-0.5 text-xs text-fg-subtle">{groupHints[group]}</p>
               ) : null}
-              <div className="@container mt-2.5 overflow-hidden rounded-lg border border-line bg-surface/40 divide-y divide-line">
+              <div className="@container mt-2.5 overflow-hidden rounded-xl border border-line bg-surface/55 divide-y divide-line">
                 {rows.map((field) => (
                   <RuntimeFieldRow
                     key={field.key}
@@ -497,7 +495,7 @@ export function SettingsRuntimeTab({
         })}
       </div>
 
-      <div className="sticky bottom-0 flex flex-wrap items-center justify-between gap-3 border-t border-line bg-panel/95 px-5 py-3 backdrop-blur-xs">
+      <div className="sticky bottom-0 flex flex-wrap items-center justify-between gap-3 border-t border-line bg-panel/95 px-6 py-3 backdrop-blur-xs">
         <span
           className="min-w-0 flex-1 truncate font-mono text-[11px] text-fg-subtle"
           title={path}
@@ -512,7 +510,7 @@ export function SettingsRuntimeTab({
             type="button"
             disabled={saving || !dirty}
             onClick={() => resetDrafts()}
-            className="rounded-md border border-line-strong px-3 py-1.5 text-xs font-medium text-fg-muted transition-colors hover:bg-raised hover:text-fg disabled:opacity-40"
+            className={SETTINGS_BTN_SECONDARY}
           >
             {t("settings.runtime.undo")}
           </button>
@@ -520,7 +518,7 @@ export function SettingsRuntimeTab({
             type="button"
             disabled={saving || !dirty}
             onClick={() => void save(patch)}
-            className="rounded-md bg-fg px-3.5 py-1.5 text-xs font-medium text-surface transition-opacity hover:opacity-90 disabled:opacity-40"
+            className={SETTINGS_BTN_PRIMARY}
           >
             {saving ? t("settings.runtime.saving") : t("settings.runtime.save")}
           </button>
