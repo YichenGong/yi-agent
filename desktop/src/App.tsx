@@ -3178,18 +3178,6 @@ export default function App() {
   });
 
   /**
-   * 切换器红点要的是「条数」，而队列存的是「请求」。派生在这里，不在渲染处
-   * 每次 `.length`——那样切换器一重绘就得遍历整个队列。
-   */
-  const pendingApprovalCounts = useMemo(() => {
-    const out: Record<string, number> = {};
-    for (const [slot, queue] of Object.entries(pendingApprovalsBySlot)) {
-      if (queue.length > 0) out[slot] = queue.length;
-    }
-    return out;
-  }, [pendingApprovalsBySlot]);
-
-  /**
    * 当前活动槽位对应的服务器（用于状态栏的 `SSH: label (host)` 徽章）。
    *
    * `activeSlot === "local"` 或清单里查不到该 id 时是 `null`：一个查不到的
@@ -3580,7 +3568,6 @@ export default function App() {
       activeRemoteEnvironment,
       environmentServers,
       environmentStatuses,
-      pendingApprovalCounts,
       pendingApprovalsBySlot,
       remoteNeedsModels,
       setRemoteNeedsModels,

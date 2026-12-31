@@ -435,27 +435,29 @@ export const ThreadSidebar = memo(function ThreadSidebar({
    */
   clientInterrupted?: ReadonlySet<string>;
   onSelect?: (id: string, opts?: { slot?: Slot }) => void;
-  onRename?: (id: string, title: string) => void;
-  onDelete?: (id: string) => void;
-  onFork?: (id: string) => void;
-  onTogglePin?: (id: string, pinned: boolean) => void;
+  /** 末尾 `slot` 是该会话自己的槽位（远端工作区里的会话带服务器 id）。 */
+  onRename?: (id: string, title: string, slot?: Slot) => void;
+  onDelete?: (id: string, slot?: Slot) => void;
+  onFork?: (id: string, slot?: Slot) => void;
+  onTogglePin?: (id: string, pinned: boolean, slot?: Slot) => void;
   /** 置顶分区拖拽落点：新的从顶到底顺序。 */
   onReorderPinned?: (orderedIds: string[]) => void;
   /** 给会话打 / 清颜色标签（`TagId` 或 null=清除）。 */
-  onSetTag?: (id: string, tag: TagId | null) => void;
+  onSetTag?: (id: string, tag: TagId | null, slot?: Slot) => void;
   /**
    * 设置 / 恢复组长头像（`null` = 恢复默认）。缺省时不渲染头像选择浮层，
    * 头像仍是只读图标——宿主尚未接上 RPC 时侧栏依然可用。
    */
-  onSetLeadAvatar?: (threadId: string, avatar: string | null) => void;
+  onSetLeadAvatar?: (threadId: string, avatar: string | null, slot?: Slot) => void;
   /**
    * 多选菜单的批量动作。缺省时组件退化为逐条调用上面的单条回调——
    * 宿主尚未接上批量 RPC 时，多选菜单依然可用，只是多几条单条请求。
+   * 末尾 `slot` 是菜单锚点行的槽位（同一批操作发给同一台机器）。
    */
-  onBatchDelete?: (ids: string[]) => void | Promise<void>;
-  onBatchTogglePin?: (ids: string[], pinned: boolean) => void | Promise<void>;
-  onBatchSetTag?: (ids: string[], tag: TagId | null) => void | Promise<void>;
-  onBatchFork?: (ids: string[]) => void | Promise<void>;
+  onBatchDelete?: (ids: string[], slot?: Slot) => void | Promise<void>;
+  onBatchTogglePin?: (ids: string[], pinned: boolean, slot?: Slot) => void | Promise<void>;
+  onBatchSetTag?: (ids: string[], tag: TagId | null, slot?: Slot) => void | Promise<void>;
+  onBatchFork?: (ids: string[], slot?: Slot) => void | Promise<void>;
   /** 用选中的会话建组。成功返回新组 id，null 表示失败（保留编辑器）。 */
   onCreateGroup?: (
     workspace: string,
@@ -639,6 +641,46 @@ export const ThreadSidebar = memo(function ThreadSidebar({
   };
   const onLinkFolder = onLinkFolderProp ?? ctxActions?.onLinkFolder ?? NOOP;
   const onUnlinkFolder = onUnlinkFolderProp ?? ctxActions?.onUnlinkFolder ?? NOOP;
+
+  /**
+   * 会话动作的槽位参数：远端会话必带自己的槽位；本机会话沿用 `localSlotArg`
+   * 的口径（`remoteEnabled` 关闭时不传，保持既有单参调用形态）。
+   *
+   * 不传 `undefined` 而是省略实参：既有单测按「两参 / 三参」精确断言调用。
+   */
+  const threadSlotArg = (slot: Slot): Slot | undefined =>
+    slot === LOCAL_SLOT ? localSlotArg : slot;
+  const callRename = (id: string, title: string, slot: Slot): void => {
+    const arg = threadSlotArg(slot);
+    if (arg === undefined) (onRename as (id: string, title: string) => void)(id, title);
+    else onRename(id, title, arg);
+  };
+  const callDelete = (id: string, slot: Slot): void => {
+    const arg = threadSlotArg(slot);
+    if (arg === undefined) (onDelete as (id: string) => void)(id);
+    else onDelete(id, arg);
+  };
+  const callFork = (id: string, slot: Slot): void => {
+    const arg = threadSlotArg(slot);
+    if (arg === undefined) (onFork as (id: string) => void)(id);
+    else onFork(id, arg);
+  };
+  const callTogglePin = (id: string, pinned: boolean, slot: Slot): void => {
+    const arg = threadSlotArg(slot);
+    if (arg === undefined) (onTogglePin as (id: string, pinned: boolean) => void)(id, pinned);
+    else onTogglePin(id, pinned, arg);
+  };
+  const callSetTag = (id: string, tag: TagId | null, slot: Slot): void => {
+    const arg = threadSlotArg(slot);
+    if (arg === undefined) (onSetTag as (id: string, tag: TagId | null) => void)(id, tag);
+    else onSetTag(id, tag, arg);
+  };
+  const callSetLeadAvatar = (id: string, avatar: string | null, slot: Slot): void => {
+    const arg = threadSlotArg(slot);
+    if (arg === undefined)
+      (onSetLeadAvatar as (id: string, avatar: string | null) => void)(id, avatar);
+    else onSetLeadAvatar?.(id, avatar, arg);
+  };
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const { t } = useI18n();
@@ -698,7 +740,14 @@ export const ThreadSidebar = memo(function ThreadSidebar({
   const [menu, setMenu] = useState<
     | { kind: "group"; ws: string }
     | { kind: "child"; ws: string }
-    | { kind: "thread"; anchorId: string; anchorRowKind: "group" | "pinned"; targetIds: string[] }
+    | {
+        kind: "thread";
+        anchorId: string;
+        anchorRowKind: "group" | "pinned";
+        targetIds: string[];
+        /** 锚点会话所属槽位：菜单里的动作据此发给对应机器（见 `onRename` 等）。 */
+        slot: Slot;
+      }
     | { kind: "groupBox"; ws: string; groupId: string }
     | null
   >(null);
@@ -838,6 +887,14 @@ export const ThreadSidebar = memo(function ThreadSidebar({
   // 远程工作区的右键菜单（按 `ws.key`）与 `+` 菜单的开合。
   const [remoteMenuKey, setRemoteMenuKey] = useState<string | null>(null);
   const [addMenuOpen, setAddMenuOpen] = useState(false);
+  /**
+   * 用户已为哪些远程工作区点过「连接」（按 `ws.key`）。
+   *
+   * 点击后真实状态要等 `remote_status` 事件回来才变「连接中」，这之前按
+   * 「已请求」乐观显示连接态——特别是展开态被持久化、重启后服务器是断开的
+   * 工作区，不能因为 `!isCollapsed && !isConnected` 就永远画成「正在连接」。
+   */
+  const [connectRequested, setConnectRequested] = useState<Set<string>>(new Set());
 
   const closeMenus = useCallback(() => {
     setMenu(null);
@@ -871,6 +928,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
               anchorId: t.id,
               anchorRowKind: t.el.hasAttribute("data-pinned-row") ? "pinned" : "group",
               targetIds: [t.id],
+              slot: (t.el.dataset.threadSlot as Slot | undefined) ?? LOCAL_SLOT,
             }
           : t.kind === "child"
             ? { kind: "child", ws: t.ws }
@@ -932,9 +990,9 @@ export const ThreadSidebar = memo(function ThreadSidebar({
     onNew();
   };
 
-  const commit = (id: string) => {
+  const commit = (id: string, slot: Slot) => {
     const title = draft.trim();
-    if (title) onRename(id, title);
+    if (title) callRename(id, title, slot);
     setEditingId(null);
   };
 
@@ -1274,10 +1332,17 @@ export const ThreadSidebar = memo(function ThreadSidebar({
    */
   const threadsById = useMemo(() => {
     const map = new Map<string, ThreadSummary>();
+    // 远端槽位里的会话（侧栏统一工作区渲染的行）也要能算菜单状态：`groups` /
+    // `pinned` 只装本机槽位，缺了它们右键远端会话只剩一个空菜单。
+    if (groupsBySlot) {
+      for (const gs of Object.values(groupsBySlot)) {
+        for (const g of gs) for (const t of g.threads) map.set(t.thread_id, t);
+      }
+    }
     for (const t of pinned) map.set(t.thread_id, t);
     for (const g of groups) for (const t of g.threads) map.set(t.thread_id, t);
     return map;
-  }, [pinned, groups]);
+  }, [pinned, groups, groupsBySlot]);
 
   /** 每个项目组各自的组长（多选时跳过它们的置顶 / 删除）。 */
   const leadIds = useMemo(() => {
@@ -1297,14 +1362,18 @@ export const ThreadSidebar = memo(function ThreadSidebar({
    * `anchorRowKind` 区分 Pinned 区与分组区：置顶且在组框里的会话会渲染两行，
    * 只在被点击的那一行上打开 Popover，避免叠出两份菜单。
    */
-  const openThreadMenu = (clickedId: string, anchorRowKind: "group" | "pinned") => {
+  const openThreadMenu = (
+    clickedId: string,
+    anchorRowKind: "group" | "pinned",
+    slot: Slot,
+  ) => {
     const { targetIds, clearSelection: clear } = resolveContextMenuTargets(
       clickedId,
       selected,
       visibleThreadIds,
     );
     if (clear) clearSelection();
-    setMenu({ kind: "thread", anchorId: clickedId, anchorRowKind, targetIds });
+    setMenu({ kind: "thread", anchorId: clickedId, anchorRowKind, targetIds, slot });
   };
 
   /** 当前会话菜单的目标集合解析结果；菜单没开时为 null。 */
@@ -1318,39 +1387,54 @@ export const ThreadSidebar = memo(function ThreadSidebar({
       : null;
 
   // 批量动作：多选走 batch 回调，宿主没传就逐条回落到单条回调。
-  const runSetTag = (ids: string[], tag: TagId | null) => {
+  // `slot` 是菜单锚点行的槽位：同一批动作发给同一台机器（多选只会在同一片
+  // 列表里发生，锚点行即用户下手的那台）。
+  const runSetTag = (ids: string[], tag: TagId | null, slot: Slot) => {
+    const arg = threadSlotArg(slot);
     if (ids.length > 1) {
-      if (onBatchSetTag) void onBatchSetTag(ids, tag);
-      else ids.forEach((id) => onSetTag(id, tag));
+      if (onBatchSetTag) {
+        if (arg === undefined) (onBatchSetTag as (ids: string[], tag: TagId | null) => void)(ids, tag);
+        else onBatchSetTag(ids, tag, arg);
+      } else ids.forEach((id) => callSetTag(id, tag, slot));
     } else if (ids.length === 1) {
-      onSetTag(ids[0], tag);
+      callSetTag(ids[0], tag, slot);
     }
   };
 
-  const runTogglePin = (ids: string[], nextPinned: boolean) => {
+  const runTogglePin = (ids: string[], nextPinned: boolean, slot: Slot) => {
+    const arg = threadSlotArg(slot);
     if (ids.length > 1) {
-      if (onBatchTogglePin) void onBatchTogglePin(ids, nextPinned);
-      else ids.forEach((id) => onTogglePin(id, nextPinned));
+      if (onBatchTogglePin) {
+        if (arg === undefined)
+          (onBatchTogglePin as (ids: string[], pinned: boolean) => void)(ids, nextPinned);
+        else onBatchTogglePin(ids, nextPinned, arg);
+      } else ids.forEach((id) => callTogglePin(id, nextPinned, slot));
     } else if (ids.length === 1) {
-      onTogglePin(ids[0], nextPinned);
+      callTogglePin(ids[0], nextPinned, slot);
     }
   };
 
-  const runFork = (ids: string[]) => {
+  const runFork = (ids: string[], slot: Slot) => {
+    const arg = threadSlotArg(slot);
     if (ids.length > 1) {
-      if (onBatchFork) void onBatchFork(ids);
-      else ids.forEach((id) => onFork(id));
+      if (onBatchFork) {
+        if (arg === undefined) (onBatchFork as (ids: string[]) => void)(ids);
+        else onBatchFork(ids, arg);
+      } else ids.forEach((id) => callFork(id, slot));
     } else if (ids.length === 1) {
-      onFork(ids[0]);
+      callFork(ids[0], slot);
     }
   };
 
-  const runDelete = (ids: string[]) => {
+  const runDelete = (ids: string[], slot: Slot) => {
+    const arg = threadSlotArg(slot);
     if (ids.length > 1) {
-      if (onBatchDelete) void onBatchDelete(ids);
-      else ids.forEach((id) => onDelete(id));
+      if (onBatchDelete) {
+        if (arg === undefined) (onBatchDelete as (ids: string[]) => void)(ids);
+        else onBatchDelete(ids, arg);
+      } else ids.forEach((id) => callDelete(id, slot));
     } else if (ids.length === 1) {
-      onDelete(ids[0]);
+      callDelete(ids[0], slot);
     }
   };
 
@@ -1610,6 +1694,8 @@ export const ThreadSidebar = memo(function ThreadSidebar({
         {...(isLead ? { "data-lead-row": "" } : {})}
         {...(hasOpenRowPopover ? { "data-row-popover-open": "" } : {})}
         data-thread-row={thread.thread_id}
+        // 长按（移动端）菜单只知道 DOM 目标：把槽位挂在行上让它也能算出归属。
+        data-thread-slot={remoteEnabled ? threadSlot : undefined}
         aria-current={active ? "true" : undefined}
         // 指针拖拽：按下先只记起点，越过 4px 阈值才算拖（否则仍是点击）。
         onPointerDown={
@@ -1683,7 +1769,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
           // 桌面端打标签的入口：右键会话行打开与手机长按**同一份**菜单。
           e.preventDefault();
           if (editingId === thread.thread_id) return;
-          openThreadMenu(thread.thread_id, rowKind);
+          openThreadMenu(thread.thread_id, rowKind, threadSlot);
         }}
         tabIndex={0}
         aria-haspopup="menu"
@@ -1696,7 +1782,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
           if (isThreadMenuOpen) {
             setMenu(null);
           } else {
-            openThreadMenu(thread.thread_id, rowKind);
+            openThreadMenu(thread.thread_id, rowKind, threadSlot);
           }
         }}
         className={`group relative mx-1 flex items-center justify-between gap-1 rounded-lg ${indent} pr-2 py-2 text-[13px] transition-colors ${
@@ -1721,10 +1807,11 @@ export const ThreadSidebar = memo(function ThreadSidebar({
             onCompositionEnd={ime.onCompositionEnd}
             onBlur={() => {
               ime.resetComposition();
-              commit(thread.thread_id);
+              commit(thread.thread_id, threadSlot);
             }}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !isImeEnter(e, ime.composing.current)) commit(thread.thread_id);
+              if (e.key === "Enter" && !isImeEnter(e, ime.composing.current))
+                commit(thread.thread_id, threadSlot);
               if (e.key === "Escape") setEditingId(null);
             }}
             className="w-full rounded bg-surface px-1 py-0.5 text-sm text-fg outline-none"
@@ -1770,7 +1857,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
                         current={thread.avatar}
                         onSelect={(avatar) => {
                           setAvatarMenuId(null);
-                          onSetLeadAvatar(thread.thread_id, avatar);
+                          callSetLeadAvatar(thread.thread_id, avatar, threadSlot);
                         }}
                       />
                     </div>
@@ -1845,7 +1932,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
               title={isPinned ? t("sidebar.unpinShort") : t("sidebar.pinShort")}
               onClick={(e) => {
                 e.stopPropagation();
-                onTogglePin(thread.thread_id, !isPinned);
+                callTogglePin(thread.thread_id, !isPinned, threadSlot);
               }}
               className={`shrink-0 rounded px-1 ${
                 isPinned
@@ -1863,7 +1950,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  onDelete(thread.thread_id);
+                  callDelete(thread.thread_id, threadSlot);
                 }}
                 title={t("sidebar.deleteShort")}
                 aria-label={t("sidebar.deleteAria")}
@@ -1923,7 +2010,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
                       title={name}
                       onClick={() => {
                         closeMenus();
-                        runSetTag(threadMenuState.targetIds, id);
+                        runSetTag(threadMenuState.targetIds, id, threadSlot);
                         if (threadMenuState.isMulti) clearSelection();
                       }}
                       className={`size-3.5 rounded-full ${TAG_DOT_CLASS[id]} ${
@@ -1938,7 +2025,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
                   aria-checked={threadMenuState.checkedTag === "none"}
                   onClick={() => {
                     closeMenus();
-                    runSetTag(threadMenuState.targetIds, null);
+                    runSetTag(threadMenuState.targetIds, null, threadSlot);
                     if (threadMenuState.isMulti) clearSelection();
                   }}
                   className="ml-auto px-1 text-xs whitespace-nowrap text-fg-muted hover:text-fg"
@@ -1952,7 +2039,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
                 data-fork-thread=""
                 onClick={() => {
                   closeMenus();
-                  runFork(threadMenuState.forkTargetIds);
+                  runFork(threadMenuState.forkTargetIds, threadSlot);
                   if (threadMenuState.isMulti) clearSelection();
                 }}
                 className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
@@ -1986,6 +2073,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
                     runTogglePin(
                       threadMenuState.pinAction!.targetIds,
                       threadMenuState.pinAction!.nextPinned,
+                      threadSlot,
                     );
                     if (threadMenuState.isMulti) clearSelection();
                   }}
@@ -2020,7 +2108,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
                     ) {
                       return;
                     }
-                    runDelete(threadMenuState.deleteTargetIds);
+                    runDelete(threadMenuState.deleteTargetIds, threadSlot);
                     if (threadMenuState.isMulti) clearSelection();
                   }}
                   className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"
@@ -2409,11 +2497,28 @@ export const ThreadSidebar = memo(function ThreadSidebar({
   );
 
   /**
+   * 请求连接某台远程服务器并记下「已请求」（按 `ws.key`）。
+   *
+   * 真实连接状态由 App 的 `remote_status` 事件随后带来；在这之前状态行先按
+   * 「正在连接」显示，点击立即有反馈。展开态被持久化的工作区重启后服务器是
+   * 断开的，此时不能假装正在连接——只在用户真的点了连接之后才算。
+   */
+  const requestRemoteConnect = (ws: Extract<UnifiedWorkspace, { kind: "remote" }>) => {
+    setConnectRequested((prev) => {
+      if (prev.has(ws.key)) return prev;
+      const next = new Set(prev);
+      next.add(ws.key);
+      return next;
+    });
+    onConnectRemoteWorkspace?.(ws.serverId);
+  };
+
+  /**
    * 渲染一个远程工作区节点（spec §5.2）。
    *
    * 折叠箭头 + 远程图标 + 目录名 + 服务器标签徽标 + 状态点。未连接时展开即按需
-   * 建连，并在展开区展示内联状态行（连接中 / 安装中 / 失败 + 重试 / 信任主机 /
-   * 打开远程设置）。已连接时渲染该服务器上这个目录的会话行。
+   * 建连，并在展开区展示内联状态行（离线 + 连接 / 连接中 / 安装中 / 失败 +
+   * 重试 / 信任主机 / 打开远程设置）。已连接时渲染该服务器上这个目录的会话行。
    */
   const renderRemoteWorkspaceNode = (
     ws: Extract<UnifiedWorkspace, { kind: "remote" }>,
@@ -2422,23 +2527,26 @@ export const ThreadSidebar = memo(function ThreadSidebar({
     const menuOpen = remoteMenuKey === ws.key;
     const statusRow = environmentStatuses[ws.serverId];
     const state = ws.connectionState;
+    // 用户点过连接、状态事件还没回来：立刻按「正在连接」显示，别停在离线行。
+    const viewState =
+      state === "disconnected" && connectRequested.has(ws.key) ? "connecting" : state;
     const lastError = ws.lastError ?? statusRow?.lastError ?? null;
     const errorCode = ws.errorCode ?? statusRow?.errorCode ?? null;
     const isConnected = state === "connected";
     const dotClass =
-      state === "connected"
+      viewState === "connected"
         ? "bg-emerald-400"
-        : state === "error"
+        : viewState === "error"
           ? "bg-red-400"
-          : state === "disconnected"
+          : viewState === "disconnected"
             ? "bg-fg-faint"
             : "bg-blue-400";
     const dotTitle =
-      state === "connected"
+      viewState === "connected"
         ? t("env.dot.connected")
-        : state === "error"
+        : viewState === "error"
           ? t("env.dot.error")
-          : state === "disconnected"
+          : viewState === "disconnected"
             ? t("env.dot.offline")
             : t("env.dot.busy");
     const threads = (groupsBySlot?.[ws.serverId] ?? [])
@@ -2472,7 +2580,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
             type="button"
             onClick={() => {
               if (isCollapsed && !isConnected) {
-                onConnectRemoteWorkspace?.(ws.serverId);
+                requestRemoteConnect(ws);
               }
               toggleCollapse(ws.key);
             }}
@@ -2525,7 +2633,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
             )}
           <span
             data-remote-status-dot=""
-            data-status={state}
+            data-status={viewState}
             role="img"
             title={dotTitle}
             aria-label={dotTitle}
@@ -2582,11 +2690,17 @@ export const ThreadSidebar = memo(function ThreadSidebar({
         {!isCollapsed && !isConnected && (
           <div
             data-remote-status-row={
-              state === "error" ? "error" : state === "installing" ? "installing" : "connecting"
+              viewState === "error"
+                ? "error"
+                : viewState === "installing"
+                  ? "installing"
+                  : viewState === "disconnected"
+                    ? "disconnected"
+                    : "connecting"
             }
             className="mx-1 ml-7 flex flex-col gap-1 rounded-lg px-2 py-1.5 text-xs text-fg-subtle"
           >
-            {state === "error" ? (
+            {viewState === "error" ? (
               <>
                 <span className="min-w-0 truncate" title={lastError ?? undefined}>
                   {lastError
@@ -2622,11 +2736,27 @@ export const ThreadSidebar = memo(function ThreadSidebar({
                   </button>
                 </div>
               </>
-            ) : state === "installing" ? (
+            ) : viewState === "installing" ? (
               <span>
                 {t("sidebar.remoteInstalling", { label: ws.serverLabel })}
                 {ws.stage ? ` · ${ws.stage}` : ""}
               </span>
+            ) : viewState === "disconnected" ? (
+              <>
+                <span className="min-w-0 truncate">
+                  {t("sidebar.remoteOffline", { label: ws.serverLabel })}
+                </span>
+                <div className="flex flex-wrap items-center gap-1">
+                  <button
+                    type="button"
+                    data-remote-connect=""
+                    onClick={() => requestRemoteConnect(ws)}
+                    className="rounded border border-line-strong px-1.5 py-0.5 text-[11px] text-fg hover:bg-raised"
+                  >
+                    {t("sidebar.remoteConnect")}
+                  </button>
+                </div>
+              </>
             ) : (
               <span>{t("sidebar.remoteConnecting", { label: ws.serverLabel })}</span>
             )}

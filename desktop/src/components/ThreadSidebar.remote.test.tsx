@@ -151,6 +151,29 @@ describe("ThreadSidebar remote workspaces", () => {
     expect(container.textContent).toContain("正在连接 构建机");
   });
 
+  it("renders an offline row with a connect button for a persisted-expanded disconnected workspace", () => {
+    const onConnectRemoteWorkspace = vi.fn();
+    const { container } = renderSidebar(
+      {
+        remoteEnabled: true,
+        unifiedWorkspaces: [remoteWorkspace({ connectionState: "disconnected" })],
+        environmentServers: [SERVER],
+        onConnectRemoteWorkspace,
+      },
+      true,
+    );
+
+    const row = container.querySelector(`[data-remote-status-row="disconnected"]`);
+    expect(row).not.toBeNull();
+    expect(row!.textContent).toContain("未连接到 构建机");
+    // 不再卡在「正在连接…」：持久化的展开态在重启后服务器是断开的。
+    expect(container.textContent).not.toContain("正在连接 构建机");
+    const connect = container.querySelector("[data-remote-connect]")!;
+    expect(connect).not.toBeNull();
+    fireEvent.click(connect);
+    expect(onConnectRemoteWorkspace).toHaveBeenCalledWith("gpu-1");
+  });
+
   it("shows installing stage text from status row", () => {
     const statuses: Record<string, StatusRow> = {
       "gpu-1": { status: "installing", stage: "download" },
@@ -283,6 +306,32 @@ describe("ThreadSidebar remote workspaces", () => {
     expect(row).not.toBeNull();
     fireEvent.click(row);
     expect(onSelect).toHaveBeenCalledWith("r1", { slot: "gpu-1" });
+  });
+
+  it("routes thread context-menu actions to the thread's own slot", () => {
+    const onDelete = vi.fn();
+    const onFork = vi.fn();
+    const { container } = renderSidebar(
+      {
+        remoteEnabled: true,
+        unifiedWorkspaces: [remoteWorkspace({ connectionState: "connected" })],
+        environmentServers: [SERVER],
+        groupsBySlot: remoteGroups,
+        activeSlot: "gpu-1",
+        onDelete,
+        onFork,
+      },
+      true,
+    );
+
+    const row = container.querySelector('[data-thread-row="r1"]')!;
+    fireEvent.contextMenu(row);
+    fireEvent.click(container.querySelector("[data-fork-thread]")!);
+    expect(onFork).toHaveBeenCalledWith("r1", "gpu-1");
+
+    fireEvent.contextMenu(row);
+    fireEvent.click(screen.getByText("删除"));
+    expect(onDelete).toHaveBeenCalledWith("r1", "gpu-1");
   });
 });
 

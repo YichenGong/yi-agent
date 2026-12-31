@@ -43,23 +43,44 @@ export interface WorkspaceActions {
    * 工作区里点会话、或活动槽位不是本机时带上所属槽位；省略时保持旧行为。
    */
   onSelect: (id: string, opts?: SelectThreadOptions & { slot?: Slot }) => void;
-  onRename: (id: string, title: string) => Promise<void> | void;
-  onDelete: (id: string) => Promise<void> | void;
-  onFork: (id: string) => Promise<void> | void;
+  /*
+   * 会话级动作的末尾 `slot` 是**该会话所属槽位**：侧栏同时渲染本机与远端会话，
+   * 重命名/删除/复制/置顶/标签/头像必须发给会话自己那台机器。省略按活动槽位
+   * （旧调用方与单测的调用形态不变）。
+   */
+  onRename: (id: string, title: string, slot?: Slot) => Promise<void> | void;
+  onDelete: (id: string, slot?: Slot) => Promise<void> | void;
+  onFork: (id: string, slot?: Slot) => Promise<void> | void;
   /** 第二参是**目标值**（置顶/取消置顶），不是「切换」：批量与单条共用一条判据。 */
-  onTogglePin: (id: string, pinned: boolean) => Promise<void> | void;
+  onTogglePin: (
+    id: string,
+    pinned: boolean,
+    slot?: Slot,
+  ) => Promise<void> | void;
   onReorderPinned: (orderedIds: string[]) => Promise<void> | void;
-  onSetTag: (id: string, tag: TagId | null) => Promise<void> | void;
+  onSetTag: (id: string, tag: TagId | null, slot?: Slot) => Promise<void> | void;
   /*
    * 以下 5 项是**能力项**，`?` 是功能契约而不是可选风格：侧栏用
    * `prop ?? actions?.onX` 取值，取不到时对应用户入口整块不渲染（而不是渲染
    * 一个点了没反应的按钮）。把某个能力留给宿主不提供，是合法的降级路径。
    */
-  onSetLeadAvatar?: (id: string, avatar: string | null) => Promise<void> | void;
-  onBatchDelete?: (ids: string[]) => Promise<void> | void;
-  onBatchTogglePin?: (ids: string[], pinned: boolean) => Promise<void> | void;
-  onBatchSetTag?: (ids: string[], tag: TagId | null) => Promise<void> | void;
-  onBatchFork?: (ids: string[]) => Promise<void> | void;
+  onSetLeadAvatar?: (
+    id: string,
+    avatar: string | null,
+    slot?: Slot,
+  ) => Promise<void> | void;
+  onBatchDelete?: (ids: string[], slot?: Slot) => Promise<void> | void;
+  onBatchTogglePin?: (
+    ids: string[],
+    pinned: boolean,
+    slot?: Slot,
+  ) => Promise<void> | void;
+  onBatchSetTag?: (
+    ids: string[],
+    tag: TagId | null,
+    slot?: Slot,
+  ) => Promise<void> | void;
+  onBatchFork?: (ids: string[], slot?: Slot) => Promise<void> | void;
   /** 建组成功返回新组 id（侧栏据此展开新框），`null` = 失败。 */
   onCreateGroup: (
     workspace: string,

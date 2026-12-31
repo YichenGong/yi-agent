@@ -57,6 +57,11 @@ describe("remoteWorkspaceKey / parseWorkspaceKey", () => {
       kind: "local",
       path: "remote:/home/dev/project",
     });
+    // A remote key with an empty path (`remote:gpu:`) is not a remote key either.
+    expect(parseWorkspaceKey("remote:gpu:")).toEqual({
+      kind: "local",
+      path: "remote:gpu:",
+    });
   });
 });
 

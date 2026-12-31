@@ -529,6 +529,8 @@ export const enShell: Record<keyof typeof zhShell, string> = {
   "sidebar.addRemoteWorkspace": "Add remote workspace…",
   "sidebar.disconnectServer": "Disconnect server",
   "sidebar.remoteConnecting": "Connecting to {label}…",
+  "sidebar.remoteOffline": "Not connected to {label}",
+  "sidebar.remoteConnect": "Connect",
   "sidebar.remoteInstalling": "Installing remote components ({label})…",
   "sidebar.remoteError": "Connection failed: {error}",
   "sidebar.remoteErrorGeneric": "Connection failed",

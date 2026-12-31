@@ -210,7 +210,6 @@ export interface MainLayoutModel {
     activeRemoteEnvironment: { label: string; host: string } | null;
     environmentServers: EnvironmentServer[];
     environmentStatuses: Record<string, StatusRow>;
-    pendingApprovalCounts: Record<string, number>;
     pendingApprovalsBySlot: Record<Slot, ApprovalRequest[]>;
     remoteNeedsModels: boolean;
     setRemoteNeedsModels: (v: boolean) => void;

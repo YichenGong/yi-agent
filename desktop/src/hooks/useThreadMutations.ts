@@ -143,23 +143,32 @@ export interface ThreadMutationsDeps
 
 export interface ThreadMutations {
   newThread: (input?: string | ThreadStartOptions) => Promise<string | null>;
+  /**
+   * 删除一条会话的完整流程（不发刷新）。`slot` 是会话所属槽位：侧栏同时渲染
+   * 本机与远端会话，跨槽动作必须发给会话自己那台机器；省略按活动槽位。
+   */
   deleteThreadInternal: (
     id: string,
+    slot?: Slot,
   ) => Promise<
     { status: "deleted" | "cancelled" } | { status: "error"; message: string }
   >;
-  deleteThread: (id: string) => Promise<void>;
-  renameThread: (id: string, title: string) => Promise<void>;
-  forkThread: (id: string) => Promise<void>;
-  onTogglePin: (id: string, next: boolean) => Promise<void>;
+  deleteThread: (id: string, slot?: Slot) => Promise<void>;
+  renameThread: (id: string, title: string, slot?: Slot) => Promise<void>;
+  forkThread: (id: string, slot?: Slot) => Promise<void>;
+  onTogglePin: (id: string, next: boolean, slot?: Slot) => Promise<void>;
   onReorderPinned: (orderedIds: string[]) => Promise<void>;
-  onSetTag: (id: string, tag: TagId | null) => Promise<void>;
-  handleSetLeadAvatar: (id: string, avatar: string | null) => Promise<void>;
+  onSetTag: (id: string, tag: TagId | null, slot?: Slot) => Promise<void>;
+  handleSetLeadAvatar: (
+    id: string,
+    avatar: string | null,
+    slot?: Slot,
+  ) => Promise<void>;
   saveTagName: (tagId: TagId, name: string) => Promise<void>;
-  batchDeleteThreads: (ids: string[]) => Promise<void>;
-  batchTogglePin: (ids: string[], next: boolean) => Promise<void>;
-  batchSetTag: (ids: string[], tag: TagId | null) => Promise<void>;
-  batchForkThreads: (ids: string[]) => Promise<void>;
+  batchDeleteThreads: (ids: string[], slot?: Slot) => Promise<void>;
+  batchTogglePin: (ids: string[], next: boolean, slot?: Slot) => Promise<void>;
+  batchSetTag: (ids: string[], tag: TagId | null, slot?: Slot) => Promise<void>;
+  batchForkThreads: (ids: string[], slot?: Slot) => Promise<void>;
   setThreadMode: (next: ThreadMode) => Promise<void>;
   /** 模型选择器写入成功后的**已应用**覆盖值（`null` = 已清除覆盖）。 */
   changeThreadModel: (id: string, ref: string | null, model: string | null) => void;
@@ -258,6 +267,16 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     pendingDirPickRef.current = null;
     stale?.(null);
   };
+
+  /**
+   * 解析某槽位要用的 RPC 客户端：注册表优先，活动槽位回落到 live `clientRef`。
+   *
+   * 侧栏同时渲染本机与远端会话（统一工作区），会话动作必须发给**该会话所在
+   * 槽位**的连接——用活动槽位的 `clientRef` 会把「重命名远端会话」发到本机。
+   */
+  const clientForSlot = (slot: Slot): RpcClient | null =>
+    registryRef.current.get(slot) ??
+    (slot === activeSlotRef.current ? clientRef.current : null);
 
   const maybePrewarmRuntime = (id: string): void => {
     if (!isRemoteClient()) return;
@@ -644,15 +663,16 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     await sess.refreshWorkspaces(targetSlot);
   };
 
-  const renameThread = async (id: string, title: string) => {
-    const c = clientRef.current;
+  const renameThread = async (id: string, title: string, slot?: Slot) => {
+    const targetSlot = slot ?? activeSlotRef.current;
+    const c = clientForSlot(targetSlot);
     if (!c) return;
     try {
       await c.request("thread/rename", { threadId: id, title });
     } catch (e) {
       setCurrentError(formatError(e));
     }
-    await sess.refreshThreads();
+    await sess.refreshThreads(targetSlot);
   };
 
   /**
@@ -661,8 +681,9 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
    * **刻意不切会话**：从侧栏复制一个会话，用户的注意力不该被抢走。新条目靠
    * `(fork)` 标题 + 更新时间出现在列表顶部，这本身就是反馈（桌面端没有 toast）。
    */
-  const forkThread = async (id: string) => {
-    const c = clientRef.current;
+  const forkThread = async (id: string, slot?: Slot) => {
+    const targetSlot = slot ?? activeSlotRef.current;
+    const c = clientForSlot(targetSlot);
     if (!c) return;
     try {
       await c.request("thread/fork", { threadId: id });
@@ -670,7 +691,7 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
       setCurrentError(formatError(e));
       return;
     }
-    await sess.refreshThreads();
+    await sess.refreshThreads(targetSlot);
   };
 
   /**
@@ -684,8 +705,10 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
    */
   const deleteThreadInternal = async (
     id: string,
+    slot?: Slot,
   ): Promise<{ status: "deleted" | "cancelled" } | { status: "error"; message: string }> => {
-    const c = clientRef.current;
+    const targetSlot = slot ?? activeSlotRef.current;
+    const c = clientForSlot(targetSlot);
     if (!c) return { status: "cancelled" };
     // 删除成功后若 worktree 回收失败，会话本身已经没了、无法在应用内再删一次；
     // 若不在这里弹给用户，残留在磁盘上的那个目录就成了他永远看不见的孤儿。
@@ -773,8 +796,8 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     // 这条会话不存在了：它的轨迹记录（含草稿与令牌）一并丢弃。按槽位 + 绑定
     // 代际定点删除，别的绑定上同名的 thread id 不受影响。
     trace.controller.dropThread(
-      activeSlotRef.current,
-      serverBindingGeneration(activeSlotRef.current),
+      targetSlot,
+      serverBindingGeneration(targetSlot),
       id,
     );
     // 会话已删:内容缓存与在途的落盘/预填登记一并清掉,否则下次冷启会把一个
@@ -799,28 +822,30 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
   };
 
   /** 单条删除：保持既有外部行为——出错写错误位并重渲染，取消则什么都不做。 */
-  const deleteThread = async (id: string) => {
-    const result = await deleteThreadInternal(id);
+  const deleteThread = async (id: string, slot?: Slot) => {
+    const targetSlot = slot ?? activeSlotRef.current;
+    const result = await deleteThreadInternal(id, slot);
     if (result.status === "error") {
       setCurrentError(result.message);
       return;
     }
     if (result.status === "cancelled") return;
     // 删除已从 store 里摘掉视图（`store.drop` 会通知），这里只需重拉列表。
-    await sess.refreshThreads();
+    await sess.refreshThreads(targetSlot);
   };
 
   /** 置顶 / 取消置顶；成功后重拉列表，以服务端顺序为权威。 */
-  const onTogglePin = async (id: string, next: boolean) => {
-    const c = clientRef.current;
+  const onTogglePin = async (id: string, next: boolean, slot?: Slot) => {
+    const targetSlot = slot ?? activeSlotRef.current;
+    const c = clientForSlot(targetSlot);
     if (!c) return;
     try {
       await c.request("thread/setPinned", { threadId: id, pinned: next });
-      await sess.refreshThreads();
+      await sess.refreshThreads(targetSlot);
     } catch (e) {
       setCurrentError(formatError(e));
       // 失败也要重拉：本地不做乐观更新，UI 不能停在"看起来置顶了"的状态。
-      await sess.refreshThreads();
+      await sess.refreshThreads(targetSlot);
     }
   };
 
@@ -832,8 +857,12 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
    * 失败再回滚到旧值并提示错误。服务端随后广播 `thread/avatarChanged`，届时
    * 通知路由会用权威值再落一次笔（幂等）。
    */
-  const handleSetLeadAvatar = async (id: string, avatar: string | null) => {
-    const c = clientRef.current;
+  const handleSetLeadAvatar = async (
+    id: string,
+    avatar: string | null,
+    slot?: Slot,
+  ) => {
+    const c = clientForSlot(slot ?? activeSlotRef.current);
     if (!c) return;
     const prevGroups = sess.groupsRef.current;
     const prevPinned = sess.pinnedRef.current;
@@ -852,16 +881,17 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
   };
 
   /** 设置 / 清除某会话的颜色标签；成功后重拉列表，以服务端为权威。 */
-  const onSetTag = async (id: string, tag: TagId | null) => {
-    const c = clientRef.current;
+  const onSetTag = async (id: string, tag: TagId | null, slot?: Slot) => {
+    const targetSlot = slot ?? activeSlotRef.current;
+    const c = clientForSlot(targetSlot);
     if (!c) return;
     try {
       await c.request("thread/setTag", { threadId: id, tag });
-      await sess.refreshThreads();
+      await sess.refreshThreads(targetSlot);
     } catch (e) {
       setCurrentError(formatError(e));
       // 失败也要重拉：本地不做乐观更新，UI 不能停在「看起来打上了」的状态。
-      await sess.refreshThreads();
+      await sess.refreshThreads(targetSlot);
     }
   };
 
@@ -884,12 +914,13 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
    * 用户根本分不清回答的是哪一条。串行也让每条的处理顺序与服务端所见一致。
    * 整批结束后只刷一次列表、只重渲染一次：逐条刷会让侧栏闪动 N 次。
    */
-  const batchDeleteThreads = async (ids: string[]) => {
+  const batchDeleteThreads = async (ids: string[], slot?: Slot) => {
     if (ids.length === 0) return;
+    const targetSlot = slot ?? activeSlotRef.current;
     const errors: string[] = [];
     let touched = false;
     for (const id of ids) {
-      const result = await deleteThreadInternal(id);
+      const result = await deleteThreadInternal(id, targetSlot);
       if (result.status === "error") {
         errors.push(result.message);
         touched = true;
@@ -900,7 +931,7 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     }
     if (errors.length > 0) setCurrentError(summarizeBatchErrors(errors, ids.length));
     if (!touched) return;
-    await sess.refreshThreads();
+    await sess.refreshThreads(targetSlot);
   };
 
   /**
@@ -912,6 +943,7 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
   const runBatchWrites = async (
     ids: string[],
     write: (id: string) => Promise<unknown>,
+    slot?: Slot,
   ): Promise<void> => {
     if (ids.length === 0) return;
     const results = await Promise.allSettled(ids.map(write));
@@ -919,30 +951,39 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
       .filter((r): r is PromiseRejectedResult => r.status === "rejected")
       .map((r) => formatError(r.reason));
     if (errors.length > 0) setCurrentError(summarizeBatchErrors(errors, ids.length));
-    await sess.refreshThreads();
+    await sess.refreshThreads(slot ?? activeSlotRef.current);
   };
 
-  const batchForkThreads = (ids: string[]) => {
-    const c = clientRef.current;
+  const batchForkThreads = (ids: string[], slot?: Slot) => {
+    const targetSlot = slot ?? activeSlotRef.current;
+    const c = clientForSlot(targetSlot);
     if (!c) return Promise.resolve();
-    return runBatchWrites(ids, (id) =>
-      c.request("thread/fork", { threadId: id }),
+    return runBatchWrites(
+      ids,
+      (id) => c.request("thread/fork", { threadId: id }),
+      targetSlot,
     );
   };
 
-  const batchTogglePin = (ids: string[], next: boolean) => {
-    const c = clientRef.current;
+  const batchTogglePin = (ids: string[], next: boolean, slot?: Slot) => {
+    const targetSlot = slot ?? activeSlotRef.current;
+    const c = clientForSlot(targetSlot);
     if (!c) return Promise.resolve();
-    return runBatchWrites(ids, (id) =>
-      c.request("thread/setPinned", { threadId: id, pinned: next }),
+    return runBatchWrites(
+      ids,
+      (id) => c.request("thread/setPinned", { threadId: id, pinned: next }),
+      targetSlot,
     );
   };
 
-  const batchSetTag = (ids: string[], tag: TagId | null) => {
-    const c = clientRef.current;
+  const batchSetTag = (ids: string[], tag: TagId | null, slot?: Slot) => {
+    const targetSlot = slot ?? activeSlotRef.current;
+    const c = clientForSlot(targetSlot);
     if (!c) return Promise.resolve();
-    return runBatchWrites(ids, (id) =>
-      c.request("thread/setTag", { threadId: id, tag }),
+    return runBatchWrites(
+      ids,
+      (id) => c.request("thread/setTag", { threadId: id, tag }),
+      targetSlot,
     );
   };
 

@@ -103,6 +103,72 @@ export function useSlotSwitching({
   // 两个远端工作区）共享同一条连接与同一次握手。
   const ensureInFlightRef = useRef<Map<Slot, Promise<RpcClient | null>>>(new Map());
 
+  /**
+   * 把某槽位后台审批的队首弹进正文区（`store.setApproval`），并从队列里移除。
+   *
+   * 先移除再弹：留在队列里会让侧栏一直亮红点。读 live ref + 函数式 updater
+   * 取队首，避免 `await` 期间新入队的审批被旧闭包快照覆盖丢失。
+   * `focusSlot`（侧栏/灵动岛导航的唯一入口）与 `switchSlot` 共用这一份。
+   */
+  const popPendingApproval = useCallback(
+    (slot: Slot): void => {
+      const latestQueue = pendingApprovalsRef.current[slot];
+      if (!latestQueue || latestQueue.length === 0) return;
+      const popped = latestQueue[0];
+      const poppedId = popped.id;
+      setPendingApprovalsBySlot((prev) => {
+        const cur = prev[slot];
+        if (!cur || cur.length === 0) return prev;
+        const rest = cur.filter((item) => item.id !== poppedId);
+        const next = { ...prev };
+        if (rest.length > 0) next[slot] = rest;
+        else delete next[slot];
+        pendingApprovalsRef.current = next;
+        return next;
+      });
+      store.setApproval(popped);
+    },
+    [store, setPendingApprovalsBySlot],
+  );
+
+  /**
+   * 探测某远端槽位是否需要模型引导（spec §6.2）：`model/list` 回空清单或
+   * `-32027 model_not_configured` 即置位，否则清零。
+   *
+   * `run` 是发起探测时的切换序号，与 `activeSlotRef` 一起判定结果是否已过时：
+   * 用户切走（甚至又切回来）之后回来的旧结果绝不能落到当前视图上。
+   * 本机槽位没有这回事，直接跳过。
+   */
+  const probeRemoteNeedsModels = useCallback(
+    async (slot: Slot, run: number): Promise<void> => {
+      if (slot === LOCAL_SLOT) return;
+      const client = registryRef.current.get(slot);
+      if (!client) return;
+      const stale = (): boolean =>
+        run !== switchRunRef.current || activeSlotRef.current !== slot;
+      try {
+        const listed = await client.request<{ models?: unknown[] }>(
+          "model/list",
+          {},
+        );
+        if (stale()) return;
+        // 空清单 = 那台机器还没配过模型：请一次引导（文案指向服务器，不复制
+        // 本机密钥）。配好了则清掉上一次远端留下的「待引导」。
+        if (Array.isArray(listed?.models) && listed.models.length === 0) {
+          setRemoteNeedsModels(true);
+        } else {
+          setRemoteNeedsModels(false);
+        }
+      } catch (e) {
+        if (stale()) return;
+        // `-32027 model_not_configured` 也是「没配」：同样请出引导。
+        if (formatError(e).includes("-32027")) setRemoteNeedsModels(true);
+        // 其余失败不影响切换；输入区的下拉会按空清单降级。
+      }
+    },
+    [setRemoteNeedsModels],
+  );
+
   const ensureSlotConnected = useCallback(
     (slot: Slot): Promise<RpcClient | null> => {
       const existing = registryRef.current.get(slot);
@@ -132,6 +198,11 @@ export function useSlotSwitching({
             sess.refreshWorkspaces(slot),
             sess.refreshThreads(slot),
           ]);
+          // 该槽位此刻是活动槽位时补一次模型清单探测：草稿先 `focusSlot` 再
+          // `ensureSlotConnected`，focusSlot 那一刻还没有 client 可探。
+          if (slot === activeSlotRef.current) {
+            await probeRemoteNeedsModels(slot, switchRunRef.current);
+          }
           return client;
         } catch (e) {
           // 握手失败时把本轮刚建出来的死连接摘掉，下一次重试才能重新建连。
@@ -151,7 +222,7 @@ export function useSlotSwitching({
       });
       return promise;
     },
-    [sess, setCurrentError],
+    [sess, setCurrentError, probeRemoteNeedsModels],
   );
 
   const focusSlot = useCallback(
@@ -159,8 +230,9 @@ export function useSlotSwitching({
       if (slot === activeSlotRef.current) return;
       // 任何用户驱动的焦点变化都让在途的「全量切换」视图收尾作废：否则一次
       // 挂住的远端握手回来后，会把已经从侧栏/灵动岛离开的用户又拽回旧目标槽位。
-      // 建连本身照旧完成（属于那次点击），只是不再动当前视图。
-      ++switchRunRef.current;
+      // 建连本身照旧完成（属于那次点击），只是不再动当前视图。本次聚焦的
+      // 序号；随后的模型探测结果据此判定是否已经过时。
+      const run = ++switchRunRef.current;
       // 离开旧槽位：销毁旁问并让旧会话桶的 side_chat 标签收敛。必须早于改写
       // `activeSlotRef` / `syncActiveClientRef`——`side/close` 要发给旧槽位的连接。
       slotCallbacksRef.current.onLeaveSlot?.();
@@ -177,11 +249,23 @@ export function useSlotSwitching({
       // 运行中 subagent 数属于旧环境：新环境的快照由随后 selectThread 的列表刷新
       // 或后台通知带回来。
       sess.setRunningSubagents(0);
-      // 本机槽位没有「远端模型未配置」这回事：聚焦回本机时清掉，别让标记跨槽位
-      // 残留（与 `switchSlot` 同一口径）。
-      if (slot === LOCAL_SLOT) setRemoteNeedsModels(false);
+      // 先清掉上一次远端留下的「待引导」：不让 A 服务器的结论跨槽位残留到 B，
+      // 也不让本机槽位带着它（本机没有「远端模型未配置」这回事）。随后探针
+      // 若判定目标槽位确实没配模型会再置位。
+      setRemoteNeedsModels(false);
+      // 目标槽位若有后台审批，聚焦过来就把队首弹出来（与 `switchSlot` 同一
+      // 口径）：否则侧栏红点能看见、点进来却什么也没有，那台机器上的 agent
+      // 还在等这次批准。
+      popPendingApproval(slot);
+      // 已连接的目标槽位立刻探一次模型清单（§6.2 引导条 + 配置模型入口）。
+      void probeRemoteNeedsModels(slot, run);
     },
-    [sess, setRemoteNeedsModels],
+    [
+      sess,
+      setRemoteNeedsModels,
+      popPendingApproval,
+      probeRemoteNeedsModels,
+    ],
   );
 
   const switchSlot = useCallback(
@@ -257,56 +341,16 @@ export function useSlotSwitching({
       await Promise.all([
         sess.refreshWorkspaces(target),
         sess.refreshThreads(target),
-        (async () => {
-          const c = registryRef.current.get(target);
-          if (!c) return;
-          try {
-            const listed = await c.request<{ models?: unknown[] }>(
-              "model/list",
-              {},
-            );
-            // 空清单 = 那台机器还没配过模型：切过去后请一次引导（文案指向
-            // 服务器，不复制本机密钥）。本机槽位不走这条分支。
-            if (run !== switchRunRef.current) return;
-            if (Array.isArray(listed?.models) && listed.models.length === 0) {
-              setRemoteNeedsModels(true);
-            } else {
-              // 这台机器配好了模型：清掉上一次远端留下的「待引导」。
-              setRemoteNeedsModels(false);
-            }
-          } catch (e) {
-            if (run !== switchRunRef.current) return;
-            // `-32027 model_not_configured` 也是「没配」：同样请出引导。
-            if (formatError(e).includes("-32027")) setRemoteNeedsModels(true);
-            // 其余失败不影响切换；输入区的下拉会按空清单降级。
-          }
-        })(),
+        // 空清单 / `-32027` 即请出「配置模型」引导；结果过期（已切走）则丢弃。
+        probeRemoteNeedsModels(target, run),
       ]);
       // 本机槽位没有「远端模型未配置」这回事：切回来时清掉，别让标记跨槽位残留。
       if (target === LOCAL_SLOT) setRemoteNeedsModels(false);
 
-      // 7) 目标槽位若有后台审批，切过来后把队首弹出来。先移除再 `setApproval`：
-      //    留在队列里会让侧栏一直亮红点。从 live ref + 函数式 updater 取队首，
-      //    避免 `await` 期间新入队的审批被旧闭包快照覆盖丢失。
-      let popped: ApprovalRequest_ | null = null;
-      const latestQueue = pendingApprovalsRef.current[target];
-      if (latestQueue && latestQueue.length > 0) {
-        popped = latestQueue[0];
-        const poppedId = popped.id;
-        setPendingApprovalsBySlot((prev) => {
-          const cur = prev[target];
-          if (!cur || cur.length === 0) return prev;
-          const rest = cur.filter((item) => item.id !== poppedId);
-          const next = { ...prev };
-          if (rest.length > 0) next[target] = rest;
-          else delete next[target];
-          pendingApprovalsRef.current = next;
-          return next;
-        });
-        store.setApproval(popped);
-      }
+      // 7) 目标槽位若有后台审批，切过来后把队首弹出来（先移除再弹，见 helper）。
+      popPendingApproval(target);
     },
-    [sess, store],
+    [sess, store, probeRemoteNeedsModels, popPendingApproval],
   );
 
   return { switchSlot, ensureSlotConnected, focusSlot };

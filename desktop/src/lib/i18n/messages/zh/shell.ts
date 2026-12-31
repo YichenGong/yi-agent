@@ -541,6 +541,8 @@ export const zhShell = {
   "sidebar.addRemoteWorkspace": "添加远程工作区…",
   "sidebar.disconnectServer": "断开服务器连接",
   "sidebar.remoteConnecting": "正在连接 {label}…",
+  "sidebar.remoteOffline": "未连接到 {label}",
+  "sidebar.remoteConnect": "连接",
   "sidebar.remoteInstalling": "正在安装远端组件（{label}）…",
   "sidebar.remoteError": "连接失败：{error}",
   "sidebar.remoteErrorGeneric": "连接失败",

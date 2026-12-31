@@ -55,7 +55,9 @@ export function parseWorkspaceKey(key: string): ParsedWorkspaceKey {
   if (key.startsWith(REMOTE_KEY_PREFIX)) {
     const rest = key.slice(REMOTE_KEY_PREFIX.length);
     const separator = rest.indexOf(":");
-    if (separator > 0) {
+    // 服务器 id 与路径都必须非空：`remote:gpu:` 这种半截键不是合法远端键，
+    // 按本机路径原样处理，免得渲染出一个空路径的远端工作区。
+    if (separator > 0 && separator < rest.length - 1) {
       return {
         kind: "remote",
         serverId: rest.slice(0, separator),

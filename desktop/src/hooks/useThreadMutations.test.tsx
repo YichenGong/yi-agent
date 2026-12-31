@@ -743,6 +743,118 @@ describe("useThreadMutations remote slot routing (Task 6)", () => {
   });
 });
 
+describe("useThreadMutations thread action slot routing", () => {
+  function remoteDeps() {
+    const remote = {
+      request: vi.fn(async () => ({})),
+      dispose: vi.fn(),
+    };
+    const registry = new ClientRegistry<RpcClient>();
+    registry.put("gpu-1", remote as unknown as RpcClient);
+    const deps = makeDeps({ activeSlotRef: { current: LOCAL_SLOT } });
+    deps.registryRef.current = registry;
+    registry.put(LOCAL_SLOT, deps.clientRef.current as RpcClient);
+    return { deps, remote };
+  }
+
+  it("renameThread with a slot sends thread/rename to that slot's client and refreshes it", async () => {
+    const { deps, remote } = remoteDeps();
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    await act(async () => {
+      await result.current.renameThread("t1", "new title", "gpu-1");
+    });
+
+    expect(remote.request).toHaveBeenCalledWith("thread/rename", {
+      threadId: "t1",
+      title: "new title",
+    });
+    expect(requestSpy(deps)).not.toHaveBeenCalled();
+    expect(deps.sess.refreshThreads).toHaveBeenCalledWith("gpu-1");
+  });
+
+  it("forkThread with a slot sends thread/fork to that slot's client and refreshes it", async () => {
+    const { deps, remote } = remoteDeps();
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    await act(async () => {
+      await result.current.forkThread("t1", "gpu-1");
+    });
+
+    expect(remote.request).toHaveBeenCalledWith("thread/fork", {
+      threadId: "t1",
+    });
+    expect(requestSpy(deps)).not.toHaveBeenCalled();
+    expect(deps.sess.refreshThreads).toHaveBeenCalledWith("gpu-1");
+  });
+
+  it("deleteThread with a slot sends thread/delete to that slot's client and refreshes it", async () => {
+    const store = new ThreadStore();
+    store.seed([summary("t1")]);
+    const { deps, remote } = remoteDeps();
+    deps.store = store;
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    await act(async () => {
+      await result.current.deleteThread("t1", "gpu-1");
+    });
+
+    expect(remote.request).toHaveBeenCalledWith("thread/delete", {
+      threadId: "t1",
+    });
+    expect(requestSpy(deps)).not.toHaveBeenCalled();
+    expect(deps.sess.refreshThreads).toHaveBeenCalledWith("gpu-1");
+  });
+
+  it("deleteThreadInternal with a slot reports the slot to trace cleanup", async () => {
+    const { deps, remote } = remoteDeps();
+    const dropThread = vi.fn();
+    deps.trace = { controller: { close: vi.fn(), dropThread } as never };
+    deps.serverBindingGeneration = (slot) => (slot === "gpu-1" ? 4 : 0);
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    await act(async () => {
+      await result.current.deleteThreadInternal("t1", "gpu-1");
+    });
+
+    expect(remote.request).toHaveBeenCalledWith("thread/delete", {
+      threadId: "t1",
+    });
+    expect(dropThread).toHaveBeenCalledWith("gpu-1", 4, "t1");
+  });
+
+  it("onTogglePin with a slot sends thread/setPinned to that slot's client and refreshes it", async () => {
+    const { deps, remote } = remoteDeps();
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    await act(async () => {
+      await result.current.onTogglePin("t1", true, "gpu-1");
+    });
+
+    expect(remote.request).toHaveBeenCalledWith("thread/setPinned", {
+      threadId: "t1",
+      pinned: true,
+    });
+    expect(deps.sess.refreshThreads).toHaveBeenCalledWith("gpu-1");
+  });
+
+  it("without a slot keeps targeting the active client", async () => {
+    const { deps, remote } = remoteDeps();
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    await act(async () => {
+      await result.current.renameThread("t1", "new title");
+    });
+
+    expect(requestSpy(deps)).toHaveBeenCalledWith("thread/rename", {
+      threadId: "t1",
+      title: "new title",
+    });
+    expect(remote.request).not.toHaveBeenCalled();
+    expect(deps.sess.refreshThreads).toHaveBeenCalled();
+  });
+});
+
 describe("useThreadMutations slot routing fixes", () => {
   it("aborts selectRemoteDir when the remote slot cannot connect", async () => {
     const ensureSlotConnected = vi.fn(async () => null);

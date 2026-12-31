@@ -47,6 +47,10 @@ function makeClient(
     groups?: Group[];
     workspaces?: { path: string; exists: boolean }[];
     runningSubagents?: number;
+    /** `model/list` 回包的模型数（缺省空清单）。 */
+    models?: unknown[];
+    /** 设置后 `model/list` 抛出该错误（用来模拟 `-32027`）。 */
+    modelListError?: string;
   } = {},
 ) {
   const request = vi.fn(async (method: string) => {
@@ -61,6 +65,12 @@ function makeClient(
     }
     if (method === "workspace/list") {
       return { workspaces: handlers.workspaces ?? [] };
+    }
+    if (method === "model/list") {
+      if (handlers.modelListError !== undefined) {
+        throw new Error(handlers.modelListError);
+      }
+      return { models: handlers.models ?? [] };
     }
     return {};
   });
@@ -101,7 +111,16 @@ function harness() {
   const onLeaveSlot = vi.fn();
   const setCurrentError = vi.fn();
   const setRemoteNeedsModels = vi.fn();
-  const setPendingApprovalsBySlot = vi.fn();
+  // 真行为：应用 updater 并把结果写回 ref（生产里是 useState + ref 同步）。
+  const setPendingApprovalsBySlot = vi.fn(
+    (
+      updater: (
+        prev: Record<Slot, ApprovalRequest[]>,
+      ) => Record<Slot, ApprovalRequest[]>,
+    ) => {
+      pendingApprovalsRef.current = updater(pendingApprovalsRef.current);
+    },
+  );
   const setActiveSlotLog: Slot[] = [];
 
   const connectSlotRef = {
@@ -173,6 +192,8 @@ function harness() {
     onLeaveSlot,
     setCurrentError,
     setRemoteNeedsModels,
+    pendingApprovalsRef,
+    setPendingApprovalsBySlot,
     store,
     setActiveSlotLog,
   };
@@ -355,6 +376,169 @@ describe("useSlotSwitching focusSlot", () => {
       h.result.current.api.focusSlot(LOCAL_SLOT);
     });
     expect(h.setRemoteNeedsModels).toHaveBeenCalledWith(false);
+  });
+
+  it("pops the queued background approval for a remote slot when focusing it", () => {
+    const h = harness();
+    h.registry.put("gpu", makeClient({ models: [{ id: "m" }] }));
+    const head = {
+      id: "ap-head",
+      params: {
+        thread_id: "t-gpu",
+        turn_id: "turn-1",
+        request_id: 1,
+        tool_name: "bash",
+        tool_input: { command: "ls" },
+        prefix_suggestion: null,
+        kind: "Normal",
+      },
+    } as ApprovalRequest;
+    const tail = { ...head, id: "ap-tail" } as ApprovalRequest;
+    h.pendingApprovalsRef.current = { gpu: [head, tail] };
+
+    act(() => {
+      h.result.current.api.focusSlot("gpu");
+    });
+
+    // 队首弹进正文区的审批槽，队列里只剩其余条目（红点按剩余条数决定）。
+    expect(h.store.peek("t-gpu")?.approval).toEqual(head);
+    expect(h.pendingApprovalsRef.current.gpu).toEqual([tail]);
+  });
+
+  it("clears the pending approval queue entry when it held only the popped request", () => {
+    const h = harness();
+    h.registry.put("gpu", makeClient({ models: [{ id: "m" }] }));
+    const only = {
+      id: "ap-only",
+      params: {
+        thread_id: "t-gpu",
+        turn_id: "turn-1",
+        request_id: 1,
+        tool_name: "bash",
+        tool_input: {},
+        prefix_suggestion: null,
+        kind: "Normal",
+      },
+    } as ApprovalRequest;
+    h.pendingApprovalsRef.current = { gpu: [only] };
+
+    act(() => {
+      h.result.current.api.focusSlot("gpu");
+    });
+
+    expect(h.store.peek("t-gpu")?.approval).toEqual(only);
+    expect(h.pendingApprovalsRef.current.gpu).toBeUndefined();
+  });
+
+  it("sets remoteNeedsModels when focusing a connected remote with an empty model list", async () => {
+    const h = harness();
+    h.registry.put("gpu", makeClient({ models: [] }));
+
+    act(() => {
+      h.result.current.api.focusSlot("gpu");
+    });
+
+    await waitFor(() => expect(h.setRemoteNeedsModels).toHaveBeenCalledWith(true));
+  });
+
+  it("sets remoteNeedsModels when focusing a remote whose model/list fails with -32027", async () => {
+    const h = harness();
+    h.registry.put(
+      "gpu",
+      makeClient({ modelListError: "rpc error -32027: model_not_configured" }),
+    );
+
+    act(() => {
+      h.result.current.api.focusSlot("gpu");
+    });
+
+    await waitFor(() => expect(h.setRemoteNeedsModels).toHaveBeenCalledWith(true));
+  });
+
+  it("keeps remoteNeedsModels false when focusing a remote with configured models", async () => {
+    const h = harness();
+    h.registry.put("gpu", makeClient({ models: [{ id: "m" }] }));
+
+    act(() => {
+      h.result.current.api.focusSlot("gpu");
+    });
+
+    await waitFor(() => expect(h.setRemoteNeedsModels).toHaveBeenCalledWith(false));
+    expect(h.setRemoteNeedsModels).not.toHaveBeenCalledWith(true);
+  });
+
+  it("clears remoteNeedsModels when focusing away from an empty-model server to one with models", async () => {
+    const h = harness();
+    h.registry.put("gpu", makeClient({ models: [] }));
+    h.registry.put("gpu2", makeClient({ models: [{ id: "m" }] }));
+
+    act(() => {
+      h.result.current.api.focusSlot("gpu");
+    });
+    await waitFor(() => expect(h.setRemoteNeedsModels).toHaveBeenCalledWith(true));
+
+    h.setRemoteNeedsModels.mockClear();
+    act(() => {
+      h.result.current.api.focusSlot("gpu2");
+    });
+
+    await waitFor(() => expect(h.setRemoteNeedsModels).toHaveBeenCalledWith(false));
+    expect(h.setRemoteNeedsModels).not.toHaveBeenCalledWith(true);
+  });
+
+  it("ignores a stale model probe after the user focused another slot", async () => {
+    const h = harness();
+    let release!: (value: { models: unknown[] }) => void;
+    const gate = new Promise<{ models: unknown[] }>((resolve) => {
+      release = resolve;
+    });
+    const slow = makeClient();
+    slow.request.mockImplementation(async (method: string) => {
+      if (method === "model/list") return gate;
+      return {};
+    });
+    h.registry.put("gpu", slow);
+    h.registry.put("gpu2", makeClient({ models: [{ id: "m" }] }));
+
+    act(() => {
+      h.result.current.api.focusSlot("gpu");
+    });
+    act(() => {
+      h.result.current.api.focusSlot("gpu2");
+    });
+    h.setRemoteNeedsModels.mockClear();
+    await act(async () => {
+      release({ models: [] });
+      await gate;
+    });
+
+    expect(h.setRemoteNeedsModels).not.toHaveBeenCalledWith(true);
+  });
+});
+
+describe("useSlotSwitching ensureSlotConnected", () => {
+  it("probes model/list after connecting the active remote slot with empty models", async () => {
+    const h = harness();
+    const remote = makeClient({
+      groups: [groupFor("/gpu")],
+      workspaces: [{ path: "/gpu", exists: true }],
+      models: [],
+    });
+    h.connectSlotRef.current = (slot: Slot) => {
+      h.registry.put(slot, remote);
+      return remote;
+    };
+    // 焦点先对齐到远端（活动槽位），之后由按需建连完成握手。
+    act(() => {
+      h.result.current.api.focusSlot("gpu");
+    });
+    expect(h.setRemoteNeedsModels).toHaveBeenCalledWith(false);
+
+    await act(async () => {
+      await h.result.current.api.ensureSlotConnected("gpu");
+    });
+
+    await waitFor(() => expect(h.setRemoteNeedsModels).toHaveBeenCalledWith(true));
   });
 });
 
