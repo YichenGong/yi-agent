@@ -11,6 +11,7 @@ import {
 import { SettingsProjectPicker } from "./SettingsProjectPicker";
 import { MarkdownText } from "./MarkdownText";
 import { useI18n } from "../lib/i18n";
+import { SettingsBanner, SettingsPageContainer } from "./settings/SettingsPrimitives";
 
 const EMPTY: SkillList = {
   groups: [],
@@ -119,13 +120,19 @@ export function SettingsSkillsTab({
   );
 
   if (!call) {
-    return <p className="p-4 text-xs text-fg-subtle">{t("settings.skills.unavailable")}</p>;
+    return (
+      <SettingsPageContainer dataPage="skills">
+        <p className="text-xs text-fg-subtle">{t("settings.skills.unavailable")}</p>
+      </SettingsPageContainer>
+    );
   }
   if (listError) {
     return (
-      <p role="alert" className="p-4 text-xs text-amber-500">
-        {listError}
-      </p>
+      <SettingsPageContainer dataPage="skills">
+        <SettingsBanner tone="danger" role="alert">
+          {listError}
+        </SettingsBanner>
+      </SettingsPageContainer>
     );
   }
 
@@ -133,7 +140,7 @@ export function SettingsSkillsTab({
   const visible: SkillGroup[] = listed.groups.filter((g) => g.skills.length > 0);
 
   return (
-    <div>
+    <SettingsPageContainer dataPage="skills">
       <SettingsProjectPicker
         options={options}
         selected={selected}
@@ -141,14 +148,19 @@ export function SettingsSkillsTab({
         ariaLabel={t("settings.skills.pickerAria")}
       />
       {loading ? (
-        <p className="p-4 text-xs text-fg-subtle">{t("settings.skills.loading")}</p>
+        <p className="text-xs text-fg-subtle">{t("settings.skills.loading")}</p>
       ) : visible.length === 0 ? (
-        <p className="p-4 text-sm text-fg-muted">{t("settings.skills.empty")}</p>
+        <p className="text-sm text-fg-muted">{t("settings.skills.empty")}</p>
       ) : (
-        <div className="divide-y divide-line">
+        <div className="space-y-3">
           {visible.map((group) => (
-            <section key={group.scope} className="p-4">
-              <h3 className="text-xs font-medium text-fg-subtle">{scopeLabels[group.scope]}</h3>
+            <section
+              key={group.scope}
+              className="rounded-xl border border-line bg-surface/55 p-4"
+            >
+              <h3 className="text-xs font-semibold tracking-wide text-fg-muted">
+                {scopeLabels[group.scope]}
+              </h3>
               <ul className="mt-2">
                 {group.skills.map((skill) => {
                   const open = expanded[skill.path] === true;
@@ -172,9 +184,9 @@ export function SettingsSkillsTab({
                       {open && (
                         <div className="px-1 pb-3 pl-6">
                           {bodyErrors[skill.path] ? (
-                            <p role="alert" className="text-xs text-amber-500">
+                            <SettingsBanner tone="danger" role="alert">
                               {bodyErrors[skill.path]}
-                            </p>
+                            </SettingsBanner>
                           ) : bodies[skill.path] === undefined ? (
                             <p className="text-xs text-fg-subtle">{t("settings.skills.bodyLoading")}</p>
                           ) : (
@@ -193,7 +205,7 @@ export function SettingsSkillsTab({
         </div>
       )}
       <AddSkillHelp roots={listed.roots} />
-    </div>
+    </SettingsPageContainer>
   );
 }
 
@@ -226,7 +238,7 @@ function AddSkillHelp({ roots }: { roots: SkillList["roots"] }) {
   ].filter((d) => d.path !== "");
 
   return (
-    <section className="border-t border-line p-4">
+    <section className="rounded-xl border border-line bg-surface/55 p-4">
       <h3 className="text-sm font-medium text-fg">{t("settings.skills.addTitle")}</h3>
       <p className="mt-2 text-xs text-fg-muted">
         {t("settings.skills.addIntroPrefix")} <code className="font-mono">SKILL.md</code>{" "}
@@ -245,7 +257,7 @@ function AddSkillHelp({ roots }: { roots: SkillList["roots"] }) {
         {t("settings.skills.namingPrefix")} <code className="font-mono">my-skill</code>
         {t("settings.skills.namingSuffix")}
       </p>
-      <pre className="mt-2 overflow-x-auto rounded border border-line bg-surface p-2 font-mono text-xs text-fg-muted">
+      <pre className="mt-2 overflow-x-auto rounded-lg border border-line bg-surface p-2 font-mono text-xs text-fg-muted">
 {t("settings.skills.example")}
       </pre>
       <p className="mt-3 text-xs text-fg-subtle">

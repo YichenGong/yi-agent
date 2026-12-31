@@ -7,6 +7,15 @@ import {
 } from "../lib/websearch";
 import { useI18n, type TranslateFn } from "../lib/i18n";
 import { Checkbox } from "../ui/Checkbox";
+import {
+  SETTINGS_BTN_PRIMARY,
+  SETTINGS_BTN_SECONDARY,
+  SETTINGS_INPUT_CLASS,
+  SETTINGS_SELECT_CLASS,
+  SettingsBanner,
+  SettingsPageContainer,
+  SettingsSection,
+} from "./settings/SettingsPrimitives";
 
 /** 时效范围 → 字典 key（渲染时按当前 locale 取文案）。 */
 const FRESHNESS_KEYS: ReadonlyArray<{ value: Freshness; key: Parameters<TranslateFn>[0] }> = [
@@ -135,10 +144,16 @@ export function SettingsWebSearchTab({ call }: { call: WebSearchCall }) {
     }
   };
 
-  if (loading) return <section className="p-5 text-sm text-fg-muted">{t("settings.webSearch.loading")}</section>;
+  if (loading) {
+    return (
+      <SettingsPageContainer dataPage="websearch">
+        <p className="text-sm text-fg-muted">{t("settings.webSearch.loading")}</p>
+      </SettingsPageContainer>
+    );
+  }
 
   return (
-    <section className="p-5">
+    <SettingsPageContainer dataPage="websearch">
       <label className="flex cursor-pointer select-none items-center gap-3 text-sm">
         <Checkbox
           aria-label={t("settings.webSearch.enable")}
@@ -148,102 +163,109 @@ export function SettingsWebSearchTab({ call }: { call: WebSearchCall }) {
         <span>{t("settings.webSearch.enable")}</span>
       </label>
 
-      <h3 className="mt-6 text-sm font-medium text-fg">{t("settings.webSearch.engineTitle")}</h3>
-      <div className="mt-3 rounded-md border border-line p-4">
-        <div className="flex items-center justify-between">
-          <span className="text-sm font-medium text-fg">Bocha</span>
-          <span className="rounded bg-raised px-2 py-0.5 text-xs text-fg-muted">{t("settings.webSearch.currentEngine")}</span>
+      <SettingsSection title={t("settings.webSearch.engineTitle")} dataSection="websearch-engine">
+        <div className="p-4">
+          <div className="flex items-center justify-between">
+            <span className="text-sm font-medium text-fg">Bocha</span>
+            <span className="rounded bg-raised px-2 py-0.5 text-xs text-fg-muted">{t("settings.webSearch.currentEngine")}</span>
+          </div>
+
+          <label className="mt-4 block text-xs text-fg-muted" htmlFor="ws-api-key">
+            {t("settings.webSearch.apiKey")}
+          </label>
+          <input
+            id="ws-api-key"
+            type="password"
+            aria-label={t("settings.webSearch.apiKey")}
+            value={apiKey}
+            placeholder={keyMask || t("settings.webSearch.apiKeyPlaceholder")}
+            onChange={(e) => setApiKey(e.target.value)}
+            className={`mt-1 ${SETTINGS_INPUT_CLASS}`}
+          />
+
+          <label className="mt-4 block text-xs text-fg-muted" htmlFor="ws-base-url">
+            {t("settings.webSearch.baseUrl")}
+          </label>
+          <input
+            id="ws-base-url"
+            aria-label={t("settings.webSearch.baseUrl")}
+            value={baseUrl}
+            onChange={(e) => setBaseUrl(e.target.value)}
+            className={`mt-1 ${SETTINGS_INPUT_CLASS}`}
+          />
+
+          <label className="mt-4 block text-xs text-fg-muted" htmlFor="ws-count">
+            {t("settings.webSearch.count")}
+          </label>
+          <div className="mt-1 w-32">
+            <input
+              id="ws-count"
+              type="number"
+              min={1}
+              max={50}
+              aria-label={t("settings.webSearch.count")}
+              value={count}
+              onChange={(e) => setCount(Number(e.target.value))}
+              className={SETTINGS_INPUT_CLASS}
+            />
+          </div>
+
+          <label className="mt-4 block text-xs text-fg-muted" htmlFor="ws-freshness">
+            {t("settings.webSearch.freshness")}
+          </label>
+          <div className="mt-1 w-48">
+            <select
+              id="ws-freshness"
+              aria-label={t("settings.webSearch.freshness")}
+              value={freshness}
+              onChange={(e) => setFreshness(e.target.value as Freshness)}
+              className={SETTINGS_SELECT_CLASS}
+            >
+              {FRESHNESS_KEYS.map((c) => (
+                <option key={c.value} value={c.value}>
+                  {t(c.key)}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {!hasKey && !apiKey.trim() && (
+            <SettingsBanner tone="warning" role="alert" className="mt-4">
+              {t("settings.webSearch.missingKey")}
+            </SettingsBanner>
+          )}
+        </div>
+      </SettingsSection>
+
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={() => void save()}
+            disabled={saving}
+            className={SETTINGS_BTN_PRIMARY}
+          >
+            {saving ? t("settings.webSearch.saving") : t("settings.webSearch.save")}
+          </button>
+          <button
+            type="button"
+            onClick={() => void runTest()}
+            disabled={testing}
+            className={SETTINGS_BTN_SECONDARY}
+          >
+            {testing ? t("settings.webSearch.testing") : t("settings.webSearch.test")}
+          </button>
         </div>
 
-        <label className="mt-4 block text-xs text-fg-muted" htmlFor="ws-api-key">
-          {t("settings.webSearch.apiKey")}
-        </label>
-        <input
-          id="ws-api-key"
-          type="password"
-          aria-label={t("settings.webSearch.apiKey")}
-          value={apiKey}
-          placeholder={keyMask || t("settings.webSearch.apiKeyPlaceholder")}
-          onChange={(e) => setApiKey(e.target.value)}
-          className="mt-1 w-full rounded border border-line bg-surface px-3 py-1.5 text-sm text-fg placeholder:text-fg-faint"
-        />
-
-        <label className="mt-4 block text-xs text-fg-muted" htmlFor="ws-base-url">
-          {t("settings.webSearch.baseUrl")}
-        </label>
-        <input
-          id="ws-base-url"
-          aria-label={t("settings.webSearch.baseUrl")}
-          value={baseUrl}
-          onChange={(e) => setBaseUrl(e.target.value)}
-          className="mt-1 w-full rounded border border-line bg-surface px-3 py-1.5 text-sm text-fg placeholder:text-fg-faint"
-        />
-
-        <label className="mt-4 block text-xs text-fg-muted" htmlFor="ws-count">
-          {t("settings.webSearch.count")}
-        </label>
-        <input
-          id="ws-count"
-          type="number"
-          min={1}
-          max={50}
-          aria-label={t("settings.webSearch.count")}
-          value={count}
-          onChange={(e) => setCount(Number(e.target.value))}
-          className="mt-1 w-32 rounded border border-line bg-surface px-3 py-1.5 text-sm text-fg"
-        />
-
-        <label className="mt-4 block text-xs text-fg-muted" htmlFor="ws-freshness">
-          {t("settings.webSearch.freshness")}
-        </label>
-        <select
-          id="ws-freshness"
-          aria-label={t("settings.webSearch.freshness")}
-          value={freshness}
-          onChange={(e) => setFreshness(e.target.value as Freshness)}
-          className="mt-1 w-48 rounded border border-line bg-surface px-3 py-1.5 text-sm text-fg"
-        >
-          {FRESHNESS_KEYS.map((c) => (
-            <option key={c.value} value={c.value}>
-              {t(c.key)}
-            </option>
-          ))}
-        </select>
-
-        {!hasKey && !apiKey.trim() && (
-          <p role="alert" className="mt-4 text-xs text-trace-warning">
-            {t("settings.webSearch.missingKey")}
+        {notice && (
+          <p
+            role={notice.ok ? "status" : "alert"}
+            className={`text-xs ${notice.ok ? "text-accent-fg" : "text-trace-warning"}`}
+          >
+            {notice.text}
           </p>
         )}
       </div>
-
-      <div className="mt-6 flex items-center gap-3">
-        <button
-          type="button"
-          onClick={() => void save()}
-          disabled={saving}
-          className="rounded-md bg-fg px-4 py-1.5 text-sm font-medium text-surface transition-opacity hover:opacity-90 disabled:opacity-50"
-        >
-          {saving ? t("settings.webSearch.saving") : t("settings.webSearch.save")}
-        </button>
-        <button
-          type="button"
-          onClick={() => void runTest()}
-          disabled={testing}
-          className="rounded-md border border-line-strong px-4 py-1.5 text-sm text-fg hover:bg-raised disabled:opacity-50"
-        >
-          {testing ? t("settings.webSearch.testing") : t("settings.webSearch.test")}
-        </button>
-      </div>
-
-      {notice && (
-        <p
-          role={notice.ok ? "status" : "alert"}
-          className={`mt-3 text-xs ${notice.ok ? "text-accent-fg" : "text-trace-warning"}`}
-        >
-          {notice.text}
-        </p>
-      )}
-    </section>
+    </SettingsPageContainer>
   );
 }

@@ -9,49 +9,17 @@ import {
 } from "../lib/mcp";
 import { SettingsProjectPicker } from "./SettingsProjectPicker";
 import { useI18n } from "../lib/i18n";
+import {
+  SettingsBanner,
+  SettingsPageContainer,
+  SettingsSwitch,
+} from "./settings/SettingsPrimitives";
 
 const EMPTY: McpList = { configured: false, path: "", enabled: false, servers: [] };
 
 /** stdio 的一行命令摘要（等宽显示、单行截断）。 */
 function commandSummary(s: McpServerView): string {
   return [s.command ?? "", ...s.args].join(" ").trim();
-}
-
-/**
- * 一个开关。用 `role="switch"` 而不是 checkbox：语义上它立即生效、不是表单字段，
- * 读屏软件据此读「开/关」而非「勾选」。
- */
-function Switch({
-  label,
-  checked,
-  disabled,
-  onChange,
-}: {
-  label: string;
-  checked: boolean;
-  disabled: boolean;
-  onChange: (next: boolean) => void;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      disabled={disabled}
-      onClick={() => onChange(!checked)}
-      className={`relative h-5 w-9 shrink-0 rounded-full transition-colors disabled:opacity-50 ${
-        checked ? "bg-emerald-500" : "bg-raised"
-      }`}
-    >
-      <span
-        aria-hidden="true"
-        className={`absolute top-0.5 h-4 w-4 rounded-full bg-white transition-all ${
-          checked ? "left-[18px]" : "left-0.5"
-        }`}
-      />
-    </button>
-  );
 }
 
 /**
@@ -199,20 +167,26 @@ export function SettingsMcpTab({
   };
 
   if (!call) {
-    return <p className="p-4 text-xs text-fg-subtle">{t("settings.mcp.unavailable")}</p>;
+    return (
+      <SettingsPageContainer dataPage="mcp">
+        <p className="text-xs text-fg-subtle">{t("settings.mcp.unavailable")}</p>
+      </SettingsPageContainer>
+    );
   }
   if (error) {
     return (
-      <p role="alert" className="p-4 text-xs text-amber-500">
-        {error}
-      </p>
+      <SettingsPageContainer dataPage="mcp">
+        <SettingsBanner tone="danger" role="alert">
+          {error}
+        </SettingsBanner>
+      </SettingsPageContainer>
     );
   }
 
   const visible = listed.servers;
 
   return (
-    <div>
+    <SettingsPageContainer dataPage="mcp">
       <SettingsProjectPicker
         options={options}
         selected={selected}
@@ -220,38 +194,47 @@ export function SettingsMcpTab({
         ariaLabel={t("settings.mcp.pickerAria")}
       />
       {loading ? (
-        <p className="p-4 text-xs text-fg-subtle">{t("settings.mcp.loading")}</p>
+        <p className="text-xs text-fg-subtle">{t("settings.mcp.loading")}</p>
       ) : !listed.configured || visible.length === 0 ? (
-        <div>
-          <p className="p-4 text-sm text-fg-muted">{t("settings.mcp.empty")}</p>
+        <div className="space-y-3">
+          <p className="text-sm text-fg-muted">{t("settings.mcp.empty")}</p>
           <AddMcpHelp path={listed.path} />
         </div>
       ) : (
         <>
-          <div className="flex items-center justify-between border-b border-line p-4">
-            <span className="text-xs text-fg-subtle">
-              {listed.enabled ? t("settings.mcp.masterEnabled") : t("settings.mcp.masterDisabled")}
-            </span>
-            <Switch
-              label={t("settings.mcp.masterSwitch")}
-              checked={listed.enabled}
-              disabled={pending !== null}
-              onChange={(next) => toggle({ scope: "master" }, next)}
-            />
+          {/*
+           * 开关走 `SettingsSwitch`（`role="switch"`）：语义上它立即生效、不是表单字段，
+           * 读屏软件据此读「开/关」而非「勾选」。
+           */}
+          <div className="rounded-xl border border-line bg-surface/55">
+            <div className="flex items-center justify-between gap-3 px-4 py-3.5">
+              <span className="text-sm font-medium text-fg">
+                {listed.enabled ? t("settings.mcp.masterEnabled") : t("settings.mcp.masterDisabled")}
+              </span>
+              <SettingsSwitch
+                label={t("settings.mcp.masterSwitch")}
+                checked={listed.enabled}
+                disabled={pending !== null}
+                onChange={(next) => toggle({ scope: "master" }, next)}
+              />
+            </div>
+            {writeError && (
+              <SettingsBanner tone="danger" role="alert" className="mx-4 mb-4">
+                {writeError}
+              </SettingsBanner>
+            )}
           </div>
-          {writeError && (
-            <p role="alert" className="px-4 pt-2 text-xs text-amber-500">
-              {writeError}
-            </p>
-          )}
-          <div className="divide-y divide-line">
+          <div className="space-y-3">
             {visible.map((server) => {
               const open = expanded[server.name] === true;
               return (
-                <section key={server.name} className="p-4">
+                <section
+                  key={server.name}
+                  className="rounded-xl border border-line bg-surface/55 p-4"
+                >
                   <div className="flex items-center gap-2">
                     <h2 className="min-w-0 truncate text-sm font-medium text-fg">{server.name}</h2>
-                    <Switch
+                    <SettingsSwitch
                       label={t("settings.mcp.serverSwitch", { name: server.name })}
                       checked={server.enabled}
                       disabled={pending !== null}
@@ -311,7 +294,7 @@ export function SettingsMcpTab({
           </div>
         </>
       )}
-    </div>
+    </SettingsPageContainer>
   );
 }
 
@@ -324,7 +307,7 @@ export function SettingsMcpTab({
 function AddMcpHelp({ path }: { path: string }) {
   const { t } = useI18n();
   return (
-    <section className="border-t border-line p-4">
+    <section className="rounded-xl border border-line bg-surface/55 p-4">
       <h3 className="text-sm font-medium text-fg">{t("settings.mcp.addTitle")}</h3>
       <p className="mt-2 text-xs text-fg-muted">
         {t("settings.mcp.addIntroPrefix")}
@@ -332,7 +315,7 @@ function AddMcpHelp({ path }: { path: string }) {
         {t("settings.mcp.addIntroSuffix")}
       </p>
       {path !== "" && <p className="mt-1 break-all font-mono text-xs text-fg-subtle">{path}</p>}
-      <pre className="mt-3 overflow-x-auto rounded border border-line bg-surface p-2 font-mono text-xs text-fg-muted">
+      <pre className="mt-3 overflow-x-auto rounded-lg border border-line bg-surface p-2 font-mono text-xs text-fg-muted">
         {`{
   "mcpServers": {
     "fs": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path"] },
