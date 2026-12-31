@@ -28,10 +28,10 @@ describe("peerRelaySlotLabel", () => {
 });
 
 describe("peerRelayConnectedSlots", () => {
-  it("includes local only when connected and remote slots reported connected", () => {
+  it("includes local only when its own handshake is done and remote slots reported connected", () => {
     expect(
       peerRelayConnectedSlots({
-        localStatus: "connected",
+        localConnected: true,
         remoteStatuses: {
           gpu: { status: "connected" },
           offline: { status: "disconnected" },
@@ -41,10 +41,10 @@ describe("peerRelayConnectedSlots", () => {
     ).toEqual(["local", "gpu"]);
   });
 
-  it("omits local while it is still connecting", () => {
+  it("omits local while its own connection has not finished handshaking", () => {
     expect(
       peerRelayConnectedSlots({
-        localStatus: "connecting",
+        localConnected: false,
         remoteStatuses: { gpu: { status: "connected" } },
       }),
     ).toEqual(["gpu"]);
@@ -52,7 +52,7 @@ describe("peerRelayConnectedSlots", () => {
 
   it("returns an empty list when nothing is connected", () => {
     expect(
-      peerRelayConnectedSlots({ localStatus: "exited", remoteStatuses: {} }),
+      peerRelayConnectedSlots({ localConnected: false, remoteStatuses: {} }),
     ).toEqual([]);
   });
 });

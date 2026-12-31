@@ -96,6 +96,13 @@ export interface ConnectionLifecycleDeps {
 export interface ConnectionLifecycle {
   /** 建某槽位的连接。**只替换该槽位**，绝不动别的槽位。 */
   connectSlot: (slot?: Slot) => RpcClient;
+  /**
+   * 摘掉某槽位的跨端中继注册（槽位被移除时调用，必须在 `registry.remove` 之前）。
+   * 幂等：没有注册或已摘过都是空操作。
+   */
+  detachPeerRelay: (slot: Slot) => void;
+  /** 摘掉全部槽位的跨端中继注册（生命周期卸载时调用）。 */
+  detachAllPeerRelay: () => void;
   /** 让 `clientRef` 指向当前活动槽位的客户端。切槽位/重连后都要调一次。 */
   syncActiveClient: () => void;
   connect: () => RpcClient;
@@ -171,10 +178,25 @@ export function createConnectionLifecycle(
   /**
    * 各槽位当前那次中继注册的取消订阅。
    *
-   * 只在 `connectSlot` 里维护：这条路径是**唯一**换 client 的地方（`ClientRegistry.put`
-   * 的旧实例销毁就在它内部），把摘除挂在这里才能保证「旧注册先摘、旧连接再销毁」。
+   * 由两条路径维护：`connectSlot` 换 client 时按槽位摘除旧的（保证「旧注册先摘、
+   * 旧连接再销毁」），槽位被摘掉（用户断开/删除远端服务器、关掉远端总闸）或生命
+   * 周期卸载时由 {@link detachPeerRelay} / {@link detachAllPeerRelay} 摘除——否则
+   * 表里会留着指向已销毁连接的闭包。
    */
   const peerRelayDetachers = new Map<Slot, () => void>();
+
+  /** 摘掉某槽位当前的中继注册（没有就什么都不做）。幂等。 */
+  const detachPeerRelay = (slot: Slot) => {
+    const detach = peerRelayDetachers.get(slot);
+    if (!detach) return;
+    peerRelayDetachers.delete(slot);
+    detach();
+  };
+
+  /** 摘掉全部槽位的中继注册（生命周期卸载时用）。 */
+  const detachAllPeerRelay = () => {
+    for (const slot of [...peerRelayDetachers.keys()]) detachPeerRelay(slot);
+  };
 
   /**
    * 建某槽位的连接。**只替换该槽位**，绝不动别的槽位。
@@ -206,11 +228,7 @@ export function createConnectionLifecycle(
     });
     // 先摘旧的中继注册再 `put`：`put` 内部就会 dispose 上一个实例，而中继的
     // 处理器是挂在实例上的——晚摘一步，旧连接仍可能在销毁前抢答一条帧。
-    const detachPeerRelay = peerRelayDetachers.get(slot);
-    if (detachPeerRelay) {
-      detachPeerRelay();
-      peerRelayDetachers.delete(slot);
-    }
+    detachPeerRelay(slot);
     registryRef.current.put(slot, client);
     const peerRelayOff = peerRelayAttach?.(slot, client);
     if (peerRelayOff) peerRelayDetachers.set(slot, peerRelayOff);
@@ -363,6 +381,8 @@ export function createConnectionLifecycle(
 
   return {
     connectSlot,
+    detachPeerRelay,
+    detachAllPeerRelay,
     syncActiveClient,
     connect,
     reconnectNow,

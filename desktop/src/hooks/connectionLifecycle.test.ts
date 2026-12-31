@@ -162,6 +162,38 @@ describe("connectionLifecycle 的轨迹来源登记", () => {
     ]);
   });
 
+  it("槽位被摘掉时按槽位摘中继注册，且幂等", () => {
+    const { lifecycle, peerRelay } = harness();
+    lifecycle.connectSlot(LOCAL_SLOT);
+    lifecycle.connectSlot("srv-gpu");
+    expect(peerRelay).toEqual(["attach:local", "attach:srv-gpu"]);
+
+    lifecycle.detachPeerRelay("srv-gpu");
+    expect(peerRelay).toEqual(["attach:local", "attach:srv-gpu", "detach:srv-gpu"]);
+
+    // 幂等：已经摘过的槽位再摘不会重复回调，本机那条也不受影响。
+    lifecycle.detachPeerRelay("srv-gpu");
+    lifecycle.detachPeerRelay("never-connected");
+    expect(peerRelay).toEqual(["attach:local", "attach:srv-gpu", "detach:srv-gpu"]);
+  });
+
+  it("detachAllPeerRelay 摘掉所有槽位的注册，且摘过的不会再摘一次", () => {
+    const { lifecycle, peerRelay } = harness();
+    lifecycle.connectSlot(LOCAL_SLOT);
+    lifecycle.connectSlot("srv-gpu");
+
+    lifecycle.detachAllPeerRelay();
+    expect(peerRelay).toEqual([
+      "attach:local",
+      "attach:srv-gpu",
+      "detach:local",
+      "detach:srv-gpu",
+    ]);
+
+    lifecycle.detachAllPeerRelay();
+    expect(peerRelay).toHaveLength(4);
+  });
+
   it("只对活动槽位复位列表对账状态，副项目建连不动它", () => {
     // 手机上每个远端项目各一条连接。副项目建连/重连时若把「已对账」抹掉，
     // 主项目就会永久停在「未同步」，发送被永久拦住。

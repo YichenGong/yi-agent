@@ -50,17 +50,18 @@ export function peerRelaySlotLabel(
 /**
  * 当前处于 connected 的槽位。
  *
- * 本机看握手状态（`App` 的 `status`），远端看宿主推来的状态行；两者同为
- * `"connected"` 才是真的可用。这个判据直接决定 `PeerRelayHub` 是「去问问它」
- * 还是「跳过它」：把还在 connecting 的槽位算成在线，用户会为一个连不上的环境
- * 白等 3 秒超时。
+ * 本机由调用方给出「本机那条连接是否已完成握手」（`App` 按本机自己的 client
+ * 判断，**不是**共享的 `status`——那个字符串会被任一远端槽位的握手失败写成
+ * `error: …`），远端看宿主推来的状态行。这个判据直接决定 `PeerRelayHub` 是
+ * 「去问问它」还是「跳过它」：把还在 connecting 的槽位算成在线，用户会为一个
+ * 连不上的环境白等 3 秒超时。
  */
 export function peerRelayConnectedSlots(args: {
-  localStatus: string;
+  localConnected: boolean;
   remoteStatuses: Record<string, { status: string }>;
 }): Slot[] {
   const slots: Slot[] = [];
-  if (args.localStatus === "connected") slots.push(LOCAL_SLOT);
+  if (args.localConnected) slots.push(LOCAL_SLOT);
   for (const [id, row] of Object.entries(args.remoteStatuses)) {
     if (row.status === "connected") slots.push(id);
   }
