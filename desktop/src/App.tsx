@@ -1991,7 +1991,10 @@ export default function App() {
    * - 已连接的远端槽位每次重读 `kanban/installed`（分组或 live 工作区列表变了，
    *   入口判据也要跟着变）；
    * - 不再 `connected` 的远端槽位清掉已装列表（断开后不该留着看板入口与常驻行）；
-   * - 清掉未连接槽位的在途序号，迟到的旧响应一律作废。
+   * - 未连接槽位的在途序号一律递增作废：按 `kanbanInstalledSeqRef` 的键扫，所以
+   *   首次 `kanban/installed` 还在途（尚未写进 `kanbanAddedBySlot`）就断开的槽位
+   *   也会被 bump，迟到的旧响应不会给已断开的槽位写回过期已装列表。递增写在
+   *   state updater 之外，updater 保持纯函数（只删过期键）。
    */
   useEffect(() => {
     const rows = remoteEnabled ? environmentStatuses : {};
@@ -2001,16 +2004,18 @@ export default function App() {
     }
     const connectedSet = new Set(connected);
     for (const slot of connected) void refreshKanbanAddedForSlot(slot);
+    for (const slot of [...kanbanInstalledSeqRef.current.keys()]) {
+      if (slot !== LOCAL_SLOT && !connectedSet.has(slot)) {
+        invalidateKanbanInstalled(slot);
+      }
+    }
     setKanbanAddedBySlot((prev) => {
       const stale = Object.keys(prev).filter(
         (slot) => slot !== LOCAL_SLOT && !connectedSet.has(slot),
       );
       if (stale.length === 0) return prev;
       const next = { ...prev };
-      for (const slot of stale) {
-        delete next[slot];
-        invalidateKanbanInstalled(slot);
-      }
+      for (const slot of stale) delete next[slot];
       return next;
     });
   }, [
