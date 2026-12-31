@@ -354,6 +354,27 @@ describe("非活动槽位通知按来源槽位刷新列表", () => {
     expect(store.applyNotification).not.toHaveBeenCalled();
   });
 
+  it("refreshes the source slot on thread/status/updated(idle) and awaiting_approval for an inactive slot", () => {
+    // 服务端真正翻回 idle / 进入待审批的帧就是这两条。旧条件只在 `running`
+    // 上刷新，非活动槽位的列表快照便会永远停在 running。
+    const { router, client, handlers, sess, store } = harness();
+    router(client as unknown as RpcClient, "srv-1");
+
+    handlers.notification!({
+      method: "thread/status/updated",
+      params: { thread_id: "t1", status: "idle" },
+    });
+    handlers.notification!({
+      method: "thread/status/updated",
+      params: { thread_id: "t1", status: "awaiting_approval" },
+    });
+
+    expect(sess.refreshThreads).toHaveBeenCalledTimes(2);
+    expect(sess.refreshThreads).toHaveBeenNthCalledWith(1, "srv-1");
+    expect(sess.refreshThreads).toHaveBeenNthCalledWith(2, "srv-1");
+    expect(store.applyNotification).not.toHaveBeenCalled();
+  });
+
   it("refreshes the source slot on thread/started for an unknown thread", () => {
     const { router, client, handlers, sess, store } = harness();
     router(client as unknown as RpcClient, "srv-1");
