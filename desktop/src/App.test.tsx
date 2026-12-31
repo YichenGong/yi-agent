@@ -15521,4 +15521,41 @@ describe("App 设置页联动（Task 7）", () => {
       localModelCalls,
     );
   });
+
+  it("Add folder in RemoteSettings closes settings and opens the remote dir picker", async () => {
+    state.remote.enabled = true;
+    state.remote.servers = [{ ...GPU, workspaces: [REMOTE_PATH] }];
+    state.dataSources["fs/listDir"] = () => ({
+      path: "/srv",
+      parent: "/",
+      entries: [],
+    });
+    await ready();
+
+    let row: HTMLElement | null = null;
+    await waitFor(() => {
+      row = document.querySelector(
+        `[data-remote-workspace="remote:gpu-1:${REMOTE_PATH}"]`,
+      ) as HTMLElement | null;
+      expect(row).not.toBeNull();
+    });
+    // 先展开远程工作区完成建连，之后「添加文件夹」才会直接弹选择器。
+    fireEvent.click(row!.querySelector("button")!);
+    await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
+    await waitFor(() => expect(clients.length).toBeGreaterThan(1));
+
+    const addBtn = document.querySelector("[data-sidebar-add-workspace]")!;
+    await waitFor(() => expect(addBtn.getAttribute("aria-haspopup")).toBe("menu"));
+    fireEvent.click(addBtn);
+    await waitFor(() =>
+      expect(document.querySelector("[data-sidebar-manage-remote]")).not.toBeNull(),
+    );
+    fireEvent.click(document.querySelector("[data-sidebar-manage-remote]")!);
+    await waitFor(() => expect(screen.getByRole("dialog", { name: "设置" })).toBeTruthy());
+
+    fireEvent.click(await screen.findByRole("button", { name: "添加文件夹" }));
+    // 设置先关闭；否则同 z-50 且先渲染的 RemoteDirPicker 会被设置弹窗完全遮住。
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "设置" })).toBeNull());
+    expect(await screen.findByRole("dialog", { name: "选择远端目录" })).toBeTruthy();
+  });
 });

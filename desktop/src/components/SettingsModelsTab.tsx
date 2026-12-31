@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   CONTEXT_LENGTH_MAX,
   CONTEXT_LENGTH_MIN,
@@ -161,22 +161,29 @@ export function SettingsModelsTab({
   } | null>(null);
   const [connecting, setConnecting] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
+  // 连接请求序号：切换目标/重开连接时递增，过期的连接回包一律丢弃，避免
+  // A 机的失败结果写到 B 机界面、或过早清掉 B 机的 connecting。
+  const connectSeqRef = useRef(0);
 
   // 宿主请求「跳到某台服务器」（RemoteSettings 配置模型 / remoteNeedsModels 提示）。
+  // 传 null 表示本次打开没有预选：回到本机，别沿用上次的远端目标。
   useEffect(() => {
-    if (initialTargetSlot != null) setTargetSlot(initialTargetSlot);
-  }, [initialTargetSlot]);
+    setTargetSlot(selectorActive ? (initialTargetSlot ?? LOCAL_SLOT) : LOCAL_SLOT);
+  }, [initialTargetSlot, selectorActive]);
 
   // 服务器被删掉后选择器里不再有该目标：回落到本机，别停在虚空目标上。
   useEffect(() => {
     if (!selectorActive) return;
     if (targetSlot !== LOCAL_SLOT && !remoteServers.some((s) => s.id === targetSlot)) {
       setTargetSlot(LOCAL_SLOT);
+      onTargetChange?.(LOCAL_SLOT);
     }
-  }, [selectorActive, remoteServers, targetSlot]);
+  }, [selectorActive, remoteServers, targetSlot, onTargetChange]);
 
   // 换目标时清掉编辑态与一次性连接态：草稿只能写回它打开时的那台机器。
   useEffect(() => {
+    connectSeqRef.current += 1;
+    setConnecting(false);
     setCatalog(EMPTY);
     setLoadError(null);
     setActionError(null);
@@ -234,16 +241,20 @@ export function SettingsModelsTab({
 
   const connectTarget = async () => {
     if (targetSlot === LOCAL_SLOT || !onConnectServer) return;
+    const slot = targetSlot;
+    const seq = ++connectSeqRef.current;
     setConnecting(true);
     setConnectError(null);
     try {
-      const client = await onConnectServer(targetSlot);
+      const client = await onConnectServer(slot);
+      if (connectSeqRef.current !== seq) return;
       if (client) {
-        setConnectedClient({ slot: targetSlot, client });
+        setConnectedClient({ slot, client });
       } else {
         setConnectError(t("settings.models.remoteConnectFailed"));
       }
     } catch (error) {
+      if (connectSeqRef.current !== seq) return;
       const message = (error as { message?: unknown } | null)?.message;
       setConnectError(
         typeof message === "string" && message.length > 0
@@ -251,7 +262,7 @@ export function SettingsModelsTab({
           : t("settings.models.remoteConnectFailed"),
       );
     } finally {
-      setConnecting(false);
+      if (connectSeqRef.current === seq) setConnecting(false);
     }
   };
 

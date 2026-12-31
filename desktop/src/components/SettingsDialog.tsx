@@ -278,7 +278,12 @@ export function SettingsDialog({
   activeAtOpen.current = active;
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      // 关闭时清掉本次打开期间的选择：否则下次正常打开「模型」页仍停在
+      // 上次看过的远端服务器上（`initialTargetSlot` 为 null 时尤其明显）。
+      setModelsSlot(null);
+      return;
+    }
     setModelsSlot(initialModelsSlot ?? null);
     // 桌面端恒为 "panel"（从不渲染分类列表）；手机端每次打开都从分类列表起步——
     // 上次停在哪个子页与本次打开无关，留着会让人以为设置只有那一页。
@@ -500,7 +505,14 @@ export function SettingsDialog({
                   autoOpenAddForm={autoAddRemoteServer}
                   onAddFolder={
                     onBrowseRemoteServer
-                      ? (serverId) => onBrowseRemoteServer(serverId)
+                      ? (serverId) => {
+                          // `RemoteDirPicker` 与设置弹窗同为 z-50 且后者后渲染：
+                          // 不先关掉设置，选目录弹窗会被完全遮住（两个模态还会
+                          // 同时抢 Esc）。选完目录会展开该远程工作区并进入草稿，
+                          // 设置本就不是用户此刻要去的地方。
+                          onClose();
+                          void onBrowseRemoteServer(serverId);
+                        }
                       : undefined
                   }
                   onConfigureModels={(serverId) => {
@@ -524,7 +536,7 @@ export function SettingsDialog({
                 targetServer={modelsTargetServer}
                 remoteEnabled={remoteEnabled}
                 remoteServers={remoteServers}
-                initialTargetSlot={modelsSlot}
+                initialTargetSlot={modelsSlot ?? initialModelsSlot ?? null}
                 getClientForSlot={getClientForSlot}
                 onConnectServer={onConnectServer}
                 onTargetChange={setModelsSlot}
