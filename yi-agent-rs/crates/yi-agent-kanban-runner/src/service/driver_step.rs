@@ -252,8 +252,8 @@ impl BoardService {
         // 插件这里只通过下面的 `launch_budget` 只读观测；绝不再以 per-project 身份
         // 重发宿主级 `sessions_running`，否则 N 个项目会把整机用量放大 N 倍。
         // 恰好在本拍到达的合法回报已在上面被消费；这里只回收既长期没有回报、
-        // 又已超过最短拍数与墙钟窗口的普通 Launch。
-        self.reap_expired_launches(tick_seq, std::time::Instant::now());
+        // 又已超过最短拍数与墙钟窗口的在飞动作。
+        self.reap_expired_pending_actions(tick_seq, std::time::Instant::now());
         // 先把租约池与本拍观测对齐：已空闲/已退出的旧会话立即还槽（即便开关关闭或
         // 余量为 0 也不把槽位留给僵尸记录；重启后正在跑的会话也能在 budget=0 时
         // 补领）。必须早于 `promote_merge_queue` 与 `next_launch`——否则旧卡占着

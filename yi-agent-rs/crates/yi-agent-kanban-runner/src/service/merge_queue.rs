@@ -412,6 +412,118 @@ impl BoardService {
         Ok(())
     }
 
+    /// IPC 写回失败（确定宿主未收到 `driver/next` 动作）时的合并派发原子回滚。
+    ///
+    /// 在单次 `board.lock`（`MergeJournal::with_board`）内校验：
+    /// 1. 盘上 `merge.attempt.json` 仍属于本次 `(card_id, action_id)`（含 `Resume`
+    ///    的 `thread_id` 一致性）且处于 `MergePhase::Pending`；
+    /// 2. 卡片仍处于派发留下的 `Running` 且会话/工作树绑定未变；
+    ///
+    /// 满足后原子将卡片退回 `MergeQueued`（原样保留 `merge_queued_at` 与
+    /// `merge_priority`）、清空 `detail` 并 CAS 删除 `Pending` 记录；随后在
+    /// `board.lock` 外调用 `release_dispatch_resources` 清 holder 并释放 `merge_gate`
+    /// 与并发租约。任意校验不通过或读盘失败时，保守不动、绝不拆门。
+    pub(super) fn rollback_undelivered_merge(&self, merge: &PendingMergeAction) {
+        let journal = self.merge_journal();
+        let id = CardId::new(merge.card_id.clone());
+        let rolled_back = journal.with_board(|board, tx| {
+            let Some(current) = journal.read_attempt()? else {
+                return Ok(false);
+            };
+            if current.phase != MergePhase::Pending || !merge_attempt_belongs_to(&current, merge) {
+                return Ok(false);
+            }
+            let Some(live) = board.get(&id).cloned() else {
+                return Ok(false);
+            };
+            let binding_matches = match &merge.mode {
+                MergeMode::Resume(ledger) => {
+                    live.thread_id.as_deref() == Some(ledger.thread_id.as_str())
+                        && live.workdir.as_ref() == Some(&ledger.expected_workdir)
+                }
+                MergeMode::Standalone => live.thread_id == merge.thread_id,
+            };
+            if live.state != CardState::Running || !binding_matches {
+                return Ok(false);
+            }
+            board
+                .transition(&id, CardState::MergeQueued)
+                .map_err(|error| error.to_string())?;
+            if let Some(live) = board.get_mut(&id) {
+                live.restore_merge_queued(merge.merge_queued_at, merge.merge_priority);
+            }
+            let _ = board.set_detail(&id, None);
+            let cleared =
+                journal.clear_if_matches_in_board(tx, &merge.card_id, &merge.action_id)?;
+            if !cleared {
+                // 校验与删除同在一把 `board.lock` 内，正常不可达；真发生时宁可
+                // 中止整笔提交（`with_board` 不落盘看板），也不留半回滚的看板。
+                return Err(format!(
+                    "merge attempt changed concurrently while rolling back {}",
+                    merge.action_id
+                ));
+            }
+            Ok(true)
+        });
+        match rolled_back {
+            Ok(true) => {
+                self.release_dispatch_resources(&merge.card_id, &merge.action_id);
+                eprintln!(
+                    "yi-agent kanban: rolled back undelivered merge {} for {} to merge_queued",
+                    merge.action_id, merge.card_id
+                );
+            }
+            Ok(false) => {}
+            Err(error) => eprintln!(
+                "yi-agent kanban: failed to roll back undelivered merge {} for {}: {error}",
+                merge.action_id, merge.card_id
+            ),
+        }
+    }
+
+    /// 合并派发超过最短拍数与墙钟窗口仍未收到宿主回报（不确定宿主是否已启动合并）：
+    /// 绝不自动退回重派，只将仍处于 `Pending` 的记录降级为 `Uncertain` 并同步写入卡片
+    /// `detail`，保留安全门与租约保护，交由既有的 `merge_recover` 人工核实恢复。
+    pub(super) fn expire_unacknowledged_merge(
+        &self,
+        merge: &PendingMergeAction,
+        ticks: u64,
+        secs: u64,
+    ) {
+        let reason = format!(
+            "merge action {} received no acknowledgement from host after {ticks} ticks ({secs}s); \
+             cannot confirm whether the merge turn started — inspect repository state and run merge_recover",
+            merge.action_id
+        );
+        let journal = self.merge_journal();
+        let card_id = CardId::new(merge.card_id.clone());
+        let marked = journal.with_board(|board, tx| {
+            let transitioned = journal.mark_pending_uncertain_in_board(
+                tx,
+                &merge.card_id,
+                &merge.action_id,
+                &reason,
+            )?;
+            if transitioned && board.get(&card_id).is_some() {
+                board
+                    .set_detail(&card_id, Some(reason.clone()))
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(transitioned)
+        });
+        match marked {
+            Ok(true) => eprintln!(
+                "yi-agent kanban: expired unacknowledged merge {} for {} -> uncertain",
+                merge.action_id, merge.card_id
+            ),
+            Ok(false) => {}
+            Err(error) => eprintln!(
+                "yi-agent kanban: failed to expire unacknowledged merge {} for {}: {error}",
+                merge.action_id, merge.card_id
+            ),
+        }
+    }
+
     /// 确定不重试：交给人工，并清掉本次的资源与安全记录。
     fn hand_merge_to_human(
         &self,

@@ -6241,7 +6241,7 @@ fn rollback_undelivered_launch_requeues_card_and_releases_lease() {
         CardState::Running
     );
 
-    service.rollback_undelivered_launch(&action_id);
+    service.rollback_undelivered_action(&action_id);
 
     let card = persist::read_board(&service.state_dir)
         .get(&CardId::new("card-1"))
@@ -6258,32 +6258,12 @@ fn rollback_undelivered_launch_requeues_card_and_releases_lease() {
 }
 
 #[test]
-fn rollback_undelivered_launch_ignores_merge_actions_and_already_bound_cards() {
+fn rollback_undelivered_launch_ignores_already_bound_cards() {
     let dir = tempfile::tempdir().unwrap();
     let project = project_with_worktree(dir.path());
     let service = service_with_card(&project);
 
-    // 1) Merge 类 pending action 绝不被 rollback 碰。
-    service.remember_pending(
-        "act-merge-1",
-        &CardId::new("card-1"),
-        PendingKind::Merge(PendingMergeAction {
-            action_id: "act-merge-1".to_string(),
-            card_id: "card-1".to_string(),
-            merge_queued_at: None,
-            merge_priority: None,
-            expected_workdir: project.clone(),
-            thread_id: None,
-            mode: MergeMode::Standalone,
-        }),
-    );
-    service.rollback_undelivered_launch("act-merge-1");
-    assert!(
-        service.lock().pending_actions.contains_key("act-merge-1"),
-        "a pending merge action must not be rolled back by the launch IPC failure handler"
-    );
-
-    // 2) 已经绑定了 thread_id 的 Running 卡不被退回 Queued。
+    // 已经绑定了 thread_id 的 Running 卡不被退回 Queued。
     let action = launched(&service);
     let action_id = match action {
         DriverAction::Launch { action_id, .. } => action_id,
@@ -6292,13 +6272,281 @@ fn rollback_undelivered_launch_ignores_merge_actions_and_already_bound_cards() {
     service
         .mark_running("card-1", "thread-already-bound")
         .unwrap();
-    service.rollback_undelivered_launch(&action_id);
+    service.rollback_undelivered_action(&action_id);
     let card = persist::read_board(&service.state_dir)
         .get(&CardId::new("card-1"))
         .unwrap()
         .clone();
     assert_eq!(card.state, CardState::Running);
     assert_eq!(card.thread_id.as_deref(), Some("thread-already-bound"));
+}
+
+#[test]
+fn rollback_undelivered_merge_resume_restores_queue_position_and_releases_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_with_worktree(dir.path());
+    let (service, _source) = service_with_merge_bound_card(&project);
+    one_slot_only(&service);
+
+    // 另一张合并卡先入队，使 card-1 不是队首，`merge_prioritize` 才真正写入置顶优先级。
+    service.enqueue_card_for_test("card-2");
+    service
+        .set_state("card-2", CardState::AwaitingMerge, None)
+        .unwrap();
+    service.merge_request("card-2").unwrap();
+    // 把 card-1 推进到 MergeQueued 并绑定会话与 workdir。
+    service.merge_request("card-1").unwrap();
+    service.merge_prioritize("card-1").unwrap();
+    let before = persist::read_board(&service.state_dir)
+        .get(&CardId::new("card-1"))
+        .unwrap()
+        .clone();
+    assert_eq!(before.state, CardState::MergeQueued);
+    assert!(before.merge_queued_at.is_some());
+    assert!(before.merge_priority.is_some());
+
+    // 派发合并动作（ResumeAppend）。
+    let action = resume_action(&service, &[facts("thread-1", true, true)])
+        .expect("head card-1 should dispatch merge");
+    let action_id = match action {
+        DriverAction::ResumeAppend { action_id, .. } => action_id,
+        other => panic!("expected ResumeAppend, got {other:?}"),
+    };
+    assert_eq!(
+        service
+            .merge_journal()
+            .read_attempt()
+            .unwrap()
+            .unwrap()
+            .phase,
+        crate::merge_journal::MergePhase::Pending
+    );
+
+    // 模拟 IPC 写回失败（Broken pipe）。
+    service.rollback_undelivered_action(&action_id);
+
+    let after = persist::read_board(&service.state_dir)
+        .get(&CardId::new("card-1"))
+        .unwrap()
+        .clone();
+    assert_eq!(after.state, CardState::MergeQueued);
+    assert_eq!(after.merge_queued_at, before.merge_queued_at);
+    assert_eq!(after.merge_priority, before.merge_priority);
+    assert!(service.merge_journal().read_attempt().unwrap().is_none());
+    assert!(service.lock().merge_gate.is_none());
+    assert!(service.lock().pending_actions.is_empty());
+    assert!(service.lock().leases.is_empty());
+
+    // 下一拍能够无感重新派发同一张卡的合并。
+    let retry = resume_action(&service, &[facts("thread-1", true, true)])
+        .expect("rolled-back merge must re-dispatch on the next tick");
+    assert!(matches!(
+        retry,
+        DriverAction::ResumeAppend { ref card_id, .. } if card_id == "card-1"
+    ));
+}
+
+#[test]
+fn rollback_undelivered_merge_standalone_restores_queue_and_releases_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_with_worktree(dir.path());
+    let service = service_with_card(&project);
+    one_slot_only(&service);
+
+    // 准备一个可合并的独立分支并投递独立合并卡。
+    git_run(&project, &["branch", "feat/standalone-rollback"]);
+    crate::dispatch::dispatch_with_service(
+        &service,
+        &service.state_dir,
+        None,
+        "enqueue_merge",
+        &json!({ "source": "feat/standalone-rollback" }),
+    )
+    .unwrap();
+    service.consume_inbox(chrono::Local::now());
+    let card_id = service.list()["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|card| card["kind"] == "merge")
+        .and_then(|card| card["id"].as_str().map(str::to_string))
+        .expect("the merge card was delivered");
+    let before = persist::read_board(&service.state_dir)
+        .get(&CardId::new(card_id.clone()))
+        .unwrap()
+        .clone();
+    assert_eq!(before.state, CardState::MergeQueued);
+
+    let action = resume_action(&service, &[]).expect("standalone merge card should launch");
+    let action_id = match action {
+        DriverAction::Launch { action_id, .. } => action_id,
+        other => panic!("expected Launch for standalone merge, got {other:?}"),
+    };
+
+    service.rollback_undelivered_action(&action_id);
+
+    let after = persist::read_board(&service.state_dir)
+        .get(&CardId::new(card_id.clone()))
+        .unwrap()
+        .clone();
+    assert_eq!(after.state, CardState::MergeQueued);
+    assert_eq!(after.merge_queued_at, before.merge_queued_at);
+    assert_eq!(after.merge_priority, before.merge_priority);
+    assert!(service.merge_journal().read_attempt().unwrap().is_none());
+    assert!(service.lock().merge_gate.is_none());
+    assert!(service.lock().pending_actions.is_empty());
+    assert!(service.lock().leases.is_empty());
+
+    let retry =
+        resume_action(&service, &[]).expect("rolled-back standalone merge must re-dispatch");
+    assert!(matches!(
+        retry,
+        DriverAction::Launch { card_id: ref id, .. } if id == &card_id
+    ));
+}
+
+#[test]
+fn rollback_undelivered_merge_refuses_when_accepted_or_card_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_with_worktree(dir.path());
+    let (service, _source) = service_with_merge_bound_card(&project);
+    one_slot_only(&service);
+
+    service.merge_request("card-1").unwrap();
+
+    let action = resume_action(&service, &[facts("thread-1", true, true)]).unwrap();
+    let action_id = match action {
+        DriverAction::ResumeAppend { action_id, .. } => action_id,
+        other => panic!("expected ResumeAppend, got {other:?}"),
+    };
+
+    // 手动把 attempt 升为 Accepted，模拟写回失败回调到达前已被受理的极端竞态。
+    let journal = service.merge_journal();
+    journal
+        .with_board(|_, tx| journal.promote_to_accepted_in_board(tx, "card-1", &action_id, None))
+        .unwrap();
+
+    service.rollback_undelivered_action(&action_id);
+
+    // 卡片仍保持 Running，安全记录仍为 Accepted，合并门未被拆掉。
+    let card = persist::read_board(&service.state_dir)
+        .get(&CardId::new("card-1"))
+        .unwrap()
+        .clone();
+    assert_eq!(card.state, CardState::Running);
+    assert_eq!(
+        journal.read_attempt().unwrap().unwrap().phase,
+        crate::merge_journal::MergePhase::Accepted
+    );
+    assert!(service.lock().merge_gate.is_some());
+}
+
+#[test]
+fn rollback_undelivered_merge_refuses_when_card_left_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_with_worktree(dir.path());
+    let (service, _source) = service_with_merge_bound_card(&project);
+    one_slot_only(&service);
+
+    service.merge_request("card-1").unwrap();
+
+    let action = resume_action(&service, &[facts("thread-1", true, true)]).unwrap();
+    let action_id = match action {
+        DriverAction::ResumeAppend { action_id, .. } => action_id,
+        other => panic!("expected ResumeAppend, got {other:?}"),
+    };
+
+    // 写回失败回调到达前，卡片已被人工改离 Running（attempt 仍 Pending）。
+    persist::with_board(&service.state_dir, |board| {
+        board
+            .transition(&CardId::new("card-1"), CardState::NeedsYou)
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    })
+    .unwrap();
+
+    service.rollback_undelivered_action(&action_id);
+
+    let card = persist::read_board(&service.state_dir)
+        .get(&CardId::new("card-1"))
+        .unwrap()
+        .clone();
+    assert_eq!(card.state, CardState::NeedsYou);
+    let attempt = service.merge_journal().read_attempt().unwrap().unwrap();
+    assert_eq!(attempt.action_id, action_id);
+    assert_eq!(attempt.phase, crate::merge_journal::MergePhase::Pending);
+    assert!(service.lock().merge_gate.is_some());
+}
+
+#[test]
+fn rollback_undelivered_merge_refuses_when_binding_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_with_worktree(dir.path());
+    let (service, _source) = service_with_merge_bound_card(&project);
+    one_slot_only(&service);
+
+    service.merge_request("card-1").unwrap();
+
+    let action = resume_action(&service, &[facts("thread-1", true, true)]).unwrap();
+    let action_id = match action {
+        DriverAction::ResumeAppend { action_id, .. } => action_id,
+        other => panic!("expected ResumeAppend, got {other:?}"),
+    };
+
+    // 写回失败回调到达前，卡片已绑到新会话（attempt 仍 Pending）。
+    persist::with_board(&service.state_dir, |board| {
+        board
+            .set_thread_id(&CardId::new("card-1"), "thread-rebound".to_string())
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    })
+    .unwrap();
+
+    service.rollback_undelivered_action(&action_id);
+
+    let card = persist::read_board(&service.state_dir)
+        .get(&CardId::new("card-1"))
+        .unwrap()
+        .clone();
+    assert_eq!(card.state, CardState::Running);
+    assert_eq!(card.thread_id.as_deref(), Some("thread-rebound"));
+    let attempt = service.merge_journal().read_attempt().unwrap().unwrap();
+    assert_eq!(attempt.action_id, action_id);
+    assert_eq!(attempt.phase, crate::merge_journal::MergePhase::Pending);
+    assert!(service.lock().merge_gate.is_some());
+}
+
+#[test]
+fn rollback_undelivered_resume_for_stale_clears_pending_and_releases_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let (service, _workdir) = service_with_stale_running_card(dir.path());
+    one_slot_only(&service);
+
+    // 派发一条失联恢复：它持有全局名额与一条 ResumeForStale pending action。
+    let action_id = dispatch_stale_resume(&service);
+    assert!(service.lock().pending_actions.contains_key(&action_id));
+    assert!(service.lock().leases.contains_key(&CardId::new("card-1")));
+
+    service.rollback_undelivered_action(&action_id);
+
+    assert_eq!(state_of(&service, "card-1"), "running");
+    assert!(!service.lock().pending_actions.contains_key(&action_id));
+    assert!(!service.lock().leases.contains_key(&CardId::new("card-1")));
+
+    // 请求必须被放回失联恢复队列：下一拍重新派发同一张卡，而不是被静默丢弃。
+    let retry = service
+        .driver_step(
+            &[facts("thread-1", true, false)],
+            &[],
+            Some(0),
+            &caps(&["resume_append"]),
+        )
+        .unwrap()
+        .expect("rolled-back stale resume must re-dispatch on the next tick");
+    assert!(matches!(
+        retry,
+        DriverAction::ResumeAppend { ref card_id, .. } if card_id == "card-1"
+    ));
 }
 
 #[test]
@@ -6366,7 +6614,7 @@ fn launch_result_arriving_on_expiry_tick_is_consumed_instead_of_expired() {
     service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
     service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
 
-    // 第 3 拍刚好带回成功回报：consume_results 先于 reap_expired_launches，必须正常绑定。
+    // 第 3 拍刚好带回成功回报：consume_results 先于 reap_expired_pending_actions，必须正常绑定。
     let result = DriverResult {
         action_id,
         ok: true,
@@ -6383,6 +6631,139 @@ fn launch_result_arriving_on_expiry_tick_is_consumed_instead_of_expired() {
         .clone();
     assert_eq!(card.state, CardState::Running);
     assert_eq!(card.thread_id.as_deref(), Some("thread-just-in-time"));
+}
+
+#[test]
+fn unacknowledged_merge_transitions_attempt_to_uncertain_and_preserves_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_with_worktree(dir.path());
+    let (service, _source) = service_with_merge_bound_card(&project);
+    let service = service.with_launch_ack_timeout(std::time::Duration::from_millis(20));
+    one_slot_only(&service);
+
+    // 入合并队列并派发合并动作（ResumeAppend）。
+    service.merge_request("card-1").unwrap();
+    let action = resume_action(&service, &[facts("thread-1", true, true)])
+        .expect("head card-1 should dispatch merge");
+    let action_id = match action {
+        DriverAction::ResumeAppend { action_id, .. } => action_id,
+        other => panic!("expected ResumeAppend, got {other:?}"),
+    };
+
+    // 超过墙钟窗口且经过 3 拍仍无回报：降级为 Uncertain，保留安全门与租约。
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    for _ in 0..3 {
+        let next = service
+            .driver_step(&[facts("thread-1", true, true)], &[], Some(0), &no_caps())
+            .unwrap();
+        assert!(next.is_none());
+    }
+
+    let attempt = service.merge_journal().read_attempt().unwrap().unwrap();
+    assert_eq!(attempt.action_id, action_id);
+    assert_eq!(attempt.phase, crate::merge_journal::MergePhase::Uncertain);
+    assert!(
+        attempt.reason.as_deref().is_some_and(
+            |r| r.contains("received no acknowledgement") && r.contains("merge_recover")
+        ),
+        "unexpected uncertain reason: {:?}",
+        attempt.reason
+    );
+    let card = persist::read_board(&service.state_dir)
+        .get(&CardId::new("card-1"))
+        .unwrap()
+        .clone();
+    assert_eq!(card.state, CardState::Running);
+    assert_eq!(card.detail, attempt.reason);
+    assert!(service.lock().merge_gate.is_some());
+    assert!(service.lock().pending_actions.is_empty());
+    assert!(service.lock().leases.contains_key(&CardId::new("card-1")));
+}
+
+#[test]
+fn merge_result_arriving_on_threshold_tick_is_consumed_not_expired() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_with_worktree(dir.path());
+    let (service, _source) = service_with_merge_bound_card(&project);
+    let service = service.with_launch_ack_timeout(std::time::Duration::from_millis(20));
+    one_slot_only(&service);
+
+    service.merge_request("card-1").unwrap();
+    let action = resume_action(&service, &[facts("thread-1", true, true)])
+        .expect("head card-1 should dispatch merge");
+    let action_id = match action {
+        DriverAction::ResumeAppend { action_id, .. } => action_id,
+        other => panic!("expected ResumeAppend, got {other:?}"),
+    };
+
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    // 前 2 拍不触发超时。
+    service
+        .driver_step(&[facts("thread-1", true, true)], &[], Some(0), &no_caps())
+        .unwrap();
+    service
+        .driver_step(&[facts("thread-1", true, true)], &[], Some(0), &no_caps())
+        .unwrap();
+    // 第 3 拍刚好带回成功回报：consume_results 先于 reap_expired_pending_actions，
+    // 必须正常升 Accepted，绝不被误杀为 Uncertain。
+    service
+        .driver_step(
+            &[facts("thread-1", true, false)],
+            &[DriverResult {
+                action_id,
+                ok: true,
+                thread_id: Some("thread-1".to_string()),
+                error: None,
+                error_code: None,
+            }],
+            Some(0),
+            &no_caps(),
+        )
+        .unwrap();
+
+    let attempt = service.merge_journal().read_attempt().unwrap().unwrap();
+    assert_eq!(attempt.phase, crate::merge_journal::MergePhase::Accepted);
+}
+
+#[test]
+fn unacknowledged_resume_for_stale_transitions_to_needs_you_and_releases_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let (service, _workdir) = service_with_stale_running_card(dir.path());
+    let service = service.with_launch_ack_timeout(std::time::Duration::from_millis(20));
+    one_slot_only(&service);
+
+    // 派发一条失联恢复：它持有全局名额与一条 ResumeForStale pending action。
+    let action_id = dispatch_stale_resume(&service);
+    assert!(service.lock().pending_actions.contains_key(&action_id));
+    assert!(service.lock().leases.contains_key(&CardId::new("card-1")));
+
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    // 宿主连续 3 拍无回报：转 NeedsYou + 原因，摘除 pending，租约由对账释放。
+    for _ in 0..3 {
+        service
+            .driver_step(
+                &[facts("thread-1", true, false)],
+                &[],
+                Some(0),
+                &caps(&["resume_append"]),
+            )
+            .unwrap();
+    }
+
+    let card = persist::read_board(&service.state_dir)
+        .get(&CardId::new("card-1"))
+        .unwrap()
+        .clone();
+    assert_eq!(card.state, CardState::NeedsYou);
+    assert!(
+        card.detail
+            .as_deref()
+            .is_some_and(|d| d.contains(&format!("stale-resume action {action_id}"))),
+        "unexpected detail: {:?}",
+        card.detail
+    );
+    assert!(service.lock().pending_actions.is_empty());
+    assert!(!service.lock().leases.contains_key(&CardId::new("card-1")));
 }
 
 /// 异步 worktree 预建的状态机分支表（同构场景：同一套 with_async_worktree

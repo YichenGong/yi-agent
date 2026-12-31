@@ -1760,11 +1760,18 @@ impl yi_agent_kanban_ipc::server::Dispatch for QueryDispatch {
         }
         // `driver/next` 成功应答的顶层就是动作对象本身（`{"kind":...,"action_id":...}`，
         // 见 `DriverAction::to_json`）；无动作时是 `{"action": null}`。
-        if reply.get("kind").and_then(serde_json::Value::as_str) != Some("launch") {
+        let Some(kind) = reply.get("kind").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        if !matches!(kind, "launch" | "resume_append") {
             return;
         }
-        if let Some(action_id) = reply.get("action_id").and_then(serde_json::Value::as_str) {
-            self.service.rollback_undelivered_launch(action_id);
+        if let Some(action_id) = reply
+            .get("action_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+        {
+            self.service.rollback_undelivered_action(action_id);
         }
     }
 }
@@ -4308,6 +4315,145 @@ mod tests {
             .clone();
         assert_eq!(card.state, CardState::Queued);
         assert!(card.thread_id.is_none());
+    }
+
+    #[test]
+    fn on_reply_write_failed_rolls_back_driver_next_resume_append_merge() {
+        use crate::merge_journal::{MergeJournal, MergePhase};
+        use crate::service::BoardService;
+        use yi_agent_kanban_core::board::Board;
+        use yi_agent_kanban_core::card::{CardId, CardState};
+        use yi_agent_kanban_ipc::server::Dispatch;
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&project)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?}"
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(project.join("README.md"), "seed\n").unwrap();
+        std::fs::write(project.join(".gitignore"), ".yi-agent/\n.worktrees/\n").unwrap();
+        git(&["add", "README.md", ".gitignore"]);
+        git(&[
+            "-c",
+            "user.email=e@e",
+            "-c",
+            "user.name=E",
+            "commit",
+            "-q",
+            "-m",
+            "seed",
+        ]);
+
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let mut board = Board::new();
+        board.enqueue(
+            CardId::new("card-1"),
+            "c.spec.md".into(),
+            "c.plan.md".into(),
+            chrono::Local::now(),
+        );
+        crate::persist::save_board(&state_dir.join("board.json"), &board).unwrap();
+        // 装齐声明的上游技能：否则就绪检查会挡住自动启动。
+        let instance_home = dir.path().join("home/.yi-agent");
+        for declared in
+            crate::readiness::declared_workflows(include_str!("../../../kanban/plugin.json"))
+                .unwrap()
+        {
+            let skill = instance_home.join("skills").join(&declared.name);
+            std::fs::create_dir_all(&skill).unwrap();
+            std::fs::write(skill.join("SKILL.md"), "---\nname: x\n---\n").unwrap();
+        }
+        let service = std::sync::Arc::new(
+            BoardService::new(
+                state_dir.clone(),
+                project.clone(),
+                Some(dir.path().join("home")),
+            )
+            .with_instance_home(Some(instance_home)),
+        );
+        let dispatch = super::QueryDispatch {
+            service: std::sync::Arc::clone(&service),
+            state_dir: state_dir.clone(),
+        };
+        let caps = serde_json::json!({ "actions": ["launch", "resume_append"] });
+
+        // 走真实 driver/next 启动卡片、绑定会话、转 AwaitingMerge、入合并队列。
+        let launch_reply = dispatch
+            .dispatch(
+                "driver/next",
+                &serde_json::json!({
+                    "threads": [],
+                    "results": [],
+                    "sessions": { "running": 0 },
+                    "capabilities": caps,
+                }),
+            )
+            .unwrap();
+        assert_eq!(launch_reply["kind"], "launch", "{launch_reply}");
+        let launch_id = launch_reply["action_id"].as_str().unwrap().to_string();
+        dispatch
+            .dispatch(
+                "driver/next",
+                &serde_json::json!({
+                    "threads": [{ "thread_id": "thread-1", "alive": true, "idle": true }],
+                    "results": [{ "action_id": launch_id, "ok": true, "thread_id": "thread-1" }],
+                    "sessions": { "running": 0 },
+                    "capabilities": caps,
+                }),
+            )
+            .unwrap();
+        service
+            .mark_terminal("card-1", "awaiting_merge", None)
+            .unwrap();
+        service.merge_request("card-1").unwrap();
+
+        let merge_reply = dispatch
+            .dispatch(
+                "driver/next",
+                &serde_json::json!({
+                    "threads": [{ "thread_id": "thread-1", "alive": true, "idle": true }],
+                    "results": [],
+                    "sessions": { "running": 0 },
+                    "capabilities": caps,
+                }),
+            )
+            .unwrap();
+        assert_eq!(merge_reply["kind"], "resume_append", "{merge_reply}");
+        assert_eq!(
+            crate::persist::read_board(&state_dir)
+                .get(&CardId::new("card-1"))
+                .unwrap()
+                .state,
+            CardState::Running
+        );
+        let journal = MergeJournal::new(&state_dir);
+        assert_eq!(
+            journal.read_attempt().unwrap().unwrap().phase,
+            MergePhase::Pending
+        );
+
+        // 模拟 IPC 写回失败：resume_append 合并动作必须回滚到 MergeQueued。
+        dispatch.on_reply_write_failed("driver/next", &merge_reply);
+
+        assert_eq!(
+            crate::persist::read_board(&state_dir)
+                .get(&CardId::new("card-1"))
+                .unwrap()
+                .state,
+            CardState::MergeQueued
+        );
+        assert!(journal.read_attempt().unwrap().is_none());
     }
 
     /// 解析器与状态枚举的对外一致性契约：clap 的动词表必须与 `USAGE` 逐字一致，
