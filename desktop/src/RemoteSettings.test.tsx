@@ -525,6 +525,36 @@ describe("RemoteSettings", () => {
       fromPath: null,
     });
   });
+
+  /**
+   * 状态色一律走语义 token（`trace-success`/`trace-warning`/`trace-danger`），
+   * 不许出现 Tailwind 字面色阶：亮/暗主题共用同一套语义变量，字面色阶在暗色下
+   * 对比度会失控。
+   */
+  it("uses semantic status tokens instead of literal red/emerald classes", async () => {
+    const { invoke } = fakeInvoke({
+      remote_enabled: true,
+      remote_list: {
+        enabled: true,
+        servers: [
+          { id: "s1", label: "Prod", host: "10.0.0.1" },
+          { id: "s2", label: "Stage", host: "10.0.0.2" },
+        ],
+      },
+      remote_status: {
+        slots: {
+          s1: { status: "connected" },
+          s2: { status: "error", lastError: "auth failed" },
+        },
+      },
+    });
+    const { container } = render(<RemoteSettings invoke={invoke} />);
+
+    // 等两张卡都渲染出来再断言：空面板的 innerHTML 也能通过否定断言。
+    expect(await screen.findByText("已连接")).toBeTruthy();
+    expect(screen.getByText("auth failed")).toBeTruthy();
+    expect(container.innerHTML).not.toMatch(/(bg|text|border)-(emerald|red|amber)-/);
+  });
 });
 
 describe("RemoteSettings (en)", () => {
