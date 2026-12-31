@@ -1000,3 +1000,23 @@ describe("real camera integration", () => {
     },
   );
 });
+
+describe("PairingScreen semantic alert tones", () => {
+  it("renders the host notice and submission errors without literal red/amber classes", async () => {
+    // `notice` 是宿主给的提示（琥珀），提交失败是本次结果（红）：两者都必须走
+    // `SettingsBanner` 的语义色，否则浅/深主题下都失去统一的可读性保证。
+    const redeem = vi.fn().mockRejectedValue({ code: 4401 });
+    const { container } = render(
+      <PairingScreen redeem={redeem} storage={storages()} notice="已被桌面移除" />,
+    );
+
+    expect(screen.getByRole("status").textContent).toBe("已被桌面移除");
+
+    fill(fields());
+    fireEvent.click(fields().submit);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain(INVALID_CODE_TEXT);
+    expect(container.innerHTML).not.toMatch(/(bg|text|border)-(red|amber|emerald)-/);
+  });
+});

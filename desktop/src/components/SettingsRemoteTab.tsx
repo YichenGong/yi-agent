@@ -2,6 +2,16 @@ import { useEffect, useRef, useState } from "react";
 import QRCode from "qrcode";
 import { buildPairUri, phoneRelayUrl } from "../lib/pairUri";
 import { getActiveLocale, t as translate, useI18n } from "../lib/i18n";
+import { DeviceIcon, QrPlaceholderIcon } from "./settings/SettingsIcons";
+import {
+  SETTINGS_BTN_DANGER,
+  SETTINGS_BTN_PRIMARY,
+  SETTINGS_BTN_SECONDARY,
+  SETTINGS_INPUT_CLASS,
+  SettingsBanner,
+  SettingsEmptyState,
+  SettingsSection,
+} from "./settings/SettingsPrimitives";
 
 /**
  * 桌面「远程访问」设置页。
@@ -126,20 +136,27 @@ export function SettingsRemoteTab({
   // 配对码旁的二维码：码与中继地址都就绪才渲染。地址为空时退回纯文本码（降级）。
   // 二维码要装的是**手机侧**端点：字段里填的是电脑侧 `/connect`，手机得连 `/ws`，
   // 故派生后再编码（两路由不同，原样塞会让手机注册成 agent）。派生失败则退回原值。
-  const [qrSvg, setQrSvg] = useState<string | null>(null);
+  //
+  // 以 `<img src="data:image/svg+xml…">` 而非内联 SVG 呈现：图片自带独立文档，
+  // 应用内的 CSS（深色主题的文字色、字体）不会渗进码图，且能放进纯白静区外框
+  // ——扫码枪/相机靠的就是这块浅色留白。`QRCode.toString` 是确定性本地输出，
+  // 编成 data URL 无需 canvas（jsdom 里 `toDataURL` 不可用）。
+  const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
   useEffect(() => {
     let cancelled = false;
     if (code === null || relayUrl.trim().length === 0) {
-      setQrSvg(null);
+      setQrDataUrl(null);
       return;
     }
     const phone = phoneRelayUrl(relayUrl.trim()) ?? relayUrl.trim();
     QRCode.toString(buildPairUri(phone, code), { type: "svg", margin: 1 })
       .then((svg) => {
-        if (!cancelled) setQrSvg(svg);
+        if (!cancelled) {
+          setQrDataUrl(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`);
+        }
       })
       .catch(() => {
-        if (!cancelled) setQrSvg(null);
+        if (!cancelled) setQrDataUrl(null);
       });
     return () => {
       cancelled = true;
@@ -208,122 +225,179 @@ export function SettingsRemoteTab({
     }
   };
 
+  // 「有未保存改动」时才用主按钮：保存按钮的主/次态本身就是「是否有事要做」的提示。
+  const dirty = relayUrl.trim() !== (initialRelayUrl ?? "").trim();
+
   return (
-    <section className="p-5">
-      <h2 className="text-sm font-medium text-fg">{t("settings.remote.title")}</h2>
-      <p className="mt-2 text-xs text-fg-subtle">
-        {t("settings.remote.qrHintPrefix")}
-        <strong>{t("settings.remote.phoneEndpoint")}</strong>（<code>…/ws?session=…</code>
-        ）{t("settings.remote.qrHintBody")}
-        <strong>{t("settings.remote.desktopEndpoint")}</strong>
-        （<code>…/connect?session=…</code>）{t("settings.remote.qrHintSuffix")}
-      </p>
+    <div className="space-y-6">
+      <SettingsSection
+        title={t("settings.remote.pairCodeLabel")}
+        dataSection="remote-pairing"
+      >
+        {/* `@container` 必须挂在父层：容器查询只作用于**后代**，与 `@md:` 写在同一
+            元素上时永远不生效（卡片宽度随弹窗变化，故按容器宽而非视口宽断行）。 */}
+        <div className="@container p-4">
+          <div className="grid grid-cols-1 gap-5 @md:grid-cols-[1fr_auto] @md:items-center">
+            <div className="min-w-0 space-y-3">
+              <p className="text-xs leading-relaxed text-fg-subtle">
+                {t("settings.remote.qrHintPrefix")}
+                <strong className="font-medium text-fg-muted">
+                  {t("settings.remote.phoneEndpoint")}
+                </strong>
+                （<code>…/ws?session=…</code>）{t("settings.remote.qrHintBody")}
+                <strong className="font-medium text-fg-muted">
+                  {t("settings.remote.desktopEndpoint")}
+                </strong>
+                （<code>…/connect?session=…</code>）{t("settings.remote.qrHintSuffix")}
+              </p>
 
-      <div className="mt-4">
-        <button
-          type="button"
-          onClick={() => void mint()}
-          disabled={!call || minting}
-          className="rounded-md border border-line-strong px-3 py-1.5 text-sm text-fg-muted hover:text-fg disabled:opacity-50"
-        >
-          {minting ? t("settings.remote.minting") : t("settings.remote.mint")}
-        </button>
+              {code !== null && (
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <div
+                    aria-label={t("settings.remote.pairCodeLabel")}
+                    className="rounded-lg border border-line bg-panel px-4 py-3 font-mono text-2xl font-semibold tracking-[0.28em] text-fg"
+                  >
+                    {code}
+                  </div>
+                  <span className="rounded-full border border-line bg-raised/60 px-2 py-1 text-xs text-fg-subtle">
+                    {t("settings.remote.remaining", { seconds: remaining })}
+                  </span>
+                </div>
+              )}
 
-        {code !== null && (
-          <div
-            aria-label={t("settings.remote.pairCodeLabel")}
-            className="mt-3 inline-flex items-center gap-3 rounded-md border border-line bg-surface px-3 py-2"
-          >
-            <span className="text-lg tracking-widest text-fg">{code}</span>
-            <span className="text-xs text-fg-muted">{t("settings.remote.remaining", { seconds: remaining })}</span>
+              <button
+                type="button"
+                onClick={() => void mint()}
+                disabled={!call || minting}
+                className={SETTINGS_BTN_PRIMARY}
+              >
+                {minting ? t("settings.remote.minting") : t("settings.remote.mint")}
+              </button>
+
+              {codeError !== null && (
+                <SettingsBanner tone="danger" role="alert">
+                  {codeError}
+                </SettingsBanner>
+              )}
+            </div>
+
+            <div className="justify-self-start @md:justify-self-end">
+              {qrDataUrl !== null ? (
+                // `bg-white` 是全局唯一的字面颜色例外：二维码对比度规范要求浅色静区。
+                <div className="inline-flex items-center justify-center rounded-xl border border-line bg-white p-3 shadow-sm">
+                  <img
+                    src={qrDataUrl}
+                    alt={t("settings.remote.qrLabel")}
+                    aria-label={t("settings.remote.qrLabel")}
+                    className="h-40 w-40 block"
+                  />
+                </div>
+              ) : (
+                // 占位框与真实二维码同尺寸：拿到码前后右栏不跳动。
+                <div className="flex h-[184px] w-[184px] items-center justify-center rounded-xl border border-dashed border-line bg-panel/60 text-fg-faint">
+                  <QrPlaceholderIcon />
+                </div>
+              )}
+            </div>
           </div>
-        )}
+        </div>
+      </SettingsSection>
 
-        {qrSvg !== null && (
-          <div
-            aria-label={t("settings.remote.qrLabel")}
-            className="mt-3 h-40 w-40 [&>svg]:h-full [&>svg]:w-full"
-            // QRCode 生成的 SVG 是本地确定性输出（无外部输入拼进标签），故内联安全。
-            dangerouslySetInnerHTML={{ __html: qrSvg }}
-          />
-        )}
+      <SettingsSection
+        title={t("settings.remote.relayLabel")}
+        dataSection="remote-relay"
+      >
+        <div className="space-y-3 p-4">
+          <div className="space-y-1.5">
+            <label
+              htmlFor="remote-relay-url"
+              className="block text-sm font-medium text-fg"
+            >
+              {t("settings.remote.relayLabel")}
+            </label>
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+              <input
+                id="remote-relay-url"
+                type="text"
+                inputMode="url"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                placeholder="wss://relay.example.com/connect?session=..."
+                value={relayUrl}
+                onChange={(e) => setRelayUrl(e.target.value)}
+                className={SETTINGS_INPUT_CLASS}
+              />
+              <button
+                type="button"
+                onClick={() => void save()}
+                disabled={!saveRelayUrl}
+                className={`${dirty ? SETTINGS_BTN_PRIMARY : SETTINGS_BTN_SECONDARY} shrink-0`}
+              >
+                {t("settings.remote.save")}
+              </button>
+            </div>
+            <p className="text-xs leading-relaxed text-fg-subtle">
+              {t("settings.remote.relayHintPrefix")}
+              <code>…/connect?session=…</code>
+              {t("settings.remote.relayHintMiddle")}
+              <code>…/ws?session=…</code>。
+            </p>
+          </div>
 
-        {codeError !== null && (
-          <p role="alert" className="mt-2 text-xs text-red-400">
-            {codeError}
-          </p>
-        )}
-      </div>
+          {saveState === true && (
+            <SettingsBanner tone="success" role="status">
+              {t("settings.remote.savedReconnecting")}
+            </SettingsBanner>
+          )}
+          {typeof saveState === "string" && (
+            <SettingsBanner tone="danger" role="alert">
+              {saveState}
+            </SettingsBanner>
+          )}
+        </div>
+      </SettingsSection>
 
-      <label className="mt-4 block text-xs text-fg-muted" htmlFor="remote-relay-url">
-        {t("settings.remote.relayLabel")}
-        <input
-          id="remote-relay-url"
-          type="text"
-          inputMode="url"
-          autoCapitalize="none"
-          autoCorrect="off"
-          spellCheck={false}
-          placeholder="wss://relay.example.com/connect?session=..."
-          value={relayUrl}
-          onChange={(e) => setRelayUrl(e.target.value)}
-          className="mt-1 w-full rounded-md border border-line-strong bg-surface px-3 py-2 text-sm text-fg placeholder:text-fg-faint focus:outline-none"
-        />
-      </label>
-
-      <p className="mt-1 text-xs text-fg-subtle">
-        {t("settings.remote.relayHintPrefix")}
-        <code>…/connect?session=…</code>
-        {t("settings.remote.relayHintMiddle")}
-        <code>…/ws?session=…</code>。
-      </p>
-
-      <div className="mt-2 flex items-center gap-3">
-        <button
-          type="button"
-          onClick={() => void save()}
-          disabled={!saveRelayUrl}
-          className="rounded-md border border-line-strong px-3 py-1.5 text-sm text-fg-muted hover:text-fg disabled:opacity-50"
-        >
-          {t("settings.remote.save")}
-        </button>
-        {saveState === true && (
-          <span role="status" className="text-xs text-fg-muted">
-            {t("settings.remote.savedReconnecting")}
-          </span>
-        )}
-        {typeof saveState === "string" && (
-          <span role="alert" className="text-xs text-red-400">
-            {saveState}
-          </span>
-        )}
-      </div>
-
-      <div className="mt-5">
-        <h3 className="text-sm font-medium text-fg">{t("settings.remote.devicesTitle")}</h3>
+      <SettingsSection
+        title={t("settings.remote.devicesTitle")}
+        dataSection="remote-devices"
+      >
         {deviceError !== null && (
-          <p role="alert" className="mt-2 text-xs text-red-400">
-            {deviceError}
-          </p>
+          <div className="p-4">
+            <SettingsBanner tone="danger" role="alert">
+              {deviceError}
+            </SettingsBanner>
+          </div>
         )}
         {devices.length === 0 ? (
           deviceError === null && (
-            <p className="mt-2 text-xs text-fg-subtle">
-              {call ? t("settings.remote.noDevices") : t("settings.remote.disconnected")}
-            </p>
+            <SettingsEmptyState
+              icon={<DeviceIcon />}
+              title={
+                call ? t("settings.remote.noDevices") : t("settings.remote.disconnected")
+              }
+            />
           )
         ) : (
-          <ul className="mt-2 divide-y divide-line rounded-md border border-line">
+          <ul className="divide-y divide-line">
             {devices.map((device) => (
-              <li key={device.id} className="flex items-center justify-between px-3 py-2">
-                <span className="min-w-0 flex-1 truncate text-sm text-fg">{device.name}</span>
-                <span className="ml-3 shrink-0 text-xs text-fg-subtle">{device.scope}</span>
+              <li
+                key={device.id}
+                className="flex items-center justify-between gap-3 px-4 py-3"
+              >
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <DeviceIcon className="h-4 w-4 shrink-0 text-fg-subtle" />
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-medium text-fg">{device.name}</p>
+                    <p className="text-xs text-fg-subtle">{device.scope}</p>
+                  </div>
+                </div>
                 <button
                   type="button"
                   aria-label={t("settings.remote.revokeDevice", { name: device.name })}
                   onClick={() => void revoke(device.id)}
                   disabled={!call || revokingId === device.id}
-                  className="ml-3 shrink-0 rounded px-2 py-0.5 text-xs text-fg-muted hover:text-fg disabled:opacity-50"
+                  className={`${SETTINGS_BTN_DANGER} shrink-0`}
                 >
                   {t("settings.remote.revoke")}
                 </button>
@@ -331,7 +405,7 @@ export function SettingsRemoteTab({
             ))}
           </ul>
         )}
-      </div>
-    </section>
+      </SettingsSection>
+    </div>
   );
 }
