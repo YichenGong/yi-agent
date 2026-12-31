@@ -13,6 +13,10 @@
  */
 import { useCallback, useEffect, useState } from "react";
 
+import type { RemoteInstallProgress } from "../lib/formatTransfer";
+
+export type { RemoteInstallProgress };
+
 /**
  * 一条可选环境（远端服务器）。本机不在这个数组里，它由 {@link LOCAL_SLOT} 固定代表。
  */
@@ -39,6 +43,8 @@ export interface StatusEventPayload {
   reason?: string;
   lastError?: string;
   errorCode?: string;
+  /** 安装/传输进度；`null`/缺失表示当前没有可画的进度数字。 */
+  progress?: RemoteInstallProgress | null;
 }
 
 /**
@@ -53,6 +59,7 @@ export interface StatusRow {
   stage?: string | null;
   lastError?: string | null;
   errorCode?: string | null;
+  progress?: RemoteInstallProgress | null;
 }
 
 /**
@@ -68,6 +75,61 @@ function toneOfStatusRow(row: { status: string; errorCode?: string }): string {
   return row.errorCode ? "error" : row.status;
 }
 
+/**
+ * 把宿主推来的 `progress` 归一化成前端形状：`transferredBytes` 必须是有限数字，
+ * 其余可选字段按类型逐个拷贝；形状不对（null/字符串/缺 `transferredBytes`）一律
+ * 当「没有进度」返回 `null`。归一化后的新对象让 `sameStatusRow` 可以纯按值比较。
+ */
+export function normalizeInstallProgress(
+  progress: RemoteInstallProgress | null | undefined,
+): RemoteInstallProgress | null {
+  if (!progress || typeof progress !== "object") return null;
+  const transferredBytes = progress.transferredBytes;
+  if (
+    typeof transferredBytes !== "number" ||
+    !Number.isFinite(transferredBytes) ||
+    transferredBytes < 0
+  ) {
+    return null;
+  }
+  const normalized: RemoteInstallProgress = { transferredBytes };
+  if (
+    typeof progress.totalBytes === "number" &&
+    Number.isFinite(progress.totalBytes)
+  ) {
+    normalized.totalBytes = progress.totalBytes;
+  }
+  if (
+    typeof progress.bytesPerSec === "number" &&
+    Number.isFinite(progress.bytesPerSec)
+  ) {
+    normalized.bytesPerSec = progress.bytesPerSec;
+  }
+  if (typeof progress.resumed === "boolean") {
+    normalized.resumed = progress.resumed;
+  }
+  if (typeof progress.mode === "string" && progress.mode.length > 0) {
+    normalized.mode = progress.mode;
+  }
+  return normalized;
+}
+
+function sameProgress(
+  a: RemoteInstallProgress | null | undefined,
+  b: RemoteInstallProgress | null | undefined,
+): boolean {
+  const x = a ?? null;
+  const y = b ?? null;
+  if (!x || !y) return x === y;
+  return (
+    x.transferredBytes === y.transferredBytes &&
+    (x.totalBytes ?? null) === (y.totalBytes ?? null) &&
+    (x.bytesPerSec ?? null) === (y.bytesPerSec ?? null) &&
+    (x.resumed ?? null) === (y.resumed ?? null) &&
+    (x.mode ?? null) === (y.mode ?? null)
+  );
+}
+
 function statusRowOf(row: {
   status?: string;
   state?: string;
@@ -75,6 +137,7 @@ function statusRowOf(row: {
   lastError?: string | null;
   reason?: string | null;
   errorCode?: string | null;
+  progress?: RemoteInstallProgress | null;
 }): StatusRow {
   const status = row.status ?? row.state ?? "disconnected";
   return {
@@ -82,6 +145,7 @@ function statusRowOf(row: {
     stage: row.stage ?? null,
     lastError: row.lastError ?? row.reason ?? null,
     errorCode: row.errorCode ?? null,
+    progress: normalizeInstallProgress(row.progress),
   };
 }
 
@@ -91,7 +155,8 @@ function sameStatusRow(a: StatusRow | undefined, b: StatusRow): boolean {
     a.status === b.status &&
     (a.stage ?? null) === (b.stage ?? null) &&
     (a.lastError ?? null) === (b.lastError ?? null) &&
-    (a.errorCode ?? null) === (b.errorCode ?? null)
+    (a.errorCode ?? null) === (b.errorCode ?? null) &&
+    sameProgress(a.progress, b.progress)
   );
 }
 
@@ -193,6 +258,7 @@ export function useRemoteEnvironments(): RemoteEnvironmentsState {
             lastError?: string | null;
             reason?: string | null;
             errorCode?: string | null;
+            progress?: RemoteInstallProgress | null;
           }
         >;
       }>("remote_status");
@@ -265,6 +331,7 @@ export function useRemoteEnvironments(): RemoteEnvironmentsState {
                 reason: payload?.reason,
                 lastError: payload?.lastError,
                 errorCode: payload?.errorCode,
+                progress: payload?.progress,
               });
               setStatuses((prev) =>
                 sameStatusRow(prev[server.id], row)

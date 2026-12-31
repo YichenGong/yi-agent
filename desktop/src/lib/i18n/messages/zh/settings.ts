@@ -203,6 +203,8 @@ export const zhSettings = {
   "settings.remoteServer.stage.downloading": "正在下载远端组件…",
   "settings.remoteServer.stage.uploading": "正在上传到远端…",
   "settings.remoteServer.stage.unpacking": "正在远端安装…",
+  "settings.remoteServer.badge.resumed": "已续传",
+  "settings.remoteServer.badge.delta": "增量",
   "settings.remoteServer.version": " · 版本 {version}",
   "settings.remoteServer.trustHint":
     "这台主机的主机密钥尚未被信任。信任后会把它的指纹写入 known_hosts，之后的连接不再询问。",

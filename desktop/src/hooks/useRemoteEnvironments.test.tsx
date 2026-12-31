@@ -16,7 +16,19 @@ const mocks = vi.hoisted(() => {
     }>,
     slots: {} as Record<
       string,
-      { status: string; stage?: string; lastError?: string; errorCode?: string }
+      {
+        status: string;
+        stage?: string;
+        lastError?: string;
+        errorCode?: string;
+        progress?: {
+          transferredBytes: number;
+          totalBytes?: number;
+          bytesPerSec?: number;
+          resumed?: boolean;
+          mode?: string;
+        } | null;
+      }
     >,
     failAdd: false,
     failRemove: false,
@@ -95,6 +107,7 @@ describe("useRemoteEnvironments statuses", () => {
       stage: "probing",
       lastError: "bad host key",
       errorCode: "host_key_untrusted",
+      progress: null,
     });
   });
 
@@ -113,6 +126,7 @@ describe("useRemoteEnvironments statuses", () => {
       stage: "downloading",
       lastError: null,
       errorCode: null,
+      progress: null,
     });
     act(() => {
       mocks.listeners.get("app-server://status/gpu")!({
@@ -128,7 +142,114 @@ describe("useRemoteEnvironments statuses", () => {
       stage: null,
       lastError: "auth failed",
       errorCode: "auth_failed",
+      progress: null,
     });
+  });
+
+  it("passes install progress through from remote_status snapshots and status events", async () => {
+    mocks.state.slots = {
+      gpu: {
+        status: "installing",
+        stage: "downloading",
+        progress: {
+          transferredBytes: 6_400_000,
+          totalBytes: 15_200_000,
+          bytesPerSec: 327680,
+          resumed: true,
+          mode: "delta-zstd",
+        },
+      },
+    };
+    const { result } = renderHook(() => useRemoteEnvironments());
+    await waitFor(() => expect(result.current.statuses.gpu).toBeTruthy());
+    expect(result.current.statuses.gpu.progress).toEqual({
+      transferredBytes: 6_400_000,
+      totalBytes: 15_200_000,
+      bytesPerSec: 327680,
+      resumed: true,
+      mode: "delta-zstd",
+    });
+
+    await waitFor(() =>
+      expect(mocks.listeners.has("app-server://status/gpu")).toBe(true),
+    );
+    act(() => {
+      mocks.listeners.get("app-server://status/gpu")!({
+        payload: {
+          state: "installing",
+          stage: "uploading",
+          progress: {
+            transferredBytes: 1024,
+            totalBytes: 2048,
+            bytesPerSec: 512,
+          },
+        },
+      });
+    });
+    expect(result.current.statuses.gpu).toEqual({
+      status: "installing",
+      stage: "uploading",
+      lastError: null,
+      errorCode: null,
+      progress: {
+        transferredBytes: 1024,
+        totalBytes: 2048,
+        bytesPerSec: 512,
+      },
+    });
+
+    // Malformed progress (missing transferredBytes) normalizes to null.
+    act(() => {
+      mocks.listeners.get("app-server://status/gpu")!({
+        payload: {
+          state: "installing",
+          stage: "probing",
+          progress: { totalBytes: 100 },
+        },
+      });
+    });
+    expect(result.current.statuses.gpu.progress).toBeNull();
+  });
+
+  it("keeps status references stable when progress values are equal", async () => {
+    mocks.state.slots = {
+      gpu: {
+        status: "installing",
+        stage: "downloading",
+        progress: { transferredBytes: 1024, totalBytes: 4096 },
+      },
+    };
+    const { result } = renderHook(() => useRemoteEnvironments());
+    await waitFor(() => expect(result.current.statuses.gpu).toBeTruthy());
+    await waitFor(() =>
+      expect(mocks.listeners.has("app-server://status/gpu")).toBe(true),
+    );
+    const statusesRef = result.current.statuses;
+
+    // A fresh event with the same progress values must not replace the record.
+    act(() => {
+      mocks.listeners.get("app-server://status/gpu")!({
+        payload: {
+          state: "installing",
+          stage: "downloading",
+          progress: { transferredBytes: 1024, totalBytes: 4096 },
+        },
+      });
+    });
+    expect(result.current.statuses).toBe(statusesRef);
+
+    // A different transferredBytes does replace it.
+    act(() => {
+      mocks.listeners.get("app-server://status/gpu")!({
+        payload: {
+          state: "installing",
+          stage: "downloading",
+          progress: { transferredBytes: 2048, totalBytes: 4096 },
+        },
+      });
+    });
+    expect(result.current.statuses).not.toBe(statusesRef);
+    expect(result.current.statuses.gpu.progress?.transferredBytes).toBe(2048);
   });
 
   it("keeps server and status references stable when content is unchanged", async () => {

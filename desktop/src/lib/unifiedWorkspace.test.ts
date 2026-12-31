@@ -137,8 +137,38 @@ describe("mergeUnifiedWorkspaces", () => {
         stage: "downloading",
         lastError: "boom",
         errorCode: "host_key_untrusted",
+        progress: null,
       },
     ]);
+  });
+
+  it("passes install progress through to the remote workspace", () => {
+    const progress = {
+      transferredBytes: 6_400_000,
+      totalBytes: 15_200_000,
+      bytesPerSec: 327680,
+      resumed: true,
+      mode: "delta-zstd",
+    };
+    const result = mergeUnifiedWorkspaces(
+      [],
+      true,
+      [server({ workspaces: ["/srv/a"] })],
+      {
+        gpu: {
+          status: "installing",
+          stage: "downloading",
+          progress,
+        },
+      },
+      {},
+    );
+    expect(result[0]).toMatchObject({
+      kind: "remote",
+      connectionState: "installing",
+      stage: "downloading",
+      progress,
+    });
   });
 
   it("reports live connection state when there is no error code", () => {

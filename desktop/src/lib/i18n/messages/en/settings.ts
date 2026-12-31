@@ -203,6 +203,8 @@ export const enSettings: Record<keyof typeof zhSettings, string> = {
   "settings.remoteServer.stage.downloading": "Downloading remote components…",
   "settings.remoteServer.stage.uploading": "Uploading to the remote host…",
   "settings.remoteServer.stage.unpacking": "Installing on the remote host…",
+  "settings.remoteServer.badge.resumed": "Resumed",
+  "settings.remoteServer.badge.delta": "Delta",
   "settings.remoteServer.version": " · version {version}",
   "settings.remoteServer.trustHint":
     "This host's key is not trusted yet. Trusting it writes its fingerprint to known_hosts so later connections no longer ask.",

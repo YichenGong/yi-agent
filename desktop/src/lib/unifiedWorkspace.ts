@@ -11,6 +11,7 @@
  */
 
 import type { StatusRow } from "../hooks/useRemoteEnvironments";
+import type { RemoteInstallProgress } from "./formatTransfer";
 import type { RemoteServerView } from "../RemoteSettings";
 import type { Workspace } from "./protocol";
 import { LOCAL_SLOT } from "./slots";
@@ -39,6 +40,7 @@ export type UnifiedWorkspace =
       stage?: string | null;
       lastError?: string | null;
       errorCode?: string | null;
+      progress?: RemoteInstallProgress | null;
     };
 
 export type ParsedWorkspaceKey =
@@ -130,6 +132,7 @@ function remoteWorkspacesForServer(
       stage: statusRow?.stage ?? null,
       lastError: statusRow?.lastError ?? null,
       errorCode: statusRow?.errorCode ?? null,
+      progress: statusRow?.progress ?? null,
     };
   });
 }
