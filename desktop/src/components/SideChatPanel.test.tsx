@@ -110,6 +110,181 @@ describe("SideChatPanel", () => {
     expect(tokens).not.toContain("app-statusbar");
   });
 
+  it("aligns the side composer card structure and 3-row baseline with the main chat composer", () => {
+    renderPanel();
+    const card = screen.getByTestId("side-composer-card");
+    const input = screen.getByTestId("side-chat-input") as HTMLTextAreaElement;
+    const tokens = card.className.split(/\s+/);
+    expect(tokens).toContain("composer-card-surface");
+    expect(tokens).toContain("flex");
+    expect(tokens).toContain("flex-col");
+    expect(input.rows).toBe(3);
+  });
+
+  it("auto-grows the side composer textarea with chat-variant metrics and caps overflow with scroll", () => {
+    const origInnerHeight = window.innerHeight;
+    Object.defineProperty(window, "innerHeight", {
+      configurable: true,
+      writable: true,
+      value: 800,
+    });
+    const styleSpy = vi.spyOn(window, "getComputedStyle").mockReturnValue({
+      fontSize: "14px",
+      lineHeight: "20px",
+      paddingTop: "10px",
+      paddingBottom: "4px",
+      borderTopWidth: "0px",
+      borderBottomWidth: "0px",
+    } as unknown as CSSStyleDeclaration);
+
+    let mockScrollHeight = 74;
+    const { rerender } = render(
+      <SideChatPanel
+        side={makeSide()}
+        phase="open"
+        active={true}
+        pendingSideQuote={null}
+        onClearQuote={vi.fn()}
+        onSubmit={vi.fn()}
+        onStop={vi.fn()}
+        draft=""
+        onDraftChange={vi.fn()}
+      />,
+    );
+    const input = screen.getByTestId("side-chat-input") as HTMLTextAreaElement;
+    Object.defineProperty(input, "scrollHeight", {
+      configurable: true,
+      get: () => mockScrollHeight,
+    });
+
+    try {
+      // <= 3-row minHeight (74px): resets to native rows={3} height.
+      mockScrollHeight = 74;
+      rerender(
+        <SideChatPanel
+          side={makeSide()}
+          phase="open"
+          active={true}
+          pendingSideQuote={null}
+          onClearQuote={vi.fn()}
+          onSubmit={vi.fn()}
+          onStop={vi.fn()}
+          draft="short"
+          onDraftChange={vi.fn()}
+        />,
+      );
+      expect(input.style.height).toBe("");
+      expect(input.style.overflowY).toBe("hidden");
+
+      // Between minHeight (74px) and desktop chat cap (floor(800 * 0.36) = 288px): grows to scrollHeight.
+      mockScrollHeight = 140;
+      rerender(
+        <SideChatPanel
+          side={makeSide()}
+          phase="open"
+          active={true}
+          pendingSideQuote={null}
+          onClearQuote={vi.fn()}
+          onSubmit={vi.fn()}
+          onStop={vi.fn()}
+          draft={"line1\nline2\nline3\nline4\nline5"}
+          onDraftChange={vi.fn()}
+        />,
+      );
+      expect(input.style.height).toBe("140px");
+      expect(input.style.overflowY).toBe("hidden");
+
+      // Above desktop chat cap (288px): clamps to 288px and enables internal scroll.
+      mockScrollHeight = 420;
+      rerender(
+        <SideChatPanel
+          side={makeSide()}
+          phase="open"
+          active={true}
+          pendingSideQuote={null}
+          onClearQuote={vi.fn()}
+          onSubmit={vi.fn()}
+          onStop={vi.fn()}
+          draft={"line\n".repeat(20)}
+          onDraftChange={vi.fn()}
+        />,
+      );
+      expect(input.style.height).toBe("288px");
+      expect(input.style.overflowY).toBe("auto");
+    } finally {
+      styleSpy.mockRestore();
+      Object.defineProperty(window, "innerHeight", {
+        configurable: true,
+        writable: true,
+        value: origInnerHeight,
+      });
+    }
+  });
+
+  it("re-syncs textarea height when the kept-alive side chat tab becomes active", () => {
+    const origInnerHeight = window.innerHeight;
+    Object.defineProperty(window, "innerHeight", {
+      configurable: true,
+      writable: true,
+      value: 800,
+    });
+    const styleSpy = vi.spyOn(window, "getComputedStyle").mockReturnValue({
+      fontSize: "14px",
+      lineHeight: "20px",
+      paddingTop: "10px",
+      paddingBottom: "4px",
+      borderTopWidth: "0px",
+      borderBottomWidth: "0px",
+    } as unknown as CSSStyleDeclaration);
+
+    let mockScrollHeight = 0;
+    const { rerender } = render(
+      <SideChatPanel
+        side={makeSide()}
+        phase="open"
+        active={false}
+        pendingSideQuote={null}
+        onClearQuote={vi.fn()}
+        onSubmit={vi.fn()}
+        onStop={vi.fn()}
+        draft={"line1\nline2\nline3\nline4"}
+        onDraftChange={vi.fn()}
+      />,
+    );
+    const input = screen.getByTestId("side-chat-input") as HTMLTextAreaElement;
+    Object.defineProperty(input, "scrollHeight", {
+      configurable: true,
+      get: () => mockScrollHeight,
+    });
+
+    try {
+      expect(input.style.height).toBe("");
+      mockScrollHeight = 132;
+      rerender(
+        <SideChatPanel
+          side={makeSide()}
+          phase="open"
+          active={true}
+          pendingSideQuote={null}
+          onClearQuote={vi.fn()}
+          onSubmit={vi.fn()}
+          onStop={vi.fn()}
+          draft={"line1\nline2\nline3\nline4"}
+          onDraftChange={vi.fn()}
+        />,
+      );
+      expect(input.style.height).toBe("132px");
+      expect(input.style.overflowY).toBe("hidden");
+    } finally {
+      styleSpy.mockRestore();
+      Object.defineProperty(window, "innerHeight", {
+        configurable: true,
+        writable: true,
+        value: origInnerHeight,
+      });
+    }
+  });
+
   it("only focuses the input when active is true", () => {
     const { rerender } = render(
       <SideChatPanel
