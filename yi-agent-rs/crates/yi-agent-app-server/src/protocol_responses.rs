@@ -1242,6 +1242,36 @@ pub struct ThreadFsImportResult {
     pub skipped_paths: Vec<String>,
 }
 
+/// `thread/fs/statBatch` 单条路径的探测结果类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub enum ThreadFsStatKind {
+    File,
+    Dir,
+    Missing,
+}
+
+/// `thread/fs/statBatch` 的单条结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ThreadFsStatEntry {
+    pub path: String,
+    pub kind: ThreadFsStatKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub resolved_path: Option<String>,
+}
+
+/// `thread/fs/statBatch` 的响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ThreadFsStatBatchResult {
+    pub entries: Vec<ThreadFsStatEntry>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

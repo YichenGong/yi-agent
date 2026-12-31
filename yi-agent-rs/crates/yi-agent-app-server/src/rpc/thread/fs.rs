@@ -20,7 +20,8 @@ use serde_json::{Value, json};
 use crate::protocol::{
     RequestEnvelope, RequestId, RpcError, ThreadFsDeleteResult, ThreadFsEntry,
     ThreadFsImportResult, ThreadFsListResult, ThreadFsMoveResult, ThreadFsReadBinaryResult,
-    ThreadFsReadTextResult, ThreadFsWriteTextResult,
+    ThreadFsReadTextResult, ThreadFsStatBatchResult, ThreadFsStatEntry, ThreadFsStatKind,
+    ThreadFsWriteTextResult,
 };
 use crate::rpc::{AppState, Flow};
 use crate::server::thread_cwd;
@@ -35,6 +36,10 @@ pub(crate) const MAX_BINARY_CHUNK_BYTES: u64 = 256 * 1024;
 pub(crate) const MAX_IMPORT_ENTRIES: usize = 10_000;
 /// `thread/fs/importExternal` 单批次可导入的总字节上限（512 MiB）。
 pub(crate) const MAX_IMPORT_BYTES: u64 = 512 * 1024 * 1024;
+/// `thread/fs/statBatch` 单批次可探测的路径数上限。
+pub(crate) const MAX_STAT_BATCH_PATHS: usize = 64;
+/// 工作树自动发现的上限（保持 stat 延迟有界）。
+const MAX_DISCOVERED_WORKTREES: usize = 64;
 
 /// 判定二进制类型所需的头部字节数。
 ///
@@ -231,6 +236,7 @@ pub(crate) fn owns(method: &str) -> bool {
             | "thread/fs/move"
             | "thread/fs/delete"
             | "thread/fs/importExternal"
+            | "thread/fs/statBatch"
     )
 }
 
@@ -266,6 +272,10 @@ pub(crate) enum FsOp {
         source_paths: Vec<String>,
         target_dir: String,
         overwrite: bool,
+    },
+    StatBatch {
+        paths: Vec<String>,
+        preferred_worktree: Option<String>,
     },
 }
 
@@ -419,6 +429,37 @@ pub(crate) fn parse_op(method: &str, params: &Value) -> Result<FsOp, RpcError> {
                 source_paths,
                 target_dir,
                 overwrite,
+            })
+        }
+        "thread/fs/statBatch" => {
+            let raw_paths = obj
+                .get("paths")
+                .and_then(Value::as_array)
+                .ok_or_else(|| RpcError::invalid_params("paths required"))?;
+            if raw_paths.len() > MAX_STAT_BATCH_PATHS {
+                return Err(RpcError::invalid_params(format!(
+                    "paths must contain at most {MAX_STAT_BATCH_PATHS} entries"
+                )));
+            }
+            let mut paths = Vec::with_capacity(raw_paths.len());
+            for v in raw_paths {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| RpcError::invalid_params("paths must be strings"))?;
+                paths.push(s.to_string());
+            }
+            let preferred_worktree = match obj.get("preferredWorktree") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => {
+                    return Err(RpcError::invalid_params(
+                        "preferredWorktree must be a string",
+                    ));
+                }
+            };
+            Ok(FsOp::StatBatch {
+                paths,
+                preferred_worktree,
             })
         }
         other => Err(RpcError::invalid_params(format!(
@@ -1296,6 +1337,190 @@ pub(crate) fn import_external_inner(
     })
 }
 
+/// 自动发现 `<root>/.worktrees/` 下 1 层与 2 层的工作树根（含 `.git` 文件）。
+///
+/// 1 层常规用户工作树（`.worktrees/<name>`）命中后不再向下探索 2 层；2 层用于
+/// 驱动器工作树（`.worktrees/kanban/<slug>` / `.worktrees/kanban-merge/<slug>`）。
+/// 不调用 `git` 子进程；结果按字典序稳定排列，并截断到
+/// [`MAX_DISCOVERED_WORKTREES`] 以保持 stat 延迟有界。
+fn discover_worktree_roots(root: &Path) -> Vec<String> {
+    let worktrees = root.join(".worktrees");
+    if !worktrees.is_dir() {
+        return Vec::new();
+    }
+    let mut roots = Vec::new();
+    let mut depth1: Vec<_> = match std::fs::read_dir(&worktrees) {
+        Ok(entries) => entries.filter_map(Result::ok).collect(),
+        Err(_) => return roots,
+    };
+    depth1.sort_by_key(|e| e.file_name());
+    for entry in depth1 {
+        if roots.len() >= MAX_DISCOVERED_WORKTREES {
+            break;
+        }
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if path.join(".git").is_file() {
+            roots.push(format!(".worktrees/{name}"));
+            continue;
+        }
+        let mut depth2: Vec<_> = match std::fs::read_dir(&path) {
+            Ok(entries) => entries.filter_map(Result::ok).collect(),
+            Err(_) => continue,
+        };
+        depth2.sort_by_key(|e| e.file_name());
+        for child in depth2 {
+            if roots.len() >= MAX_DISCOVERED_WORKTREES {
+                break;
+            }
+            let child_path = child.path();
+            if !child_path.is_dir() || !child_path.join(".git").is_file() {
+                continue;
+            }
+            let Some(child_name) = child.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            roots.push(format!(".worktrees/{name}/{child_name}"));
+        }
+    }
+    roots
+}
+
+/// 在当前线程根内探测一条相对路径，命中返回 `(文件/目录, 规范化相对路径)`。
+///
+/// 所有候选都走 [`resolve_confined_path`]，因此 `..`、绝对路径、NUL、反斜杠与
+/// 符号链接逃逸一律失败（返回 `None`）。
+fn probe_confined(root: &Path, rel: &str) -> Option<(ThreadFsStatKind, String)> {
+    let (_canonical_root, target, normalized) = resolve_confined_path(root, rel, false).ok()?;
+    let metadata = std::fs::metadata(&target).ok()?;
+    if metadata.is_file() {
+        Some((ThreadFsStatKind::File, normalized))
+    } else if metadata.is_dir() {
+        Some((ThreadFsStatKind::Dir, normalized))
+    } else {
+        None
+    }
+}
+
+/// 执行 `thread/fs/statBatch` 的核心逻辑（同步，可在阻塞线程里运行）。
+///
+/// 按 Spec §3.1 的 5 步顺序解析每条请求路径：
+/// 1. 有 `preferred_worktree` 且路径不以 `.worktrees/` 开头时先探
+///    `<preferred_worktree>/<path>`；
+/// 2. 直接探 `<cwd>/<path>`；
+/// 3. 仓库相对路径在主树缺失时，回退到 `.worktrees/` 下发现的工作树，取 `mtime`
+///    最新者（并列时取工作树路径字典序较小者）；
+/// 4. `.worktrees/...` 路径在对应工作树删除后，按 1 层 / 2 层前缀剥离后回探主树；
+/// 5. 其余为 `Missing`。
+///
+/// 单条路径非法或未命中只影响该条（返回 `Missing`），不会让整批失败。
+pub(crate) fn stat_batch_inner(
+    root: &Path,
+    paths: &[String],
+    preferred_worktree: Option<&str>,
+) -> ThreadFsStatBatchResult {
+    let worktree_roots = discover_worktree_roots(root);
+    // 仅接受落在 `.worktrees/` 下、语法合法的 preferredWorktree；否则静默忽略。
+    let preferred = preferred_worktree
+        .and_then(|pw| normalize_relative_path(pw, false).ok())
+        .map(|(_, normalized)| normalized)
+        .filter(|pw| pw.starts_with(".worktrees/"));
+
+    let entries = paths
+        .iter()
+        .map(|raw| {
+            let entry = |kind: ThreadFsStatKind, resolved_path: Option<String>| ThreadFsStatEntry {
+                path: raw.clone(),
+                kind,
+                resolved_path,
+            };
+            // 语法层先拒绝绝对路径、`..`、反斜杠、NUL 等；它们一律 Missing。
+            let Ok((_, normalized)) = normalize_relative_path(raw, false) else {
+                return entry(ThreadFsStatKind::Missing, None);
+            };
+            let is_worktree_path = normalized.starts_with(".worktrees/");
+
+            // 1. preferredWorktree 优先（仅对非 `.worktrees/` 路径）。
+            if !is_worktree_path
+                && let Some(pw) = preferred.as_deref()
+                && let Some((ThreadFsStatKind::File, resolved)) =
+                    probe_confined(root, &format!("{pw}/{normalized}"))
+            {
+                return entry(ThreadFsStatKind::File, Some(resolved));
+            }
+
+            // 2. 直接在主树探测。
+            if let Some((kind, _)) = probe_confined(root, &normalized) {
+                return entry(kind, None);
+            }
+
+            // 3. 仓库相对路径缺失 → 在所有发现的工作树里找最新修改的命中。
+            if !is_worktree_path {
+                let mut best: Option<(std::time::SystemTime, String, String)> = None;
+                for wt in &worktree_roots {
+                    let candidate = format!("{wt}/{normalized}");
+                    let Ok((_, target, resolved)) = resolve_confined_path(root, &candidate, false)
+                    else {
+                        continue;
+                    };
+                    let Ok(metadata) = std::fs::metadata(&target) else {
+                        continue;
+                    };
+                    if !metadata.is_file() {
+                        continue;
+                    }
+                    let modified = metadata.modified().unwrap_or(std::time::UNIX_EPOCH);
+                    let replace = match &best {
+                        None => true,
+                        Some((best_modified, best_wt, _)) => match modified.cmp(best_modified) {
+                            std::cmp::Ordering::Greater => true,
+                            std::cmp::Ordering::Equal => wt < best_wt,
+                            std::cmp::Ordering::Less => false,
+                        },
+                    };
+                    if replace {
+                        best = Some((modified, wt.clone(), resolved));
+                    }
+                }
+                if let Some((_, _, resolved)) = best {
+                    return entry(ThreadFsStatKind::File, Some(resolved));
+                }
+            }
+
+            // 4. `.worktrees/...` 路径在工作树消失后，剥离 1/2 层前缀回探主树。
+            if is_worktree_path {
+                let parts: Vec<&str> = normalized.split('/').collect();
+                let mut stripped_candidates = Vec::new();
+                if parts.len() > 2 {
+                    stripped_candidates.push(parts[2..].join("/"));
+                }
+                if parts.len() > 3 {
+                    stripped_candidates.push(parts[3..].join("/"));
+                }
+                for stripped in stripped_candidates {
+                    if stripped.is_empty() {
+                        continue;
+                    }
+                    if let Some((ThreadFsStatKind::File, resolved)) =
+                        probe_confined(root, &stripped)
+                    {
+                        return entry(ThreadFsStatKind::File, Some(resolved));
+                    }
+                }
+            }
+
+            // 5. 未命中。
+            entry(ThreadFsStatKind::Missing, None)
+        })
+        .collect();
+    ThreadFsStatBatchResult { entries }
+}
+
 /// 在阻塞线程里执行一个已解析的操作，产出 JSON 响应体。
 fn run_op(root: &Path, op: &FsOp) -> Result<Value, FsRpcError> {
     let value = match op {
@@ -1330,6 +1555,10 @@ fn run_op(root: &Path, op: &FsOp) -> Result<Value, FsRpcError> {
             target_dir,
             *overwrite,
         )?),
+        FsOp::StatBatch {
+            paths,
+            preferred_worktree,
+        } => serde_json::to_value(stat_batch_inner(root, paths, preferred_worktree.as_deref())),
     }
     .map_err(|e| FsRpcError::invalid(format!("cannot encode response: {e}")))?;
     Ok(value)
@@ -2426,6 +2655,166 @@ mod tests {
     }
 
     #[test]
+    fn parse_op_stat_batch_validates_paths_and_limit() {
+        assert_eq!(
+            parse_op(
+                "thread/fs/statBatch",
+                &json!({"paths": ["a.md"], "preferredWorktree": ".worktrees/feat-a"})
+            )
+            .unwrap(),
+            FsOp::StatBatch {
+                paths: vec!["a.md".into()],
+                preferred_worktree: Some(".worktrees/feat-a".into()),
+            }
+        );
+        assert!(parse_op("thread/fs/statBatch", &json!({})).is_err());
+        let too_many: Vec<String> = (0..65).map(|i| format!("f{i}.md")).collect();
+        assert!(parse_op("thread/fs/statBatch", &json!({"paths": too_many})).is_err());
+        assert!(parse_op("thread/fs/statBatch", &json!({"paths": [1]})).is_err());
+        assert!(
+            parse_op(
+                "thread/fs/statBatch",
+                &json!({"paths": [], "preferredWorktree": 1})
+            )
+            .is_err()
+        );
+        assert_eq!(
+            parse_op("thread/fs/statBatch", &json!({"paths": []})).unwrap(),
+            FsOp::StatBatch {
+                paths: vec![],
+                preferred_worktree: None,
+            }
+        );
+    }
+
+    #[test]
+    fn stat_batch_inner_classifies_and_maps_worktrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/main.md"), "main").unwrap();
+
+        // 1-level user worktree with .git file
+        let wt1 = root.join(".worktrees/feat-a");
+        std::fs::create_dir_all(wt1.join("docs")).unwrap();
+        std::fs::write(wt1.join(".git"), "gitdir: ../../.git/worktrees/feat-a").unwrap();
+        std::fs::write(wt1.join("docs/wt-only.md"), "wt").unwrap();
+        std::fs::write(wt1.join("docs/main.md"), "wt-modified").unwrap();
+
+        // 2-level driver worktree with .git file
+        let wt2 = root.join(".worktrees/kanban/card-1");
+        std::fs::create_dir_all(wt2.join("docs")).unwrap();
+        std::fs::write(wt2.join(".git"), "gitdir: ../../../.git/worktrees/card-1").unwrap();
+        std::fs::write(wt2.join("docs/kanban-only.md"), "k").unwrap();
+
+        let res = stat_batch_inner(
+            root,
+            &[
+                "docs/main.md".into(),
+                "docs".into(),
+                "docs/wt-only.md".into(),
+                "docs/kanban-only.md".into(),
+                ".worktrees/deleted-wt/docs/main.md".into(),
+                ".worktrees/kanban/deleted-card/docs/main.md".into(),
+                "../escape.md".into(),
+                "docs/nope.md".into(),
+            ],
+            None,
+        );
+        assert_eq!(res.entries[0].kind, ThreadFsStatKind::File);
+        assert_eq!(res.entries[0].resolved_path, None);
+        assert_eq!(res.entries[1].kind, ThreadFsStatKind::Dir);
+        assert_eq!(res.entries[2].kind, ThreadFsStatKind::File);
+        assert_eq!(
+            res.entries[2].resolved_path.as_deref(),
+            Some(".worktrees/feat-a/docs/wt-only.md")
+        );
+        assert_eq!(res.entries[3].kind, ThreadFsStatKind::File);
+        assert_eq!(
+            res.entries[3].resolved_path.as_deref(),
+            Some(".worktrees/kanban/card-1/docs/kanban-only.md")
+        );
+        assert_eq!(res.entries[4].kind, ThreadFsStatKind::File);
+        assert_eq!(
+            res.entries[4].resolved_path.as_deref(),
+            Some("docs/main.md")
+        );
+        assert_eq!(res.entries[5].kind, ThreadFsStatKind::File);
+        assert_eq!(
+            res.entries[5].resolved_path.as_deref(),
+            Some("docs/main.md")
+        );
+        assert_eq!(res.entries[6].kind, ThreadFsStatKind::Missing);
+        assert_eq!(res.entries[7].kind, ThreadFsStatKind::Missing);
+
+        // With preferredWorktree, modified file in worktree takes precedence over main
+        let pref = stat_batch_inner(root, &["docs/main.md".into()], Some(".worktrees/feat-a"));
+        assert_eq!(pref.entries[0].kind, ThreadFsStatKind::File);
+        assert_eq!(
+            pref.entries[0].resolved_path.as_deref(),
+            Some(".worktrees/feat-a/docs/main.md")
+        );
+    }
+
+    #[test]
+    fn stat_batch_picks_latest_mtime_and_tie_breaks_lexicographically() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for wt in ["a", "b"] {
+            let wt_root = root.join(".worktrees").join(wt);
+            std::fs::create_dir_all(wt_root.join("docs")).unwrap();
+            std::fs::write(wt_root.join(".git"), "gitdir: ../../.git/worktrees/x").unwrap();
+            std::fs::write(wt_root.join("docs/f.md"), wt).unwrap();
+        }
+        let set_mtime = |wt: &str, secs: u64| {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(root.join(".worktrees").join(wt).join("docs/f.md"))
+                .unwrap();
+            file.set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)),
+            )
+            .unwrap();
+        };
+        set_mtime("a", 100);
+        set_mtime("b", 200);
+        let res = stat_batch_inner(root, &["docs/f.md".into()], None);
+        assert_eq!(
+            res.entries[0].resolved_path.as_deref(),
+            Some(".worktrees/b/docs/f.md")
+        );
+        // 相同 mtime 时按工作树路径字典序取较小者。
+        set_mtime("a", 200);
+        let res = stat_batch_inner(root, &["docs/f.md".into()], None);
+        assert_eq!(
+            res.entries[0].resolved_path.as_deref(),
+            Some(".worktrees/a/docs/f.md")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stat_batch_rejects_symlink_escape() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.md"), "secret").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::os::unix::fs::symlink(outside.path(), root.join("link")).unwrap();
+        let res = stat_batch_inner(root, &["link/secret.md".into()], None);
+        assert_eq!(res.entries[0].kind, ThreadFsStatKind::Missing);
+        assert_eq!(res.entries[0].resolved_path, None);
+
+        // 工作树内的符号链接逃逸同样被拒。
+        let wt = root.join(".worktrees/evil");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: ../../.git/worktrees/evil").unwrap();
+        std::os::unix::fs::symlink(outside.path(), wt.join("linked")).unwrap();
+        let res = stat_batch_inner(root, &["linked/secret.md".into()], None);
+        assert_eq!(res.entries[0].kind, ThreadFsStatKind::Missing);
+    }
+
+    #[test]
     fn owns_matches_only_thread_fs_methods() {
         for m in [
             "thread/fs/importExternal",
@@ -2435,6 +2824,7 @@ mod tests {
             "thread/fs/readBinary",
             "thread/fs/move",
             "thread/fs/delete",
+            "thread/fs/statBatch",
         ] {
             assert!(owns(m), "{m} must be owned");
         }

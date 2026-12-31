@@ -58,6 +58,33 @@ import type { RpcCall } from "../../lib/rpcCall";
 import type { ThreadFsEntry } from "../../lib/protocol";
 import { FileIcon, fileIconKindForPath } from "./FileIcons";
 
+/** 记住「显示点开头的隐藏项」开关偏好的 localStorage 键。 */
+const SHOW_HIDDEN_STORAGE_KEY = "yi-agent.files.showHidden";
+
+/**
+ * 读取隐藏项开关偏好：缺失、非法或存储不可用时一律退回 `true`——
+ * 让 `.worktrees/`、`.yi-agent/` 等点开头的目录默认可见。
+ */
+function loadShowHiddenFiles(): boolean {
+  try {
+    const stored = localStorage.getItem(SHOW_HIDDEN_STORAGE_KEY);
+    if (stored === "false") return false;
+    if (stored === "true") return true;
+  } catch {
+    // 存储不可用（隐私模式 / 沙箱）：沿用默认值。
+  }
+  return true;
+}
+
+/** 持久化隐藏项开关偏好；写入失败（配额 / 存储禁用）静默忽略。 */
+function saveShowHiddenFiles(value: boolean): void {
+  try {
+    localStorage.setItem(SHOW_HIDDEN_STORAGE_KEY, value ? "true" : "false");
+  } catch {
+    // 忽略写入失败，开关照常生效。
+  }
+}
+
 export interface FileExplorerPaneProps {
   /** 当前会话 id；`thread/fs/list` 以它的 cwd 为根。 */
   threadId: string;
@@ -249,7 +276,7 @@ export function FileExplorerPane({
   const [expandedDirs, setExpandedDirs] = useState<Set<string>>(new Set());
   const [loadingDirs, setLoadingDirs] = useState<Set<string>>(new Set());
   const [filter, setFilter] = useState("");
-  const [includeHidden, setIncludeHidden] = useState(false);
+  const [includeHidden, setIncludeHidden] = useState<boolean>(loadShowHiddenFiles);
   const [rootPath, setRootPath] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [noWorkspace, setNoWorkspace] = useState(false);
@@ -942,7 +969,11 @@ export function FileExplorerPane({
           aria-pressed={includeHidden}
           aria-label={t("app.files.showHidden")}
           title={t("app.files.showHidden")}
-          onClick={() => setIncludeHidden((prev) => !prev)}
+          onClick={() => {
+            const next = !includeHidden;
+            setIncludeHidden(next);
+            saveShowHiddenFiles(next);
+          }}
           className={`h-6 shrink-0 rounded border px-1.5 text-[11px] transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fg-subtle motion-reduce:transition-none ${
             includeHidden
               ? "border-accent-border bg-accent-soft text-accent-fg"
@@ -1026,6 +1057,7 @@ export function FileExplorerPane({
               const isDropTarget = entry.isDir && dropTargetDir === entry.path;
               const isDragged = draggingEntry?.path === entry.path;
               const isActiveFile = !entry.isDir && activeFilePath === entry.path;
+              const isDotEntry = entry.name.startsWith(".");
               return (
                 <button
                   key={entry.path}
@@ -1037,6 +1069,7 @@ export function FileExplorerPane({
                   data-fs-active={isActiveFile ? "true" : undefined}
                   data-fs-drop-target={isDropTarget ? "true" : undefined}
                   data-fs-dragging={isDragged ? "true" : undefined}
+                  data-fs-hidden={isDotEntry ? "true" : undefined}
                   onPointerDown={(event) => handleRowPointerDown(entry, event)}
                   onClick={() => handleRowClick(entry)}
                   onDoubleClick={() => handleRowDoubleClick(entry)}
@@ -1052,7 +1085,13 @@ export function FileExplorerPane({
                       : isActiveFile
                         ? "bg-accent-soft font-medium text-accent-fg"
                         : ""
-                  } ${isDragged ? "opacity-50" : ""}`}
+                  } ${
+                    isDragged
+                      ? "opacity-50"
+                      : isDotEntry && !isActiveFile && !isDropTarget
+                        ? "opacity-75"
+                        : ""
+                  }`}
                 >
                   {entry.isDir ? (
                     <span

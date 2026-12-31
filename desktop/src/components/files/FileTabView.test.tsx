@@ -4,6 +4,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { I18nProvider, setActiveLocale } from "../../lib/i18n";
 import type { RpcCall } from "../../lib/rpcCall";
 import type { ThreadFsReadTextResult } from "../../lib/protocol";
+import { WorkspaceFileOpenerProvider } from "../../contexts/WorkspaceFileOpenerContext";
+import type { WorkspaceFileStatStore } from "../../lib/workspaceFileStat";
 import { restoreTauriHost, stubTauriHost } from "../../test/tauriHost";
 import { FileTabView, type FileSaveHandler, type FileTabViewProps } from "./FileTabView";
 
@@ -120,6 +122,8 @@ function renderTab(props: Partial<FileTabViewProps> & { call: RpcCall }) {
         registerSaveHandler={registerSaveHandler}
         fileTreeOpen={props.fileTreeOpen}
         onToggleFileTree={props.onToggleFileTree}
+        reloadNonce={props.reloadNonce}
+        jumpLine={props.jumpLine}
       />
     </I18nProvider>,
   );
@@ -847,5 +851,227 @@ describe("FileTabView", () => {
       expect(btn.getAttribute("aria-pressed")).toBe("false");
       expect(btn.getAttribute("title")).toBe("Show file tree");
     });
+  });
+
+  it("silently reloads a clean tab when reloadNonce increments without flashing loading", async () => {
+    let readAttempts = 0;
+    let resolveSecond: ((value: ThreadFsReadTextResult) => void) | null = null;
+    const { call, calls } = makeBackend({
+      readText: (params) => {
+        readAttempts += 1;
+        if (readAttempts === 1) return readResult(String(params.path), "# Original", 1000);
+        return new Promise<ThreadFsReadTextResult>((resolve) => {
+          resolveSecond = resolve;
+        });
+      },
+    });
+    const view = render(
+      <I18nProvider language="en">
+        <FileTabView
+          threadId="thread-1"
+          path="docs/guide.md"
+          call={call}
+          reloadNonce={0}
+          onDirtyChange={vi.fn()}
+          registerSaveHandler={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { level: 1, name: "Original" })).toBeTruthy(),
+    );
+
+    view.rerender(
+      <I18nProvider language="en">
+        <FileTabView
+          threadId="thread-1"
+          path="docs/guide.md"
+          call={call}
+          reloadNonce={1}
+          onDirtyChange={vi.fn()}
+          registerSaveHandler={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => expect(resolveSecond).not.toBeNull());
+    // Still showing the old content, with no loading placeholder.
+    expect(screen.getByRole("heading", { level: 1, name: "Original" })).toBeTruthy();
+    expect(screen.queryByRole("status")).toBeNull();
+
+    resolveSecond!(readResult("docs/guide.md", "# Updated", 2000));
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { level: 1, name: "Updated" })).toBeTruthy(),
+    );
+    expect(callsOf(calls, "thread/fs/readText")).toHaveLength(2);
+  });
+
+  it("keeps a dirty draft and raises the conflict banner when reloadNonce sees a newer disk version", async () => {
+    let readAttempts = 0;
+    const onDirtyChange = vi.fn();
+    const { call } = makeBackend({
+      readText: () => {
+        readAttempts += 1;
+        return readAttempts === 1
+          ? readResult("docs/guide.md", "# Original", 1000)
+          : readResult("docs/guide.md", "# Disk changed", 3000);
+      },
+    });
+    const view = render(
+      <I18nProvider language="en">
+        <FileTabView
+          threadId="thread-1"
+          path="docs/guide.md"
+          call={call}
+          reloadNonce={0}
+          onDirtyChange={onDirtyChange}
+          registerSaveHandler={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { level: 1, name: "Original" })).toBeTruthy(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Source" }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "# My draft" } });
+    await waitFor(() => expect(onDirtyChange).toHaveBeenCalledWith(true));
+
+    view.rerender(
+      <I18nProvider language="en">
+        <FileTabView
+          threadId="thread-1"
+          path="docs/guide.md"
+          call={call}
+          reloadNonce={1}
+          onDirtyChange={onDirtyChange}
+          registerSaveHandler={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Reload latest" })).toBeTruthy(),
+    );
+    expect(document.querySelector("[data-conflict-banner]")).not.toBeNull();
+    expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("# My draft");
+  });
+
+  it("marks the path missing in the stat store when the file read fails inside an opener context", async () => {
+    const markMissing = vi.fn();
+    const statStore = {
+      subscribe: vi.fn(() => () => {}),
+      getSnapshot: vi.fn(() => null),
+      ensureChecked: vi.fn(),
+      invalidateMissing: vi.fn(),
+      markMissing,
+      dispose: vi.fn(),
+    } as unknown as WorkspaceFileStatStore;
+    const opener = {
+      threadId: "thread-1",
+      workspaceRoot: null,
+      preferredWorktree: null,
+      statStore,
+      openFile: vi.fn(),
+    };
+    const { call } = makeBackend({
+      readText: () => {
+        throw new Error("cannot access `docs/gone.md`: No such file or directory");
+      },
+    });
+    render(
+      <I18nProvider language="en">
+        <WorkspaceFileOpenerProvider value={opener}>
+          <FileTabView
+            threadId="thread-1"
+            path="docs/gone.md"
+            call={call}
+            onDirtyChange={vi.fn()}
+            registerSaveHandler={vi.fn()}
+          />
+        </WorkspaceFileOpenerProvider>
+      </I18nProvider>,
+    );
+    await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
+    expect(markMissing).toHaveBeenCalledWith("thread-1", "docs/gone.md");
+  });
+
+  it("forwards jumpLine to CodeFileView and highlights the target line", async () => {
+    const { call } = makeBackend({
+      readText: () => readResult("src/a.ts", "line1\nline2\nline3\nline4", 1000),
+    });
+    renderTab({ call, path: "src/a.ts", jumpLine: { line: 3, nonce: 1 } });
+    await waitFor(() =>
+      expect(
+        document.querySelector("[data-line-num='3']")?.getAttribute("data-highlighted-line"),
+      ).toBe("true"),
+    );
+  });
+
+  it("drops a stale silent refresh that resolves after a save completes", async () => {
+    let readAttempts = 0;
+    let resolveStale: ((value: ThreadFsReadTextResult) => void) | null = null;
+    const onDirtyChange = vi.fn();
+    const { call, calls } = makeBackend({
+      readText: () => {
+        readAttempts += 1;
+        if (readAttempts === 1) return readResult("docs/guide.md", "# Original", 1000);
+        return new Promise<ThreadFsReadTextResult>((resolve) => {
+          resolveStale = resolve;
+        });
+      },
+      writeText: (params) => ({
+        path: String(params.path),
+        size: 12,
+        modifiedMs: 2500,
+      }),
+    });
+    const view = render(
+      <I18nProvider language="en">
+        <FileTabView
+          threadId="thread-1"
+          path="docs/guide.md"
+          call={call}
+          reloadNonce={0}
+          onDirtyChange={onDirtyChange}
+          registerSaveHandler={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { level: 1, name: "Original" })).toBeTruthy(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Source" }));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "# Saved edit" } });
+    await waitFor(() => expect(onDirtyChange).toHaveBeenCalledWith(true));
+
+    view.rerender(
+      <I18nProvider language="en">
+        <FileTabView
+          threadId="thread-1"
+          path="docs/guide.md"
+          call={call}
+          reloadNonce={1}
+          onDirtyChange={onDirtyChange}
+          registerSaveHandler={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+    await waitFor(() => expect(resolveStale).not.toBeNull());
+
+    // Save completes while the silent refresh is still in flight.
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(callsOf(calls, "thread/fs/writeText")).toHaveLength(1));
+    await waitFor(() => expect(onDirtyChange).toHaveBeenCalledWith(false));
+
+    // The stale pre-save read resolves afterwards and must be ignored.
+    resolveStale!(readResult("docs/guide.md", "# Stale pre-save disk", 1200));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("# Saved edit");
+    expect(document.querySelector("[data-conflict-banner]")).toBeNull();
   });
 });

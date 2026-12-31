@@ -13,6 +13,7 @@ import type { ThreadFsEntry, ThreadFsListResult } from "../../lib/protocol";
 afterEach(() => {
   cleanup();
   setActiveLocale("zh-CN");
+  localStorage.clear();
 });
 
 /** 构造一条目录项；目录的 `size` 按协议恒为 `null`。 */
@@ -109,7 +110,7 @@ function row(container: HTMLElement, name: string): HTMLButtonElement {
 }
 
 describe("FileExplorerPane", () => {
-  it("lists the workspace root with path '' and includeHidden false, folders before files", async () => {
+  it("lists the workspace root with path '' and includeHidden true by default, folders before files", async () => {
     const { call, calls } = makeBackend({
       "": [
         entry("README.md", false, 2048),
@@ -125,7 +126,7 @@ describe("FileExplorerPane", () => {
       expect(calls.filter((c) => c.method === "thread/fs/list")).toHaveLength(1);
     });
     expect(calls[0].method).toBe("thread/fs/list");
-    expect(calls[0].params).toMatchObject({ threadId: "thread-1", path: "", includeHidden: false });
+    expect(calls[0].params).toMatchObject({ threadId: "thread-1", path: "", includeHidden: true });
 
     await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(5));
     const paths = Array.from(container.querySelectorAll("[data-fs-path]")).map((node) =>
@@ -141,6 +142,7 @@ describe("FileExplorerPane", () => {
   });
 
   it("lazily fetches a folder's children on expand and collapses without refetching", async () => {
+    localStorage.setItem("yi-agent.files.showHidden", "false");
     const { call, calls } = makeBackend({
       "": [entry("src", true), entry("README.md", false)],
       src: [entry("src/lib", true), entry("src/main.ts", false, 4096)],
@@ -243,7 +245,7 @@ describe("FileExplorerPane", () => {
     expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(8);
   });
 
-  it("refetches with includeHidden true when the hidden toggle is pressed", async () => {
+  it("toggles hidden files off, persists the preference across remounts, and persists it back on", async () => {
     const { call, calls } = makeBackend({
       "": [entry("src", true), entry("README.md", false)],
     });
@@ -251,15 +253,127 @@ describe("FileExplorerPane", () => {
     await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(2));
 
     const toggle = screen.getByRole("button", { name: "Show hidden files" });
-    expect(toggle.getAttribute("aria-pressed")).toBe("false");
-    fireEvent.click(toggle);
-
-    await waitFor(() => expect(calls).toHaveLength(2));
-    expect(calls[1].params).toMatchObject({ path: "", includeHidden: true });
     expect(toggle.getAttribute("aria-pressed")).toBe("true");
+
+    fireEvent.click(toggle);
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1].params).toMatchObject({ path: "", includeHidden: false });
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    expect(localStorage.getItem("yi-agent.files.showHidden")).toBe("false");
+
+    // 重新挂载后沿用持久化的 false。
+    cleanup();
+    const remounted = renderPane(call);
+    await waitFor(() => expect(remounted.container.querySelectorAll("[data-fs-path]")).toHaveLength(2));
+    expect(calls[calls.length - 1].params).toMatchObject({ path: "", includeHidden: false });
+    expect(
+      screen.getByRole("button", { name: "Show hidden files" }).getAttribute("aria-pressed"),
+    ).toBe("false");
+
+    // 再点一次切回 true 并落盘。
+    fireEvent.click(screen.getByRole("button", { name: "Show hidden files" }));
+    await waitFor(() => expect(calls.length).toBeGreaterThanOrEqual(4));
+    expect(calls[calls.length - 1].params).toMatchObject({ path: "", includeHidden: true });
+    expect(localStorage.getItem("yi-agent.files.showHidden")).toBe("true");
+  });
+
+  it("falls back to showing hidden files when localStorage is unavailable", async () => {
+    const getItem = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("storage unavailable");
+    });
+    try {
+      const { call, calls } = makeBackend({
+        "": [entry("src", true), entry("README.md", false)],
+      });
+      const { container } = renderPane(call);
+      await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(2));
+      expect(calls[0].params).toMatchObject({ path: "", includeHidden: true });
+    } finally {
+      getItem.mockRestore();
+    }
+  });
+
+  it("marks dot-prefixed entries with data-fs-hidden and dims them, leaving normal rows undimmed", async () => {
+    const { call } = makeBackend({
+      "": [
+        entry(".worktrees", true),
+        entry("src", true),
+        entry(".env", false, 64),
+        entry("README.md", false),
+      ],
+    });
+    const { container } = renderPane(call);
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(4));
+
+    for (const name of [".worktrees", ".env"]) {
+      const dotRow = row(container, name);
+      expect(dotRow.getAttribute("data-fs-hidden")).toBe("true");
+      expect(dotRow.className).toContain("opacity-75");
+    }
+    for (const name of ["src", "README.md"]) {
+      const normalRow = row(container, name);
+      expect(normalRow.hasAttribute("data-fs-hidden")).toBe(false);
+      expect(normalRow.className).not.toContain("opacity-75");
+    }
+  });
+
+  it("keeps data-fs-hidden on an active dot-prefixed file without dimming it", async () => {
+    const { call } = makeBackend({
+      "": [entry(".env", false, 64), entry("src", true)],
+    });
+    const { container } = renderPane(call, { activeFilePath: ".env" });
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(2));
+
+    const activeDot = rowByPath(container, ".env");
+    expect(activeDot.getAttribute("data-fs-hidden")).toBe("true");
+    expect(activeDot.getAttribute("data-fs-active")).toBe("true");
+    expect(activeDot.className).toContain("bg-accent-soft");
+    expect(activeDot.className).not.toContain("opacity-75");
+  });
+
+  it("renders a dragged dot-prefixed row at opacity-50 without also applying opacity-75", async () => {
+    const backend = makeDndBackend({
+      "": [entry(".env", false, 64), entry("docs", true)],
+      docs: [],
+    });
+    const { container } = renderPane(backend.call);
+    await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(2));
+
+    const layout = layoutTree(container);
+    beginDrag(layout, ".env", layout.pointOn("docs"));
+
+    const dragged = rowByPath(container, ".env");
+    expect(dragged.getAttribute("data-fs-dragging")).toBe("true");
+    expect(dragged.className).toContain("opacity-50");
+    expect(dragged.className).not.toContain("opacity-75");
+    dropDrag();
+  });
+
+  it("still toggles hidden files when localStorage.setItem throws", async () => {
+    const { call, calls } = makeBackend({
+      "": [entry("src", true), entry("README.md", false)],
+    });
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("storage unavailable");
+    });
+    try {
+      const { container } = renderPane(call);
+      await waitFor(() => expect(container.querySelectorAll("[data-fs-path]")).toHaveLength(2));
+
+      const toggle = screen.getByRole("button", { name: "Show hidden files" });
+      expect(toggle.getAttribute("aria-pressed")).toBe("true");
+      fireEvent.click(toggle);
+
+      await waitFor(() => expect(toggle.getAttribute("aria-pressed")).toBe("false"));
+      await waitFor(() => expect(calls).toHaveLength(2));
+      expect(calls[1].params).toMatchObject({ path: "", includeHidden: false });
+    } finally {
+      setItem.mockRestore();
+    }
   });
 
   it("reloads from the server when Refresh is pressed", async () => {
+    localStorage.setItem("yi-agent.files.showHidden", "false");
     const dirs: Record<string, ThreadFsEntry[]> = {
       "": [entry("src", true), entry("README.md", false)],
     };

@@ -9,6 +9,7 @@ import type { RpcCall } from "./rpcCall";
 import type { ThreadFsDeleteResult } from "./generated/ThreadFsDeleteResult";
 import type { ThreadFsImportResult } from "./generated/ThreadFsImportResult";
 import type { ThreadFsMoveResult } from "./generated/ThreadFsMoveResult";
+import type { ThreadFsStatBatchResult } from "./generated/ThreadFsStatBatchResult";
 import type {
   ThreadFsListResult,
   ThreadFsReadBinaryResult,
@@ -83,6 +84,8 @@ function stringArrayField(
  */
 export class ThreadFsError extends Error {
   code: ThreadFsErrorCode;
+  /** JSON-RPC 数值错误码（如方法不存在的 `-32601`）；结构化业务错误时缺省。 */
+  rpcCode?: number;
   size?: number;
   maxBytes?: number;
   currentModifiedMs?: number;
@@ -97,6 +100,7 @@ export class ThreadFsError extends Error {
     code: ThreadFsErrorCode,
     message: string,
     fields: {
+      rpcCode?: number;
       size?: number;
       maxBytes?: number;
       currentModifiedMs?: number;
@@ -108,6 +112,7 @@ export class ThreadFsError extends Error {
     super(message);
     this.name = "ThreadFsError";
     this.code = code;
+    this.rpcCode = fields.rpcCode;
     this.size = fields.size;
     this.maxBytes = fields.maxBytes;
     this.currentModifiedMs = fields.currentModifiedMs;
@@ -132,6 +137,7 @@ export class ThreadFsError extends Error {
         ? rawMessage
         : `thread fs request failed (${code})`;
     return new ThreadFsError(code, message, {
+      rpcCode: numberField(record, "code"),
       size: numberField(data, "size"),
       maxBytes: numberField(data, "maxBytes"),
       currentModifiedMs: numberField(data, "currentModifiedMs"),
@@ -231,6 +237,19 @@ export async function importExternalFiles(
     targetDir,
     overwrite,
   });
+}
+
+/** 批量探测路径存在性（`thread/fs/statBatch`）；空列表直接返回空结果、不发 RPC。 */
+export async function statThreadPaths(
+  call: RpcCall,
+  threadId: string,
+  paths: string[],
+  preferredWorktree?: string | null,
+): Promise<ThreadFsStatBatchResult> {
+  if (paths.length === 0) return { entries: [] };
+  const params: Record<string, unknown> = { threadId, paths };
+  if (preferredWorktree) params.preferredWorktree = preferredWorktree;
+  return callThreadFs<ThreadFsStatBatchResult>(call, "thread/fs/statBatch", params);
 }
 
 function abortError(): Error {

@@ -9,6 +9,7 @@ thread/fs/list
 thread/fs/move
 thread/fs/readBinary
 thread/fs/readText
+thread/fs/statBatch
 thread/fs/writeText
 thread/group/create
 thread/group/delete

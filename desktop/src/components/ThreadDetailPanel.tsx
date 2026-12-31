@@ -183,6 +183,8 @@ function FileTabPane({
         registerSaveHandler={register}
         fileTreeOpen={fileTreeOpen}
         onToggleFileTree={onToggleFileTree}
+        reloadNonce={tab.reloadNonce}
+        jumpLine={tab.jumpLine}
       />
     </div>
   );

@@ -1,8 +1,15 @@
 /** @vitest-environment jsdom */
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
-import { render, cleanup } from "@testing-library/react";
+import { act, render, cleanup, fireEvent } from "@testing-library/react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { AgentMessage, MarkdownText } from "./MarkdownText";
+import {
+  WorkspaceFileOpenerProvider,
+  type OpenWorkspaceFileOptions,
+  type WorkspaceFileOpener,
+} from "../contexts/WorkspaceFileOpenerContext";
+import type { ThreadFsStatEntry } from "../lib/generated/ThreadFsStatEntry";
+import { workspaceFileStatKey, type WorkspaceFileStatStore } from "../lib/workspaceFileStat";
 // @ts-ignore -- node 内置模块;本包不依赖 @types/node
 import { readFileSync } from "node:fs";
 // @ts-ignore -- @tailwindcss/typography 以未类型化的 CJS 发布其样式表
@@ -362,5 +369,391 @@ describe("MarkdownText LaTeX rendering", () => {
     const hits = container.querySelectorAll("mark.search-hit");
     expect(hits.length).toBe(2);
     expect(container.querySelector(".katex mark.search-hit")).toBeNull();
+  });
+});
+
+const WORKSPACE_ROOT = "/repo";
+
+/** 与 `WorkspaceFileStatStore` 接口一致的确定性假实现（真实 store 另由 workspaceFileStat.test.ts 覆盖）。 */
+function makeFakeStatStore(
+  initialEntries: ThreadFsStatEntry[] = [],
+  threadId = "t1",
+  preferredWorktree: string | null = null,
+) {
+  const entries = new Map<string, ThreadFsStatEntry>();
+  for (const entry of initialEntries) {
+    entries.set(workspaceFileStatKey(threadId, entry.path, preferredWorktree), entry);
+  }
+  const listeners = new Map<string, Set<() => void>>();
+  const ensureChecked = vi.fn(
+    (_threadId: string, _relPath: string, _preferredWorktree: string | null) => {},
+  );
+  const invalidateMissing = vi.fn((tid: string) => {
+    for (const [key, entry] of [...entries]) {
+      const [keyThreadId] = key.split("\u0000");
+      if (entry.kind !== "missing" || keyThreadId !== tid) continue;
+      entries.delete(key);
+      for (const listener of [...(listeners.get(key) ?? [])]) listener();
+    }
+  });
+  const store: WorkspaceFileStatStore = {
+    subscribe(key, listener) {
+      let set = listeners.get(key);
+      if (!set) {
+        set = new Set();
+        listeners.set(key, set);
+      }
+      set.add(listener);
+      return () => {
+        const current = listeners.get(key);
+        if (!current) return;
+        current.delete(listener);
+        if (current.size === 0) listeners.delete(key);
+      };
+    },
+    getSnapshot(tid, relPath, worktree) {
+      return entries.get(workspaceFileStatKey(tid, relPath, worktree)) ?? null;
+    },
+    ensureChecked,
+    invalidateMissing,
+    markMissing: vi.fn(),
+    dispose: vi.fn(),
+  };
+  const setEntry = (
+    entry: ThreadFsStatEntry,
+    entryThreadId = threadId,
+    entryWorktree = preferredWorktree,
+  ) => {
+    const key = workspaceFileStatKey(entryThreadId, entry.path, entryWorktree);
+    entries.set(key, entry);
+    for (const listener of [...(listeners.get(key) ?? [])]) listener();
+  };
+  return { store, ensureChecked, setEntry, invalidateMissing };
+}
+
+function makeOpener(
+  store: WorkspaceFileStatStore,
+  overrides: Partial<WorkspaceFileOpener> = {},
+) {
+  const openFile = vi.fn((_relPath: string, _options?: OpenWorkspaceFileOptions) => {});
+  const opener: WorkspaceFileOpener = {
+    threadId: "t1",
+    workspaceRoot: WORKSPACE_ROOT,
+    preferredWorktree: null,
+    statStore: store,
+    openFile,
+    ...overrides,
+  };
+  return { opener, openFile };
+}
+
+function renderInOpener(text: string, opener: WorkspaceFileOpener, baseDir?: string) {
+  return render(
+    <WorkspaceFileOpenerProvider value={opener}>
+      <MarkdownText text={text} baseDir={baseDir} />
+    </WorkspaceFileOpenerProvider>,
+  );
+}
+
+describe("MarkdownText workspace file links", () => {
+  it("opens a verified relative Markdown file link with openFile", () => {
+    const { store, ensureChecked } = makeFakeStatStore([
+      { path: "docs/spec.md", kind: "file" },
+    ]);
+    const { opener, openFile } = makeOpener(store);
+
+    const { container } = renderInOpener("[Spec](docs/spec.md)", opener);
+    const link = container.querySelector<HTMLElement>('[role="link"]');
+    expect(link).not.toBeNull();
+    expect(link!.textContent).toBe("Spec");
+    expect(link!.getAttribute("title")).toBe("docs/spec.md");
+    expect(container.querySelector("a")).toBeNull();
+    expect(ensureChecked).toHaveBeenCalledWith("t1", "docs/spec.md", null);
+
+    const clickAllowed = fireEvent.click(link!);
+    expect(clickAllowed).toBe(false);
+    expect(openFile).toHaveBeenCalledWith("docs/spec.md", { line: undefined });
+
+    openFile.mockClear();
+    fireEvent.keyDown(link!, { key: "Enter" });
+    expect(openFile).toHaveBeenCalledWith("docs/spec.md", { line: undefined });
+
+    openFile.mockClear();
+    const spaceAllowed = fireEvent.keyDown(link!, { key: " " });
+    expect(spaceAllowed).toBe(false);
+    expect(openFile).toHaveBeenCalledWith("docs/spec.md", { line: undefined });
+  });
+
+  it("opens resolvedPath from a remapped worktree stat and shows it in title", () => {
+    const { store } = makeFakeStatStore([
+      {
+        path: "docs/spec.md",
+        kind: "file",
+        resolvedPath: ".worktrees/feat-a/docs/spec.md",
+      },
+    ]);
+    const { opener, openFile } = makeOpener(store);
+
+    const { container } = renderInOpener("[Spec](docs/spec.md)", opener);
+    const link = container.querySelector<HTMLElement>('[role="link"]');
+    expect(link).not.toBeNull();
+    expect(link!.getAttribute("title")).toBe(".worktrees/feat-a/docs/spec.md");
+
+    fireEvent.click(link!);
+    expect(openFile).toHaveBeenCalledWith(".worktrees/feat-a/docs/spec.md", {
+      line: undefined,
+    });
+  });
+
+  it("resolves relative links against the baseDir prop", () => {
+    const { store } = makeFakeStatStore([{ path: "docs/plan.md", kind: "file" }]);
+    const { opener, openFile } = makeOpener(store);
+
+    const { container } = renderInOpener("[Plan](../plan.md)", opener, "docs/specs");
+    const link = container.querySelector<HTMLElement>('[role="link"]');
+    expect(link).not.toBeNull();
+    expect(link!.getAttribute("title")).toBe("docs/plan.md");
+
+    fireEvent.click(link!);
+    expect(openFile).toHaveBeenCalledWith("docs/plan.md", { line: undefined });
+  });
+
+  it("keeps file:// and filename:line hrefs through urlTransform and opens with the line", () => {
+    const { store } = makeFakeStatStore([
+      { path: "docs/spec.md", kind: "file" },
+      { path: "CLAUDE.md", kind: "file" },
+    ]);
+    const { opener, openFile } = makeOpener(store);
+
+    const { container } = renderInOpener(
+      "[Spec](file:///repo/docs/spec.md) and [Claude](CLAUDE.md:42)",
+      opener,
+    );
+    const links = container.querySelectorAll<HTMLElement>('[role="link"]');
+    expect(links).toHaveLength(2);
+    expect(links[0].textContent).toBe("Spec");
+    expect(links[1].textContent).toBe("Claude");
+    expect(links[1].getAttribute("title")).toBe("CLAUDE.md");
+
+    fireEvent.click(links[0]);
+    fireEvent.click(links[1]);
+    expect(openFile).toHaveBeenNthCalledWith(1, "docs/spec.md", { line: undefined });
+    expect(openFile).toHaveBeenNthCalledWith(2, "CLAUDE.md", { line: 42 });
+  });
+
+  it("linkifies verified inline code and opens on click/Enter/Space", () => {
+    const { store, ensureChecked } = makeFakeStatStore([
+      { path: "docs/spec.md", kind: "file" },
+    ]);
+    const { opener, openFile } = makeOpener(store);
+
+    const { container } = renderInOpener("See `docs/spec.md`.", opener);
+    const code = container.querySelector<HTMLElement>("code");
+    expect(code).not.toBeNull();
+    expect(code!.getAttribute("role")).toBe("link");
+    expect(code!.getAttribute("tabindex")).toBe("0");
+    expect(code!.getAttribute("title")).toBe("docs/spec.md");
+    expect(code!.className).toContain("cursor-pointer");
+    expect(ensureChecked).toHaveBeenCalledWith("t1", "docs/spec.md", null);
+
+    fireEvent.click(code!);
+    expect(openFile).toHaveBeenLastCalledWith("docs/spec.md", { line: undefined });
+
+    fireEvent.keyDown(code!, { key: "Enter" });
+    expect(openFile).toHaveBeenLastCalledWith("docs/spec.md", { line: undefined });
+
+    const spaceAllowed = fireEvent.keyDown(code!, { key: " " });
+    expect(spaceAllowed).toBe(false);
+    expect(openFile).toHaveBeenLastCalledWith("docs/spec.md", { line: undefined });
+    expect(openFile).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps missing and directory inline code/links inert", () => {
+    const { store, ensureChecked } = makeFakeStatStore([
+      { path: "docs/missing.md", kind: "missing" },
+      { path: "desktop/src/components", kind: "dir" },
+    ]);
+    const { opener, openFile } = makeOpener(store);
+
+    const { container } = renderInOpener(
+      "`docs/missing.md` `desktop/src/components` [Missing](docs/missing.md) [Dir](desktop/src/components)",
+      opener,
+    );
+    expect(container.querySelector('[role="link"]')).toBeNull();
+    expect(container.querySelector("a")).toBeNull();
+    expect(ensureChecked).toHaveBeenCalledWith("t1", "docs/missing.md", null);
+    expect(ensureChecked).toHaveBeenCalledWith("t1", "desktop/src/components", null);
+
+    const codes = container.querySelectorAll("code");
+    expect(codes).toHaveLength(2);
+    for (const code of codes) {
+      expect(code.getAttribute("role")).toBeNull();
+      expect(code.getAttribute("tabindex")).toBeNull();
+      expect(code.hasAttribute("title")).toBe(false);
+    }
+    for (const span of container.querySelectorAll("p > span")) {
+      expect(span.getAttribute("role")).toBeNull();
+      expect(span.hasAttribute("title")).toBe(false);
+    }
+    expect(container.querySelectorAll("p > span")).toHaveLength(2);
+    expect(openFile).not.toHaveBeenCalled();
+  });
+
+  it("still opens http(s) links via the external opener when a provider is present", () => {
+    const { store, ensureChecked } = makeFakeStatStore([]);
+    const { opener } = makeOpener(store);
+
+    const { container } = renderInOpener("[Docs](https://example.com/docs)", opener);
+    const anchor = container.querySelector("a");
+    expect(anchor).not.toBeNull();
+    expect(container.querySelector('[role="link"]')).toBeNull();
+    expect(ensureChecked).not.toHaveBeenCalled();
+
+    fireEvent.click(anchor!);
+    expect(openUrl).toHaveBeenCalledWith("https://example.com/docs");
+  });
+
+  it("never linkifies fenced code blocks (with or without a language)", () => {
+    const { store, ensureChecked } = makeFakeStatStore([
+      { path: "docs/spec.md", kind: "file" },
+    ]);
+    const { opener, openFile } = makeOpener(store);
+
+    const { container } = renderInOpener(
+      "```\ndocs/spec.md\n```\n\n```md\ndocs/spec.md\n```",
+      opener,
+    );
+    const codeBlocks = container.querySelectorAll<HTMLElement>("pre code");
+    expect(codeBlocks).toHaveLength(2);
+    for (const code of codeBlocks) {
+      expect(code.getAttribute("role")).toBeNull();
+      expect(code.getAttribute("tabindex")).toBeNull();
+      expect(code.hasAttribute("title")).toBe(false);
+    }
+    expect(container.querySelector('[role="link"]')).toBeNull();
+    expect(ensureChecked).not.toHaveBeenCalled();
+
+    fireEvent.click(codeBlocks[0]);
+    expect(openFile).not.toHaveBeenCalled();
+  });
+
+  it("renders inert span/code for file refs without WorkspaceFileOpenerProvider", () => {
+    const { container } = render(
+      <MarkdownText text={"[Spec](docs/spec.md)\n\nSee `docs/spec.md`."} />,
+    );
+    expect(container.querySelector("a")).toBeNull();
+    expect(container.querySelector('[role="link"]')).toBeNull();
+
+    const span = container.querySelector("p > span");
+    expect(span).not.toBeNull();
+    expect(span!.textContent).toBe("Spec");
+
+    const code = container.querySelector("code");
+    expect(code).not.toBeNull();
+    expect(code!.textContent).toBe("docs/spec.md");
+    expect(code!.getAttribute("role")).toBeNull();
+    expect(code!.getAttribute("tabindex")).toBeNull();
+    expect(code!.hasAttribute("title")).toBe(false);
+  });
+
+  it("never renders dangerous protocols as active links even with an opener", () => {
+    const { store, ensureChecked } = makeFakeStatStore([
+      { path: "docs/spec.md", kind: "file" },
+    ]);
+    const { opener } = makeOpener(store);
+
+    const { container } = renderInOpener(
+      "[js](javascript:alert(1)) [data](data:text/html,hi) [vb](vbscript:msgbox(1))",
+      opener,
+    );
+    expect(container.querySelector("a")).toBeNull();
+    expect(container.querySelector('[role="link"]')).toBeNull();
+    expect(ensureChecked).not.toHaveBeenCalled();
+  });
+
+  it("upgrades a link from inert to clickable when the stat result arrives", () => {
+    const { store, setEntry } = makeFakeStatStore([]);
+    const { opener } = makeOpener(store);
+
+    const { container } = renderInOpener("[Spec](docs/spec.md)", opener);
+    expect(container.querySelector('[role="link"]')).toBeNull();
+    expect(container.querySelector("p > span")?.textContent).toBe("Spec");
+
+    act(() => {
+      setEntry({ path: "docs/spec.md", kind: "file" });
+    });
+    expect(container.querySelector('[role="link"]')?.textContent).toBe("Spec");
+
+    act(() => {
+      setEntry({ path: "docs/spec.md", kind: "missing" });
+    });
+    expect(container.querySelector('[role="link"]')).toBeNull();
+  });
+
+  it("re-checks a path cleared by invalidateMissing and promotes it when the file appears", () => {
+    const { store, ensureChecked, setEntry, invalidateMissing } = makeFakeStatStore([
+      { path: "docs/spec.md", kind: "missing" },
+    ]);
+    const { opener } = makeOpener(store);
+
+    const { container } = renderInOpener("[Spec](docs/spec.md)", opener);
+    expect(container.querySelector('[role="link"]')).toBeNull();
+    const callsBeforeInvalidate = ensureChecked.mock.calls.length;
+    expect(callsBeforeInvalidate).toBeGreaterThanOrEqual(1);
+
+    act(() => {
+      invalidateMissing("t1");
+    });
+    // 缓存被清掉的瞬间仍旧是惰性的，但必须重新发起探测。
+    expect(container.querySelector('[role="link"]')).toBeNull();
+    expect(ensureChecked.mock.calls.length).toBeGreaterThan(callsBeforeInvalidate);
+    expect(ensureChecked).toHaveBeenLastCalledWith("t1", "docs/spec.md", null);
+
+    // 模拟下一次 statBatch 报告文件已存在。
+    act(() => {
+      setEntry({ path: "docs/spec.md", kind: "file" });
+    });
+    expect(container.querySelector('[role="link"]')?.textContent).toBe("Spec");
+  });
+
+  it("does not nest a second link when inline code sits inside a Markdown link", () => {
+    const { store } = makeFakeStatStore([{ path: "docs/spec.md", kind: "file" }]);
+    const { opener, openFile } = makeOpener(store);
+
+    const { container } = renderInOpener("[`docs/spec.md`](docs/spec.md)", opener);
+    const links = container.querySelectorAll<HTMLElement>('[role="link"]');
+    expect(links).toHaveLength(1);
+    expect(links[0].textContent).toBe("docs/spec.md");
+
+    const code = links[0].querySelector<HTMLElement>("code");
+    expect(code).not.toBeNull();
+    expect(code!.getAttribute("role")).toBeNull();
+    expect(code!.getAttribute("tabindex")).toBeNull();
+    expect(code!.hasAttribute("title")).toBe(false);
+
+    // 点击内层 code 只会由外层链接处理器触发一次 openFile。
+    fireEvent.click(code!);
+    expect(openFile).toHaveBeenCalledTimes(1);
+    expect(openFile).toHaveBeenLastCalledWith("docs/spec.md", { line: undefined });
+
+    openFile.mockClear();
+    fireEvent.keyDown(code!, { key: "Enter" });
+    expect(openFile).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not linkify inline code nested inside an http(s) link", () => {
+    const { store, ensureChecked } = makeFakeStatStore([
+      { path: "docs/spec.md", kind: "file" },
+    ]);
+    const { opener } = makeOpener(store);
+
+    const { container } = renderInOpener("[`docs/spec.md`](https://example.com/docs)", opener);
+    const anchor = container.querySelector("a");
+    expect(anchor).not.toBeNull();
+    const code = anchor!.querySelector<HTMLElement>("code");
+    expect(code).not.toBeNull();
+    expect(code!.getAttribute("role")).toBeNull();
+    expect(container.querySelectorAll('[role="link"]')).toHaveLength(0);
+    expect(ensureChecked).not.toHaveBeenCalled();
   });
 });
