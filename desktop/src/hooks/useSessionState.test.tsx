@@ -79,10 +79,12 @@ describe("useSessionState view anchors", () => {
   it("coalesces concurrent refreshThreads calls on the same client, then allows a new call after completion", async () => {
     let resolveFirst!: (value: unknown) => void;
     let resolveSecond!: (value: unknown) => void;
+    let resolveThird!: (value: unknown) => void;
     const request = vi
       .fn()
       .mockImplementationOnce(() => new Promise((done) => { resolveFirst = done; }))
-      .mockImplementationOnce(() => new Promise((done) => { resolveSecond = done; }));
+      .mockImplementationOnce(() => new Promise((done) => { resolveSecond = done; }))
+      .mockImplementationOnce(() => new Promise((done) => { resolveThird = done; }));
     const client = { request } as unknown as RpcClient;
     const { result } = renderHook(() =>
       useSessionState({
@@ -95,32 +97,209 @@ describe("useSessionState view anchors", () => {
       }),
     );
 
+    const g1 = [{ workspace: "/a", exists: true, threads: [] }];
+    const g2 = [{ workspace: "/b", exists: true, threads: [] }];
     let p1!: Promise<unknown>;
     let p2!: Promise<unknown>;
     act(() => {
       p1 = result.current.refreshThreads();
       p2 = result.current.refreshThreads();
     });
-    // 发起端写 RPC 后的主动刷新与广播回来的 thread/listChanged 撞在一起时，只发一次 listAll。
+    // 发起端写 RPC 后的主动刷新与广播回来的 thread/listChanged 撞在一起时，只发一次 listAll；
+    // 第二次调用不立即并发发请求，而是等第一次落定后由尾随重拉解析。
     expect(request).toHaveBeenCalledTimes(1);
-    expect(p1).toBe(p2);
+    expect(p1).not.toBe(p2);
 
     await act(async () => {
-      resolveFirst({ groups: [{ workspace: "/a", exists: true, threads: [] }], pinned: [] });
-      await Promise.all([p1, p2]);
+      resolveFirst({ groups: g1, pinned: [] });
+      await p1;
     });
 
-    // 上一轮完成后，新的刷新必须正常发出第二次请求。
+    // 第一次落定后立即补发唯一一次尾随重拉。
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+    let trailing: unknown;
+    await act(async () => {
+      resolveSecond({ groups: g2, pinned: [] });
+      trailing = await p2;
+    });
+    expect(trailing).toEqual(g2);
+    expect(result.current.groups).toEqual(g2);
+
+    // 上一轮完成后，新的刷新必须正常发出第三次请求。
     let p3!: Promise<unknown>;
     act(() => {
       p3 = result.current.refreshThreads();
     });
-    expect(request).toHaveBeenCalledTimes(2);
+    expect(request).toHaveBeenCalledTimes(3);
     await act(async () => {
-      resolveSecond({ groups: [{ workspace: "/b", exists: true, threads: [] }], pinned: [] });
+      resolveThird({ groups: [{ workspace: "/c", exists: true, threads: [] }], pinned: [] });
       await p3;
     });
-    expect(result.current.groups).toEqual([{ workspace: "/b", exists: true, threads: [] }]);
+    expect(result.current.groups).toEqual([{ workspace: "/c", exists: true, threads: [] }]);
+  });
+});
+
+describe("useSessionState refreshThreads trailing rerun", () => {
+  type Deferred<T> = { promise: Promise<T>; resolve: (v: T) => void };
+  const defer = <T,>(): Deferred<T> => {
+    let resolve!: (v: T) => void;
+    const promise = new Promise<T>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  };
+
+  const makeThread = (threadId: string) => ({
+    thread_id: threadId,
+    cwd: "/srv/proj",
+    model: "m",
+    created_at: 1,
+    updated_at: 1,
+  });
+
+  const listAllResponse = (ids: string[], etag: string) => ({
+    groups: [
+      {
+        workspace: "/srv/proj",
+        exists: true,
+        threads: ids.map(makeThread),
+      },
+    ],
+    pinned: [],
+    etag,
+  });
+
+  const mountWithRemote = (
+    getRemote: () => RpcClient | null,
+    store = new ThreadStore(),
+  ) => {
+    const { result } = renderHook(() =>
+      useSessionState({
+        rpc: () => null,
+        getClient: (slot) =>
+          slot === ("srv-1" as string) ? getRemote() : null,
+        activeSlot: "local",
+        store,
+        setCurrentError: vi.fn(),
+        railStore: new SubagentRailStore(),
+        initialListCache: null,
+        pairingVersion: 0,
+      }),
+    );
+    return result;
+  };
+
+  it("schedules a trailing thread/listAll when refreshThreads is called while one is in flight", async () => {
+    const calls: Array<Deferred<unknown>> = [];
+    const remoteClient = {
+      request: vi.fn((method: string) => {
+        if (method === "thread/listAll") {
+          const d = defer<unknown>();
+          calls.push(d);
+          return d.promise;
+        }
+        return Promise.resolve({});
+      }),
+    } as unknown as RpcClient;
+
+    const result = mountWithRemote(() => remoteClient);
+    const p1 = result.current.refreshThreads("srv-1");
+    expect(calls).toHaveLength(1);
+
+    // 在飞期间连续触发两次刷新（模拟 newThread 的 listAll 未回时 turn/start 又触发刷新）。
+    const p2 = result.current.refreshThreads("srv-1");
+    const p3 = result.current.refreshThreads("srv-1");
+    // 1 次在飞 + 2 次重叠调用合并为 1 次在飞请求，不并发打出多条 RPC。
+    expect(calls).toHaveLength(1);
+
+    // 第一次返回旧顺序 [t-old, t-spoken]。
+    await act(async () => {
+      calls[0].resolve(listAllResponse(["t-old", "t-spoken"], "v1:aaaaaaaaaaaaaaaa"));
+      await p1;
+    });
+
+    // 应立即触发唯一一次尾随请求。
+    await waitFor(() => expect(calls).toHaveLength(2));
+
+    // 尾随请求返回 mark_input 后的新顺序 [t-spoken, t-old]。
+    let results: Array<unknown> = [];
+    await act(async () => {
+      calls[1].resolve(listAllResponse(["t-spoken", "t-old"], "v1:bbbbbbbbbbbbbbbb"));
+      results = await Promise.all([p2, p3]);
+    });
+    const ids = (res: unknown) =>
+      (res as Array<{ threads: Array<{ thread_id: string }> }>)[0].threads.map(
+        (t) => t.thread_id,
+      );
+    expect(ids(results[0])).toEqual(["t-spoken", "t-old"]);
+    expect(ids(results[1])).toEqual(["t-spoken", "t-old"]);
+    expect(calls).toHaveLength(2);
+    // 按槽位只读 ref 暴露尾随结果，供通知路由判断未知会话。
+    expect(
+      result.current.groupsBySlotRef.current["srv-1"]?.[0].threads.map(
+        (t) => t.thread_id,
+      ),
+    ).toEqual(["t-spoken", "t-old"]);
+    expect(result.current.pinnedBySlotRef.current["srv-1"]).toEqual([]);
+  });
+
+  it("resolves the follow-up to null without sending a stale request when the slot client changed", async () => {
+    const firstCall = defer<unknown>();
+    const request = vi.fn((method: string) => {
+      if (method === "thread/listAll") return firstCall.promise;
+      return Promise.resolve({});
+    });
+    const clientA = { request } as unknown as RpcClient;
+    const clientB = { request: vi.fn(() => Promise.resolve({})) } as unknown as RpcClient;
+    let remote: RpcClient | null = clientA;
+
+    const result = mountWithRemote(() => remote);
+    const p1 = result.current.refreshThreads("srv-1");
+    const p2 = result.current.refreshThreads("srv-1");
+    expect(request).toHaveBeenCalledTimes(1);
+
+    // 在飞期间客户端切换（或断开）：尾随重拉绝不能打到旧 client，也不能挂起 Promise。
+    remote = null;
+
+    let r1: unknown;
+    let r2: unknown;
+    await act(async () => {
+      firstCall.resolve(listAllResponse(["t-old", "t-spoken"], "v1:aaaaaaaaaaaaaaaa"));
+      [r1, r2] = await Promise.all([p1, p2]);
+    });
+    expect(r1).toBeNull();
+    expect(r2).toBeNull();
+    expect(request).toHaveBeenCalledTimes(1);
+    expect((clientB.request as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+  });
+
+  it("resolves the follow-up to null when the slot switches to a new client mid-flight", async () => {
+    const firstCall = defer<unknown>();
+    const requestA = vi.fn((method: string) => {
+      if (method === "thread/listAll") return firstCall.promise;
+      return Promise.resolve({});
+    });
+    const requestB = vi.fn(() => Promise.resolve(listAllResponse(["t-new"], "v1:cccccccccccccccc")));
+    const clientA = { request: requestA } as unknown as RpcClient;
+    const clientB = { request: requestB } as unknown as RpcClient;
+    let remote: RpcClient | null = clientA;
+
+    const result = mountWithRemote(() => remote);
+    const p1 = result.current.refreshThreads("srv-1");
+    const p2 = result.current.refreshThreads("srv-1");
+    remote = clientB;
+
+    let r1: unknown;
+    let r2: unknown;
+    await act(async () => {
+      firstCall.resolve(listAllResponse(["t-old"], "v1:aaaaaaaaaaaaaaaa"));
+      [r1, r2] = await Promise.all([p1, p2]);
+    });
+    expect(r1).toBeNull();
+    expect(r2).toBeNull();
+    expect(requestA).toHaveBeenCalledTimes(1);
+    // 切到新 client 后尾随重拉不再发旧请求，也不会擅自把新 client 的列表拉进来。
+    expect(requestB).not.toHaveBeenCalled();
   });
 });
 

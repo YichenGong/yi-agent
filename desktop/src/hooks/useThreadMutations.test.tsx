@@ -184,6 +184,38 @@ describe("useThreadMutations", () => {
     );
   });
 
+  it("newThread 在 thread/start 挂起期间切槽位后，仍按发包前的 targetSlot 刷新列表", async () => {
+    const store = new ThreadStore();
+    const activeSlotRef: { current: Slot } = { current: "srv-1" };
+    const deps = makeDeps({ store, activeSlotRef });
+    let resolveStart!: (value: unknown) => void;
+    requestSpy(deps).mockImplementationOnce(
+      () => new Promise((resolve) => { resolveStart = resolve; }),
+    );
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    let pending: Promise<string | null> | null = null;
+    await act(async () => {
+      pending = result.current.newThread("/srv/proj");
+      await Promise.resolve();
+    });
+    expect(requestSpy(deps)).toHaveBeenCalledWith(
+      "thread/start",
+      expect.objectContaining({ cwd: "/srv/proj" }),
+    );
+
+    // RPC 飞行期间用户切回本机：刷新必须仍指向发包时的远端槽位。
+    activeSlotRef.current = "local";
+    await act(async () => {
+      resolveStart({ thread_id: "t-new", cwd: "/srv/proj", model: "gpt-5" });
+      await pending;
+    });
+
+    expect(deps.sess.refreshThreads).toHaveBeenCalledWith("srv-1");
+    expect(deps.sess.refreshThreads).not.toHaveBeenCalledWith("local");
+    expect(deps.sess.refreshThreads).not.toHaveBeenCalledWith();
+  });
+
   it("newThread 请求失败时写错误位并返回 null", async () => {
     const deps = makeDeps();
     requestSpy(deps).mockRejectedValueOnce(new Error("boom"));

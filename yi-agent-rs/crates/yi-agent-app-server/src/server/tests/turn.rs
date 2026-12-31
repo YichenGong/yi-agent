@@ -5500,6 +5500,7 @@ async fn a_finished_turn_does_not_bump_last_input_at() {
 ///
 /// `turn/interject` 不开新轮、不发 `turn/started` 也不重推 `running`，前端只靠 `send` 成功分支重拉；
 /// 它——只有服务端这个写入点能让它参与排序。删掉本次落盘即红。
+/// 落盘成功后还必须广播 `thread/listChanged`，他端与后台槽位才能立刻感知排序变化。
 #[tokio::test(flavor = "multi_thread")]
 async fn interjecting_records_last_input_at() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -5549,10 +5550,24 @@ async fn interjecting_records_last_input_at() {
         .to_string(),
     )
     .await;
-    let accepted = read_response(&mut h, 821).await;
+    let mut list_changed = false;
+    let accepted = loop {
+        let v = h.read_value().await;
+        if v.get("method").and_then(|m| m.as_str()) == Some("thread/listChanged") {
+            list_changed = true;
+            continue;
+        }
+        if v.get("id") == Some(&serde_json::json!(821)) {
+            break v;
+        }
+    };
     assert!(
         accepted.get("error").is_none(),
         "the interjection must be accepted: {accepted}"
+    );
+    assert!(
+        list_changed,
+        "a successful interjection must broadcast thread/listChanged so every slot re-sorts"
     );
 
     let after = read_meta(dir.path(), &tid)["last_input_at"]

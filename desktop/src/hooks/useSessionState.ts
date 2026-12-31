@@ -158,6 +158,33 @@ export function useSessionState({
   const etagBySlotRef = useRef<Record<Slot, string | null>>({
     [LOCAL_SLOT]: initialListCache?.etag ?? null,
   });
+  // 每个槽位上正在飞的 `thread/listAll` 请求：single-flight + trailing rerun。
+  // 同一槽位并发到来时不并发打出多条 RPC，但记录 `rerunNeeded = true` 并在当前
+  // 请求落定后立即补发唯一一次尾随重拉，确保高 RTT（远端 SSH）下旧请求绝不会
+  // 吞掉 `mark_input` 或新通知之后的排序更新。
+  type InFlightRefreshEntry = {
+    client: RpcClient;
+    promise: Promise<WorkspaceGroup[] | null>;
+    rerunNeeded: boolean;
+    followUpPromise: Promise<WorkspaceGroup[] | null> | null;
+    resolveFollowUp: ((value: WorkspaceGroup[] | null) => void) | null;
+  };
+  const inFlightRefreshRef = useRef<
+    Record<Slot, InFlightRefreshEntry | undefined>
+  >({});
+  // 丢弃某槽位的在飞记录：若有等待尾随重拉的调用方，立即以 `null` 解析，
+  // 避免清理槽位/重配时挂起 Promise；同时关掉 `rerunNeeded`，防止已存在的
+  // 在飞请求落定后又对已清空的槽位发起尾随重拉。
+  const cancelInFlightRefresh = (slot: Slot) => {
+    const entry = inFlightRefreshRef.current[slot];
+    if (!entry) return;
+    delete inFlightRefreshRef.current[slot];
+    entry.rerunNeeded = false;
+    entry.followUpPromise = null;
+    const resolveFollowUp = entry.resolveFollowUp;
+    entry.resolveFollowUp = null;
+    resolveFollowUp?.(null);
+  };
   // `handshakeRecovery` 通过 `sess.listEtagRef.current` 读写**活动槽位**的 ETag。
   // 用一个带 getter/setter 的代理对象把访问落到活动槽位对应的表项上。
   const listEtagHolderRef = useRef<{ current: string | null } | null>(null);
@@ -279,7 +306,7 @@ export function useSessionState({
       return next;
     });
     delete etagBySlotRef.current[slot];
-    delete inFlightRefreshRef.current[slot];
+    cancelInFlightRefresh(slot);
     if (slot === activeSlotGetterRef.current()) {
       groupsRef.current = EMPTY_GROUPS;
       pinnedRef.current = EMPTY_PINNED;
@@ -314,7 +341,7 @@ export function useSessionState({
       if (key !== LOCAL_SLOT) delete etagBySlotRef.current[key];
     }
     for (const key of Object.keys(inFlightRefreshRef.current)) {
-      if (key !== LOCAL_SLOT) delete inFlightRefreshRef.current[key];
+      if (key !== LOCAL_SLOT) cancelInFlightRefresh(key);
     }
     if (activeSlotGetterRef.current() !== LOCAL_SLOT) {
       groupsRef.current = groupsBySlotRef.current[LOCAL_SLOT] ?? EMPTY_GROUPS;
@@ -351,6 +378,9 @@ export function useSessionState({
     groupsRef.current = EMPTY_GROUPS;
     pinnedRef.current = EMPTY_PINNED;
     etagBySlotRef.current = {};
+    for (const key of Object.keys(inFlightRefreshRef.current)) {
+      cancelInFlightRefresh(key);
+    }
     inFlightRefreshRef.current = {};
     setRunningSubagents(0);
     setWorkspaces([]);
@@ -462,24 +492,21 @@ export function useSessionState({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // 每个槽位上正在飞的 `thread/listAll` 请求（只合并并发中的请求，不跨客户端
-  // 或跨槽位复用）。发起端在写 RPC 返回后自己会调一次 `refreshThreads(slot)`，
-  // 紧接着服务端广播的 `thread/listChanged` 又会触发一次——两条撞在一起时直接
-  // 复用同一个在飞 promise，只发一次 RPC，同时避免后回来的旧响应覆盖新列表。
-  const inFlightRefreshRef = useRef<
-    Record<
-      Slot,
-      { client: RpcClient; promise: Promise<WorkspaceGroup[] | null> } | undefined
-    >
-  >({});
-
   const refreshThreads = (slot?: Slot): Promise<WorkspaceGroup[] | null> => {
     const targetSlot = slot ?? resolveActiveSlot();
     const c = getClientForSlot(targetSlot);
     if (!c) return Promise.resolve(null);
     const inFlight = inFlightRefreshRef.current[targetSlot];
     if (inFlight?.client === c) {
-      return inFlight.promise;
+      inFlight.rerunNeeded = true;
+      if (inFlight.followUpPromise === null) {
+        inFlight.followUpPromise = new Promise<WorkspaceGroup[] | null>(
+          (resolve) => {
+            inFlight.resolveFollowUp = resolve;
+          },
+        );
+      }
+      return inFlight.followUpPromise;
     }
     const promise = (async (): Promise<WorkspaceGroup[] | null> => {
       try {
@@ -537,11 +564,28 @@ export function useSessionState({
         return null;
       }
     })();
-    const entry = { client: c, promise };
+    const entry: InFlightRefreshEntry = {
+      client: c,
+      promise,
+      rerunNeeded: false,
+      followUpPromise: null,
+      resolveFollowUp: null,
+    };
     inFlightRefreshRef.current[targetSlot] = entry;
     void promise.finally(() => {
       if (inFlightRefreshRef.current[targetSlot] === entry) {
         delete inFlightRefreshRef.current[targetSlot];
+      }
+      if (entry.rerunNeeded) {
+        const resolveFollowUp = entry.resolveFollowUp;
+        if (getClientForSlot(targetSlot) === c) {
+          void refreshThreads(targetSlot).then(
+            (next) => resolveFollowUp?.(next),
+            () => resolveFollowUp?.(null),
+          );
+        } else {
+          resolveFollowUp?.(null);
+        }
       }
     });
     return promise;
@@ -707,6 +751,10 @@ export function useSessionState({
     currentIdRef,
     groupsRef,
     pinnedRef,
+    // 按槽位只读 ref：通知路由在 `ownsThreadView` 之前判断非活动槽位的
+    // `thread/started` 是否为未知会话，需要读该槽位自己的列表而非活动视图。
+    groupsBySlotRef,
+    pinnedBySlotRef,
     // 最近一次全量 listAll 的 ETag（活动槽位）。App 的握手恢复
     // （`handshakeRecovery`）要读它做条件请求，故随 hook 一并返回。
     listEtagRef,

@@ -448,6 +448,48 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
           void sess.refreshThreads(slot);
           return;
         }
+        // 统一多槽位侧栏：远端工作区与本机工作区同时可见。起轮（更新 last_input_at）、
+        // 远端新建会话、回合收尾都属于「该槽位列表顺序/摘要变化」，必须在
+        // `ownsThreadView` 之前按来源 `slot` 刷新，但**不**提前 return——非活动槽位
+        // 随后仍会被 `ownsThreadView` 拦下，绝不把内容/状态写入当前活动视图。
+        if (n.method === "thread/status/updated" && n.params.status === "running") {
+          // 起轮即重拉：**所有**客户端都会收到这条帧（`Delivery::List`），
+          // 而侧栏顺序的键是「用户最后一次输入」，起轮正是它变化的时刻。
+          //
+          // 不只是「未知 thread」才重拉：看板/远端起轮时 `turn/started`
+          // 按订阅过滤（`Delivery::Content`），只有这条帧能全端覆盖；也刻意不在
+          // `turn/started` 上重复触发（否则一次发送并发打出多余请求，且绝不能在
+          // `turn/started` 上提前 return 跳过 `store.applyNotification`）。
+          // `thread/listAll` 走 `ThreadMetaCache`（按 mtime+len 命中），代价可接受。
+          void sess.refreshThreads(slot);
+        } else if (n.method === "thread/started") {
+          // 另一台设备新建了会话：`thread/start` 只广播 `thread/started`（列表层
+          // 恒推），帧里的会话本端却从没见过。此时必须重拉列表，否则手机侧栏要等
+          // 那条会话跑完一轮（`turn/completed`）才可能长出这一行。
+          //
+          // 已知会话（`thread/resume` 重新广播、或本端自己刚建的）不重复拉，否则
+          // 每次切回会话都白拉一份列表。判据按来源槽位自己的 groups / pinned：
+          // 旧单测未注入 `groupsBySlotRef` 时，仅在活动槽位回退 `groupsRef`。
+          //
+          // **不提前 return**：活动槽位这一帧还要交给 `store.applyNotification`
+          // 写入标题/模型等信息并重渲染；非活动槽位由 `ownsThreadView` 拦下。
+          const slotGroups =
+            sess.groupsBySlotRef?.current[slot] ??
+            (slot === activeSlotRef.current ? sess.groupsRef.current : []);
+          const slotPinned =
+            sess.pinnedBySlotRef?.current[slot] ??
+            (slot === activeSlotRef.current ? sess.pinnedRef.current : []);
+          const known =
+            slotGroups.some((g) =>
+              g.threads.some((t) => t.thread_id === n.params.thread_id),
+            ) ||
+            slotPinned.some((t) => t.thread_id === n.params.thread_id);
+          if (!known) {
+            void sess.refreshThreads(slot);
+          }
+        } else if (n.method === "turn/completed") {
+          void sess.refreshThreads(slot);
+        }
         // 非活动槽位（别的远端项目、或本地而用户正看远端）的通知**不写**本视图。
         //
         // spec §4.6 判据 17：A 项目跑一个多步任务时，B 项目的会话视图里不得
@@ -627,38 +669,6 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
           deps.onHistoryReady?.(client, n.params.thread_id, n.params.request_token);
           return;
         }
-        if (n.method === "thread/status/updated" && n.params.status === "running") {
-          // 起轮即重拉：**所有**客户端都会收到这条帧（`Delivery::List`），
-          // 而侧栏顺序的键是「用户最后一次输入」，起轮正是它变化的时刻。
-          //
-          // 不只是「未知 thread」才重拉：看板/远端起轮时 `turn/started`
-          // 按订阅过滤（`Delivery::Content`），只有这条帧能全端覆盖；也刻意不在
-          // `turn/started` 上重复触发（否则一次发送并发打出多余请求，且绝不能在
-          // `turn/started` 上提前 return 跳过 `store.applyNotification`）。
-          // `thread/listAll` 走 `ThreadMetaCache`（按 mtime+len 命中），代价可接受。
-          void sess.refreshThreads();
-        }
-        // 另一台设备新建了会话：`thread/start` 只广播 `thread/started`（列表层
-        // 恒推），帧里的会话本端却从没见过。此时必须重拉列表，否则手机侧栏要等
-        // 那条会话跑完一轮（`turn/completed`）才可能长出这一行。
-        //
-        // 已知会话（`thread/resume` 重新广播、或本端自己刚建的）不重复拉，否则
-        // 每次切回会话都白拉一份列表。判据与上面 `thread/status/updated` 那条
-        // 一致：groups 或 pinned 里出现过就算已知。
-        //
-        // **不提前 return**：这一帧还要交给 `store.applyNotification` 写入标题/
-        // 模型等信息并重渲染，与 `thread/status/updated(running)` 的处理方式一致。
-        if (
-          n.method === "thread/started" &&
-          !sess.groupsRef.current.some((g) =>
-            g.threads.some((t) => t.thread_id === n.params.thread_id),
-          ) &&
-          !sess.pinnedRef.current.some(
-            (t) => t.thread_id === n.params.thread_id,
-          )
-        ) {
-          void sess.refreshThreads();
-        }
         // 全局 subagent 运行数：`thread/listAll` 只给冷启/切换槽位时的快照，
         // 真正的持续更新来自这条 `Delivery::List` 帧（任何端起停 subagent 都会推）。
         // 放在槽位归属判定之后：显示的计数属于**当前活动环境**，别台的帧不能覆盖它。
@@ -813,7 +823,6 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
         ) {
           schedulePersist(n.params.thread_id);
         }
-        if (n.method === "turn/completed") void sess.refreshThreads();
       });
       client.onApproval((r) => {
         // 审批是 FIFO 屏障：先把该连接上排队的流式帧同步排空，再登记审批，

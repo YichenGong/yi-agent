@@ -9,9 +9,9 @@
 
 use serde_json::json;
 
-use crate::protocol::{RequestEnvelope, RequestId, RpcError, TurnInterjectResult};
+use crate::protocol::{Notification, RequestEnvelope, RequestId, RpcError, TurnInterjectResult};
 use crate::rpc::{AppState, Flow};
-use crate::server::{require_thread_id, start_turn_core, store_lookup};
+use crate::server::{require_thread_id, start_turn_core, store_lookup, write_notification};
 use crate::session::InterjectionRequest;
 
 /// 处理本域的一个 RPC 请求。
@@ -231,12 +231,23 @@ pub(crate) async fn handle(
             // 中途追加也是「用户输入」：让这条会话立刻排到侧栏最前。
             //
             // 这条路径**不发 `turn/started`**（不开新轮，只是往在途回合里追加），
-            // 故前端那两处刷新触发都覆盖不到它——排序信号只能由服务端在这里落盘。
+            // 故前端那两处刷新触发都覆盖不到它——排序信号只能由服务端在这里落盘，
+            // 并在成功后广播 `thread/listChanged`，让其他端/后台槽位也立刻重拉列表。
             // 失败不写：`send` 已经失败说明 driver 不在了，这一句没有送达。
-            if let Some(session) = state.threads.get(&thread_id)
-                && let Err(e) = session.store.mark_input(&thread_id)
-            {
-                eprintln!("[app-server] failed to record last_input_at for {thread_id}: {e}");
+            let mut input_marked = false;
+            if let Some(session) = state.threads.get(&thread_id) {
+                match session.store.mark_input(&thread_id) {
+                    Ok(Some(_)) => input_marked = true,
+                    Ok(None) => {}
+                    Err(e) => {
+                        eprintln!(
+                            "[app-server] failed to record last_input_at for {thread_id}: {e}"
+                        );
+                    }
+                }
+            }
+            if input_marked {
+                let _ = write_notification(state.hub, &Notification::ListChanged {}).await;
             }
             state
                 .ok(

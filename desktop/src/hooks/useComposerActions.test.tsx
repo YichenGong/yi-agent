@@ -133,6 +133,61 @@ describe("useComposerActions", () => {
     expect(deps.sess.refreshThreads).toHaveBeenCalled();
   });
 
+  it("send 在 RPC 挂起期间切槽位后，仍按发包前的 targetSlot 刷新列表", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    const activeSlotRef: { current: Slot } = { current: "srv-1" };
+    const deps = makeDeps({ store, activeSlotRef });
+    const pending = deferred<unknown>();
+    requestSpy(deps).mockImplementationOnce(() => pending.promise);
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    let sendPromise: Promise<boolean> | null = null;
+    await act(async () => {
+      sendPromise = result.current.send("hello");
+      await Promise.resolve();
+    });
+    expect(requestSpy(deps)).toHaveBeenCalledWith("turn/start", expect.anything());
+
+    // RPC 飞行期间用户切回本机：刷新必须仍指向发包时的远端槽位。
+    activeSlotRef.current = "local";
+    await act(async () => {
+      pending.resolve({});
+      await sendPromise;
+    });
+
+    expect(deps.sess.refreshThreads).toHaveBeenCalledWith("srv-1");
+    expect(deps.sess.refreshThreads).not.toHaveBeenCalledWith("local");
+    expect(deps.sess.refreshThreads).not.toHaveBeenCalledWith();
+  });
+
+  it("/fork 在 RPC 挂起期间切槽位后，仍按发包前的 targetSlot 刷新列表", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    const activeSlotRef: { current: Slot } = { current: "srv-1" };
+    const deps = makeDeps({ store, activeSlotRef });
+    const pending = deferred<unknown>();
+    requestSpy(deps).mockImplementationOnce(() => pending.promise);
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    let commandPromise: Promise<boolean> | null = null;
+    await act(async () => {
+      commandPromise = result.current.onSlashCommand("fork", null);
+      await Promise.resolve();
+    });
+    expect(requestSpy(deps)).toHaveBeenCalledWith("thread/fork", { threadId: "t1" });
+
+    activeSlotRef.current = "local";
+    await act(async () => {
+      pending.resolve({ thread_id: "t-fork" });
+      await commandPromise;
+    });
+
+    expect(deps.sess.refreshThreads).toHaveBeenCalledWith("srv-1");
+    expect(deps.sess.refreshThreads).not.toHaveBeenCalledWith("local");
+    expect(deps.sess.refreshThreads).not.toHaveBeenCalledWith();
+  });
+
   it("send 在运行中且无附件时发 turn/interject", async () => {
     const store = new ThreadStore();
     seedIdle(store);
