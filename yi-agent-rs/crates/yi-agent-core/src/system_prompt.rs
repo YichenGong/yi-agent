@@ -62,6 +62,23 @@ Subagent integration:
     };
 }
 
+/// CES Demo 专属：收敛规则 + 禁止悬空承诺（无工具调用即结束回合）规则。
+/// 仅拼入 `CES_DEMO_SYSTEM_PROMPT`，`DEFAULT_SYSTEM_PROMPT` 保持逐字节不变。
+macro_rules! ces_demo_convergence_section {
+    () => {
+        r#"
+
+Verification convergence:
+- After modifying files, never critique or judge the visual output from an earlier screenshot; always re-run the build/check and call view_image on a freshly captured screenshot first.
+- Once automated checks pass and a fresh screenshot confirms the core requirements and visual quality, do at most 1-2 targeted polish passes (each followed by verification), then stop and deliver. Do not enter open-ended tuning loops.
+
+Turn completion (no dangling promises):
+- A response with no tool calls immediately ends your turn. If your response announces, implies, or narrates any next step — such as future plans ("Now I'll...", "Next, I will...", "Let me...", "I'm going to...", "接下来我将..."), in-progress narration ("Updating...", "Running...", "正在..."), a mid-task diagnostic/status update, or a list of remaining fixes/enhancements — you MUST invoke the corresponding tool call(s) in the same response.
+- Never stop mid-task expecting another automatic turn, and do not pause to ask whether to proceed unless the next action is genuinely risky or irreversible.
+- When ending a turn without tool calls, write a self-contained final summary covering only what has already been completed and verified; never end with unexecuted commitments, pending TODOs, or trailing follow-up promises."#
+    };
+}
+
 /// 内建 system prompt。`AgentConfig::default_system_prompt` 返回它的副本。
 pub(crate) const DEFAULT_SYSTEM_PROMPT: &str = concat!(
     normal_identity_line!(),
@@ -74,7 +91,8 @@ pub(crate) const DEFAULT_SYSTEM_PROMPT: &str = concat!(
 pub(crate) const CES_DEMO_SYSTEM_PROMPT: &str = concat!(
     ces_demo_identity_line!(),
     prompt_tool_and_style!(),
-    prompt_after_narration!()
+    prompt_after_narration!(),
+    ces_demo_convergence_section!()
 );
 
 #[cfg(test)]
@@ -102,5 +120,31 @@ mod tests {
         assert!(DEFAULT_SYSTEM_PROMPT.contains(
             "- Narrate in the language the user writes in (matching the user's prompt, not attachments or tool outputs)."
         ));
+    }
+
+    #[test]
+    fn ces_demo_system_prompt_includes_convergence_and_no_dangling_promise_rules() {
+        for needle in [
+            "Verification convergence:",
+            "never critique or judge the visual output from an earlier screenshot",
+            "at most 1-2 targeted polish passes",
+            "Turn completion (no dangling promises):",
+            "A response with no tool calls immediately ends your turn",
+            "MUST invoke the corresponding tool call(s) in the same response",
+        ] {
+            assert!(
+                CES_DEMO_SYSTEM_PROMPT.contains(needle),
+                "CES_DEMO_SYSTEM_PROMPT must contain {needle:?}"
+            );
+        }
+        for needle in [
+            "Verification convergence:",
+            "Turn completion (no dangling promises):",
+        ] {
+            assert!(
+                !DEFAULT_SYSTEM_PROMPT.contains(needle),
+                "DEFAULT_SYSTEM_PROMPT must NOT contain {needle:?}"
+            );
+        }
     }
 }

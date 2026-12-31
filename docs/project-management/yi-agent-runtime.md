@@ -1,5 +1,11 @@
 # yi-agent-runtime（共享运行时）
 
+## CES Demo 防死循环与悬垂 EndTurn 闸门注入（spec 2026-12-31-ces-demo-anti-loop-and-dangling-endturn-design）
+
+设计见 [CES Demo Anti-Loop & Dangling EndTurn Mitigation Design](../superpowers/specs/2026-12-31-ces-demo-anti-loop-and-dangling-endturn-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-31-ces-demo-anti-loop-and-dangling-endturn.md)。runtime 侧只负责把进程级 CES Demo 开关实时注入 `AgentConfig`，core 侧逻辑见 [yi-agent-core](./yi-agent-core.md) 同一 spec。
+
+- [x] **`build_agent_config` 注入 `CesDemoModeGate`** — `crates/yi-agent-runtime/src/bootstrap.rs:500` 注入 `Some(yi_agent_core::CesDemoModeGate::new(crate::ces_demo_gate::is_process_ces_demo_enabled))`，与 `stream_resilience_gate` 同构；运行期切换设置下一轮立即生效，不重建会话。判据：`cargo nextest run --all-features -p yi-agent-runtime -E 'test(bootstrap_agent_config_wires_ces_demo_mode_gate_to_process_switch)'`（1 passed，含 `CesDemoGateGuard` 热翻转）— [spec](../superpowers/specs/2026-12-31-ces-demo-anti-loop-and-dangling-endturn-design.md) §3.1 · [plan](../superpowers/plans/2026-12-31-ces-demo-anti-loop-and-dangling-endturn.md) Task 4
+
 ## CLI `--system-prompt` 替换语义与 `--append-system-prompt`（spec 2026-12-28-cli-system-prompt-replace-and-append-design）
 
 设计见 [CLI `--system-prompt` 替换语义修正与 `--append-system-prompt` 设计](../superpowers/specs/2026-12-28-cli-system-prompt-replace-and-append-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-28-cli-system-prompt-replace-and-append.md)。非 naked 组合顺序固定为 `base (system_prompt 或 DEFAULT_SYSTEM_PROMPT)` → 可选 `\n\nUser-provided instructions:\n<append>` → `AGENTS.md` → `## Environment` → `Current date` → skills catalog → `role_prompt` → `side_system_prompt`；不新增 `settings.json` 持久化设置键（`FIELDS` schema）也不改 Desktop UI，`append_system_prompt` 作为会话级字段随 `RuntimeConfig` 传递。
