@@ -9,7 +9,7 @@
 //! 不变。桌面端按 `path` 走 `image/read` 读回原图渲染，所以缩小或替换模型侧的
 //! base64 对界面零影响。
 
-use crate::message::{ContentBlock, ImageSource, Message};
+use crate::message::{ContentBlock, ImageSource, Message, Role};
 
 /// 投影阈值。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -425,6 +425,106 @@ fn image_path_at(messages: &[Message], occurrence: &ImageOccurrence) -> Option<S
         ContentBlock::Image { path, .. } => path.clone(),
         _ => None,
     }
+}
+
+/// 过期截图占位文字的后半句（带 path 与不带 path 共用）。
+const STALE_SCREENSHOT_REASON: &str = "files were modified after this image was captured. Do not critique or infer the current visual state from it; re-run build/verification and call view_image on a freshly captured screenshot first.";
+
+/// 过期工具截图的占位文字。带 `path` 时点名文件，便于模型重新截图。
+fn stale_screenshot_placeholder(path: Option<&str>) -> String {
+    match path {
+        Some(path) => format!("[Stale screenshot omitted: {path} — {STALE_SCREENSHOT_REASON}]"),
+        None => format!("[Stale screenshot omitted — {STALE_SCREENSHOT_REASON}]"),
+    }
+}
+
+/// 会改动文件的工具。只有它们的成功返回才让先前截的图「过期」。
+fn is_file_mutating_tool(name: &str) -> bool {
+    matches!(name, "write" | "edit")
+}
+
+/// 把最新一次成功文件改动（`write`/`edit`）之前的 `Role::Tool` 截图换成
+/// 明确的「过期截图」占位文字。
+///
+/// 为什么需要它：模型看完截图后用 `edit` 改文件，旧截图仍作为工具返回留在
+/// 历史里（OpenAI 线格式会把它发成裸的 `role: "user"` 图片消息），模型于是
+/// 反复对着**改动前**的画面做判断，陷入盲改超时循环。换掉旧图等于强制它在
+/// 评论视觉状态前先重新截图。
+///
+/// 边界（与 spec §3.2 一致）：
+/// - 只看 `Role::Tool` 的 `ToolResult` 里的图片；`Role::User` 上传的参考图
+///   **永不**替换。
+/// - 只有 `is_error == false` 的 `write`/`edit` 结果才算改动；失败的编辑没有
+///   改到文件，截图并未过期。
+/// - 改动**之后**拍的截图不受影响。
+///
+/// 返回被替换的图片数。就地修改（调用方传的应是待发送的副本）。
+pub fn evict_stale_tool_images(messages: &mut [Message]) -> usize {
+    // tool_use_id -> 发起该调用的 assistant 消息下标。下标用于确认结果确实
+    // 发生在其后（历史被裁剪时可能出现孤立 result）。
+    let mut mutating_uses: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
+    for (index, message) in messages.iter().enumerate() {
+        if message.role != Role::Assistant {
+            continue;
+        }
+        for block in &message.content {
+            if let ContentBlock::ToolUse { id, name, .. } = block
+                && is_file_mutating_tool(name)
+            {
+                mutating_uses.insert(id.as_str(), index);
+            }
+        }
+    }
+    if mutating_uses.is_empty() {
+        return 0;
+    }
+
+    // 最新一次**成功**改动的 tool_result 所在消息下标。
+    let mut last_mutation_idx: Option<usize> = None;
+    for (index, message) in messages.iter().enumerate() {
+        if message.role != Role::Tool {
+            continue;
+        }
+        for block in &message.content {
+            if let ContentBlock::ToolResult {
+                tool_use_id,
+                is_error: false,
+                ..
+            } = block
+                && let Some(use_index) = mutating_uses.get(tool_use_id.as_str())
+                && index > *use_index
+            {
+                last_mutation_idx = Some(index);
+            }
+        }
+    }
+    let Some(last_mutation_idx) = last_mutation_idx else {
+        return 0;
+    };
+
+    let mut evicted = 0usize;
+    for message in &mut messages[..last_mutation_idx] {
+        if message.role != Role::Tool {
+            continue;
+        }
+        for block in &mut message.content {
+            let ContentBlock::ToolResult { content, .. } = block else {
+                continue;
+            };
+            for inner in content.iter_mut() {
+                let label = match inner {
+                    ContentBlock::Image { path, .. } => {
+                        stale_screenshot_placeholder(path.as_deref())
+                    }
+                    _ => continue,
+                };
+                *inner = ContentBlock::Text(label);
+                evicted += 1;
+            }
+        }
+    }
+    evicted
 }
 
 #[cfg(test)]
@@ -1191,6 +1291,191 @@ mod tests {
             "body {} must converge to {}",
             projection.bytes_after,
             limits.hard_limit
+        );
+    }
+
+    // ---- 过期工具截图驱逐（evict_stale_tool_images）----
+
+    fn assistant_tool_use(id: &str, name: &str) -> Message {
+        Message::assistant(vec![ContentBlock::ToolUse {
+            id: id.to_string(),
+            name: name.to_string(),
+            input: serde_json::json!({}),
+        }])
+    }
+
+    fn tool_result_message(id: &str, is_error: bool, content: Vec<ContentBlock>) -> Message {
+        Message::tool_results(vec![ContentBlock::ToolResult {
+            tool_use_id: id.to_string(),
+            content,
+            is_error,
+        }])
+    }
+
+    /// 一条 `view_image` 往返：assistant 调用 + tool 返回（文字 + 图片）。
+    fn view_image_round_trip(id: &str, image_block: ContentBlock) -> Vec<Message> {
+        vec![
+            assistant_tool_use(id, "view_image"),
+            tool_result_message(
+                id,
+                false,
+                vec![ContentBlock::Text("viewed".to_string()), image_block],
+            ),
+        ]
+    }
+
+    /// 一条文件写入/编辑往返，`is_error` 控制成功与否。
+    fn mutation_round_trip(id: &str, name: &str, is_error: bool) -> Vec<Message> {
+        vec![
+            assistant_tool_use(id, name),
+            tool_result_message(
+                id,
+                is_error,
+                vec![ContentBlock::Text(format!("{name} done"))],
+            ),
+        ]
+    }
+
+    /// 消息树里还剩多少张 Base64 图片（顶层与 ToolResult 内层都计）。
+    fn image_total(messages: &[Message]) -> usize {
+        collect_images(messages).len()
+    }
+
+    #[test]
+    fn evict_stale_tool_images_noop_without_mutations() {
+        let mut messages = vec![Message::user("look")];
+        messages.extend(view_image_round_trip("v1", image("shot.png", 1_000)));
+        let before = messages.clone();
+
+        let evicted = evict_stale_tool_images(&mut messages);
+
+        assert_eq!(evicted, 0, "no write/edit → nothing is stale");
+        assert_eq!(messages, before, "the image must stay intact");
+        assert_eq!(image_total(&messages), 1);
+    }
+
+    #[test]
+    fn evict_stale_tool_images_evicts_after_write_and_edit() {
+        for name in ["write", "edit"] {
+            for path in [Some("shot.png"), None] {
+                let image_block = match path {
+                    Some(p) => image(p, 1_000),
+                    None => pathless_image(1_000),
+                };
+                let mut messages = vec![Message::user("look")];
+                messages.extend(view_image_round_trip("v1", image_block));
+                messages.extend(mutation_round_trip("m1", name, false));
+
+                let evicted = evict_stale_tool_images(&mut messages);
+
+                assert_eq!(evicted, 1, "{name} with path {path:?} must evict one image");
+                assert_eq!(image_total(&messages), 0, "the image block is gone");
+                let text = serde_json::to_string(&messages).unwrap();
+                assert!(
+                    text.contains("Stale screenshot omitted"),
+                    "placeholder wording missing: {text}"
+                );
+                if let Some(p) = path {
+                    assert!(
+                        text.contains(p),
+                        "placeholder must name the path {p}: {text}"
+                    );
+                }
+                assert!(
+                    matches!(messages[2].content[0], ContentBlock::ToolResult { .. }),
+                    "message shape preserved"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn evict_stale_tool_images_ignores_failed_mutation() {
+        let mut messages = vec![Message::user("look")];
+        messages.extend(view_image_round_trip("v1", image("shot.png", 1_000)));
+        messages.extend(mutation_round_trip("m1", "edit", true));
+
+        let evicted = evict_stale_tool_images(&mut messages);
+
+        assert_eq!(evicted, 0, "a failed edit did not change files");
+        assert_eq!(image_total(&messages), 1, "the image must stay");
+    }
+
+    #[test]
+    fn evict_stale_tool_images_keeps_fresh_screenshot_after_mutation() {
+        let mut messages = vec![Message::user("look")];
+        messages.extend(view_image_round_trip("v1", image("old.png", 1_000)));
+        messages.extend(mutation_round_trip("m1", "edit", false));
+        messages.extend(view_image_round_trip("v2", image("new.png", 2_000)));
+
+        let evicted = evict_stale_tool_images(&mut messages);
+
+        assert_eq!(evicted, 1, "only the pre-mutation screenshot is stale");
+        let sizes = collect_images(&messages)
+            .into_iter()
+            .map(|o| o.payload_len)
+            .collect::<Vec<_>>();
+        assert_eq!(sizes, vec![2_000], "the fresh screenshot survives");
+        let text = serde_json::to_string(&messages).unwrap();
+        assert!(text.contains("new.png"), "fresh path preserved: {text}");
+        assert!(
+            text.contains("Stale screenshot omitted"),
+            "old image replaced by placeholder: {text}"
+        );
+    }
+
+    #[test]
+    fn evict_stale_tool_images_never_evicts_user_uploaded_images() {
+        let mut user_message = Message::user("here is a reference");
+        user_message.content = vec![
+            ContentBlock::Text("here is a reference".to_string()),
+            image("reference.png", 1_000),
+        ];
+        let mut messages = vec![user_message];
+        messages.extend(mutation_round_trip("m1", "write", false));
+
+        let evicted = evict_stale_tool_images(&mut messages);
+
+        assert_eq!(evicted, 0, "user uploads are never stale tool output");
+        assert_eq!(image_total(&messages), 1, "the user image survives");
+        let text = serde_json::to_string(&messages).unwrap();
+        assert!(text.contains("reference.png"));
+        assert!(!text.contains("Stale screenshot omitted"));
+    }
+
+    #[test]
+    fn evict_stale_tool_images_frees_max_images_quota_for_user_image() {
+        let mut user_message = Message::user("reference");
+        user_message.content = vec![image("reference.png", 1_000)];
+        let mut messages = vec![user_message];
+        messages.extend(view_image_round_trip("v1", image("old.png", 2_000)));
+        messages.extend(mutation_round_trip("m1", "edit", false));
+
+        let evicted = evict_stale_tool_images(&mut messages);
+        assert_eq!(evicted, 1);
+
+        let limits = ProjectionLimits {
+            max_images: Some(1),
+            ..Default::default()
+        };
+        let projection = project_with(&messages, &limits, None);
+
+        assert_eq!(
+            projection.placeheld, 0,
+            "the only remaining image fits the quota"
+        );
+        assert_eq!(image_total(&projection.messages), 1);
+        let text = serde_json::to_string(&projection.messages).unwrap();
+        assert!(
+            text.contains("reference.png"),
+            "the user image must survive the count trim: {text}"
+        );
+        assert!(
+            matches!(
+                projection.messages[0].content[0],
+                ContentBlock::Image { .. }
+            ),
+            "user image kept as an image block"
         );
     }
 }
