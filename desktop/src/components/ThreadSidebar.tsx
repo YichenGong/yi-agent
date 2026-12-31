@@ -2713,7 +2713,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
           {searchVisible && searchBar}
         </>
       )}
-      <div ref={scrollRef} className="flex-1 overflow-y-auto">
+      <div ref={scrollRef} data-sidebar-scroller="" className="subtle-scrollbar flex-1 overflow-y-auto">
         {pullRefreshEnabled && <PullRefreshIndicator state={pullRefresh} />}
         {isMobile && (
           <>

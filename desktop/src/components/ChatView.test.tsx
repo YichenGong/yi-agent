@@ -4087,3 +4087,18 @@ describe("ChatView floating scroll-to-bottom button", () => {
     expect(scrollToSpy).not.toHaveBeenCalled();
   });
 });
+
+describe("ChatView subtle scrollbar", () => {
+  it("主会话转录滚动容器带有 subtle-scrollbar 且保留非 flex 块级与稳定滚动槽契约", () => {
+    const { container } = render(
+      <ChatView items={[]} threadId="t-scrollbar" />,
+    );
+    const scroller = getScroller(container);
+    expect(scroller).not.toBeNull();
+    expect(scroller.className).toContain("subtle-scrollbar");
+    expect(scroller.className).toContain("overflow-y-auto");
+    expect(scroller.className).toContain("md:[scrollbar-gutter:stable_both-edges]");
+    expect(scroller.classList.contains("flex")).toBe(false);
+    expect(scroller.classList.contains("flex-col")).toBe(false);
+  });
+});

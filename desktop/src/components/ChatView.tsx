@@ -2344,7 +2344,7 @@ export function ChatView({
         // 必须保持普通块级滚动容器（不加 flex / flex-col）：macOS WKWebView 对
         // `display: flex; flex-direction: column` + `scrollbar-gutter: stable both-edges`
         // 存在布局 bug，会把内层居中正文列往左多推 17px；竖向 flex 布局已由内层 content 承担。
-        className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-4 py-3 md:[scrollbar-gutter:stable_both-edges]"
+        className="subtle-scrollbar min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-4 py-3 md:[scrollbar-gutter:stable_both-edges]"
         onMouseUp={enableTextSelection ? handleTranscriptMouseUp : undefined}
       >
         {/* 居中限宽内容列：滚动容器本身铺满整列以保证滚动条贴右且两侧留白可滚，
