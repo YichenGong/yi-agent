@@ -10,6 +10,7 @@ import {
   setSubagentRoleModel,
   setThreadModel,
   setThreadReasoningEffort,
+  suggestCopyName,
   testModel,
   upsertModel,
 } from "./models";
@@ -313,5 +314,39 @@ describe("looksMissingV1", () => {
     for (const [label, provider, url, expected] of cases) {
       expect(looksMissingV1(provider, url), label).toBe(expected);
     }
+  });
+});
+
+describe("upsertModel.copy_key_from", () => {
+  it("passes copy_key_from when supplied and omits it when undefined", async () => {
+    const rpc = vi.fn().mockResolvedValue({ ok: true });
+    await upsertModel(rpc, {
+      name: "A-copy",
+      copy_key_from: "A",
+      provider: "anthropic",
+      api_url: "u",
+      model: "m",
+    });
+    expect(rpc).toHaveBeenCalledWith("model/upsert", {
+      name: "A-copy",
+      copy_key_from: "A",
+      provider: "anthropic",
+      api_url: "u",
+      model: "m",
+    });
+    expect(rpc.mock.calls[0][1]).not.toHaveProperty("api_key");
+  });
+});
+
+describe("suggestCopyName", () => {
+  it("appends -copy when unused", () => {
+    expect(suggestCopyName("Claude", ["Claude", "GPT"])).toBe("Claude-copy");
+  });
+
+  it("increments numeric suffix when -copy already exists", () => {
+    expect(suggestCopyName("Claude", ["Claude", "Claude-copy"])).toBe("Claude-copy-2");
+    expect(
+      suggestCopyName("Claude", new Set(["Claude", "Claude-copy", "Claude-copy-2"])),
+    ).toBe("Claude-copy-3");
   });
 });

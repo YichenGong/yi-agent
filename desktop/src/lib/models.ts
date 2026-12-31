@@ -110,6 +110,8 @@ export type ModelUpsertInput = {
   name: string;
   /** 重命名既有条目时的旧名；省略 = 按 `name` 匹配既有条目（或新增）。 */
   original_name?: string;
+  /** 新增条目时从已有条目继承明文 key（与 `original_name` 互斥）。 */
+  copy_key_from?: string;
   provider: "anthropic" | "openai";
   api_url: string;
   model: string;
@@ -143,6 +145,8 @@ export async function upsertModel(rpc: ModelRpc, input: ModelUpsertInput): Promi
   // 同样只在显式给出时才进参数：省略 = 按 `name` 匹配既有条目（或新增），
   // 显式给出 = 重命名该条目（宿主保留旧条目的 key）。
   if (input.original_name !== undefined) params.original_name = input.original_name;
+  // 复制已有条目的配置：宿主在锁内代拷明文 key，前端始终不持有明文。
+  if (input.copy_key_from !== undefined) params.copy_key_from = input.copy_key_from;
   // 同样只在显式给出时才进参数：省略 = 保留宿主里已有的声明。UI 未动这两个
   // 字段时（`undefined`），写入不携带它们，既有条目因此零改动。
   if (input.api_style !== undefined) params.api_style = input.api_style;
@@ -293,4 +297,22 @@ export function looksMissingV1(provider: string, apiUrl: string): boolean {
   const trimmed = apiUrl.trim();
   if (trimmed === "") return false;
   return !trimmed.replace(/\/+$/, "").endsWith("/v1");
+}
+
+/**
+ * 为复制已有模型生成不冲突的默认名称：优先 `<source>-copy`，冲突则依次尝试
+ * `<source>-copy-2`、`<source>-copy-3`…
+ */
+export function suggestCopyName(
+  sourceName: string,
+  existingNames: ReadonlySet<string> | readonly string[],
+): string {
+  const taken = existingNames instanceof Set ? existingNames : new Set(existingNames);
+  const base = `${sourceName}-copy`;
+  if (!taken.has(base)) return base;
+  let index = 2;
+  while (taken.has(`${base}-${index}`)) {
+    index += 1;
+  }
+  return `${base}-${index}`;
 }
