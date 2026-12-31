@@ -186,7 +186,7 @@ export function useDraftThreadLifecycle({
    * 进入新建会话草稿态（spec §2.1 / §3.1）。
    *
    * 共用导航收尾见 `focusDraftNavigation`。分四条路径：
-   * - 显式 `preferredCwd`（工作区右键「New thread here」/「+ 添加工作区」）：
+   * - 显式 `preferredCwd`（工作区右键「New thread here」）：
    *   清空暂存草稿与旧附件/引用，按指定工作区开空白草稿；
    * - 通用入口且已在草稿态：保留当前草稿与附件/引用，只做导航收尾；
    * - 通用入口且有暂存草稿：校验 `cwd`（已删除工作区回退到有效工作区），
@@ -306,6 +306,32 @@ export function useDraftThreadLifecycle({
     changeDraftWorkspace(cwd);
   };
 
+  /**
+   * 侧栏「添加工作区」或快捷键打开目录选定 `cwd` 后的草稿落位：
+   * - 当前已在草稿态：就地回填/切换 `cwd` 并记忆，完整保留正文、链接、附件、引用与草稿选项；
+   * - 当前不在草稿态，但有未绑定工作区（`cwd === null`）的暂存草稿：恢复该草稿并回填 `cwd`；
+   * - 其余场景（已有会话/看板/空态且无无目录暂存草稿）：记忆 `cwd` 并按既有路径进入该目录的空白草稿。
+   */
+  const adoptBrowsedWorkspace = (cwd: string): void => {
+    if (draftThreadRef.current !== null) {
+      changeDraftWorkspace(cwd);
+      focusDraftNavigation();
+      return;
+    }
+    const stashed = stashedDraftRef.current;
+    if (stashed !== null && stashed.cwd === null) {
+      stashedDraftRef.current = null;
+      patchNewThreadDefaults(activeSlotRef.current, { cwd });
+      const restored: DraftThread = { ...stashed, cwd };
+      draftThreadRef.current = restored;
+      setDraftThread(restored);
+      focusDraftNavigation();
+      return;
+    }
+    patchNewThreadDefaults(activeSlotRef.current, { cwd });
+    enterDraftThread(cwd);
+  };
+
   /** 记忆补丁：供 composer 草稿提交与切换时清理使用。 */
   const persistNewThreadDefaults = (patch: Parameters<typeof patchNewThreadDefaults>[1]): void => {
     patchNewThreadDefaults(activeSlotRef.current, patch);
@@ -329,6 +355,7 @@ export function useDraftThreadLifecycle({
     changeDraftEffort,
     browseDraftWorkspace,
     selectDraftWorkspace,
+    adoptBrowsedWorkspace,
     persistNewThreadDefaults,
     setKanbanProjectSafe,
   };
