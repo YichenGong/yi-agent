@@ -938,6 +938,25 @@ mark.search-hit[data-search-active="true"] {
   outline: 1px solid rgb(251 191 36);
 }
 
+/* 用户消息为蓝底白字（bg-blue-600），半透明琥珀在蓝底上偏暗，单独提升对比度。 */
+[data-user-bubble="true"] mark.search-hit {
+  background-color: rgb(251 191 36 / 0.55);
+  color: #1c1917;
+}
+
+[data-user-bubble="true"] mark.search-hit[data-search-active="true"] {
+  background-color: rgb(253 224 71 / 0.95);
+  color: #1c1917;
+  outline: 1.5px solid #fef08a;
+}
+
+/* 命中行内不存在 `<mark>`（如 redacted 思考块或 Markdown 语法字符命中）时的行级兜底提示。 */
+[data-search-active-row="true"] {
+  outline: 1.5px solid rgb(245 158 11 / 0.75);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
 /*
  * `/compact` 进行中卡片底部的不确定进度条。压缩时长由 provider 决定、无法预估，
  * 所以只有「还在动」这一个语义：一条窄条在轨道里循环扫过，不表示百分比。
