@@ -745,8 +745,6 @@ export const ThreadSidebar = memo(function ThreadSidebar({
         anchorId: string;
         anchorRowKind: "group" | "pinned";
         targetIds: string[];
-        /** 锚点会话所属槽位：菜单里的动作据此发给对应机器（见 `onRename` 等）。 */
-        slot: Slot;
       }
     | { kind: "groupBox"; ws: string; groupId: string }
     | null
@@ -928,7 +926,6 @@ export const ThreadSidebar = memo(function ThreadSidebar({
               anchorId: t.id,
               anchorRowKind: t.el.hasAttribute("data-pinned-row") ? "pinned" : "group",
               targetIds: [t.id],
-              slot: (t.el.dataset.threadSlot as Slot | undefined) ?? LOCAL_SLOT,
             }
           : t.kind === "child"
             ? { kind: "child", ws: t.ws }
@@ -1362,18 +1359,14 @@ export const ThreadSidebar = memo(function ThreadSidebar({
    * `anchorRowKind` 区分 Pinned 区与分组区：置顶且在组框里的会话会渲染两行，
    * 只在被点击的那一行上打开 Popover，避免叠出两份菜单。
    */
-  const openThreadMenu = (
-    clickedId: string,
-    anchorRowKind: "group" | "pinned",
-    slot: Slot,
-  ) => {
+  const openThreadMenu = (clickedId: string, anchorRowKind: "group" | "pinned") => {
     const { targetIds, clearSelection: clear } = resolveContextMenuTargets(
       clickedId,
       selected,
       visibleThreadIds,
     );
     if (clear) clearSelection();
-    setMenu({ kind: "thread", anchorId: clickedId, anchorRowKind, targetIds, slot });
+    setMenu({ kind: "thread", anchorId: clickedId, anchorRowKind, targetIds });
   };
 
   /** 当前会话菜单的目标集合解析结果；菜单没开时为 null。 */
@@ -1769,7 +1762,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
           // 桌面端打标签的入口：右键会话行打开与手机长按**同一份**菜单。
           e.preventDefault();
           if (editingId === thread.thread_id) return;
-          openThreadMenu(thread.thread_id, rowKind, threadSlot);
+          openThreadMenu(thread.thread_id, rowKind);
         }}
         tabIndex={0}
         aria-haspopup="menu"
@@ -1782,7 +1775,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
           if (isThreadMenuOpen) {
             setMenu(null);
           } else {
-            openThreadMenu(thread.thread_id, rowKind, threadSlot);
+            openThreadMenu(thread.thread_id, rowKind);
           }
         }}
         className={`group relative mx-1 flex items-center justify-between gap-1 rounded-lg ${indent} pr-2 py-2 text-[13px] transition-colors ${
@@ -2496,6 +2489,38 @@ export const ThreadSidebar = memo(function ThreadSidebar({
     [remoteEnabled, unifiedWorkspaces],
   );
 
+  // 乐观「已请求」标记只服务于「点了连接、状态事件还没回来」这一瞬间：
+  // 真实状态一旦离开 disconnected（连上 / 连接中 / 出错）就把它丢掉，
+  // 否则之后用户断开服务器会永远停在「正在连接」。
+  useEffect(() => {
+    setConnectRequested((prev) => {
+      if (prev.size === 0) return prev;
+      const next = new Set<string>();
+      let changed = false;
+      for (const key of prev) {
+        const ws = remoteNodes.find((w) => w.key === key);
+        if (ws && ws.connectionState === "disconnected") next.add(key);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [remoteNodes]);
+
+  /** 丢掉某台服务器上所有工作区的乐观「已请求」标记（断开服务器时调用）。 */
+  const clearConnectRequestedForServer = (serverId: Slot) => {
+    setConnectRequested((prev) => {
+      if (prev.size === 0) return prev;
+      const next = new Set<string>();
+      let changed = false;
+      for (const key of prev) {
+        const ws = remoteNodes.find((w) => w.key === key);
+        if (ws && ws.serverId === serverId) changed = true;
+        else next.add(key);
+      }
+      return changed ? next : prev;
+    });
+  };
+
   /**
    * 请求连接某台远程服务器并记下「已请求」（按 `ws.key`）。
    *
@@ -2665,6 +2690,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
                 data-remote-menu-disconnect=""
                 onClick={() => {
                   closeMenus();
+                  clearConnectRequestedForServer(ws.serverId);
                   onDisconnectRemoteServer?.(ws.serverId);
                 }}
                 className="block w-full px-3 py-1.5 text-left text-xs whitespace-nowrap text-fg hover:bg-raised"

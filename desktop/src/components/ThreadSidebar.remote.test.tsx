@@ -174,6 +174,38 @@ describe("ThreadSidebar remote workspaces", () => {
     expect(onConnectRemoteWorkspace).toHaveBeenCalledWith("gpu-1");
   });
 
+  it("clears the optimistic connecting row once the workspace leaves disconnected", () => {
+    const onConnectRemoteWorkspace = vi.fn();
+    saveExpandedWorkspaces(new Set([REMOTE_KEY]));
+    const base = props({
+      remoteEnabled: true,
+      unifiedWorkspaces: [remoteWorkspace({ connectionState: "disconnected" })],
+      environmentServers: [SERVER],
+      onConnectRemoteWorkspace,
+    });
+    const { container, rerender } = render(<ThreadSidebar {...base} />);
+
+    fireEvent.click(container.querySelector("[data-remote-connect]")!);
+    expect(container.querySelector('[data-remote-status-row="connecting"]')).not.toBeNull();
+
+    rerender(
+      <ThreadSidebar
+        {...base}
+        unifiedWorkspaces={[remoteWorkspace({ connectionState: "connected" })]}
+      />,
+    );
+    rerender(
+      <ThreadSidebar
+        {...base}
+        unifiedWorkspaces={[remoteWorkspace({ connectionState: "disconnected" })]}
+      />,
+    );
+
+    expect(container.querySelector('[data-remote-status-row="disconnected"]')).not.toBeNull();
+    expect(container.querySelector("[data-remote-connect]")).not.toBeNull();
+    expect(container.textContent).not.toContain("正在连接 构建机");
+  });
+
   it("shows installing stage text from status row", () => {
     const statuses: Record<string, StatusRow> = {
       "gpu-1": { status: "installing", stage: "download" },
