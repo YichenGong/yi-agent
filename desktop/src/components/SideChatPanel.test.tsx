@@ -91,6 +91,25 @@ describe("SideChatPanel", () => {
     expect(screen.queryByRole("button", { name: "关闭侧边聊天" })).toBeNull();
   });
 
+  it("anchors an empty bottom bar to the shared footer height token after the composer", () => {
+    const { container } = renderPanel();
+    const panel = screen.getByTestId("side-chat-panel");
+    const footer = container.querySelector<HTMLElement>("[data-side-chat-footer]");
+    expect(footer).not.toBeNull();
+    expect(footer!.parentElement).toBe(panel);
+    expect(panel.lastElementChild).toBe(footer);
+    expect(footer!.getAttribute("aria-hidden")).toBe("true");
+    expect(footer!.textContent).toBe("");
+
+    const tokens = footer!.className.split(/\s+/);
+    expect(tokens).toContain("h-[var(--app-footer-height)]");
+    expect(tokens).toContain("shrink-0");
+    expect(tokens).toContain("border-t");
+    expect(tokens).toContain("border-line");
+    expect(tokens).toContain("bg-panel");
+    expect(tokens).not.toContain("app-statusbar");
+  });
+
   it("only focuses the input when active is true", () => {
     const { rerender } = render(
       <SideChatPanel

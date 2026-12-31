@@ -16,6 +16,7 @@ import { createRoot } from "react-dom/client";
 import { ChatView } from "../../src/components/ChatView";
 import { MessageInput } from "../../src/components/MessageInput";
 import { SideChatPanel } from "../../src/components/SideChatPanel";
+import { StatusBar } from "../../src/components/StatusBar";
 import type { SideSession } from "../../src/hooks/useSideSession";
 import type { ImageReadCall } from "../../src/lib/useImageData";
 import type { Item, TextQuote } from "../../src/lib/protocol";
@@ -178,6 +179,37 @@ function Fixture() {
           setShowSide(false);
         });
       },
+      setTheme(theme: "dark" | "light"): void {
+        if (theme === "light") {
+          document.documentElement.dataset.theme = "light";
+        } else {
+          delete document.documentElement.dataset.theme;
+        }
+      },
+      footerAlignment(): {
+        statusBarTop: number;
+        statusBarHeight: number;
+        sideChatTop: number;
+        sideChatHeight: number;
+        deltaTop: number;
+        statusBarBg: string;
+        sideChatBg: string;
+      } | null {
+        const statusBar = document.querySelector<HTMLElement>(".app-statusbar");
+        const sideFooter = document.querySelector<HTMLElement>("[data-side-chat-footer]");
+        if (!statusBar || !sideFooter) return null;
+        const b = statusBar.getBoundingClientRect();
+        const s = sideFooter.getBoundingClientRect();
+        return {
+          statusBarTop: b.top,
+          statusBarHeight: b.height,
+          sideChatTop: s.top,
+          sideChatHeight: s.height,
+          deltaTop: Math.abs(b.top - s.top),
+          statusBarBg: getComputedStyle(statusBar).backgroundColor,
+          sideChatBg: getComputedStyle(sideFooter).backgroundColor,
+        };
+      },
     },
   });
 
@@ -245,20 +277,30 @@ function Fixture() {
               </div>
             </div>
           </div>
+          <StatusBar
+            cwd="/Users/you/Code/api-server"
+            status="connected"
+            totals={{ input: 12_400, output: 3_200, cacheRead: 48_000, cacheWrite: 0 }}
+            subagentTotals={{ input: 0, output: 0, cacheRead: 0 }}
+            subagentCount={0}
+            fallbackUsage={null}
+          />
         </div>
         {side !== null && (
-          <SideChatPanel
-            side={side}
-            phase="open"
-            pendingSideQuote={sideQuote}
-            quoteRevision={sideQuoteRevision}
-            onClearQuote={() => flushSync(() => setSideQuote(null))}
-            onSubmit={noopAsync}
-            onStop={noop}
-            onClose={() => flushSync(() => setShowSide(false))}
-            draft=""
-            onDraftChange={noop}
-          />
+          <aside className="relative flex min-h-0 w-[380px] shrink-0 flex-col border-l border-line bg-surface">
+            <SideChatPanel
+              side={side}
+              phase="open"
+              active={true}
+              pendingSideQuote={sideQuote}
+              quoteRevision={sideQuoteRevision}
+              onClearQuote={() => flushSync(() => setSideQuote(null))}
+              onSubmit={noopAsync}
+              onStop={noop}
+              draft=""
+              onDraftChange={noop}
+            />
+          </aside>
         )}
       </div>
     </div>

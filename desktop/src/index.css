@@ -122,7 +122,7 @@
   --scrollbar-thumb: rgb(255 255 255 / 0.14);
   --scrollbar-thumb-hover: rgb(255 255 255 / 0.26);
   --scrollbar-thumb-active: rgb(255 255 255 / 0.36);
-  /* 左右底栏（侧栏设置区与主区 StatusBar）共享高度，保证两侧 border-t 严格齐平。 */
+  /* 底部三栏（侧栏设置区、主区 StatusBar、侧边聊天底栏）共享高度，保证底栏 border-t 严格齐平。 */
   --app-footer-height: 41px;
   /*
    * Windows 原生字体栈（只在 html[data-platform="windows"] 下接管 Tailwind 的
