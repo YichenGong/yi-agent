@@ -18,6 +18,8 @@ import { SettingsRuntimeTab } from "./SettingsRuntimeTab";
 import { SettingsKanbanTab } from "./SettingsKanbanTab";
 import { SettingsTagsTab } from "./SettingsTagsTab";
 import { SettingsFlagsTab } from "./SettingsFlagsTab";
+import { SettingsPageContainer } from "./settings/SettingsPrimitives";
+import { CloseIcon, SettingsTabIcon } from "./settings/SettingsIcons";
 import { getDefaultTagNames, type TagId } from "../lib/threadTags";
 import { useAppServices } from "../contexts/AppServicesContext";
 import type { Language } from "../lib/language";
@@ -255,6 +257,8 @@ export function SettingsDialog({
     return true;
   });
   const [active, setActive] = useState<TabId>("general");
+  /** 桌面端头部栏里「设置 / ⟨分类⟩」的第二段；选中的 Tab 不在可见表里时留空。 */
+  const activeTab = visibleTabs.find((tab) => tab.id === active);
   const [phonePane, setPhonePane] = useState<"list" | "panel">("panel");
   /**
    * 「模型」Tab 当前预选的目标槽位。`initialModelsSlot` 只在本次打开时生效；
@@ -357,7 +361,14 @@ export function SettingsDialog({
         />
       }
       ariaLabel={tr("settings.dialog.title")}
-      panelClassName="settings-shell relative flex h-[70vh] w-[70vw] max-w-3xl overflow-hidden rounded-lg border border-line bg-panel text-fg shadow-2xl"
+      // 桌面端放宽到 86vw / max-w-4xl 并锁住纵向区间（min/max）：内容从 70vw 的
+      // 窄条里放出来，同时不会在超大屏上被拉成一条。`flex` 仍是**横向**：左栏与
+      // 内容并排（手机端的 `flex-direction: column` 由 `index.css` 的
+      // `[data-mobile="true"] .settings-shell` 给，这里不重复声明）。手机端也不套
+      // 这套尺寸——它是 `fixed inset-0` 的整屏页，`max-h` 会把高屏机型的高度截断。
+      panelClassName={`settings-shell relative flex overflow-hidden rounded-xl border border-line bg-panel text-fg shadow-2xl ${
+        isMobile ? "" : "h-[78vh] max-h-[760px] min-h-[520px] w-[86vw] max-w-4xl"
+      }`}
     >
       {/*
         桌面：左侧竖栏 tablist（`aria-orientation="vertical"` + roving tabIndex）。
@@ -369,7 +380,7 @@ export function SettingsDialog({
           role="tablist"
           aria-orientation="vertical"
           onKeyDown={onTablistKeyDown}
-          className="settings-nav flex w-40 shrink-0 flex-col border-r border-line bg-surface p-2"
+          className="settings-nav flex w-52 shrink-0 flex-col overflow-y-auto border-r border-line bg-panel-top/35 p-2.5"
         >
           {visibleTabs.map((t) => (
             <button
@@ -383,9 +394,10 @@ export function SettingsDialog({
               aria-controls={panelId(t.id)}
               tabIndex={t.id === active ? 0 : -1}
               onClick={() => setActive(t.id)}
-              className="rounded px-3 py-1.5 text-left text-sm text-fg-muted hover:bg-raised/50 aria-selected:text-fg"
+              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] text-fg-muted transition-colors hover:bg-raised/60 hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-fg-muted/40 aria-selected:bg-raised aria-selected:font-medium aria-selected:text-fg aria-selected:shadow-xs"
             >
-              {tr(t.label)}
+              <SettingsTabIcon tabId={t.id} className="h-4 w-4 shrink-0" />
+              <span className="truncate">{tr(t.label)}</span>
             </button>
           ))}
         </nav>
@@ -397,8 +409,8 @@ export function SettingsDialog({
         该类无任何样式命中，DOM 与观感逐字节不变。
       */}
       <div className="settings-body flex min-w-0 flex-1 flex-col">
-        <div className="settings-header flex items-center justify-between border-b border-line px-4 py-2">
-          <div className="flex items-center gap-2">
+        <div className="settings-header flex shrink-0 items-center justify-between gap-3 border-b border-line bg-panel-top/60 px-5 py-3.5">
+          <div className="flex min-w-0 items-center gap-2">
             {/* 手机端子页的返回：44px 触控目标，与关闭按钮同一标准。 */}
             {isMobile && phonePane === "panel" && (
               <button
@@ -415,22 +427,43 @@ export function SettingsDialog({
                 ‹
               </button>
             )}
-            <span className="text-xs text-fg-subtle">{tr("settings.dialog.title")}</span>
+            {isMobile ? (
+              // 手机端子页的标题保持原样（整屏页里没有左侧竖栏，靠它说明这是设置）。
+              <span className="text-xs text-fg-subtle">
+                {tr("settings.dialog.title")}
+              </span>
+            ) : (
+              // 桌面端头部栏带上当前分类：宽栏下左侧 Tab 与内容相距更远，读屏与
+              // 视觉上都靠这段面包屑确认「我在设置里的哪一页」。
+              <>
+                <span className="text-xs text-fg-subtle">
+                  {tr("settings.dialog.title")}
+                </span>
+                {activeTab && (
+                  <>
+                    <span aria-hidden="true" className="text-fg-faint">
+                      /
+                    </span>
+                    <span className="truncate text-sm font-semibold text-fg">
+                      {tr(activeTab.label)}
+                    </span>
+                  </>
+                )}
+              </>
+            )}
           </div>
           {/* 手机端给足 44px 触控目标（Apple HIG，与抽屉按钮同一标准）——手机上
-              遮罩被 CSS 隐藏，关闭只能靠这颗按钮或 Escape。桌面沿用原样（`px-2`），
-              保持「桌面逐字节不变」这条硬不变量。 */}
+              遮罩被 CSS 隐藏，关闭只能靠这颗按钮或 Escape。桌面端收到 28px 见方，
+              与头部栏 3.5 的纵向节奏对齐。 */}
           <button
             type="button"
             aria-label={tr("settings.dialog.close")}
             onClick={onClose}
-            className={`${
-              isMobile
-                ? "flex size-11 shrink-0 items-center justify-center"
-                : "px-2"
-            } rounded text-fg-subtle hover:text-fg`}
+            className={`flex shrink-0 items-center justify-center rounded-md text-fg-muted transition-colors hover:bg-raised hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-fg-muted/40 ${
+              isMobile ? "size-11" : "h-7 w-7"
+            }`}
           >
-            ×
+            <CloseIcon className="h-4 w-4" />
           </button>
         </div>
         {isMobile && phonePane === "list" ? (
@@ -498,7 +531,9 @@ export function SettingsDialog({
               // 与「运行参数」页不显示 tui 组同一判据。
               // 远端项目面板排在中继设置**之前**：先有项目，才有「经中继看到
               // 哪个项目」可配。闸门关着时它自己 `return null`，不占位置。
-              <div className="flex flex-col gap-6">
+              // 两块统一收进共享页面容器（页边距 + 纵向节奏 + `data-settings-page`
+              // 挂点），与其余重做过的 Tab 同一套版式。
+              <SettingsPageContainer dataPage="remote">
                 <RemoteSettings
                   invoke={hostInvoke}
                   onServerRemoved={onServerRemoved}
@@ -528,7 +563,7 @@ export function SettingsDialog({
                   initialRelayUrl={relayUrl}
                   saveRelayUrl={saveRelayUrl}
                 />
-              </div>
+              </SettingsPageContainer>
             ) : active === "models" ? (
               <SettingsModelsTab
                 call={rpcCall}
