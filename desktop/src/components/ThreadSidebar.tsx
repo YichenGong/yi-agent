@@ -6,7 +6,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type ReactNode,
 } from "react";
 import type {
   SessionGroup,
@@ -396,7 +395,6 @@ export const ThreadSidebar = memo(function ThreadSidebar({
   runningSubagents = 0,
   leadAgentEnabled = false,
   revealRequest = null,
-  environmentSwitcher = null,
   updater,
   onCollapseSidebar,
   onRefresh,
@@ -520,14 +518,6 @@ export const ThreadSidebar = memo(function ThreadSidebar({
    * 缺省 `null`：既有用法（含全部既有测试）行为逐字节不变。
    */
   revealRequest?: { threadId: string; nonce: number } | null;
-  /**
-   * 侧栏顶部的环境切换器（本机 ↔ SSH 服务器），由宿主预渲染后传入。
-   *
-   * 做成 `ReactNode` 而不是把服务器列表塞进来：切换器要知道的东西（连接状态、
-   * 后台待审批数）全在宿主手里，侧栏只负责给它一个位置。缺省 `null` 时整块
-   * 不渲染——远端开关关着的时候侧栏逐像素不变。
-   */
-  environmentSwitcher?: ReactNode;
   /** 自动更新状态与安装回调。缺省时不渲染右下角更新按钮，既有用法行为不变。 */
   updater?: { state: UpdaterState; onInstall: () => void };
   /** 移动端下拉刷新回调；返回 true 表示成功，false 表示失败。 */
@@ -2680,11 +2670,6 @@ export const ThreadSidebar = memo(function ThreadSidebar({
           </div>
           {!hasOverlayTitlebar ? collapseButton : null}
         </div>
-        {environmentSwitcher !== null && (
-          // 固定在最顶部：它回答的是「这个侧栏里所有会话属于哪台机器」，放在
-          // 列表中间或被滚走都会让这个前提时有时无。
-          <div className="border-t border-line/70 px-2.5 py-2">{environmentSwitcher}</div>
-        )}
         <div className="relative px-2.5 pb-3">
           <button
             type="button"

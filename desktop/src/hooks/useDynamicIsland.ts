@@ -17,6 +17,7 @@ import { islandModelsEqual } from "../lib/island/report";
 import { writeDynamicIsland } from "../lib/dynamicIsland";
 import { isTauriRuntime, isWindows } from "../lib/platform";
 import type { RpcCall } from "../lib/rpcCall";
+import type { RpcClient } from "../lib/rpc";
 import type { Slot } from "../lib/slots";
 import type { ThreadStore } from "../lib/threadStore";
 
@@ -44,12 +45,19 @@ export interface UseDynamicIslandDeps {
   summaryVersion: number;
   activeSlotRef: { current: Slot };
   /**
-   * 跨槽位跳转：先切槽位再选会话。
+   * 跨槽位跳转：先确保目标槽位有一条已握手的连接。
    *
    * 传**ref** 而不是函数：监听器只注册一次，若每次渲染都传入新的闭包，
    * 这个 effect 的依赖会每帧变化、监听器被反复重装。
    */
-  switchSlotRef: { current: (slot: Slot) => Promise<void> };
+  ensureSlotConnectedRef: {
+    current: (slot: Slot) => Promise<RpcClient | null>;
+  };
+  /**
+   * 建连成功后静默对齐活动槽位（不清侧栏列表 / 草稿 / 选中项）。同样是 ref
+   * 转发，理由同 {@link ensureSlotConnectedRef}。
+   */
+  focusSlotRef: { current: (slot: Slot) => void };
   selectThread: (id: string, opts?: { reveal?: boolean }) => Promise<unknown>;
 }
 
@@ -70,7 +78,8 @@ export function useDynamicIsland({
   currentId,
   summaryVersion,
   activeSlotRef,
-  switchSlotRef,
+  ensureSlotConnectedRef,
+  focusSlotRef,
   selectThread,
 }: UseDynamicIslandDeps): DynamicIslandApi {
   /**
@@ -197,10 +206,24 @@ export function useDynamicIsland({
           if (threadId === null) return;
           const id = threadId;
           void (async () => {
-            // 跨槽位：先切过去再选会话。顺序反了 `selectThread` 会用当前槽位的
-            // 客户端去读一个属于另一台机器的 thread id。
+            // 跨槽位：先确保目标槽位已建连，再静默对齐槽位，最后选会话。
+            // 顺序反了 `selectThread` 会用当前槽位的客户端去读一个属于另一台
+            // 机器的 thread id。建连失败（返回 null）时不 focus、不 select：
+            // 留在当前槽位并保留 banner 错误，绝不把用户切到一条死连接上。
             if (slot !== null && slot !== activeSlotRef.current) {
-              await switchSlotRef.current(slot);
+              const originSlot = activeSlotRef.current;
+              const originThread = store.currentId;
+              const client = await ensureSlotConnectedRef.current(slot);
+              if (client === null) return;
+              // 建连可能等安装上传很久；期间用户若已切到别处/选了别的会话，
+              // 这次迟到的跳转不得把他拽回旧目标槽位。
+              if (
+                activeSlotRef.current !== originSlot ||
+                store.currentId !== originThread
+              ) {
+                return;
+              }
+              focusSlotRef.current(slot);
             }
             await selectThreadRef.current(id, { reveal: true });
           })();

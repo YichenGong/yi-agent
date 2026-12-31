@@ -2849,24 +2849,11 @@ describe("ThreadSidebar reveal（侧栏外部导航）", () => {
     for (const r of Array.from(rows)) expect(r.getAttribute("aria-current")).toBe("true");
   });
 
-  it("renders the environment switcher above everything when provided", () => {
-    const { container } = renderSidebar({
-      environmentSwitcher: <button type="button">环境切换器占位</button>,
-    });
-    const aside = container.querySelector("aside")!;
-    // 顶层第一个子节点就是切换器所在的容器：它必须回答「整个侧栏属于哪台机器」，
-    // 所以不能排在「+ New thread」之后、更不能被列表滚走。
-    const first = aside.firstElementChild as HTMLElement;
-    expect(first.textContent).toContain("环境切换器占位");
-    expect(aside.textContent!.indexOf("环境切换器占位")).toBeLessThan(
-      aside.textContent!.indexOf("+ 新建会话"),
-    );
-  });
-
-  it("renders no switcher container at all when the prop is absent", () => {
+  it("starts the sidebar directly with the new-thread action (no switcher slot)", () => {
     const { container } = renderSidebar();
     const aside = container.querySelector("aside")!;
-    // 顶层第一个子节点仍是「+ 新建会话」的包裹层：远端开关关着时侧栏结构不变。
+    // EnvironmentSwitcher 已移除；统一侧栏渲染在 Task 6 落地前，顶层第一个子节点
+    // 仍是「+ 新建会话」的包裹层。
     expect((aside.firstElementChild as HTMLElement).textContent).toContain("+ 新建会话");
   });
 });

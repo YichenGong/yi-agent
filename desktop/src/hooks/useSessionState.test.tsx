@@ -347,3 +347,217 @@ describe("useSessionState list cache write scheduling", () => {
     writes.mockRestore();
   });
 });
+
+describe("useSessionState per-slot state", () => {
+  const localGroups = [
+    {
+      workspace: "/local",
+      exists: true,
+      threads: [
+        { thread_id: "local-t1", cwd: "/local", model: "m", created_at: 1, updated_at: 1 },
+      ],
+    },
+  ];
+  const gpuGroups = [
+    {
+      workspace: "/gpu",
+      exists: true,
+      threads: [
+        { thread_id: "gpu-t1", cwd: "/gpu", model: "m", created_at: 1, updated_at: 1 },
+      ],
+    },
+  ];
+  const localPinned = [
+    { thread_id: "local-pinned", cwd: "/local", model: "m", created_at: 1, updated_at: 1 },
+  ];
+  const gpuPinned = [
+    { thread_id: "gpu-pinned", cwd: "/gpu", model: "m", created_at: 1, updated_at: 1 },
+  ];
+
+  function clientFor(
+    groups: unknown[],
+    pinned: unknown[],
+    workspaces: Array<{ path: string; exists: boolean }>,
+    runningSubagents = 0,
+  ) {
+    const request = vi.fn(async (method: string) => {
+      if (method === "thread/listAll") {
+        return { groups, pinned, running_subagents: runningSubagents };
+      }
+      if (method === "workspace/list") return { workspaces };
+      return {};
+    });
+    return { request } as unknown as RpcClient & { request: ReturnType<typeof vi.fn> };
+  }
+
+  it("keeps groups/pinned/workspaces per slot and derives active views from it", async () => {
+    localStorage.removeItem(THREAD_LIST_CACHE_KEY);
+    const local = clientFor(localGroups, localPinned, [{ path: "/local", exists: true }], 2);
+    const gpu = clientFor(gpuGroups, gpuPinned, [{ path: "/gpu", exists: true }], 5);
+    const clients: Record<string, RpcClient> = { local, gpu };
+    const store = new ThreadStore();
+    const seedSpy = vi.spyOn(store, "seed");
+    const { result, rerender } = renderHook(
+      ({ activeSlot }: { activeSlot: string }) =>
+        useSessionState({
+          rpc: () => clients[activeSlot] ?? null,
+          getClient: (slot) => clients[slot] ?? null,
+          activeSlot,
+          store,
+          setCurrentError: vi.fn(),
+          railStore: new SubagentRailStore(),
+          initialListCache: null,
+          pairingVersion: 0,
+        }),
+      { initialProps: { activeSlot: "local" as string } },
+    );
+
+    await act(async () => {
+      await result.current.refreshThreads();
+      await result.current.refreshThreads("gpu");
+    });
+    expect(result.current.groupsBySlot["local"]).toEqual(localGroups);
+    expect(result.current.groupsBySlot["gpu"]).toEqual(gpuGroups);
+    expect(result.current.pinnedBySlot["local"]).toEqual(localPinned);
+    expect(result.current.pinnedBySlot["gpu"]).toEqual(gpuPinned);
+    // 活动槽位仍是 local：对外 groups/pinned 是 local 的；gpu 刷新不 seed store、
+    // 不改运行中 subagent 计数。
+    expect(result.current.groups).toEqual(localGroups);
+    expect(result.current.pinned).toEqual(localPinned);
+    expect(result.current.runningSubagents).toBe(2);
+    expect(seedSpy).toHaveBeenCalledTimes(1);
+    expect(seedSpy.mock.calls[0][0]).toEqual(localGroups[0].threads);
+
+    await act(async () => {
+      await result.current.refreshWorkspaces();
+      await result.current.refreshWorkspaces("gpu");
+    });
+    expect(result.current.workspaces).toEqual([{ path: "/local", exists: true }]);
+    expect(result.current.remoteWorkspacesBySlot["gpu"]).toEqual([
+      { path: "/gpu", exists: true },
+    ]);
+
+    rerender({ activeSlot: "gpu" });
+    expect(result.current.groups).toEqual(gpuGroups);
+    expect(result.current.pinned).toEqual(gpuPinned);
+    expect(result.current.workspaces).toEqual([{ path: "/gpu", exists: true }]);
+    expect(result.current.groupsRef.current).toEqual(gpuGroups);
+    expect(result.current.pinnedRef.current).toEqual(gpuPinned);
+  });
+
+  it("does not persist a remote slot's list into the desktop cache", async () => {
+    // 上一个用例的 150ms 合并落盘可能还没触发：先等它落定再清，避免把旧写入
+    // 误判成本次远端刷新的副作用。
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 200));
+    });
+    localStorage.removeItem(THREAD_LIST_CACHE_KEY);
+    const local = clientFor(localGroups, localPinned, []);
+    const gpu = clientFor(gpuGroups, gpuPinned, []);
+    const clients: Record<string, RpcClient> = { local, gpu };
+    const { result } = renderHook(() =>
+      useSessionState({
+        rpc: () => clients["gpu"] ?? null,
+        getClient: (slot) => clients[slot] ?? null,
+        activeSlot: "gpu",
+        store: new ThreadStore(),
+        setCurrentError: vi.fn(),
+        railStore: new SubagentRailStore(),
+        initialListCache: null,
+        pairingVersion: 0,
+        cacheLocal: () => true,
+      }),
+    );
+    await act(async () => {
+      await result.current.refreshThreads("gpu");
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 200));
+    });
+    expect(localStorage.getItem(THREAD_LIST_CACHE_KEY)).toBeNull();
+  });
+
+  it("clearSlot drops one slot and clearRemoteSlots drops every non-local slot", async () => {
+    localGroups; // keep fixture referenced for clarity
+    const local = clientFor(localGroups, localPinned, [{ path: "/local", exists: true }]);
+    const gpu = clientFor(gpuGroups, gpuPinned, [{ path: "/gpu", exists: true }]);
+    const other = clientFor(
+      [{ workspace: "/other", exists: true, threads: [] }],
+      [],
+      [{ path: "/other", exists: true }],
+    );
+    const clients: Record<string, RpcClient> = { local, gpu, other };
+    const { result } = renderHook(() =>
+      useSessionState({
+        rpc: () => clients["local"] ?? null,
+        getClient: (slot) => clients[slot] ?? null,
+        activeSlot: "local",
+        store: new ThreadStore(),
+        setCurrentError: vi.fn(),
+        railStore: new SubagentRailStore(),
+        initialListCache: null,
+        pairingVersion: 0,
+      }),
+    );
+
+    const fill = async () => {
+      await act(async () => {
+        await result.current.refreshThreads();
+        await result.current.refreshThreads("gpu");
+        await result.current.refreshThreads("other");
+        await result.current.refreshWorkspaces("gpu");
+        await result.current.refreshWorkspaces("other");
+      });
+    };
+    await fill();
+    expect(Object.keys(result.current.groupsBySlot).sort()).toEqual([
+      "gpu",
+      "local",
+      "other",
+    ]);
+
+    act(() => result.current.clearSlot("gpu"));
+    expect("gpu" in result.current.groupsBySlot).toBe(false);
+    expect("gpu" in result.current.pinnedBySlot).toBe(false);
+    expect("gpu" in result.current.remoteWorkspacesBySlot).toBe(false);
+    expect("local" in result.current.groupsBySlot).toBe(true);
+
+    await fill();
+    act(() => result.current.clearRemoteSlots());
+    expect(Object.keys(result.current.groupsBySlot)).toEqual(["local"]);
+    expect(Object.keys(result.current.pinnedBySlot)).toEqual(["local"]);
+    expect(Object.keys(result.current.remoteWorkspacesBySlot)).toEqual([]);
+    expect(result.current.groups).toEqual(localGroups);
+  });
+
+  it("pairingVersion change clears every slot's lists and workspaces", async () => {
+    const local = clientFor(localGroups, localPinned, [{ path: "/local", exists: true }]);
+    const gpu = clientFor(gpuGroups, gpuPinned, [{ path: "/gpu", exists: true }]);
+    const clients: Record<string, RpcClient> = { local, gpu };
+    const { result, rerender } = renderHook(
+      ({ pairingVersion }: { pairingVersion: number }) =>
+        useSessionState({
+          rpc: () => clients["local"] ?? null,
+          getClient: (slot) => clients[slot] ?? null,
+          activeSlot: "local",
+          store: new ThreadStore(),
+          setCurrentError: vi.fn(),
+          railStore: new SubagentRailStore(),
+          initialListCache: null,
+          pairingVersion,
+        }),
+      { initialProps: { pairingVersion: 0 } },
+    );
+    await act(async () => {
+      await result.current.refreshThreads();
+      await result.current.refreshThreads("gpu");
+      await result.current.refreshWorkspaces("gpu");
+    });
+    expect(Object.keys(result.current.groupsBySlot)).toContain("gpu");
+
+    rerender({ pairingVersion: 1 });
+    expect(Object.keys(result.current.groupsBySlot)).toEqual([]);
+    expect(Object.keys(result.current.pinnedBySlot)).toEqual([]);
+    expect(Object.keys(result.current.remoteWorkspacesBySlot)).toEqual([]);
+  });
+});

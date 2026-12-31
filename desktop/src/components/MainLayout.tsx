@@ -28,7 +28,7 @@ import type { TranslateFn } from "../lib/i18n";
 import type { RpcClient } from "../lib/rpc";
 import type { RpcCall } from "../lib/rpcCall";
 import type { ApprovalRequest } from "../lib/protocol";
-import type { Slot } from "../lib/slots";
+import { LOCAL_SLOT, type Slot } from "../lib/slots";
 import type { TagId } from "../lib/threadTags";
 import type { ImageReadCall } from "../lib/useImageData";
 import type { PendingAttachment } from "../lib/attachmentLimits";
@@ -47,7 +47,8 @@ import type { UseSideSession } from "../hooks/useSideSession";
 import type { ThreadStatus, TurnStatus } from "../lib/protocol";
 import type { SideCommand } from "../lib/sideCommands";
 import type { CurrentConversation } from "../lib/currentConversation";
-import type { ThreadFsEntry } from "../lib/protocol";
+import type { UnifiedWorkspace } from "../lib/unifiedWorkspace";
+import type { ThreadFsEntry, Workspace, WorkspaceGroup } from "../lib/protocol";
 import type { WorkspaceActions } from "../contexts/WorkspaceActionsContext";
 import type { ThreadSelection } from "../hooks/useThreadSelection";
 import type { ThreadMutations } from "../hooks/useThreadMutations";
@@ -103,7 +104,7 @@ import type { UseWorkspaceTabsResult } from "../hooks/useWorkspaceTabs";
 import { ThreadSidebar } from "./ThreadSidebar";
 import { SubagentStatusIcon } from "./SubagentStatusIcon";
 import { ProcessStatusIcon } from "./ProcessStatusIcon";
-import { EnvironmentSwitcher, type EnvironmentServer } from "./EnvironmentSwitcher";
+import type { EnvironmentServer, StatusRow } from "../hooks/useRemoteEnvironments";
 import { KanbanGuideModal } from "./KanbanGuideModal";
 import { SettingsDialog } from "./SettingsDialog";
 import { SearchBar } from "./SearchBar";
@@ -140,7 +141,18 @@ export interface MainLayoutModel {
   /** 推理遥测快照；开关关着或还没收到帧时为 `null`。 */
   telemetrySnapshot: ThreadTelemetrySnapshot | null;
 
-  selection: Pick<ThreadSelection, "selectThread" | "loadOlderItems">;
+  selection: {
+    /**
+     * `selectThread(id, opts)`；`opts.slot` 为隐式槽位路由入口（spec §5.3）：
+     * 槽位不一致时先按需建连、再静默对齐槽位，最后加载会话。省略 `slot` 时
+     * 保持旧行为（活动槽位）。
+     */
+    selectThread: (
+      id: string,
+      opts?: Parameters<ThreadSelection["selectThread"]>[1] & { slot?: Slot },
+    ) => ReturnType<ThreadSelection["selectThread"]>;
+    loadOlderItems: ThreadSelection["loadOlderItems"];
+  };
   mutations: Pick<
     ThreadMutations,
     | "selectRemoteDir"
@@ -191,18 +203,34 @@ export interface MainLayoutModel {
   /** 侧栏动作表（Provider value，身份由 App 的 useMemo 固定）。 */
   workspaceActions: WorkspaceActions;
 
-  /** 环境切换器与远端引导。 */
+  /** 远端环境、统一工作区与按需建连（spec §5）。 */
   environments: {
     remoteEnabled: boolean;
     activeSlot: Slot;
     activeRemoteEnvironment: { label: string; host: string } | null;
     environmentServers: EnvironmentServer[];
-    environmentStatuses: Record<string, string>;
+    environmentStatuses: Record<string, StatusRow>;
     pendingApprovalCounts: Record<string, number>;
     pendingApprovalsBySlot: Record<Slot, ApprovalRequest[]>;
     remoteNeedsModels: boolean;
     setRemoteNeedsModels: (v: boolean) => void;
     remotePickerOpen: boolean;
+    /** 目录选择器当前浏览的槽位（默认 `local`；Task 6 按服务器切换）。 */
+    remotePickerSlot: Slot;
+    setRemotePickerSlot: (slot: Slot) => void;
+    /** 按槽位的会话列表（权威数据；侧栏统一工作区按槽位取行）。 */
+    groupsBySlot: Record<Slot, WorkspaceGroup[]>;
+    /** 按槽位的远端 `workspace/list` 实时结果。 */
+    remoteWorkspacesBySlot: Record<Slot, Workspace[]>;
+    /** 本机 + 远程工作区合并后的统一视图模型。 */
+    unifiedWorkspaces: UnifiedWorkspace[];
+    /** 确保某槽位已连接（幂等、并发去重；失败返回 null 并写 banner）。 */
+    ensureSlotConnected: (slot: Slot) => Promise<RpcClient | null>;
+    /** 静默对齐活动槽位（不清侧栏列表 / 草稿 / 选中项）。 */
+    focusSlot: (slot: Slot) => void;
+    /** 删除远端服务器后的清理（摘连接、清槽位、必要时切回本机）。 */
+    onRemoteServerRemoved: (serverId: Slot) => void;
+    /** 全量切换（保留给设置页「切换到此服务器」等剩余入口）。 */
     switchSlot: (slot: Slot) => Promise<void>;
     refreshKanbanAdded: () => Promise<unknown>;
   };
@@ -441,15 +469,13 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
   } = model.live;
   const fsDrag = model.fsDrag;
   const {
-    remoteEnabled,
-    activeSlot,
     activeRemoteEnvironment,
     environmentServers,
-    environmentStatuses,
-    pendingApprovalCounts,
     remoteNeedsModels,
     setRemoteNeedsModels,
     remotePickerOpen,
+    remotePickerSlot,
+    onRemoteServerRemoved,
     switchSlot,
     refreshKanbanAdded,
   } = model.environments;
@@ -1056,8 +1082,13 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
        */}
       <RemoteDirPicker
         open={remotePickerOpen}
-        serverLabel={activeRemoteEnvironment?.label ?? activeSlot}
-        client={registryRef.get(activeSlot) ?? null}
+        serverLabel={
+          environmentServers.find((s) => s.id === remotePickerSlot)?.label ??
+          (remotePickerSlot === LOCAL_SLOT
+            ? LOCAL_SLOT
+            : (activeRemoteEnvironment?.label ?? remotePickerSlot))
+        }
+        client={registryRef.get(remotePickerSlot) ?? null}
         onSelect={selectRemoteDir}
         onClose={closeRemotePicker}
       />
@@ -1154,19 +1185,6 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                   statusStale={offline || syncStale}
                   leadAgentEnabled={leadAgentEnabled === true}
                   updater={updater}
-                  // 闸门关着时整块不渲染：本地会话的侧栏逐像素不变。
-                  environmentSwitcher={
-                    remoteEnabled ? (
-                      <EnvironmentSwitcher
-                        servers={environmentServers}
-                        statuses={environmentStatuses}
-                        activeSlot={activeSlot}
-                        pendingApprovalsBySlot={pendingApprovalCounts}
-                        onSelectSlot={(slot) => void switchSlot(slot)}
-                        onManageServers={() => prefs.setSettingsOpen(true)}
-                      />
-                    ) : null
-                  }
                 />
               </WorkspaceActionsProvider>
             </div>
@@ -1818,6 +1836,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
           prefs.setSettingsOpen(false);
           void switchSlot(slot);
         }}
+        onServerRemoved={onRemoteServerRemoved}
         // 手机端把设置改成全屏页（见 index.css 的 [data-mobile="true"] .settings-shell）。
         // 复用上面已有的 `isMobile`，不在这里新探测。
         isMobile={isMobile}

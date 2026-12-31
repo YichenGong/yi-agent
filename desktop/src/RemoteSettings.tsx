@@ -192,6 +192,7 @@ export function RemoteSettings({
   invoke,
   listen = defaultStatusListener,
   onSwitchSlot = () => {},
+  onServerRemoved = () => {},
   onClose = () => {},
 }: {
   invoke: RemoteInvoke;
@@ -199,6 +200,8 @@ export function RemoteSettings({
   listen?: RemoteStatusListener;
   /** 切到这台服务器对应的槽位。宿主负责真正的切换动作。 */
   onSwitchSlot?: (slot: string) => void;
+  /** 删除服务器成功后通知宿主摘连接并清掉该槽位的数据（spec §7）。 */
+  onServerRemoved?: (slot: string) => void;
   /** 关闭承载本面板的对话框（「切换到此服务器」之后调用）。 */
   onClose?: () => void;
 }) {
@@ -370,6 +373,7 @@ export function RemoteSettings({
               onRemove={() =>
                 act(t("settings.remoteServer.action.remove"), async () => {
                   await invoke("remote_remove", { serverId: server.id });
+                  onServerRemoved(server.id);
                 })
               }
               onConnect={() =>

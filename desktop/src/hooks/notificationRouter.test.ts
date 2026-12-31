@@ -38,7 +38,7 @@ const target = {
  */
 function storeStub(overrides: Record<string, unknown> = {}) {
   return {
-    applyNotification: () => false,
+    applyNotification: vi.fn(() => false),
     batch: <T,>(fn: () => T): T => fn(),
     ids: () => [] as string[],
     peek: () => undefined,
@@ -88,6 +88,7 @@ function harness() {
     refreshThreads,
     setRunningSubagents: vi.fn(),
   };
+  const store = storeStub();
   const router = createNotificationRouter({
     activeSlotRef: { current: LOCAL_SLOT },
     sess: sess as never,
@@ -96,7 +97,7 @@ function harness() {
     railStore,
     // 假 store 也要有 applyNotification：`thread/started`、`thread/status/updated`
     // 这类帧在刷新列表之后会继续交给它落笔（不提前 return），缺这个方法会直接 TypeError。
-    store: storeStub() as never,
+    store: store as never,
     subWindow: { current: {} } as never,
     toppedUp: { current: new Set<string>() },
     warm: { current: new Set<string>() },
@@ -116,7 +117,7 @@ function harness() {
   // 把 router 挂到那条客户端上，并取出它注册的回调。
   router(client as unknown as RpcClient, LOCAL_SLOT);
 
-  return { trace, railStore, handlers, connection, client, router, refreshThreads, sess };
+  return { trace, railStore, handlers, connection, client, router, refreshThreads, sess, store };
 }
 
 /** 等 watch 落定：帧只在订阅进入 ready 之后才会被接受。 */
@@ -251,6 +252,27 @@ describe("列表结构变更的通知路由", () => {
     handlers.notification!({ method: "thread/listChanged", params: {} });
 
     expect(refreshThreads).toHaveBeenCalledTimes(1);
+  });
+
+  it("refreshes the source slot's list for an inactive slot without touching the active view", () => {
+    const { router, client, handlers, sess, store } = harness();
+    // 同一 client 以另一槽位身份接入：活动槽位仍是 local。
+    router(client as unknown as RpcClient, "gpu");
+
+    handlers.notification!({ method: "thread/listChanged", params: {} });
+
+    expect(sess.refreshThreads).toHaveBeenCalledWith("gpu");
+    expect(store.applyNotification).not.toHaveBeenCalled();
+  });
+
+  it("refreshes the source slot's list on thread/groupsChanged for an inactive slot", () => {
+    const { router, client, handlers, sess, store } = harness();
+    router(client as unknown as RpcClient, "gpu");
+
+    handlers.notification!({ method: "thread/groupsChanged", params: { workspace: "/w" } });
+
+    expect(sess.refreshThreads).toHaveBeenCalledWith("gpu");
+    expect(store.applyNotification).not.toHaveBeenCalled();
   });
 
   it("refreshes thread list on thread/started for an unknown thread", async () => {

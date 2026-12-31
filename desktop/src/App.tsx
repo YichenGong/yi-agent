@@ -25,7 +25,7 @@ import {
   useWorkspaceTabs,
   type SingletonTabKind,
 } from "./hooks/useWorkspaceTabs";
-import { useThreadSelection } from "./hooks/useThreadSelection";
+import { useThreadSelection, type SelectThreadOptions } from "./hooks/useThreadSelection";
 import { useSelectionLedger } from "./hooks/appLedgers";
 import type {
   ConnectionContext,
@@ -115,7 +115,8 @@ import {
 import { defaultHostInvoke } from "./RemoteSettings";
 import { createDragDropRouter, type DragDropRouter } from "./lib/dragDropRouter";
 import { DragDropProvider, useDragDropTarget } from "./contexts/DragDropContext";
-import { useRemoteEnvironments } from "./hooks/useRemoteEnvironments";
+import { useRemoteEnvironments, type StatusRow } from "./hooks/useRemoteEnvironments";
+import { mergeUnifiedWorkspaces } from "./lib/unifiedWorkspace";
 import { useWorkspaceActions } from "./hooks/useWorkspaceActions";
 import { useDynamicIsland } from "./hooks/useDynamicIsland";
 import { useSlotSwitching } from "./hooks/useSlotSwitching";
@@ -338,6 +339,15 @@ export default function App() {
    * `fs/listDir` 浏览（那台机器上的路径本机根本不存在）。
    */
   const [remotePickerOpen, setRemotePickerOpen] = useState(false);
+  /**
+   * 目录选择器当前浏览的是哪个槽位。
+   *
+   * 默认 `local`；Task 6 的远程工作区右键 / 新建会话菜单会在打开前把它设成
+   * 目标服务器 id，这样用户即使正看着本机会话，也能浏览远端机器的磁盘。
+   * 旧的浏览入口仍按活动槽位打开（见 `useThreadMutations` 的 `setRemotePickerSlot`
+   * 调用），保持既有行为。
+   */
+  const [remotePickerSlot, setRemotePickerSlot] = useState<Slot>(LOCAL_SLOT);
   // Set once the effect wires up; `RpcClient` calls it to re-handshake the current
   // client after the relay bridge restarts (see `RpcClient.request`). A ref, not
   // a closure over `clientRef`, so the client created inside the effect captures
@@ -851,7 +861,31 @@ export default function App() {
     initialListCache,
     cacheLocal,
     pairingVersion: prefs.pairingVersion,
+    activeSlot,
+    activeSlotRef,
+    getClient: (slot) => registryRef.current.get(slot) ?? null,
   });
+
+  // 统一工作区视图模型（spec §3.3）：本机最近目录 + 远端服务器的持久化工作区
+  // 与已连接槽位的 `workspace/list` 取并集。顺序与键隔离由纯函数负责，这里
+  // 只做记忆化，避免每次渲染生成新数组把侧栏整棵树拖着重绘。
+  const unifiedWorkspaces = useMemo(
+    () =>
+      mergeUnifiedWorkspaces(
+        sess.workspaces,
+        remoteEnabled,
+        environmentServers,
+        environmentStatuses,
+        sess.remoteWorkspacesBySlot,
+      ),
+    [
+      sess.workspaces,
+      remoteEnabled,
+      environmentServers,
+      environmentStatuses,
+      sess.remoteWorkspacesBySlot,
+    ],
+  );
 
   // 右侧详情栏的浏览器式多标签状态（按会话 id 隔离）。放在 `sess` 之后：它按
   // 「此刻选中哪条会话」取桶。程序化入口（快捷键、router、`openSubagentTask` 等）
@@ -1484,7 +1518,10 @@ export default function App() {
           // 其余远端槽位（含刚被切走的那个）的连接与 transport 监听一并摘掉：
           // 进程已经被杀，留着的监听只会把死帧应用一遍。
           registryRef.current.removeRemotes();
-          // 清单/状态跟着开关走：关掉之后切换器要整块消失，而不是留一排灰点。
+          // 远程槽位的会话列表 / 工作区 / ETag 一并清空（spec §7）。开关关掉后
+          // 这些数据不再有任何来源，留着会在重新打开开关时闪出过期列表。
+          sess.clearRemoteSlots();
+          // 清单/状态跟着开关走：侧栏远程工作区随之隐藏，而不是留一排灰点。
           void refreshRemoteEnvironments();
           syncActiveClientRef.current();
         }
@@ -1891,7 +1928,7 @@ export default function App() {
   // ref（行为逐字不变），ref 的所有权也仍留在 App——连接生命周期与重连重置
   // 要直接读写它们。
   const {
-    selectThread,
+    selectThread: selectThreadBase,
     loadOlderItems,
     ensureRuntimeActive,
   } = useThreadSelection({
@@ -2003,6 +2040,7 @@ export default function App() {
     // `onReorderPinned` 读的就是当次渲染的绑定值。
     sess,
     setRemotePickerOpen,
+    setRemotePickerSlot,
     setCurrentError,
     setKanbanProject: setKanbanProjectSafe,
     onEnterDraft: enterDraftThread,
@@ -2046,7 +2084,7 @@ export default function App() {
     isMobile,
     ensureRuntimeActive,
     ensureRuntimeActiveRef,
-    selectThread,
+    selectThread: selectThreadBase,
     sideSessionRef,
     pending,
     setPending,
@@ -2124,7 +2162,7 @@ export default function App() {
       setTagOverrides,
       notifySyncActivity: (id) => notifySyncActivity.current(id),
       onHistoryReady: (client, id, token) => notifyHistoryReady.current(client, id, token),
-      selectThread,
+      selectThread: selectThreadBase,
       disposed,
       scheduleReconnect: () => scheduleReconnectRef(),
       acceptSideNotification: (n) => sideSessionRef.current.handleNotification(n),
@@ -2172,7 +2210,7 @@ export default function App() {
       liveStageTouchedRef,
       setCesDemoEnabled,
       cesDemoTouchedRef,
-      selectThread,
+      selectThread: selectThreadBase,
       /**
        * 首屏预取的裁决输入；返回 `null` = 这条会话这一步不需要补读。
        *
@@ -2571,11 +2609,12 @@ export default function App() {
    * `hooks/useDynamicIsland.ts`：它们只通过 `islandEnabled` 与 `selectThread`
    * 与主流程相连。第二段依赖 `selectThread` 的最新实现，hook 内部用 ref 转发。
    */
-  // 浮窗跳转要调 `switchSlot`，而它声明在下面（依赖一批 ref）。用 ref 转发：
-  // 监听器只注册一次，必须读到最新实现而不是首帧闭包。
-  const switchSlotForIslandRef = useRef<(slot: Slot) => Promise<void>>(
-    async () => {},
-  );
+  // 浮窗跳转要调 `ensureSlotConnected` / `focusSlot`，而它们声明在下面（依赖
+  // 一批 ref）。用 ref 转发：监听器只注册一次，必须读到最新实现而不是首帧闭包。
+  const ensureSlotConnectedForIslandRef = useRef<
+    (slot: Slot) => Promise<RpcClient | null>
+  >(async () => null);
+  const focusSlotForIslandRef = useRef<(slot: Slot) => void>(() => {});
   const { onToggleDynamicIsland } = useDynamicIsland({
     islandEnabled,
     setIslandEnabled,
@@ -2589,8 +2628,9 @@ export default function App() {
     currentId: sess.currentId,
     summaryVersion,
     activeSlotRef,
-    switchSlotRef: switchSlotForIslandRef,
-    selectThread,
+    ensureSlotConnectedRef: ensureSlotConnectedForIslandRef,
+    focusSlotRef: focusSlotForIslandRef,
+    selectThread: selectThreadBase,
   });
 
   const shell = (
@@ -3146,7 +3186,7 @@ export default function App() {
    * 整段「按依赖顺序切换外部资源」的逻辑搬进 `hooks/useSlotSwitching.ts`：
    * 它不持有渲染状态，所有记账都是本组件持有的 ref。
    */
-  const switchSlot = useSlotSwitching({
+  const { switchSlot, ensureSlotConnected, focusSlot } = useSlotSwitching({
     activeSlotRef,
     setActiveSlot,
     slotThreadMemory,
@@ -3169,7 +3209,49 @@ export default function App() {
 
   const switchSlotRef = useRef<(slot: Slot) => Promise<void>>(async () => {});
   switchSlotRef.current = switchSlot;
-  switchSlotForIslandRef.current = switchSlot;
+  ensureSlotConnectedForIslandRef.current = ensureSlotConnected;
+  focusSlotForIslandRef.current = focusSlot;
+
+  /**
+   * 隐式槽位路由（spec §5.3）：`selectThread(id, { slot })` 在槽位不一致时先
+   * 按需建连、再静默对齐槽位，最后才加载会话。没有 `slot` 的旧调用直接走原
+   * 实现——既有 1/2 参调用方与通知路由不受影响。
+   *
+   * 建连失败时返回 `"unknown"` 且**不**改活动槽位：留在当前槽位看 banner 错误，
+   * 而不是把用户切到一条死连接上。
+   */
+  const selectThread = useCallback(
+    async (
+      id: string,
+      opts?: SelectThreadOptions & { slot?: Slot },
+    ): Promise<Awaited<ReturnType<typeof selectThreadBase>>> => {
+      const slot = opts?.slot;
+      if (slot === undefined || slot === activeSlotRef.current) {
+        return selectThreadBase(id, opts);
+      }
+      const client = await ensureSlotConnected(slot);
+      if (client === null) return "unknown";
+      focusSlot(slot);
+      return selectThreadBase(id, opts);
+    },
+    [ensureSlotConnected, focusSlot],
+  );
+
+  /**
+   * 删除远端服务器（`remote_remove` 成功后由设置页回调）：摘连接、清该槽位
+   * 数据，并把正停在该服务器上的焦点平滑切回本机（spec §7）。
+   */
+  const onRemoteServerRemoved = useCallback(
+    (serverId: Slot) => {
+      registryRef.current.remove(serverId);
+      sess.clearSlot(serverId);
+      if (activeSlotRef.current === serverId) {
+        void switchSlotRef.current(LOCAL_SLOT);
+      }
+      void refreshRemoteEnvironments();
+    },
+    [sess, refreshRemoteEnvironments],
+  );
 
   /**
    * 主视图正文的同步态：**一份**计算同时喂 `ChatView` 与首页判定。
@@ -3334,12 +3416,20 @@ export default function App() {
       activeSlot,
       activeRemoteEnvironment,
       environmentServers,
-      environmentStatuses,
+      environmentStatuses: environmentStatuses as Record<string, StatusRow>,
       pendingApprovalCounts,
       pendingApprovalsBySlot,
       remoteNeedsModels,
       setRemoteNeedsModels,
       remotePickerOpen,
+      remotePickerSlot,
+      setRemotePickerSlot,
+      groupsBySlot: sess.groupsBySlot,
+      remoteWorkspacesBySlot: sess.remoteWorkspacesBySlot,
+      unifiedWorkspaces,
+      ensureSlotConnected,
+      focusSlot,
+      onRemoteServerRemoved,
       switchSlot,
       refreshKanbanAdded,
     },

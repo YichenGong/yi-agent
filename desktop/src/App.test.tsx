@@ -9396,21 +9396,34 @@ describe("App 旁支视图", () => {
     state.remote.enabled = true;
     state.remote.servers = [GPU];
     await readyWithSide();
-    const switcher = () => screen.getByRole("button", { name: "切换环境" });
+    /** 灵动岛跳转走隐式槽位路由：ensureSlotConnected → focusSlot → selectThread。 */
+    const fireIsland = async (slot: string, threadId: string) => {
+      await waitFor(() =>
+        expect(tauriEvents.handlers.has("island://open-thread")).toBe(true),
+      );
+      act(() => {
+        tauriEvents.handlers.get("island://open-thread")!({
+          payload: { slot, threadId },
+        });
+      });
+    };
 
     // 先把两个槽位都连上（本机已有连接，远端建一次），再切回本机。这样下面那次
     // 本机 → 远端走的是「目标槽位客户端已存在、不握手」的直达收尾路径——切向一个
     // 尚未建连的槽位会触发握手恢复 `selectThread → closeSide("session-switch")`，
     // 那是另一条路径，会掩盖本用例要测的「切槽位收尾」。
-    fireEvent.click(switcher());
-    fireEvent.click(await screen.findByRole("menuitemradio", { name: /构建机/ }));
+    await fireIsland("gpu-1", "t1");
     await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
+    await waitFor(() =>
+      expect(document.querySelector('[data-remote-badge="构建机"]')).not.toBeNull(),
+    );
     const local = clients[0];
     const remote = clients[clients.length - 1];
     expect(remote).not.toBe(local);
-    fireEvent.click(switcher());
-    fireEvent.click(await screen.findByRole("menuitemradio", { name: /本机/ }));
-    await waitFor(() => expect(switcher().textContent).toContain("本机"));
+    await fireIsland("local", "t1");
+    await waitFor(() =>
+      expect(document.querySelector("[data-remote-badge]")).toBeNull(),
+    );
 
     // 在本机槽位开一条旁问。
     await waitFor(() => expect(screen.queryByTestId("side-chat-panel")).toBeNull());
@@ -9422,9 +9435,10 @@ describe("App 旁支视图", () => {
     // 的远端连接；所有会话桶里的 `side_chat` 标签一并移除，旁问面板随之消失。
     local.requests.length = 0;
     remote.requests.length = 0;
-    fireEvent.click(switcher());
-    fireEvent.click(await screen.findByRole("menuitemradio", { name: /构建机/ }));
-    await waitFor(() => expect(switcher().textContent).toContain("构建机"));
+    await fireIsland("gpu-1", "t1");
+    await waitFor(() =>
+      expect(document.querySelector('[data-remote-badge="构建机"]')).not.toBeNull(),
+    );
     await waitFor(() =>
       expect(local.requests.some((r) => r.method === "side/close")).toBe(true),
     );
@@ -12334,18 +12348,16 @@ describe("App foreground wake probe", () => {
 
 
 /**
- * 环境切换器的入口行为都在 `App` 这一层判定（组件自己的渲染由
- * `EnvironmentSwitcher.test.tsx` 覆盖）：
+ * 远端槽位的隐式路由接线（EnvironmentSwitcher 已移除，spec §5.1 / §5.3）：
  *
- * 1. 闸门关着时整块不渲染——本机会话的侧栏逐像素不变；
- * 2. 闸门开着时列出配置里的服务器，点一下才真的把活动槽位换过去（挂载时只拉
- *    清单，不替用户开 ssh）；
+ * 1. 闸门关着时连 `remote_list` 都不发，侧栏没有全局切换器入口；
+ * 2. 闸门开着时挂载只拉清单，不替用户开 ssh；直到用户请求某台服务器的会话
+ *    （灵动岛跳转走 ensureSlotConnected → focusSlot → selectThread）才按需建连；
  * 3. 远端槽位上状态栏常驻 `SSH: <label>`，否则用户不知道自己在哪台机器上；
- * 4. 宿主报 `errorCode`（主机指纹变更、认证失败）时必须画成红点，不能只画成
- *    「已断开」的灰点——用户得看得出要去点「信任主机」。
+ * 4. 远端连接的建连失败/迟到不会把用户从当前会话拽走。
  */
-describe("App 环境切换器接线", () => {
-  /** 首屏握手完成即可操作切换器；断言都落在壳命令调用与 DOM 锚点上。 */
+describe("App 远端槽位隐式路由接线", () => {
+  /** 首屏握手完成即可操作；断言都落在壳命令调用与 DOM 锚点上。 */
   async function ready() {
     render(<App />);
     await waitFor(() =>
@@ -12355,16 +12367,18 @@ describe("App 环境切换器接线", () => {
 
   const GPU = { id: "gpu-1", label: "构建机", host: "dev@build-box" };
 
-  /** 打开切换器并选一台远端服务器。 */
-  async function switchToGpu() {
-    fireEvent.click(await screen.findByRole("button", { name: "切换环境" }));
-    fireEvent.click(await screen.findByRole("menuitemradio", { name: /构建机/ }));
+  /** 摸拟灵动岛请求打开远端槽位的会话：走隐式槽位路由并按需建连。 */
+  async function openRemoteThread(threadId = "t1") {
+    await waitFor(() =>
+      expect(tauriEvents.handlers.has("island://open-thread")).toBe(true),
+    );
+    act(() => {
+      tauriEvents.handlers.get("island://open-thread")!({
+        payload: { slot: "gpu-1", threadId },
+      });
+    });
     await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
   }
-
-  /** 当前切换器按钮上那颗状态点的分档（`data-status-tone`）。 */
-  const tone = () =>
-    document.querySelector("[data-status-tone]")?.getAttribute("data-status-tone");
 
   it("renders no switcher while the remote gate is off", async () => {
     state.remote.enabled = false;
@@ -12374,15 +12388,16 @@ describe("App 环境切换器接线", () => {
     expect(screen.queryByRole("button", { name: "切换环境" })).toBeNull();
   });
 
-  it("lists configured servers but does not connect until the user picks one", async () => {
+  it("lists configured servers on mount but does not open ssh until a remote thread is requested", async () => {
     state.remote.enabled = true;
     state.remote.servers = [GPU];
     await ready();
     // 挂载时只拉清单。连上就意味着开 ssh 子进程，用户没点之前不该付这个代价。
-    expect(await screen.findByRole("button", { name: "切换环境" })).toBeTruthy();
+    expect(runtimeNative.calls.some((c) => c.cmd === "remote_list")).toBe(true);
     expect(state.remote.connectCalls).toEqual([]);
-    await switchToGpu();
-    // 点过之后才真的拉起通道；否则新槽位的 client 发什么都会落空。
+    expect(screen.queryByRole("button", { name: "切换环境" })).toBeNull();
+    await openRemoteThread();
+    // 请求远端会话后才真的拉起通道；否则新槽位的 client 发什么都会落空。
     expect(state.remote.connectCalls).toEqual(["gpu-1"]);
   });
 
@@ -12392,37 +12407,27 @@ describe("App 环境切换器接线", () => {
     await ready();
     const badge = () => document.querySelector('[data-remote-badge="构建机"]');
     expect(badge()).toBeNull();
-    await switchToGpu();
+    await openRemoteThread();
     // 没有这枚徽章，用户会把发给远端的命令当成在本机跑。
     await waitFor(() => expect(badge()).not.toBeNull());
   });
 
-  it("paints an error dot when the host reports an errorCode", async () => {
-    // 主机指纹变更时宿主发的是 `disconnected` + `errorCode`：只读 `status` 会画成
-    // 灰点，用户看不出「这台机器根本没连上，得先信任主机」。
+  it("a late remote connect does not yank the user away from a thread they picked meanwhile", async () => {
+    // 建连/握手都要 await（远端可能要等安装上传），期间用户可能在本机选了
+    // 另一条会话。那次迟到的跳转回来后不得把用户切到远端——否则在一台机器上
+    // 看到的是另一台机器的对话。
     state.remote.enabled = true;
     state.remote.servers = [GPU];
-    state.remote.slots = {
-      "gpu-1": { status: "disconnected", errorCode: "host_key_untrusted" },
-    };
-    await ready();
-    await switchToGpu();
-    expect(tone()).toBe("error");
-  });
-
-  it("ignores the view side of a switch the user already left", async () => {
-    // 建连/握手都要 await（远端可能要等安装上传），期间用户可能又切走。先发起
-    // 的那一次若在 await 之后照旧收尾，就会用**新**槽位的连接去恢复旧目标槽位
-    // 记住的会话——在一台机器上看到另一台机器的对话。
-    state.remote.enabled = true;
-    state.remote.servers = [GPU];
+    state.threads = [
+      { thread_id: "t1", title: "one", permission_mode: "normal" },
+      { thread_id: "t2", title: "two", permission_mode: "normal" },
+    ];
     let release!: () => void;
     state.remote.connectGate = new Promise<void>((resolve) => {
       release = resolve;
     });
     await ready();
-    // 空主会话渲染 home 布局、没有转录容器；投递一条消息把对话态建起来，好让
-    // 下面「仍然停在本机：转录区还挂在 t1 上」能按 `data-thread-id` 断言。
+    // 投递一条消息把 t1 对话态建起来，好让下面按 `data-thread-id` 断言。
     act(() => {
       for (const cb of state.notifHandlers)
         cb({
@@ -12433,41 +12438,47 @@ describe("App 环境切换器接线", () => {
     await waitFor(() =>
       expect(document.querySelector('[data-thread-id="t1"]')).not.toBeNull(),
     );
-    fireEvent.click(await screen.findByRole("button", { name: "切换环境" }));
-    fireEvent.click(await screen.findByRole("menuitemradio", { name: /构建机/ }));
+
+    // 灵动岛请求远端会话：建连被挂住。
+    await waitFor(() =>
+      expect(tauriEvents.handlers.has("island://open-thread")).toBe(true),
+    );
+    act(() => {
+      tauriEvents.handlers.get("island://open-thread")!({
+        payload: { slot: "gpu-1", threadId: "t1" },
+      });
+    });
     await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
 
-    // 建连还没回来，用户已经切回本机。切回本机不需要重新握手（客户端还在），
-    // 所以判据是「切换器上又显示本机了」。
-    fireEvent.click(screen.getByRole("button", { name: "切换环境" }));
-    fireEvent.click(await screen.findByRole("menuitemradio", { name: /本机/ }));
+    // 建连还没回来，用户已经在本机点了另一条会话。
+    fireEvent.click(screen.getByText("two"));
     await waitFor(() =>
       expect(
-        screen.getByRole("button", { name: "切换环境" }).textContent,
-      ).toContain("本机"),
+        document
+          .querySelector('[data-thread-row="t2"]')
+          ?.getAttribute("aria-current"),
+      ).toBe("true"),
     );
 
-    // 基线：切回本机之后，本机客户端已经收到多少次列表刷新。
     const listCalls = () =>
       clients[0].requests.filter((r) => r.method === "thread/listAll").length;
     const before = listCalls();
 
-    // 现在把那次迟到的建连放行，并把微任务队列跑空。只 `await Promise.resolve()`
-    // 一次的话，那条被挂住的路径还没走到收尾就断言了——测试会「通过」却什么
-    // 都没证明，所以这里让出一轮宏任务。
+    // 放行那次迟到的建连并让微任务队列跑空。
     await act(async () => {
       release();
       await new Promise((resolve) => setTimeout(resolve, 50));
     });
 
-    // 过时的那一次**只**完成它自己的连接，不碰视图：它不该再去刷新会话列表
-    // （收尾动作会 `syncActiveClient` + 恢复旧目标槽位的会话 + 重拉三份列表）。
-    // 判据取「列表刷新次数没变」：这是那条收尾路径必经、且本机路径可观测的副作用。
+    // 过时的那一次**只**完成它自己的连接，不碰本机视图。
     expect(listCalls()).toBe(before);
-    // 仍然停在本机：转录区还挂在 t1 上。
-    expect(
-      document.querySelector('[data-thread-id="t1"]'),
-    ).not.toBeNull();
+    expect(document.querySelector("[data-remote-badge]")).toBeNull();
+    // t2 是空会话（无消息 → 首页），所以按侧栏选中态断言「仍是用户刚点的那条」。
+    const selectedRows = () =>
+      [...document.querySelectorAll("[data-thread-row]")]
+        .filter((e) => e.getAttribute("aria-current") === "true")
+        .map((e) => e.getAttribute("data-thread-row"));
+    expect(selectedRows()).toEqual(["t2"]);
   });
 
   it("writes a global preference to the local sidecar even on a remote slot", async () => {
@@ -12476,7 +12487,10 @@ describe("App 环境切换器接线", () => {
     state.remote.enabled = true;
     state.remote.servers = [GPU];
     await ready();
-    await switchToGpu();
+    await openRemoteThread();
+    await waitFor(() =>
+      expect(document.querySelector("[data-remote-badge]")).not.toBeNull(),
+    );
     // 远端槽位自己那条连接（`clients[0]` 是本机）。
     expect(clients.length).toBeGreaterThan(1);
     const remote = clients[clients.length - 1];
@@ -12492,17 +12506,6 @@ describe("App 环境切换器接线", () => {
     expect(
       remote.requests.filter((r) => r.method === "ui/settings/write"),
     ).toEqual([]);
-  });
-
-  it("paints a green dot once the host reports connected", async () => {
-    state.remote.enabled = true;
-    state.remote.servers = [GPU];
-    await ready();
-    await switchToGpu();
-    const handler = tauriEvents.handlers.get("app-server://status/gpu-1");
-    expect(handler).toBeTruthy();
-    act(() => handler!({ payload: { state: "connected" } }));
-    await waitFor(() => expect(tone()).toBe("connected"));
   });
 });
 
@@ -13492,11 +13495,19 @@ describe("App 实时演播台开关", () => {
     );
 
     // 切到远端槽位：预览随槽位失效，但开关仍开着，t1 的标签记忆该留着。
-    const switcher = () => screen.getByRole("button", { name: "切换环境" });
-    fireEvent.click(switcher());
-    fireEvent.click(await screen.findByRole("menuitemradio", { name: /构建机/ }));
+    // 全局切换器已移除，改由灵动岛跳转走隐式槽位路由（ensure → focus → select）。
+    await waitFor(() =>
+      expect(tauriEvents.handlers.has("island://open-thread")).toBe(true),
+    );
+    act(() => {
+      tauriEvents.handlers.get("island://open-thread")!({
+        payload: { slot: "gpu-1", threadId: "t1" },
+      });
+    });
     await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
-    await waitFor(() => expect(switcher().textContent).toContain("构建机"));
+    await waitFor(() =>
+      expect(document.querySelector('[data-remote-badge="构建机"]')).not.toBeNull(),
+    );
 
     // 在远端槽位上关掉开关：写的是活动槽位（远端连接），跨会话清理必须照样跑。
     const toggle = await openLiveStageToggle();
@@ -13511,9 +13522,14 @@ describe("App 实时演播台开关", () => {
     fireEvent.keyDown(document.body, { key: "Escape" });
 
     // 切回本地：t1 的 preview 标签必须已被清掉，活跃落在「子 agent」。
-    fireEvent.click(switcher());
-    fireEvent.click(await screen.findByRole("menuitemradio", { name: /本机/ }));
-    await waitFor(() => expect(switcher().textContent).toContain("本机"));
+    act(() => {
+      tauriEvents.handlers.get("island://open-thread")!({
+        payload: { slot: "local", threadId: "t1" },
+      });
+    });
+    await waitFor(() =>
+      expect(document.querySelector("[data-remote-badge]")).toBeNull(),
+    );
     await ensureDetailPanelOpen();
     expect(screen.queryByRole("tab", { name: "实时演播台" })).toBeNull();
     const subagentsTab = screen.getByRole("tab", { name: /子 agent/ });

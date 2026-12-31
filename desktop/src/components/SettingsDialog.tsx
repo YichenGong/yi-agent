@@ -74,6 +74,7 @@ export function SettingsDialog({
   onToggleCesDemo,
   onClose,
   onSwitchSlot,
+  onServerRemoved,
   modelsTargetServer,
   skillsProjects,
   skillsDefaultProject,
@@ -144,6 +145,8 @@ export function SettingsDialog({
    * 只有 `App.tsx` 的 `switchSlot` 一处能按正确顺序做完。
    */
   onSwitchSlot?: (slot: string) => void;
+  /** 远端服务器被删除（`remote_remove` 成功）后通知宿主清理该槽位。 */
+  onServerRemoved?: (slot: string) => void;
   /** 非空时「模型」Tab 显示远端横幅，标明当前读写的是该服务器的 models.json。 */
   modelsTargetServer?: ModelsTargetServer | null;
   /** 「技能」Tab 可选的配置项目（绝对路径）。 */
@@ -457,6 +460,7 @@ export function SettingsDialog({
                 <RemoteSettings
                   invoke={hostInvoke}
                   onSwitchSlot={onSwitchSlot}
+                  onServerRemoved={onServerRemoved}
                   onClose={onClose}
                 />
                 <SettingsRemoteTab

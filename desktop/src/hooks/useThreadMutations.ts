@@ -71,6 +71,11 @@ export interface ThreadMutationsDeps
   ) => ThreadMode | null;
   /** 远端槽位下「浏览目录」改开 `RemoteDirPicker`（本机对话框列的是本机磁盘）。 */
   setRemotePickerOpen: (open: boolean) => void;
+  /**
+   * 记录目录选择器要浏览哪个槽位。既有入口都按当前活动槽位打开（缺省可选，
+   * 方便只关心打开/关闭的旧测试）；Task 6 的远程工作区入口会显式传目标服务器。
+   */
+  setRemotePickerSlot?: (slot: Slot) => void;
   /** 远端预热的前置：连接是否可用（生命周期 effect 维护的两个只读开关）。 */
   offline: boolean;
   /** 轻量激活（`useThreadSelection` 提供），预热只在判据全过时才调用。 */
@@ -186,6 +191,7 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     evictedTranscripts,
     modeForThread,
     setRemotePickerOpen,
+    setRemotePickerSlot = () => {},
     offline,
     listSyncedRef,
     ensureRuntimeActive,
@@ -408,6 +414,7 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     if (!isTauriRuntime() || !usesLocalPaths(activeSlotRef.current) || isRemoteClient()) {
       remotePickerLinkPrimaryRef.current = null;
       cancelPendingDirPick();
+      setRemotePickerSlot(activeSlotRef.current);
       setRemotePickerOpen(true);
       return;
     }
@@ -438,6 +445,7 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     remotePickerLinkPrimaryRef.current = null;
     // 同一时刻只留一个等待者：已有等待者时先以「取消」结束它。
     cancelPendingDirPick();
+    setRemotePickerSlot(activeSlotRef.current);
     setRemotePickerOpen(true);
     return new Promise<string | null>((resolve) => {
       pendingDirPickRef.current = resolve;
@@ -471,6 +479,7 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     if (!isTauriRuntime() || !usesLocalPaths(activeSlotRef.current)) {
       remotePickerLinkPrimaryRef.current = primary;
       cancelPendingDirPick();
+      setRemotePickerSlot(activeSlotRef.current);
       setRemotePickerOpen(true);
       return;
     }

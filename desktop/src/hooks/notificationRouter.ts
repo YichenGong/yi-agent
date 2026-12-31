@@ -432,6 +432,22 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
           notifyRuntimeSettingsInvalidated(client);
           return;
         }
+        if (
+          n.method === "thread/listChanged" ||
+          n.method === "thread/groupsChanged"
+        ) {
+          // 列表结构/分组变更：刷新**送这帧来的那个槽位**自己的列表。
+          //
+          // 必须在 `ownsThreadView` 之前：非活动槽位（用户正在看本机，另一台
+          // 机器上的会话被删/分叉/置顶）也会推这两帧，它们是该槽位列表的权威
+          // 变更信号。丢掉的话，等用户切过去时看到的是过期列表。刷新写入的是
+          // 槽位自己的 `groupsBySlot[slot]`，不碰活动槽位的视图，也不喂 store。
+          //
+          // 这两帧没有可用的 thread_id，也没有比「整份列表」更小的权威值，
+          // 所以只作「该重拉了」的提示；刷新自带 per-slot ETag 与并发去重。
+          void sess.refreshThreads(slot);
+          return;
+        }
         // 非活动槽位（别的远端项目、或本地而用户正看远端）的通知**不写**本视图。
         //
         // spec §4.6 判据 17：A 项目跑一个多步任务时，B 项目的会话视图里不得
@@ -750,22 +766,6 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
           );
           sess.setGroups(next.groups);
           sess.setPinned(next.pinned);
-          return;
-        }
-        if (n.method === "thread/groupsChanged") {
-          // 分组变更：通知只带 workspace（组表可能很大），重拉列表即可。
-          // 与 tag/title 的「就地落笔」不同——这里没有比整份组表更小的权威值。
-          void sess.refreshThreads();
-          return;
-        }
-        if (n.method === "thread/listChanged") {
-          // 列表**结构**变更（删除/分叉/置顶/重排/工作区增删）。与 groupsChanged
-          // 同理：谁能看见哪一行取决于分组、置顶区与工作区集合，没有比整份列表
-          // 更小的权威值，故只作「该重拉了」的提示。
-          //
-          // 这条帧是远端（尤其 iOS）唯一能收到的那类信号：发起端自己会在 RPC
-          // 返回后主动刷新，没有这条帧时另一端只能停在旧列表上。
-          void sess.refreshThreads();
           return;
         }
         if (n.method === "ui/tagNames/updated") {
