@@ -418,6 +418,7 @@ impl BoardService {
     /// 1. 盘上 `merge.attempt.json` 仍属于本次 `(card_id, action_id)`（含 `Resume`
     ///    的 `thread_id` 一致性）且处于 `MergePhase::Pending`；
     /// 2. 卡片仍处于派发留下的 `Running` 且会话/工作树绑定未变；
+    ///
     /// 满足后原子将卡片退回 `MergeQueued`（原样保留 `merge_queued_at` 与
     /// `merge_priority`）、清空 `detail` 并 CAS 删除 `Pending` 记录；随后在
     /// `board.lock` 外调用 `release_dispatch_resources` 清 holder 并释放 `merge_gate`
