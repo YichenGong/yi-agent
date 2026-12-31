@@ -231,6 +231,10 @@ pub struct AgentConfig {
     /// Hard cap (seconds) applied to every `worker_recovering` delay,
     /// including a server-supplied `Retry-After` hint.
     pub worker_recovering_max_delay_secs: u64,
+    /// Hard cap (seconds) on cumulative backoff sleep across all
+    /// `worker_recovering` retries within a single `think_phase`. `0` disables
+    /// `worker_recovering` retries.
+    pub worker_recovering_max_total_wait_secs: u64,
     /// CES Demo active stream guard / corrective-retry configuration. Off by
     /// default; `stream_resilience_gate` can override `enabled` live.
     pub stream_resilience: crate::stream_guard::StreamResilienceConfig,
@@ -326,9 +330,10 @@ impl Default for AgentConfig {
             think_stall_retry_limit: 3,
             think_stall_backoff_base: std::time::Duration::from_secs(2),
             provider_error_retry_limit: 3,
-            worker_recovering_retries: 6,
-            worker_recovering_backoff_secs: vec![5, 10, 15, 20, 30, 30],
+            worker_recovering_retries: 10,
+            worker_recovering_backoff_secs: vec![5, 10, 15, 20, 30, 30, 30, 30, 35, 35],
             worker_recovering_max_delay_secs: 60,
+            worker_recovering_max_total_wait_secs: 240,
             stream_resilience: crate::stream_guard::StreamResilienceConfig::disabled(),
             stream_resilience_gate: None,
             ces_demo_mode_gate: None,
@@ -381,6 +386,10 @@ impl std::fmt::Debug for AgentConfig {
             .field(
                 "worker_recovering_max_delay_secs",
                 &self.worker_recovering_max_delay_secs,
+            )
+            .field(
+                "worker_recovering_max_total_wait_secs",
+                &self.worker_recovering_max_total_wait_secs,
             )
             .field("stream_resilience", &self.stream_resilience)
             .field(
@@ -1541,6 +1550,41 @@ fn worker_recovering_delay(
     std::time::Duration::from_millis(jittered_ms.max(retry_after_ms).min(cap_ms))
 }
 
+/// Compute the next `worker_recovering` backoff delay while enforcing both the
+/// retry-count ceiling and the per-turn cumulative wait ceiling.
+///
+/// Returns `None` when either `attempt` exceeds `max_retries` or `waited` has
+/// already reached `max_total_wait_secs` (including `max_total_wait_secs == 0`).
+/// Otherwise returns the delay clamped to the remaining cumulative budget.
+#[allow(clippy::too_many_arguments)]
+fn worker_recovering_next_delay(
+    attempt: u16,
+    max_retries: u16,
+    waited: std::time::Duration,
+    schedule: &[u64],
+    max_delay_secs: u64,
+    max_total_wait_secs: u64,
+    retry_after_secs: Option<u64>,
+    jitter_factor: f64,
+) -> Option<std::time::Duration> {
+    if attempt == 0 || attempt > max_retries {
+        return None;
+    }
+    let max_total = std::time::Duration::from_secs(max_total_wait_secs);
+    let remaining = max_total.checked_sub(waited)?;
+    if remaining.is_zero() {
+        return None;
+    }
+    let raw = worker_recovering_delay(
+        attempt,
+        schedule,
+        max_delay_secs,
+        retry_after_secs,
+        jitter_factor,
+    );
+    Some(raw.min(remaining))
+}
+
 /// Jitter factor for a production `worker_recovering` retry, mapped from one
 /// random byte onto `[0.8, 1.2]`.
 fn worker_recovering_jitter() -> f64 {
@@ -1967,17 +2011,12 @@ async fn wait_for_worker_recovering(
     ctx: &RunContext<'_>,
     turn: u32,
     attempt: u16,
-    max: u16,
+    delay: std::time::Duration,
+    waited: std::time::Duration,
     retry_after_secs: Option<u64>,
     policy: &RetryPolicy,
 ) -> RetryWait {
-    let delay = worker_recovering_delay(
-        attempt,
-        &policy.worker_recovering_backoff_secs,
-        policy.worker_recovering_max_delay_secs,
-        retry_after_secs,
-        worker_recovering_jitter(),
-    );
+    let max = policy.worker_recovering_retries;
     tracing::warn!(
         turn,
         worker_recovering = true,
@@ -1985,6 +2024,8 @@ async fn wait_for_worker_recovering(
         max,
         delay_ms = delay.as_millis() as u64,
         delay_secs = delay.as_secs(),
+        waited_ms = waited.as_millis() as u64,
+        max_total_wait_secs = policy.worker_recovering_max_total_wait_secs,
         retry_after_secs = ?retry_after_secs,
         "provider is recovering a worker; retrying after dedicated backoff"
     );
@@ -2113,6 +2154,7 @@ struct RetryPolicy {
     worker_recovering_retries: u16,
     worker_recovering_backoff_secs: Vec<u64>,
     worker_recovering_max_delay_secs: u64,
+    worker_recovering_max_total_wait_secs: u64,
 }
 
 impl AgentConfig {
@@ -2125,6 +2167,7 @@ impl AgentConfig {
             worker_recovering_retries: self.worker_recovering_retries,
             worker_recovering_backoff_secs: self.worker_recovering_backoff_secs.clone(),
             worker_recovering_max_delay_secs: self.worker_recovering_max_delay_secs,
+            worker_recovering_max_total_wait_secs: self.worker_recovering_max_total_wait_secs,
         }
     }
 
@@ -2946,6 +2989,7 @@ async fn think_phase(
     // `worker_recovering` (gateway 503 / SSE code) has its own budget so a
     // restarting worker never burns the shared stall/provider-error retries.
     let mut worker_recovering_retries: u16 = 0;
+    let mut worker_recovering_waited = std::time::Duration::ZERO;
     // Time-resilience corrective retries (guard trip / malformed tool output).
     let mut corrective_retries: u16 = 0;
     // A short `invalid_model_tool_output` stream gets one plain retry before
@@ -3020,25 +3064,39 @@ async fn think_phase(
                 // keeps the original operation snapshot.
                 drop(lease);
 
-                // 1. `worker_recovering`: dedicated budget, never touches
-                //    `stall_retries`.
+                // 1. `worker_recovering`: dedicated budget (count + cumulative
+                //    wait cap), never touches `stall_retries`.
                 if let StreamEnd::Failed(ProviderError::WorkerRecovering {
                     retry_after_secs, ..
                 }) = &attempt.end
-                    && worker_recovering_retries < policy.worker_recovering_retries
+                    && let Some(delay) = worker_recovering_next_delay(
+                        worker_recovering_retries.saturating_add(1),
+                        policy.worker_recovering_retries,
+                        worker_recovering_waited,
+                        &policy.worker_recovering_backoff_secs,
+                        policy.worker_recovering_max_delay_secs,
+                        policy.worker_recovering_max_total_wait_secs,
+                        *retry_after_secs,
+                        worker_recovering_jitter(),
+                    )
                 {
                     worker_recovering_retries += 1;
                     match wait_for_worker_recovering(
                         ctx,
                         turn,
                         worker_recovering_retries,
-                        policy.worker_recovering_retries,
+                        delay,
+                        worker_recovering_waited,
                         *retry_after_secs,
                         &policy,
                     )
                     .await
                     {
-                        RetryWait::Retry => continue,
+                        RetryWait::Retry => {
+                            worker_recovering_waited =
+                                worker_recovering_waited.saturating_add(delay);
+                            continue;
+                        }
                         RetryWait::Stopped => return ThinkOutcome::Stopped,
                     }
                 }
@@ -3135,7 +3193,16 @@ async fn think_phase(
                 if let ProviderError::WorkerRecovering {
                     retry_after_secs, ..
                 } = &error
-                    && worker_recovering_retries < policy.worker_recovering_retries
+                    && let Some(delay) = worker_recovering_next_delay(
+                        worker_recovering_retries.saturating_add(1),
+                        policy.worker_recovering_retries,
+                        worker_recovering_waited,
+                        &policy.worker_recovering_backoff_secs,
+                        policy.worker_recovering_max_delay_secs,
+                        policy.worker_recovering_max_total_wait_secs,
+                        *retry_after_secs,
+                        worker_recovering_jitter(),
+                    )
                 {
                     drop(lease);
                     worker_recovering_retries += 1;
@@ -3143,13 +3210,18 @@ async fn think_phase(
                         ctx,
                         turn,
                         worker_recovering_retries,
-                        policy.worker_recovering_retries,
+                        delay,
+                        worker_recovering_waited,
                         *retry_after_secs,
                         &policy,
                     )
                     .await
                     {
-                        RetryWait::Retry => continue,
+                        RetryWait::Retry => {
+                            worker_recovering_waited =
+                                worker_recovering_waited.saturating_add(delay);
+                            continue;
+                        }
                         RetryWait::Stopped => return ThinkOutcome::Stopped,
                     }
                 }
@@ -9958,9 +10030,10 @@ mod tests {
             think_stall_retry_limit: 0,
             think_stall_backoff_base: std::time::Duration::from_secs(1),
             provider_error_retry_limit: 3,
-            worker_recovering_retries: 6,
-            worker_recovering_backoff_secs: vec![5, 10, 15, 20, 30, 30],
+            worker_recovering_retries: 10,
+            worker_recovering_backoff_secs: vec![5, 10, 15, 20, 30, 30, 30, 30, 35, 35],
             worker_recovering_max_delay_secs: 60,
+            worker_recovering_max_total_wait_secs: 240,
             stream_resilience: crate::stream_guard::StreamResilienceConfig::disabled(),
             stream_resilience_gate: None,
             ces_demo_mode_gate: None,
@@ -12904,14 +12977,152 @@ mod tests {
 
         // The AgentConfig defaults documented by the plan.
         let defaults = AgentConfig::default();
-        assert_eq!(defaults.worker_recovering_retries, 6);
+        assert_eq!(defaults.worker_recovering_retries, 10);
         assert_eq!(
             defaults.worker_recovering_backoff_secs,
-            vec![5, 10, 15, 20, 30, 30]
+            vec![5, 10, 15, 20, 30, 30, 30, 30, 35, 35]
         );
         assert_eq!(defaults.worker_recovering_max_delay_secs, 60);
+        assert_eq!(defaults.worker_recovering_max_total_wait_secs, 240);
         assert!(!defaults.stream_resilience.enabled);
         assert!(defaults.stream_resilience_gate.is_none());
+    }
+
+    #[test]
+    fn worker_recovering_next_delay_enforces_240s_total_wait_budget() {
+        use std::time::Duration;
+
+        let defaults = AgentConfig::default();
+        let schedule = &defaults.worker_recovering_backoff_secs;
+        let max_retries = defaults.worker_recovering_retries;
+        let max_delay = defaults.worker_recovering_max_delay_secs;
+        let max_total = defaults.worker_recovering_max_total_wait_secs;
+
+        // 1. Nominal schedule (jitter 1.0, no Retry-After) runs 10 attempts totalling 240s.
+        let mut waited = Duration::ZERO;
+        for attempt in 1..=max_retries {
+            let d = super::worker_recovering_next_delay(
+                attempt,
+                max_retries,
+                waited,
+                schedule,
+                max_delay,
+                max_total,
+                None,
+                1.0,
+            )
+            .expect("within both count and 240s total budget");
+            waited += d;
+        }
+        assert_eq!(waited, Duration::from_secs(240));
+        assert_eq!(
+            super::worker_recovering_next_delay(
+                max_retries + 1,
+                max_retries,
+                waited,
+                schedule,
+                max_delay,
+                max_total,
+                None,
+                1.0,
+            ),
+            None
+        );
+
+        // 2. Positive jitter (1.2) clamps the final wait so cumulative time never exceeds 240s.
+        let mut waited = Duration::ZERO;
+        let mut attempts = 0u16;
+        for attempt in 1..=max_retries {
+            if let Some(d) = super::worker_recovering_next_delay(
+                attempt,
+                max_retries,
+                waited,
+                schedule,
+                max_delay,
+                max_total,
+                None,
+                1.2,
+            ) {
+                waited += d;
+                attempts += 1;
+            } else {
+                break;
+            }
+        }
+        assert_eq!(waited, Duration::from_secs(240));
+        assert!(
+            attempts < max_retries,
+            "positive jitter exhausts 240s before 10 attempts"
+        );
+
+        // 3. Repeated Retry-After: 60 stops after 4 waits (240s) even though max_retries is 10.
+        let mut waited = Duration::ZERO;
+        let mut delays = Vec::new();
+        for attempt in 1..=max_retries {
+            match super::worker_recovering_next_delay(
+                attempt,
+                max_retries,
+                waited,
+                schedule,
+                max_delay,
+                max_total,
+                Some(60),
+                1.0,
+            ) {
+                Some(d) => {
+                    waited += d;
+                    delays.push(d);
+                }
+                None => break,
+            }
+        }
+        assert_eq!(delays, vec![Duration::from_secs(60); 4]);
+        assert_eq!(waited, Duration::from_secs(240));
+
+        // 4. max_total_wait_secs == 0 disables retries immediately.
+        assert_eq!(
+            super::worker_recovering_next_delay(
+                1,
+                max_retries,
+                Duration::ZERO,
+                schedule,
+                max_delay,
+                0,
+                None,
+                1.0,
+            ),
+            None
+        );
+
+        // 5. Zero-second test schedule stays bounded by max_retries without tripping total cap.
+        for attempt in 1..=3u16 {
+            assert_eq!(
+                super::worker_recovering_next_delay(
+                    attempt,
+                    3,
+                    Duration::ZERO,
+                    &[0],
+                    max_delay,
+                    max_total,
+                    None,
+                    1.0,
+                ),
+                Some(Duration::ZERO)
+            );
+        }
+        assert_eq!(
+            super::worker_recovering_next_delay(
+                4,
+                3,
+                Duration::ZERO,
+                &[0],
+                max_delay,
+                max_total,
+                None,
+                1.0,
+            ),
+            None
+        );
     }
 
     /// `worker_recovering` has its own retry budget: after 2 generic
@@ -12980,7 +13191,7 @@ mod tests {
         assert_eq!(
             retries
                 .iter()
-                .filter(|(_, max, cause)| *max == 6 && *cause == RetryCause::ServerError)
+                .filter(|(_, max, cause)| *max == 10 && *cause == RetryCause::ServerError)
                 .count(),
             4,
             "four worker_recovering retries used their own budget: {retries:?}"
@@ -13041,7 +13252,7 @@ mod tests {
             .collect();
         assert_eq!(
             retries,
-            vec![(1, 6, RetryCause::ServerError)],
+            vec![(1, 10, RetryCause::ServerError)],
             "exactly one dedicated worker_recovering retry, no shared-budget retry: {retries:?}"
         );
         assert!(
@@ -13136,6 +13347,117 @@ mod tests {
                 .iter()
                 .any(|m| matches!(m.role, Role::Assistant)),
             "a failed stream must not commit a partial assistant message"
+        );
+    }
+
+    /// When `worker_recovering_max_total_wait_secs` is `0`, `think_phase`
+    /// terminates immediately without emitting `ProviderRetry` or consuming
+    /// the shared `stall_retries` budget.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn worker_recovering_zero_total_wait_budget_terminates_immediately() {
+        let worker_error = || ProviderError::WorkerRecovering {
+            retry_after_secs: Some(5),
+            message: "503: worker_recovering".into(),
+        };
+        let provider = Arc::new(ScriptedResultProvider::new(vec![
+            Err(worker_error()),
+            Ok(vec![
+                ProviderEvent::TextDelta("should-not-run".into()),
+                ProviderEvent::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ]),
+        ]));
+        let calls = provider.clone();
+        let config = AgentConfig {
+            worker_recovering_retries: 10,
+            worker_recovering_backoff_secs: vec![0],
+            worker_recovering_max_total_wait_secs: 0,
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(provider, Arc::new(ToolRegistry::new()), config);
+
+        let events = collect_events_async(agent.run("hi".into()).await.unwrap()).await;
+
+        assert_eq!(calls.calls(), 1, "no retry when total wait budget is 0s");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::ProviderRetry { .. })),
+            "must not announce ProviderRetry when total wait budget is 0s: {events:?}"
+        );
+        assert!(
+            matches!(
+                events.last(),
+                Some(AgentEvent::Error(AgentError::Provider(
+                    ProviderError::WorkerRecovering { .. }
+                )))
+            ),
+            "must terminate with the original WorkerRecovering error: {events:?}"
+        );
+    }
+
+    /// Once cumulative `worker_recovering` sleep reaches
+    /// `worker_recovering_max_total_wait_secs`, further `WorkerRecovering`
+    /// failures (whether pre-stream or mid-stream) terminate immediately even
+    /// when `worker_recovering_retries` still has remaining count.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn worker_recovering_total_wait_cap_stops_retries_before_count_limit() {
+        let worker_error = || ProviderError::WorkerRecovering {
+            retry_after_secs: Some(5),
+            message: "503: worker_recovering".into(),
+        };
+        let provider = Arc::new(ScriptedResultProvider::new(vec![
+            // Attempt 1: pre-stream 503 — clamped to max_total_wait_secs (1s).
+            Err(worker_error()),
+            // Attempt 2: mid-stream 503 — cumulative wait is now 1s == cap,
+            // so this must terminate immediately.
+            Ok(vec![ProviderEvent::StreamError(worker_error())]),
+            // Never reached.
+            Ok(vec![
+                ProviderEvent::TextDelta("should-not-run".into()),
+                ProviderEvent::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ]),
+        ]));
+        let calls = provider.clone();
+        let config = AgentConfig {
+            worker_recovering_retries: 10,
+            worker_recovering_backoff_secs: vec![5, 10, 15],
+            worker_recovering_max_delay_secs: 60,
+            worker_recovering_max_total_wait_secs: 1,
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(provider, Arc::new(ToolRegistry::new()), config);
+
+        let events = collect_events_async(agent.run("hi".into()).await.unwrap()).await;
+
+        assert_eq!(
+            calls.calls(),
+            2,
+            "1 clamped retry then terminal once total wait budget is exhausted"
+        );
+        let retries: Vec<(u16, u16)> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ProviderRetry { attempt, max, .. } => Some((*attempt, *max)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            retries,
+            vec![(1, 10)],
+            "only one retry before 1s total wait budget runs out: {retries:?}"
+        );
+        assert!(
+            matches!(
+                events.last(),
+                Some(AgentEvent::Error(AgentError::Provider(
+                    ProviderError::WorkerRecovering { .. }
+                )))
+            ),
+            "must terminate with WorkerRecovering once total wait cap is hit: {events:?}"
         );
     }
 
