@@ -10,7 +10,7 @@ export function HomeHero() {
   const { t } = useI18n();
   return (
     <div data-testid="home-hero" className="mt-auto mb-7 shrink-0 text-center select-none">
-      <h1 className="text-[28px] leading-tight font-medium tracking-tight text-fg max-md:text-2xl">
+      <h1 className="text-[28px] leading-tight font-medium tracking-tight text-fg max-md:text-2xl @max-[480px]/main:text-2xl">
         {t("home.headline")}
       </h1>
     </div>

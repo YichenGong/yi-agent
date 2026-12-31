@@ -358,7 +358,7 @@ export function StatusBar({
       }
     : null;
   return (
-    <div className="app-statusbar relative flex h-[var(--app-footer-height)] shrink-0 items-center gap-3 border-t border-line bg-panel px-4 text-xs text-fg-muted">
+    <div className="app-statusbar relative flex h-[var(--app-footer-height)] min-w-0 shrink-0 items-center gap-2 overflow-hidden border-t border-line bg-panel px-2.5 text-xs text-fg-muted @[520px]/main:gap-3 @[520px]/main:px-4">
       <span
         className={`inline-block h-2 w-2 shrink-0 rounded-full ${connected ? "bg-emerald-500" : "bg-red-500"}`}
         title={status}
@@ -378,13 +378,13 @@ export function StatusBar({
         // 醒目但不用告警色：这不是故障，只是「你现在在另一台机器上」。
         // 用强调边框 + 等宽宿主名，扫一眼就能与本地路径区分。
         <span
-          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-line-strong bg-raised px-1.5 py-0.5 font-mono text-fg"
+          className="inline-flex min-w-0 shrink items-center gap-1 whitespace-nowrap rounded border border-line-strong bg-raised px-1.5 py-0.5 font-mono text-fg"
           title={`SSH: ${remoteEnvironment.host}`}
           data-remote-badge={remoteEnvironment.label}
         >
           <span aria-hidden="true">SSH:</span>
           <span className="max-w-40 truncate">{remoteEnvironment.label}</span>
-          <span className="max-w-56 truncate text-fg-muted">
+          <span className="hidden max-w-56 truncate text-fg-muted @[560px]/main:inline">
             ({remoteEnvironment.host})
           </span>
         </span>
@@ -397,7 +397,7 @@ export function StatusBar({
           <CwdActions cwd={cwd} canReveal={isTauriRuntime() && remoteEnvironment === null} />
         </span>
       )}
-      <div className="ml-auto flex shrink-0 items-center gap-3 whitespace-nowrap">
+      <div className="ml-auto flex min-w-0 shrink items-center gap-2 overflow-hidden whitespace-nowrap @[520px]/main:gap-3">
         {inferenceBadge && <InferenceBadge {...inferenceBadge} />}
         {shown && (
           <button

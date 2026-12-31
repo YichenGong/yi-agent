@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { render, screen, fireEvent, cleanup, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, cleanup, waitFor, within } from "@testing-library/react";
 import { ModelPicker } from "./ModelPicker";
 import type { ModelList } from "../lib/models";
 
@@ -554,5 +554,28 @@ describe("ModelPicker draft mode", () => {
     expect(screen.getByRole("menuitemradio", { name: /自动/ }).getAttribute("aria-checked")).toBe(
       "true",
     );
+  });
+
+  it("caps both menus and truncates long item labels in a narrow main column", async () => {
+    const { call } = seam();
+    render(
+      <ModelPicker call={call} threadId="t1" currentRef={null} currentModel="model-a" onChanged={vi.fn()} />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /模型/ }));
+    const modelMenu = screen.getByRole("menu");
+    expect(modelMenu.className).toContain("max-w-[min(20rem,calc(100vw-2rem))]");
+    // 菜单项文字可省略，长模型名不把菜单顶出屏幕。
+    const modelLabel = within(screen.getByRole("menuitemradio", { name: "A" })).getByText("A");
+    expect(modelLabel.className).toContain("truncate");
+
+    // 关掉模型菜单再开档位菜单：两个下拉共用同一收口。
+    fireEvent.keyDown(document, { key: "Escape" });
+    fireEvent.click(screen.getByRole("button", { name: /推理档位/ }));
+    const effortMenu = screen.getByRole("menu");
+    expect(effortMenu.className).toContain("max-w-[min(20rem,calc(100vw-2rem))]");
+    const effortLabel = within(screen.getByRole("menuitemradio", { name: "high" })).getByText(
+      "high",
+    );
+    expect(effortLabel.className).toContain("truncate");
   });
 });

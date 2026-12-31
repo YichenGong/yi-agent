@@ -77,6 +77,39 @@ describe("StatusBar", () => {
     expect(container.firstElementChild?.className).toContain("app-statusbar");
   });
 
+  it("keeps the bar and its right group shrinkable in a narrow main column", () => {
+    // 窄主区（`@container/main`）下状态栏不能溢出：根与右组都必须可收缩，
+    // 根还要裁掉溢出，否则右侧控件会顶出底栏、压到主区外面。
+    const { container } = render(
+      bar({ cwd: "/w", status: "connected", totals: null, fallbackUsage: null }),
+    );
+    const root = container.querySelector(".app-statusbar")!;
+    expect(root.className).toContain("min-w-0");
+    expect(root.className).toContain("overflow-hidden");
+    const right = Array.from(root.children).find((el) => el.classList.contains("ml-auto"));
+    expect(right).toBeTruthy();
+    expect(right!.className).toContain("min-w-0");
+  });
+
+  it("lets the SSH remote badge shrink and hides the host in a narrow main column", () => {
+    render(
+      bar({
+        cwd: "/w",
+        status: "connected",
+        totals: null,
+        fallbackUsage: null,
+        remoteEnvironment: { label: "构建机", host: "dev@build-box" },
+      }),
+    );
+    const badge = document.querySelector("[data-remote-badge]")!;
+    // 远端徽章可压缩，而不是 `shrink-0` 死占宽度。
+    expect(badge.className).toContain("min-w-0");
+    expect(badge.className).not.toContain("shrink-0");
+    // 宿主名在更窄的容器里先让位，保住徽章主体。
+    const host = screen.getByText("(dev@build-box)");
+    expect(host.className).toContain("hidden");
+    expect(host.className).toContain("@[560px]/main:inline");
+  });
 
   it("offers a re-pair entry only when the host passes one", () => {
     const { rerender } = render(bar({ cwd: "/w", status: "connecting", totals: null, fallbackUsage: null }));

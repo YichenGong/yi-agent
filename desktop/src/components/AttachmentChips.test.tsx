@@ -81,6 +81,33 @@ describe("AttachmentChips", () => {
     expect(onRemove).toHaveBeenCalledTimes(1);
   });
 
+  it("caps each chip to the row width in a narrow main column", () => {
+    render(
+      <AttachmentChips
+        attachments={[
+          { path: "/tmp/report.pdf", name: "report.pdf", size: 2048, kind: "document" },
+        ]}
+        onRemove={() => {}}
+        call={imageCall}
+      />,
+    );
+    // chip 自身可收缩并受限于行宽，不撑破输入卡片。
+    const chip = screen.getByText("report.pdf").parentElement!;
+    expect(chip.className).toContain("max-w-full");
+    expect(chip.className).toContain("min-w-0");
+    // 文件名自己收窄省略，而不是把整张卡片顶宽。
+    const name = screen.getByText("report.pdf");
+    expect(name.className).toContain("min-w-0");
+    expect(name.className).toContain("truncate");
+    // 移除按钮贴角收一点，窄卡片里不越出边界。
+    const remove = screen.getByRole("button", { name: "移除 report.pdf" });
+    const removeTokens = remove.className.split(/\s+/);
+    expect(removeTokens).toContain("-right-1");
+    expect(removeTokens).toContain("-top-1");
+    expect(removeTokens).not.toContain("-right-1.5");
+    expect(removeTokens).not.toContain("-top-1.5");
+  });
+
   it("renders nothing when there are no attachments", () => {
     const { container } = render(
       <AttachmentChips attachments={[]} onRemove={() => {}} call={imageCall} />,

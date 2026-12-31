@@ -43,4 +43,12 @@ describe("SlashPopup", () => {
     expect(selected).toHaveLength(1);
     expect(selected[0].textContent).toContain("/config");
   });
+
+  it("caps the command label so the description still fits in a narrow popup", () => {
+    render(<SlashPopup commands={SLASH_COMMANDS} selected={0} />);
+    const option = screen.getAllByTestId("slash-option")[0];
+    const label = option.querySelector("span")!;
+    expect(label.className).toContain("truncate");
+    expect(label.className).toContain("max-w-[60%]");
+  });
 });
