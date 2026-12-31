@@ -72,11 +72,15 @@ pub struct InstallProgress {
 /// - 阶段切换总是放行并重置计时；
 /// - 无进度数字（`progress: None`）时同阶段只放行一次；
 /// - 有进度时按「首帧 / 满 150ms / 百分比前进 >= 1 点 / 传输完成」放行。
+/// - 「首帧」指每个阶段的第一条进度帧：即便 `total_bytes` 未知（算不出百分比）
+///   也放行，否则 mode / resumed 指示要白等一个 150ms 窗口。
 #[derive(Debug, Default)]
 pub struct ProgressThrottle {
     last_emit: Option<Instant>,
     last_stage: Option<String>,
     last_percent: Option<u64>,
+    /// 当前阶段是否已经放行过进度帧（阶段切换时重置）。
+    emitted_progress: bool,
 }
 
 const PROGRESS_THROTTLE_INTERVAL: Duration = Duration::from_millis(150);
@@ -84,6 +88,17 @@ const PROGRESS_THROTTLE_INTERVAL: Duration = Duration::from_millis(150);
 impl ProgressThrottle {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 以「已经处在 `stage`」初始化：调用方在回调之外已经把初始状态设成了该阶段，
+    /// 于是重复的同名阶段事件天然被抑制（不会把已有进度抹成 `None`）。
+    pub fn starting_at(stage: &str) -> Self {
+        Self {
+            last_emit: Some(Instant::now()),
+            last_stage: Some(stage.to_string()),
+            last_percent: None,
+            emitted_progress: false,
+        }
     }
 
     /// 可注入 `now` 的纯计时版本：单测不需要真的 sleep 150ms。
@@ -97,6 +112,8 @@ impl ProgressThrottle {
             self.last_stage = Some(stage.to_string());
             self.last_emit = Some(now);
             self.last_percent = progress.and_then(progress_percent);
+            // 阶段切换这一下若本身就带着进度，算作该阶段的首帧进度。
+            self.emitted_progress = progress.is_some();
             return true;
         }
 
@@ -117,9 +134,10 @@ impl ProgressThrottle {
             _ => false,
         };
 
-        if completed || elapsed || advanced {
+        if !self.emitted_progress || completed || elapsed || advanced {
             self.last_emit = Some(now);
             self.last_percent = percent;
+            self.emitted_progress = true;
             true
         } else {
             false
@@ -1510,7 +1528,10 @@ async fn connect_remote(
     let task_config = config_path.clone();
     let outcome = tauri::async_runtime::spawn_blocking(move || {
         let current_stage = Mutex::new("probing".to_string());
-        let throttle = Mutex::new(ProgressThrottle::new());
+        // `connect_remote` 在 spawn_blocking 之前已经把状态设成 `probing`，节流器
+        // 也以 `probing` 起手：`ensure_installed` 开头那句 Stage("probing") 因此
+        // 被抑制，不重复 emit，也不把已有进度抹掉。
+        let throttle = Mutex::new(ProgressThrottle::starting_at("probing"));
         let progress = |event: crate::remote::install::InstallEvent| {
             use crate::remote::install::InstallEvent;
             match event {
@@ -1518,21 +1539,24 @@ async fn connect_remote(
                     *current_stage
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner()) = stage.to_string();
-                    // 阶段切换总是落状态并重置节流窗口。
-                    throttle
+                    // 阶段切换总是放行并重置节流窗口；同名阶段的重复事件被抑制，
+                    // 免得把正在推进的 progress 抹成 None。
+                    let emit = throttle
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .should_emit(stage, None);
-                    handle.state::<Sidecar>().set_state(
-                        &handle,
-                        &task_key,
-                        SlotState::Installing {
-                            stage: stage.to_string(),
-                            progress: None,
-                        },
-                        None,
-                        None,
-                    );
+                    if emit {
+                        handle.state::<Sidecar>().set_state(
+                            &handle,
+                            &task_key,
+                            SlotState::Installing {
+                                stage: stage.to_string(),
+                                progress: None,
+                            },
+                            None,
+                            None,
+                        );
+                    }
                 }
                 InstallEvent::Progress(transfer) => {
                     let progress = InstallProgress {
@@ -1648,6 +1672,38 @@ fn run_probe_command(
     }
 }
 
+/// 决定探测结果落地后的去向：`Ok(None)` 表示短路（远端已有目标版本，不装），
+/// `Ok(Some(sidecar))` 表示继续安装并带上本地准备好的 sidecar（或 `None`）。
+///
+/// 单独析出成纯函数，好让「短路时连 prep 的错误一起丢弃」这条顺序约束能被单测锁住：
+/// 离线 / 内网环境下下载失败不该让远端本来就能用的重连失败。
+fn resolve_install_source(
+    from: Option<&Path>,
+    version_installed: bool,
+    prep: Result<Option<PathBuf>, String>,
+) -> Result<Option<Option<PathBuf>>, String> {
+    // 用户显式给了文件就是显式动作，不能短路。
+    if from.is_none() && version_installed {
+        return Ok(None);
+    }
+    prep.map(Some)
+}
+
+/// 按 `(version, target)` 分键的进程内下载锁：同一份缓存 tar 的「查缓存 + 下载」
+/// 同时只允许一个线程做，避免并发连接抢同一个 `.part` / 目的文件。
+fn prep_download_lock(version: &str, target: &str) -> Arc<Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<Mutex<HashMap<(String, String), Arc<Mutex<()>>>>> =
+        std::sync::OnceLock::new();
+    let locks = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut locks = locks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    locks
+        .entry((version.to_string(), target.to_string()))
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
 /// 远端已经有匹配版本的二进制就跳过，否则按两条路径之一装一次。
 ///
 /// 返回 `Some(target)` 表示这次探测过架构（调用方据此回写 `remote_arch`）；
@@ -1672,7 +1728,10 @@ fn ensure_installed(
     let mux = crate::remote::install::mux_socket_path(home, server.host.as_str(), server.port);
     progress(InstallEvent::Stage("probing"));
 
-    let (output, prepared_sidecar) = if from.is_none() && server.remote_arch.is_some() {
+    // `prep_result` 先不展开：远端已有目标版本时应当短路成功，本地下载失败
+    // （离线 / 内网）不该让本来能连的重连失败，架构不符的拒绝也不该被下载错误盖住。
+    // 只有真的要走安装时才 `?` 它。
+    let (output, prep_result) = if from.is_none() && server.remote_arch.is_some() {
         let target = server.remote_arch.as_deref().unwrap_or_default();
         let mux_ref = mux.as_deref();
         let (tx, rx) = std::sync::mpsc::channel::<InstallEvent>();
@@ -1683,6 +1742,14 @@ fn ensure_installed(
                 if let Some(path) = local_sidecar_candidate(target, version) {
                     return Ok(Some(path));
                 }
+                // 两个并发连接（不同 host、同一 target+version）会撞同一个缓存文件与
+                // `.part`：按 (version, target) 串行化「查缓存 + 下载」，后到的那个
+                // 等锁期间缓存已落盘，直接返回不再重下。与 `install_for_server` 的
+                // `install_lock`（按 host 分键）是两把不同的锁，不会互相等待。
+                let cache_lock = prep_download_lock(version, target);
+                let _cache_guard = cache_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let cached = crate::remote::cache::cache_path(home, version, target);
                 if cached.exists() {
                     // 缓存已就绪：装的时候 install_for_server 会直接用它，不必重下。
@@ -1726,11 +1793,10 @@ fn ensure_installed(
         });
         // 探测错误优先：主机指纹未信任这类问题必须原样浮出，不能被下载错误盖住。
         let output = probe_result?;
-        let prepared_sidecar = prep_result?;
-        (output, prepared_sidecar)
+        (output, prep_result)
     } else {
         let output = run_probe_command(server, version, mux.as_deref())?;
-        (output, None)
+        (output, Ok(None))
     };
 
     let probe = parse_probe(&output)?;
@@ -1746,9 +1812,11 @@ fn ensure_installed(
         }
     }
 
-    if from.is_none() && probe.version_installed {
-        return Ok(Some(target.to_string()));
-    }
+    let prepared_sidecar = match resolve_install_source(from, probe.version_installed, prep_result)?
+    {
+        None => return Ok(Some(target.to_string())),
+        Some(sidecar) => sidecar,
+    };
 
     let local_sidecar = if from.is_none() {
         prepared_sidecar.or_else(|| local_sidecar_candidate(target, version))
@@ -4013,6 +4081,21 @@ mod tests {
             Some(&throttle_progress(0, Some(100)))
         ));
 
+        // 阶段切换（progress: None）之后的第一条进度帧——即便 `total_bytes` 未知、
+        // 5ms 前才切过阶段——也必须立即放行，不能白等 150ms 才亮 mode / resumed。
+        assert!(throttle.should_emit_at(start + Duration::from_millis(200), "extracting", None));
+        assert!(throttle.should_emit_at(
+            start + Duration::from_millis(205),
+            "extracting",
+            Some(&throttle_progress(10, None))
+        ));
+        // 第二帧同阶段、总数未知、未满 150ms：照常被抑制。
+        assert!(!throttle.should_emit_at(
+            start + Duration::from_millis(215),
+            "extracting",
+            Some(&throttle_progress(20, None))
+        ));
+
         // 总数未知时按时间节流。
         let mut unknown_total = ProgressThrottle::new();
         assert!(unknown_total.should_emit_at(
@@ -4036,11 +4119,96 @@ mod tests {
         completion.last_stage = Some("uploading".to_string());
         completion.last_emit = Some(start);
         completion.last_percent = Some(100);
+        completion.emitted_progress = true;
         assert!(completion.should_emit_at(
             start + Duration::from_millis(1),
             "uploading",
             Some(&throttle_progress(1000, Some(1000)))
         ));
+    }
+
+    /// 以初始阶段起手的节流器：重复的同名阶段（`connect_remote` 已先设过状态，
+    /// `ensure_installed` 开头又发一次 Stage("probing")）被抑制；真正的阶段切换
+    /// 与切换后的第一帧进度照常放行。
+    #[test]
+    fn throttle_starting_at_suppresses_duplicate_initial_stage() {
+        let start = Instant::now();
+        let mut throttle = ProgressThrottle::starting_at("probing");
+
+        assert!(!throttle.should_emit_at(start, "probing", None));
+        assert!(!throttle.should_emit_at(start + Duration::from_millis(5), "probing", None));
+
+        // 真正的阶段切换照常放行，并把同名阶段的重复事件继续抑制掉。
+        assert!(throttle.should_emit_at(start + Duration::from_millis(10), "downloading", None));
+        assert!(!throttle.should_emit_at(start + Duration::from_millis(20), "downloading", None));
+
+        // 切换后的第一帧进度（总数未知）立即放行。
+        assert!(throttle.should_emit_at(
+            start + Duration::from_millis(25),
+            "downloading",
+            Some(&throttle_progress(10, None))
+        ));
+    }
+
+    /// 远端已有目标版本时，本地准备（含下载）的 `Err` 被丢弃：离线 / 内网下
+    /// 重连不该因为下载失败而失败。只有真要安装时才把 prep 错误浮出。
+    #[test]
+    fn short_circuit_discards_local_prep_errors() {
+        let sidecar = PathBuf::from("/tmp/remote-cache/yi-agent.tar.gz");
+
+        // 远端已装版本：短路，prep 的错误被无视。
+        assert_eq!(
+            resolve_install_source(None, true, Err("offline".to_string())),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_install_source(None, true, Ok(Some(sidecar.clone()))),
+            Ok(None)
+        );
+
+        // 需要安装时才展开 prep 结果。
+        assert_eq!(
+            resolve_install_source(None, false, Err("offline".to_string())),
+            Err("offline".to_string())
+        );
+        assert_eq!(
+            resolve_install_source(None, false, Ok(None)),
+            Ok(Some(None))
+        );
+        assert_eq!(
+            resolve_install_source(None, false, Ok(Some(sidecar.clone()))),
+            Ok(Some(Some(sidecar.clone())))
+        );
+
+        // 用户显式给了文件：从不短路，prep 结果原样带下去。
+        let explicit = Path::new("/tmp/from/yi-agent");
+        assert_eq!(
+            resolve_install_source(Some(explicit), true, Ok(None)),
+            Ok(Some(None))
+        );
+        assert_eq!(
+            resolve_install_source(Some(explicit), true, Err("offline".to_string())),
+            Err("offline".to_string())
+        );
+    }
+
+    /// 下载锁按 (version, target) 分键：同键返回同一把锁（串行化同一份缓存的
+    /// 查缓存+下载），不同键互不阻塞。
+    #[test]
+    fn prep_download_lock_is_keyed_by_version_and_target() {
+        let a = prep_download_lock("0.1.19", "x86_64-unknown-linux-gnu");
+        let b = prep_download_lock("0.1.19", "x86_64-unknown-linux-gnu");
+        assert!(Arc::ptr_eq(&a, &b));
+
+        let other_target = prep_download_lock("0.1.19", "aarch64-unknown-linux-gnu");
+        assert!(!Arc::ptr_eq(&a, &other_target));
+
+        let other_version = prep_download_lock("0.1.18", "x86_64-unknown-linux-gnu");
+        assert!(!Arc::ptr_eq(&a, &other_version));
+
+        // 持锁期间另一线程会等待，这里只确认同键可重入地拿到同一把锁对象。
+        let guard = a.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        drop(guard);
     }
 
     /// 同架构本地复用必须同时满足「远端 target == 本机 target」与「版本就是本 App 版本」。
