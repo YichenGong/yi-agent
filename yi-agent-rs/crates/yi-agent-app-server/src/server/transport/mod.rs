@@ -596,12 +596,23 @@ where
         },
     )
     .await;
-    if boot_report.resumed > 0 || boot_report.failed > 0 {
+    if boot_report.resumed > 0 || boot_report.failed > 0 || !boot_report.deferred.is_empty() {
         eprintln!(
-            "[app-server] auto-resume on restart: resumed={}, skipped={}, failed={}",
-            boot_report.resumed, boot_report.skipped, boot_report.failed
+            "[app-server] auto-resume on restart: resumed={}, skipped={}, failed={}, deferred={}",
+            boot_report.resumed,
+            boot_report.skipped,
+            boot_report.failed,
+            boot_report.deferred.len()
         );
     }
+    // 启动阶段因 `thread.lock` 瞬时占用而延后的条目：交主循环按
+    // `DEFERRED_RESUME_INTERVAL` 定时重试，绝不提前删账本。
+    let mut deferred_resumes = boot_report.deferred;
+    let mut deferred_resume_ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + crate::server::auto_resume::DEFERRED_RESUME_INTERVAL,
+        crate::server::auto_resume::DEFERRED_RESUME_INTERVAL,
+    );
+    deferred_resume_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let local_required = hub.is_connected(&crate::broadcast::ClientId::local());
     let mut local_health = tokio::time::interval(Duration::from_millis(200));
@@ -1176,6 +1187,54 @@ where
             } => {
                 commit_power_inputs!();
             }
+            // 启动阶段延后的自动续跑重试：只在有延后条目时激活定时拍。
+            // 每拍只做单发尝试（不 sleep），不会卡住主循环的其它 RPC。
+            _ = deferred_resume_ticker.tick(), if !deferred_resumes.is_empty() => {
+                let mut resume_ctx = crate::server::auto_resume::BootAutoResumeCtx {
+                    threads: &mut threads,
+                    pending_activation: &mut pending_activation,
+                    process_watches: &mut process_watches,
+                    children_watches: &mut children_watches,
+                    uploads: &mut uploads,
+                    runtimes: &runtimes,
+                    thread_roots: &thread_roots,
+                    models_path: &models_path,
+                    live_settings: live_settings.as_ref(),
+                    cfg: &cfg,
+                    hub: &hub,
+                    turn_tx: &turn_tx,
+                    pending: &pending,
+                    permission_timeout,
+                    perm_seq: &perm_seq,
+                    theme: &theme_handle,
+                    workspaces: &workspaces,
+                    live_side_parents: Some(&live_parents),
+                    live_sessions: Some(&live_sessions),
+                    build_agent: &build_agent,
+                    lead_inbox: &lead_inbox,
+                    lead_action_inbox: &lead_action_inbox,
+                    lead_gate: &lead_gate,
+                    peer_inbox: &peer_inbox,
+                    peer_gate: &peer_gate,
+                    persistent_gate: &persistent_gate,
+                    active_ledger: &active_ledger,
+                    auto_resume_gate: &auto_resume_gate,
+                };
+                let retry_report = crate::server::auto_resume::retry_deferred_auto_resume(
+                    &mut resume_ctx,
+                    &mut deferred_resumes,
+                )
+                .await;
+                if retry_report.resumed > 0 || retry_report.failed > 0 {
+                    eprintln!(
+                        "[app-server] deferred auto-resume tick: resumed={}, skipped={}, failed={}, remaining={}",
+                        retry_report.resumed,
+                        retry_report.skipped,
+                        retry_report.failed,
+                        deferred_resumes.len()
+                    );
+                }
+            }
             _ = driver_ticker.tick() => {
                 // 通用会话驱动器：3s 一拍。**阻塞探测**（读常驻登记表、扫描插件
                 // 清单、对每个插件发一条带 3s 超时的同步 `driver/next` 查询）整体
@@ -1487,6 +1546,11 @@ where
     Ok(())
     }
     .await;
+
+    // 进程即将退出：在 `teardown_threads` 主动取消在途 turn 之前冻结账本，
+    // 避免 `persist_and_finish_turn` 把因关停被打断的运行中会话从
+    // `active-sessions.json` 中误删，导致重启后无法自动续跑。
+    active_ledger.freeze_for_teardown();
 
     // 显式释放断言，再拆项目 root。
     //

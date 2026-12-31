@@ -1427,3 +1427,559 @@ async fn boot_auto_resume_retries_transient_busy_thread_lock() {
 
     h.shutdown().await;
 }
+
+/// 客户端输入流关闭（桌面壳被杀 / 崩溃）触发的 `serve()` EOF 关停会走真实的
+/// `teardown_threads` 路径中断在途 turn。账本必须在收尾前冻结，使
+/// `persist_and_finish_turn` 的移除成为 no-op：该会话仍留在 `active-sessions.json`
+/// 中，重启后照常被自动续跑。
+#[tokio::test(flavor = "multi_thread")]
+async fn eof_teardown_preserves_running_session_for_restart_resume() {
+    const USER_TEXT: &str = "turn still running when the client pipe closes";
+    let dir = tempfile::TempDir::new().unwrap();
+    let workdir = dir.path().to_path_buf();
+
+    // Server 1: 首次 provider 调用被 0 许可信号量挡住，让 turn 在客户端断开时
+    // 仍处于运行中（账本条目是 Running）。
+    let blocked_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let provider1 = Arc::new(AutoResumeProvider {
+        hold_first_call: Some(Arc::clone(&blocked_gate)),
+        ..Default::default()
+    });
+    let mut h1 = Harness::with_boot_auto_resume(
+        auto_resume_cfg(&workdir),
+        provider_factory(Arc::clone(&provider1)),
+        crate::auto_resume_gate::constant(true),
+        false,
+        |_resident_dir, _workdir| {},
+    )
+    .await;
+    let init = initialize_response(&mut h1).await;
+    assert!(
+        init.get("result").is_some(),
+        "initialize must succeed: {init}"
+    );
+
+    let start = rpc(&mut h1, 2, "thread/start", json!({})).await;
+    let tid = start["result"]["thread_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("thread/start must return a thread_id: {start}"))
+        .to_string();
+    let turn = rpc(
+        &mut h1,
+        3,
+        "turn/start",
+        json!({
+            "threadId": tid,
+            "input": [{ "type": "text", "text": USER_TEXT }]
+        }),
+    )
+    .await;
+    assert!(
+        turn.get("error").is_none(),
+        "turn/start must succeed: {turn}"
+    );
+
+    let resident1 = h1.resident_dir.path().to_path_buf();
+    wait_until(
+        || {
+            provider1.call_count() >= 1
+                && ledger_entries(&resident1)
+                    .iter()
+                    .any(|e| e.thread_id == tid && e.status == LedgerSessionStatus::Running)
+        },
+        "the held first turn to record a Running ledger entry",
+    )
+    .await;
+
+    // 关闭客户端写入端 = 真实 stdio EOF：主循环退出 → 冻结账本 → `teardown_threads`
+    // 取消在途 turn 并等它发出 `TurnEvent::Finished`。
+    let Harness {
+        client_w,
+        handle,
+        resident_dir,
+        ..
+    } = h1;
+    drop(client_w);
+    let res = tokio::time::timeout(EVENT_WAIT, handle)
+        .await
+        .expect("server must shut down within the timeout")
+        .expect("server task must not panic");
+    assert!(res.is_ok(), "serve() must return Ok on client EOF: {res:?}");
+
+    // TempDir 仍活着：直接在盘上读 `serve()` 返回后的账本。
+    let resident1 = resident_dir.path().to_path_buf();
+    let entries = ledger_entries(&resident1);
+    assert!(
+        entries.iter().any(|e| e.thread_id == tid),
+        "teardown must preserve the running session's ledger entry for restart auto-resume: {entries:?}"
+    );
+    let ledger_bytes =
+        std::fs::read(resident1.join(crate::active_session_ledger::LEDGER_FILE_NAME))
+            .expect("server 1 must still have the active-session ledger on disk");
+    drop(resident_dir);
+
+    // Server 2: 同一个 workdir + 关停后留下的账本字节，重启自动续跑必须找回该会话。
+    let provider2 = Arc::new(AutoResumeProvider::new());
+    let mut h2 = Harness::with_boot_auto_resume(
+        auto_resume_cfg(&workdir),
+        provider_factory(Arc::clone(&provider2)),
+        crate::auto_resume_gate::constant(true),
+        false,
+        move |resident_dir, _workdir| {
+            std::fs::write(
+                resident_dir.join(crate::active_session_ledger::LEDGER_FILE_NAME),
+                &ledger_bytes,
+            )
+            .unwrap();
+        },
+    )
+    .await;
+    let init = initialize_response(&mut h2).await;
+    assert!(
+        init.get("result").is_some(),
+        "initialize must succeed: {init}"
+    );
+
+    let resident2 = h2.resident_dir.path().to_path_buf();
+    let recovery_workdir = h2.workdir.clone();
+    wait_until(
+        || {
+            provider2.saw_exact_user_text(NORMAL_RECOVERY_PROMPT)
+                && ledger_entries(&resident2).is_empty()
+                && transcript_has(&recovery_workdir, &tid, "ok")
+        },
+        "boot auto-resume to recover the session preserved by the EOF teardown",
+    )
+    .await;
+
+    assert!(
+        provider2.saw_exact_user_text(NORMAL_RECOVERY_PROMPT),
+        "the recovered turn must receive the exact normal recovery prompt; calls={:?}",
+        provider2.calls()
+    );
+    assert!(
+        ledger_entries(&resident2).is_empty(),
+        "the ledger entry must be cleared after the recovered turn completes"
+    );
+    assert!(
+        transcript_has(&recovery_workdir, &tid, "ok"),
+        "the recovered turn's assistant output must be persisted"
+    );
+
+    h2.shutdown().await;
+}
+
+/// 反向保证：正常运行时用户主动发起的 `turn/interrupt` 仍须移除账本条目——冻结
+/// 只发生在进程关停收尾，不能让「用户取消的 turn」变成重启续跑目标。
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_turn_interrupt_still_removes_ledger_entry() {
+    const USER_TEXT: &str = "turn cancelled by an explicit turn/interrupt";
+    let dir = tempfile::TempDir::new().unwrap();
+    let workdir = dir.path().to_path_buf();
+
+    // 首次 provider 调用被 0 许可信号量挡住，让 turn 停在运行中以便在取消前
+    // 观察到账本条目。
+    let blocked_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let provider = Arc::new(AutoResumeProvider {
+        hold_first_call: Some(Arc::clone(&blocked_gate)),
+        ..Default::default()
+    });
+    let mut h = Harness::with_boot_auto_resume(
+        auto_resume_cfg(&workdir),
+        provider_factory(Arc::clone(&provider)),
+        crate::auto_resume_gate::constant(true),
+        false,
+        |_resident_dir, _workdir| {},
+    )
+    .await;
+    let init = initialize_response(&mut h).await;
+    assert!(
+        init.get("result").is_some(),
+        "initialize must succeed: {init}"
+    );
+
+    let start = rpc(&mut h, 2, "thread/start", json!({})).await;
+    let tid = start["result"]["thread_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("thread/start must return a thread_id: {start}"))
+        .to_string();
+    let turn = rpc(
+        &mut h,
+        3,
+        "turn/start",
+        json!({
+            "threadId": tid,
+            "input": [{ "type": "text", "text": USER_TEXT }]
+        }),
+    )
+    .await;
+    assert!(
+        turn.get("error").is_none(),
+        "turn/start must succeed: {turn}"
+    );
+
+    let resident = h.resident_dir.path().to_path_buf();
+    wait_until(
+        || {
+            provider.call_count() >= 1
+                && ledger_entries(&resident).iter().any(|e| e.thread_id == tid)
+        },
+        "the blocked turn to record its ledger entry",
+    )
+    .await;
+
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"turn/interrupt","params":{{"threadId":"{tid}"}}}}"#
+    ))
+    .await;
+    let completed = h.read_until_turn_completed().await;
+    assert_eq!(
+        completed["params"]["status"],
+        json!("interrupted"),
+        "turn/interrupt must end the turn as interrupted: {completed}"
+    );
+
+    // `turn/completed` 广播早于 `persist_and_finish_turn` 的账本移除，故轮询等它落定。
+    wait_until(
+        || !ledger_entries(&resident).iter().any(|e| e.thread_id == tid),
+        "the interrupted turn to remove its ledger entry",
+    )
+    .await;
+    assert!(
+        !ledger_entries(&resident).iter().any(|e| e.thread_id == tid),
+        "an explicit turn/interrupt must remove the ledger entry: {:?}",
+        ledger_entries(&resident)
+    );
+
+    // 随后的 EOF 收尾也不得让已移除的条目复活（账本条目已不存在，与冻结无关）。
+    let Harness {
+        client_w,
+        handle,
+        resident_dir,
+        ..
+    } = h;
+    drop(client_w);
+    let res = tokio::time::timeout(EVENT_WAIT, handle)
+        .await
+        .expect("server must shut down within the timeout")
+        .expect("server task must not panic");
+    assert!(res.is_ok(), "serve() must return Ok on client EOF: {res:?}");
+    assert!(
+        !ledger_entries(resident_dir.path())
+            .iter()
+            .any(|e| e.thread_id == tid),
+        "the removed entry must not come back after serve() teardown: {:?}",
+        ledger_entries(resident_dir.path())
+    );
+}
+
+/// 写帧失败（本地输出通道断开：桌面壳被杀 / 崩溃）路径上的账本保留。
+///
+/// `turn_driver` 的两处 `write_notification(...).is_err()` 分支只说明**本地
+/// 通道**没了，不是用户主动取消，因此不得再 `ledger.remove(thread_id)`：条目要
+/// 留在 `active-sessions.json` 上供重启自动续跑。两处共用
+/// `abandon_turn_on_write_failure`；该分支目前无法经 hub 触发
+/// （`write_notification` 只在序列化失败时返回 `Err`，本地出口泵死掉只是注销
+/// 客户端），故直接对共用收尾函数做判别性测试。
+#[tokio::test]
+async fn write_frame_failure_preserves_ledger_entry() {
+    const THREAD_ID: &str = "thread-write-fail";
+    const TURN_ID: &str = "turn-write-fail";
+
+    let resident = tempfile::TempDir::new().unwrap();
+    let store_dir = tempfile::TempDir::new().unwrap();
+    let store = crate::thread_store::ThreadStore::new(store_dir.path());
+
+    // 写帧失败前盘上的状态：该 thread 有一条 Running 条目。
+    let ledger = ActiveSessionLedger::new(resident.path());
+    let now_secs = crate::thread_store::now_millis() / 1000;
+    ledger.record_running(ActiveSessionEntry {
+        thread_id: THREAD_ID.into(),
+        cwd: store_dir.path().to_string_lossy().into_owned(),
+        turn_id: TURN_ID.into(),
+        root_turn_id: TURN_ID.into(),
+        recovery_attempts: 0,
+        status: LedgerSessionStatus::Running,
+        started_at: now_secs,
+        updated_at: now_secs,
+        driver_project: None,
+        driver_ref: None,
+        extra_session_env: Vec::new(),
+        persistent_mode: false,
+    });
+
+    let (turn_tx, mut turn_rx) = mpsc::channel::<TurnEvent>(8);
+    crate::server::driver::turn_driver::abandon_turn_on_write_failure(
+        &store,
+        THREAD_ID,
+        TURN_ID,
+        &turn_tx,
+        Some(&ledger),
+    )
+    .await;
+
+    // 既有语义不变：仍先上报 Finished（避免 active_turn_id 永久卡住）。
+    let ev = turn_rx
+        .try_recv()
+        .expect("the write-failure teardown must report TurnEvent::Finished");
+    assert!(
+        matches!(ev, TurnEvent::Finished { ref turn_id, .. } if turn_id == TURN_ID),
+        "expected a TurnEvent::Finished for {TURN_ID}"
+    );
+
+    // 写帧失败不是用户取消：盘上的账本条目必须原样保留。
+    let entries = ActiveSessionLedger::new(resident.path()).load_from_disk();
+    assert!(
+        entries.iter().any(|e| e.thread_id == THREAD_ID),
+        "a write-frame failure must preserve the ledger entry for restart auto-resume: {entries:?}"
+    );
+}
+
+/// Busy `thread.lock` held beyond the boot backoff budget (e.g. `kanban-host`
+/// draining the previous owner of the session) must not block `serve()` startup
+/// and must never drop the ledger entry: boot defers the entry, `initialize`
+/// and ordinary RPCs still answer while the lock is held, and once the lock is
+/// released the main-loop deferred retry tick resumes the kanban session.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(unix)]
+async fn busy_thread_lock_beyond_boot_backoff_retries_in_main_loop_and_resumes() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let workdir = dir.path().to_path_buf();
+    let tid = "thread-boot-busy-deferred";
+    let provider = Arc::new(AutoResumeProvider::new());
+
+    // Hold a REAL cross-process lock on the thread before the server boots (the
+    // in-process lock table is process-idempotent, so only another process makes
+    // `flock` conflict), and keep it held past the 1.5s boot backoff budget.
+    let lock_path = crate::thread_store::thread_lock_path(&workdir.join(".yi-agent/threads"), tid);
+    let mut holder = spawn_thread_lock_holder(&lock_path);
+
+    let mut h = Harness::with_boot_auto_resume(
+        auto_resume_cfg(&workdir),
+        provider_factory(Arc::clone(&provider)),
+        crate::auto_resume_gate::constant(true),
+        false,
+        move |resident_dir, workdir| {
+            seed_thread_meta(workdir, tid, Some("demo-project"), Some("kanban/card-busy"));
+            seed_interrupted_partial(workdir, tid);
+            let ledger = ActiveSessionLedger::new(resident_dir);
+            seed_ledger_entry(
+                &ledger,
+                tid,
+                workdir,
+                0,
+                LedgerSessionStatus::Running,
+                now_secs(),
+                Some("demo-project"),
+                Some("kanban/card-busy"),
+                false,
+            );
+        },
+    )
+    .await;
+
+    // Boot only waits out its bounded backoff and then returns: `initialize`
+    // must answer while the lock is STILL held (the lock holder is still alive).
+    let init = tokio::time::timeout(EVENT_WAIT, initialize_response(&mut h))
+        .await
+        .expect("initialize must respond without waiting for the busy lock");
+    assert!(
+        init.get("result").is_some(),
+        "initialize must succeed: {init}"
+    );
+    assert!(
+        holder.0.try_wait().unwrap().is_none(),
+        "the lock holder must still be alive (lock held) when initialize returns"
+    );
+
+    // Main loop stays responsive while the entry is deferred: an ordinary RPC
+    // must answer before the lock is released.
+    let ws = h.workdir.to_string_lossy().into_owned();
+    tokio::time::timeout(Duration::from_secs(5), add_workspace(&mut h, 2, &ws))
+        .await
+        .expect("main loop must not block on the deferred auto-resume entry");
+
+    // Busy must never delete the ledger entry: it is deferred for the main loop.
+    let resident = h.resident_dir.path().to_path_buf();
+    let entries = ledger_entries(&resident);
+    assert!(
+        entries.iter().any(|e| e.thread_id == tid),
+        "a busy thread must defer its ledger entry, not delete it: {entries:?}"
+    );
+    assert_eq!(
+        provider.call_count(),
+        0,
+        "no recovery may start while the lock is still held: calls={:?}",
+        provider.calls()
+    );
+
+    // Release the lock: the deferred retry tick in the main loop must resume the
+    // kanban session and deliver the kanban recovery prompt.
+    holder.0.kill().unwrap();
+    let _ = holder.0.wait();
+
+    let workspace = h.workdir.clone();
+    wait_until(
+        || {
+            provider.saw_exact_user_text(KANBAN_RECOVERY_PROMPT)
+                && ledger_entries(&resident).is_empty()
+                && transcript_has(&workspace, tid, "ok")
+        },
+        "the deferred main-loop retry to resume the kanban session after the lock is released",
+    )
+    .await;
+
+    assert!(
+        provider.saw_exact_user_text(KANBAN_RECOVERY_PROMPT),
+        "the deferred retry must deliver the kanban recovery prompt; calls={:?}",
+        provider.calls()
+    );
+    assert!(
+        transcript_has(&workspace, tid, "ok"),
+        "the deferred recovery turn's assistant output must be persisted"
+    );
+    assert!(
+        ledger_entries(&resident).is_empty(),
+        "the ledger entry must be cleared once the deferred recovery turn completes"
+    );
+
+    h.shutdown().await;
+}
+
+/// A `thread.lock` held by another writer for the whole deferred retry budget
+/// must end with the entry removed from `deferred` (gave up retrying) while the
+/// ledger entry stays on disk: the other process is still the owner of that
+/// session, so this process must never delete its ledger entry.
+#[tokio::test]
+#[cfg(unix)]
+async fn persistently_busy_thread_lock_does_not_delete_ledger_entry() {
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicU64;
+    use tokio::sync::{Mutex, mpsc, oneshot};
+
+    const TID: &str = "thread-busy-forever";
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let workdir = dir.path().to_path_buf();
+    let resident = tempfile::TempDir::new().unwrap();
+    let index_dir = tempfile::TempDir::new().unwrap();
+    let provider = Arc::new(AutoResumeProvider::new());
+
+    let now = now_secs();
+    let entry = ActiveSessionEntry {
+        thread_id: TID.to_string(),
+        cwd: workdir.to_string_lossy().into_owned(),
+        turn_id: format!("turn-{TID}-orig"),
+        root_turn_id: format!("turn-{TID}-orig"),
+        recovery_attempts: 0,
+        status: LedgerSessionStatus::Running,
+        started_at: now,
+        updated_at: now,
+        driver_project: Some("demo-project".to_string()),
+        driver_ref: Some("kanban/card-busy".to_string()),
+        extra_session_env: Vec::new(),
+        persistent_mode: false,
+    };
+    let active_ledger = Arc::new(ActiveSessionLedger::new(resident.path()));
+    active_ledger.record_running(entry.clone());
+
+    // Hold a REAL cross-process lock for the whole test.
+    let lock_path = crate::thread_store::thread_lock_path(&workdir.join(".yi-agent/threads"), TID);
+    let _holder = spawn_thread_lock_holder(&lock_path);
+
+    let mut threads: HashMap<String, crate::session::ThreadSession> = HashMap::new();
+    let mut pending_activation: HashMap<
+        String,
+        Option<Arc<yi_agent_subagent::thread_root::ThreadRoot>>,
+    > = HashMap::new();
+    let mut process_watches: HashMap<String, crate::server::ProcessWatch> = HashMap::new();
+    let mut children_watches: HashMap<String, crate::server::ChildrenWatch> = HashMap::new();
+    let mut uploads = crate::image_upload::UploadRegistry::new();
+    let runtimes: crate::server::ProjectRuntimes = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let thread_roots: crate::server::ThreadRoots = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let models_path = std::path::PathBuf::new();
+    let cfg = auto_resume_cfg(&workdir);
+    let hub = Arc::new(crate::broadcast::Broadcaster::new());
+    let (turn_tx, _turn_rx) = mpsc::channel::<crate::server::TurnEvent>(8);
+    let pending: Arc<Mutex<HashMap<String, oneshot::Sender<yi_agent_core::permission::Decision>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let perm_seq = Arc::new(AtomicU64::new(0));
+    let theme = crate::theme_tool::ThemeHandle::new(workdir.clone());
+    let workspaces = Arc::new(crate::workspace_index::WorkspaceIndex::new(
+        index_dir.path().join("workspaces.json"),
+    ));
+    let build_agent = provider_factory(Arc::clone(&provider));
+    let lead_inbox = crate::lead::LeadInbox::new();
+    let lead_action_inbox = crate::lead::LeadActionInbox::new();
+    let lead_gate = crate::feature_gates::constant(false);
+    let peer_inbox = crate::peer_messaging::PeerInbox::new();
+    let peer_gate = crate::feature_gates::constant(false);
+    let persistent_gate = crate::feature_gates::constant(false);
+    let auto_resume_gate = crate::auto_resume_gate::constant(true);
+    let mut ctx = crate::server::auto_resume::BootAutoResumeCtx {
+        threads: &mut threads,
+        pending_activation: &mut pending_activation,
+        process_watches: &mut process_watches,
+        children_watches: &mut children_watches,
+        uploads: &mut uploads,
+        runtimes: &runtimes,
+        thread_roots: &thread_roots,
+        models_path: &models_path,
+        live_settings: None,
+        cfg: &cfg,
+        hub: &hub,
+        turn_tx: &turn_tx,
+        pending: &pending,
+        permission_timeout: Duration::from_secs(30),
+        perm_seq: &perm_seq,
+        theme: &theme,
+        workspaces: &workspaces,
+        live_side_parents: None,
+        live_sessions: None,
+        build_agent: &build_agent,
+        lead_inbox: &lead_inbox,
+        lead_action_inbox: &lead_action_inbox,
+        lead_gate: &lead_gate,
+        peer_inbox: &peer_inbox,
+        peer_gate: &peer_gate,
+        persistent_gate: &persistent_gate,
+        active_ledger: &active_ledger,
+        auto_resume_gate: &auto_resume_gate,
+    };
+
+    let mut deferred = vec![crate::server::auto_resume::DeferredAutoResume { entry, attempts: 0 }];
+    let max_attempts = crate::server::auto_resume::DEFERRED_RESUME_MAX_ATTEMPTS;
+    let mut last_report = None;
+    for attempt in 1..=max_attempts {
+        let report =
+            crate::server::auto_resume::retry_deferred_auto_resume(&mut ctx, &mut deferred).await;
+        if attempt < max_attempts {
+            assert_eq!(
+                deferred.len(),
+                1,
+                "the entry must stay deferred before the retry budget is exhausted"
+            );
+            assert_eq!(deferred[0].attempts, attempt);
+            assert_eq!(report.resumed, 0);
+            assert_eq!(report.failed, 0);
+        }
+        last_report = Some(report);
+    }
+    assert!(
+        deferred.is_empty(),
+        "the retry budget is exhausted: deferred must be emptied, got {deferred:?}"
+    );
+    let report = last_report.expect("at least one retry attempt ran");
+    assert_eq!(report.resumed, 0);
+    assert_eq!(report.skipped, 0);
+    assert_eq!(
+        report.failed, 1,
+        "giving up on a busy lock counts as failed while preserving the ledger"
+    );
+
+    let entries = ActiveSessionLedger::new(resident.path()).load_from_disk();
+    assert!(
+        entries.iter().any(|e| e.thread_id == TID),
+        "a persistently busy thread must NOT delete its ledger entry: {entries:?}"
+    );
+}

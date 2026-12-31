@@ -217,6 +217,36 @@ pub(crate) async fn run_thread_driver(ctx: SessionDriverCtx) {
     ThreadDriver::new(ctx).run().await;
 }
 
+/// 写帧失败（本地输出通道断开）时的「放弃本轮」收尾：先上报
+/// `TurnEvent::Finished`（避免 `active_turn_id` 永久卡住），再清掉本轮
+/// checkpoint（否则重启后会把这一轮误报为 interrupted）。调用方随后
+/// `return DriveFlow::Exit`，本轮无回复可回填。
+///
+/// **有意不删除实时账本条目**：写帧失败只说明本地输出通道断了（桌面壳被杀
+/// 或崩溃），不是用户主动取消，条目要留给重启后的自动续跑。这与其它「放弃
+/// 本轮」站点（审批反向请求序列化失败 / 客户端断连）不同——那两处是用户侧
+/// 明确取消语义，仍照旧 `ledger.remove`。`active_ledger` 因此只用于把这条
+/// 「保持不动」的契约写进签名，并由 `write_frame_failure_preserves_ledger_entry`
+/// 单测钉死（写帧失败站点目前无法经 hub 触发：`write_notification` 只在序列化
+/// 失败时返回 `Err`）。
+pub(crate) async fn abandon_turn_on_write_failure(
+    store: &crate::thread_store::ThreadStore,
+    thread_id: &str,
+    turn_id: &str,
+    turn_tx: &mpsc::Sender<TurnEvent>,
+    active_ledger: Option<&crate::active_session_ledger::ActiveSessionLedger>,
+) {
+    // 客户端可能已断开；先上报 Finished，避免 active_turn_id 永久卡住。
+    let _ = turn_tx.send(finished_event(thread_id, turn_id)).await;
+    // 本轮就此结束（写失败，不是崩溃）：清掉 checkpoint，
+    // 否则重启后会把这一轮误报为 interrupted。与其它站点同款。
+    if let Err(e) = store.clear_partial(thread_id) {
+        eprintln!("[app-server] failed to clear turn checkpoint ({thread_id}): {e}");
+    }
+    // 保留账本条目：不调用 `remove`（见本函数文档）。
+    let _ = active_ledger;
+}
+
 impl ThreadDriver {
     fn new(ctx: SessionDriverCtx) -> Self {
         // 累计基线：本 thread 已落盘轮次之和。读失败按 0 处理——最坏是首次打开时
@@ -1425,19 +1455,16 @@ impl ThreadDriver {
                                 }
                                 for out in to_send {
                                     if write_notification(hub, &out).await.is_err() {
-                                        // 客户端可能已断开;先上报 Finished,
-                                        // 避免 active_turn_id 永久卡住。
-                                        // 写帧失败即放弃本轮:无回复可回填。
-                                        let _ = turn_tx.send(finished_event(thread_id, turn_id)).await;
-                                        // 本轮就此结束（写失败，不是崩溃）：清掉 checkpoint，
-                                        // 否则重启后会把这一轮误报为 interrupted。与其它站点同款。
-                                        if let Err(e) = store.clear_partial(thread_id) {
-                                            eprintln!("[app-server] failed to clear turn checkpoint ({thread_id}): {e}");
-                                        }
-                                        // 本轮已被放弃：账本条目一并移除，避免重启后被误续跑。
-                                        if let Some(ledger) = active_ledger.as_ref() {
-                                            ledger.remove(thread_id);
-                                        }
+                                        // 写帧失败即放弃本轮（保留账本条目，见
+                                        // `abandon_turn_on_write_failure`）。
+                                        abandon_turn_on_write_failure(
+                                            store,
+                                            thread_id,
+                                            turn_id,
+                                            turn_tx,
+                                            active_ledger.as_deref(),
+                                        )
+                                        .await;
                                         return DriveFlow::Exit;
                                     }
                                 }
@@ -1505,19 +1532,16 @@ impl ThreadDriver {
                     let totals = (*subagent_raw).saturating_sub(*subagent_baseline);
                     let notification = translator.set_subagent_totals(totals);
                     if write_notification(hub, &notification).await.is_err() {
-                        // 写帧失败即放弃本轮：与其它写失败站点同款。
-                        let _ = turn_tx
-                            .send(finished_event(thread_id, turn_id))
-                            .await;
-                        if let Err(e) = store.clear_partial(thread_id) {
-                            eprintln!(
-                                "[app-server] failed to clear turn checkpoint ({thread_id}): {e}"
-                            );
-                        }
-                        // 本轮已被放弃：账本条目一并移除，避免重启后被误续跑。
-                        if let Some(ledger) = active_ledger.as_ref() {
-                            ledger.remove(thread_id);
-                        }
+                        // 写帧失败即放弃本轮（保留账本条目，见
+                        // `abandon_turn_on_write_failure`）。
+                        abandon_turn_on_write_failure(
+                            store,
+                            thread_id,
+                            turn_id,
+                            turn_tx,
+                            active_ledger.as_deref(),
+                        )
+                        .await;
                         return DriveFlow::Exit;
                     }
                 }

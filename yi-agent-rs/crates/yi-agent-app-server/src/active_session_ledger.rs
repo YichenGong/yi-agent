@@ -8,19 +8,27 @@
 //! 是常开的轻量运行态索引，运行中开关是否开启都会记录；该门控只决定进程启动时
 //! 是否真正执行自动续跑（由 `run_boot_auto_resume` 检查）。
 //!
-//! 所有操作在进程内 `Mutex` 下串行化，写盘采用「同目录临时文件 + 原子替换」保证
-//! 原子性（经共享的 `yi_agent_paths::fs_atomic::replace_file_atomic`，Windows 上
-//! 会重试杀软/索引器造成的瞬时共享冲突）；磁盘损坏或 schema 版本不兼容时打印
-//! 警告并回退为空表，绝不阻塞启动。
+//! 所有操作在进程内 `Mutex` 下串行化，并在有盘模式下同时持有跨进程文件锁
+//! `<resident_dir>/active-sessions.json.lock`（经 `yi_agent_paths::flock`），保证多进程
+//! 各自读写账本时不互相覆盖条目；加锁失败只打印警告并降级为不加锁继续运行。
+//! 写盘采用「同目录临时文件 + 原子替换」保证原子性（经共享的
+//! `yi_agent_paths::fs_atomic::replace_file_atomic`，Windows 上会重试杀软/索引器
+//! 造成的瞬时共享冲突）；磁盘损坏或 schema 版本不兼容时打印警告并回退为空表，
+//! 绝不阻塞启动。
+//!
+//! 进程关停收尾前调用 [`ActiveSessionLedger::freeze_for_teardown`] 冻结账本：此后所有
+//! 写/删操作成为 no-op，读操作（[`ActiveSessionLedger::load_from_disk`]）保持可用。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 
 /// 账本站盘文件名（位于 `resident_dir` 下）。
 pub const LEDGER_FILE_NAME: &str = "active-sessions.json";
+/// 账本跨进程互斥锁文件名（与账本同目录，永不 unlink）。
+pub const LEDGER_LOCK_FILE_NAME: &str = "active-sessions.json.lock";
 /// 账本 JSON schema 版本；版本不一致时按「不兼容」回退为空表。
 pub const LEDGER_SCHEMA_VERSION: u32 = 1;
 /// 默认 Stale TTL：24 小时（秒）。
@@ -94,6 +102,8 @@ pub struct ActiveSessionLedger {
     /// 内存镜像：无盘模式（`path == None`）下是唯一数据源；有盘模式下每次操作
     /// 以磁盘内容为准并同步回该镜像。
     sessions: Mutex<Vec<ActiveSessionEntry>>,
+    /// 进程关停冻结标记：置位后所有写/删操作成为 no-op（读仍可用）。
+    frozen: AtomicBool,
 }
 
 impl ActiveSessionLedger {
@@ -110,7 +120,19 @@ impl ActiveSessionLedger {
         Self {
             path,
             sessions: Mutex::new(Vec::new()),
+            frozen: AtomicBool::new(false),
         }
+    }
+
+    /// 进程进入关停收尾前调用：冻结账本写入与删除，确保 `teardown_threads`
+    /// 取消在途 turn 时不会抹除重启待续跑的会话条目。
+    pub fn freeze_for_teardown(&self) {
+        self.frozen.store(true, Ordering::SeqCst);
+    }
+
+    /// 账本是否已因进程关停而冻结。
+    pub fn is_frozen(&self) -> bool {
+        self.frozen.load(Ordering::SeqCst)
     }
 
     /// 账本文件路径；无盘模式返回 `None`。
@@ -123,6 +145,7 @@ impl ActiveSessionLedger {
     /// 文件不存在返回空表；JSON 损坏或版本不兼容时打印警告并返回空表，不 panic。
     pub fn load_from_disk(&self) -> Vec<ActiveSessionEntry> {
         let mut guard = self.lock();
+        let _file_lock = self.acquire_file_lock();
         match &self.path {
             Some(path) => {
                 let entries = read_entries(path);
@@ -135,7 +158,14 @@ impl ActiveSessionLedger {
 
     /// 记录一条处于 `Running` 状态的会话（同 `thread_id` 覆盖）。
     pub fn record_running(&self, entry: ActiveSessionEntry) {
+        if self.is_frozen() {
+            return;
+        }
         let mut guard = self.lock();
+        let _file_lock = self.acquire_file_lock();
+        if self.is_frozen() {
+            return;
+        }
         let mut entries = self.current(&guard);
         match entries
             .iter_mut()
@@ -173,7 +203,14 @@ impl ActiveSessionLedger {
 
     /// 移除一条会话记录；条目不存在时不写盘（不创建文件）。
     pub fn remove(&self, thread_id: &str) {
+        if self.is_frozen() {
+            return;
+        }
         let mut guard = self.lock();
+        let _file_lock = self.acquire_file_lock();
+        if self.is_frozen() {
+            return;
+        }
         let mut entries = self.current(&guard);
         let before = entries.len();
         entries.retain(|entry| entry.thread_id != thread_id);
@@ -185,10 +222,14 @@ impl ActiveSessionLedger {
 
     /// 批量移除会话记录，单次原子写盘；无匹配条目不写盘。
     pub fn remove_many(&self, thread_ids: &[String]) {
-        if thread_ids.is_empty() {
+        if thread_ids.is_empty() || self.is_frozen() {
             return;
         }
         let mut guard = self.lock();
+        let _file_lock = self.acquire_file_lock();
+        if self.is_frozen() {
+            return;
+        }
         let mut entries = self.current(&guard);
         let before = entries.len();
         entries.retain(|entry| !thread_ids.contains(&entry.thread_id));
@@ -204,6 +245,24 @@ impl ActiveSessionLedger {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// 获取账本跨进程文件锁；无盘模式返回 `None`，加锁失败打印警告并降级为不加锁运行。
+    ///
+    /// 调用方必须同时持有进程内 `Mutex`（保证同进程线程不争抢同一把文件锁）。
+    fn acquire_file_lock(&self) -> Option<yi_agent_paths::flock::FileLock> {
+        let path = self.path.as_ref()?;
+        let lock_path = path.with_file_name(LEDGER_LOCK_FILE_NAME);
+        match yi_agent_paths::flock::lock_blocking(&lock_path) {
+            Ok(lock) => Some(lock),
+            Err(error) => {
+                eprintln!(
+                    "[app-server] failed to lock active-session ledger {}: {error}",
+                    lock_path.display()
+                );
+                None
+            }
+        }
+    }
+
     /// 当前有效条目：有盘模式以磁盘为准，无盘模式用内存镜像。
     fn current(&self, guard: &MutexGuard<'_, Vec<ActiveSessionEntry>>) -> Vec<ActiveSessionEntry> {
         match &self.path {
@@ -214,7 +273,14 @@ impl ActiveSessionLedger {
 
     /// 在「读-改-写」形态下只对已存在的条目做修改；闭包返回是否发生变更。
     fn mutate_existing(&self, mutate: impl FnOnce(&mut Vec<ActiveSessionEntry>) -> bool) {
+        if self.is_frozen() {
+            return;
+        }
         let mut guard = self.lock();
+        let _file_lock = self.acquire_file_lock();
+        if self.is_frozen() {
+            return;
+        }
         let mut entries = self.current(&guard);
         if !mutate(&mut entries) {
             return;
@@ -595,6 +661,63 @@ mod tests {
         assert_eq!(
             selection.dropped,
             vec![(missing, DropReason::WorkdirMissing)]
+        );
+    }
+
+    #[test]
+    fn freeze_for_teardown_blocks_remove_and_mutations_while_allowing_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ActiveSessionLedger::new(dir.path());
+        ledger.record_running(sample_entry("thread-keep", "/tmp/work"));
+        assert!(!ledger.is_frozen());
+
+        ledger.freeze_for_teardown();
+        assert!(ledger.is_frozen());
+
+        // 冻结后所有写/删操作均成为 no-op，不破坏关停快照。
+        ledger.remove("thread-keep");
+        ledger.remove_many(&["thread-keep".to_string()]);
+        ledger.update_status("thread-keep", LedgerSessionStatus::AwaitingApproval, 200);
+        ledger.update_persistent_mode("thread-keep", true, 200);
+        ledger.record_running(sample_entry("thread-new", "/tmp/work"));
+
+        let on_disk = ledger.load_from_disk();
+        assert_eq!(on_disk.len(), 1);
+        assert_eq!(on_disk[0].thread_id, "thread-keep");
+        assert_eq!(on_disk[0].status, LedgerSessionStatus::Running);
+        assert!(!on_disk[0].persistent_mode);
+    }
+
+    #[test]
+    fn concurrent_ledger_instances_preserve_all_entries_via_file_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().to_path_buf();
+        let worker_count = 8usize;
+        let per_worker = 10usize;
+
+        std::thread::scope(|scope| {
+            for worker in 0..worker_count {
+                let path = base.clone();
+                scope.spawn(move || {
+                    // 模拟跨进程：每个线程使用独立的 ActiveSessionLedger 实例（不共享进程内 Mutex）。
+                    let ledger = ActiveSessionLedger::new(&path);
+                    for idx in 0..per_worker {
+                        let id = format!("thread-w{worker}-i{idx}");
+                        ledger.record_running(sample_entry(&id, "/tmp/work"));
+                    }
+                });
+            }
+        });
+
+        let entries = ActiveSessionLedger::new(dir.path()).load_from_disk();
+        assert_eq!(
+            entries.len(),
+            worker_count * per_worker,
+            "independent ledger instances must not clobber each other's entries"
+        );
+        assert!(
+            dir.path().join("active-sessions.json.lock").exists(),
+            "file lock must be created beside active-sessions.json"
         );
     }
 }
