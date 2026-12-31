@@ -78,17 +78,47 @@ describe("StatusBar", () => {
   });
 
   it("keeps the bar and its right group shrinkable in a narrow main column", () => {
-    // 窄主区（`@container/main`）下状态栏不能溢出：根与右组都必须可收缩，
-    // 根还要裁掉溢出，否则右侧控件会顶出底栏、压到主区外面。
+    // 窄主区（`@container/main`）下状态栏不能溢出：右组必须可收缩，承载控件的
+    // 那一行还要裁掉水平溢出，否则右侧控件会顶出底栏、压到主区外面。
+    //
+    // 裁切**不能**落在根上：根同时是向上展开的用量浮层（`absolute bottom-full`）
+    // 的定位包含块，根带 `overflow-hidden` 会把整块浮层裁到不可见——点了用量按钮
+    // 什么也看不到。故根只负责 `relative`，裁切交给内层行。
     const { container } = render(
       bar({ cwd: "/w", status: "connected", totals: null, fallbackUsage: null }),
     );
     const root = container.querySelector(".app-statusbar")!;
+    expect(root.className).toContain("relative");
     expect(root.className).toContain("min-w-0");
-    expect(root.className).toContain("overflow-hidden");
-    const right = Array.from(root.children).find((el) => el.classList.contains("ml-auto"));
+    expect(root.className).not.toContain("overflow-hidden");
+    const row = Array.from(root.children).find((el) => el.classList.contains("overflow-hidden"));
+    expect(row).toBeTruthy();
+    expect(row!.className).toContain("min-w-0");
+    const right = Array.from(row!.children).find((el) => el.classList.contains("ml-auto"));
     expect(right).toBeTruthy();
     expect(right!.className).toContain("min-w-0");
+  });
+
+  it("mounts the usage panel outside the clipped bar row so opening it stays visible", () => {
+    // 回归护栏：浮层挂在 `relative` 根下、与裁切行平级。若哪天浮层被挪回
+    // `overflow-hidden` 的裁切行内（或裁切被加回根上），打开用量就又是隐形的。
+    const { container } = render(
+      bar({
+        cwd: "/w",
+        status: "connected",
+        totals: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+        fallbackUsage: null,
+        usageId: "thread-1",
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Token usage details" }));
+    const panel = screen.getByRole("dialog");
+    const root = container.querySelector(".app-statusbar")!;
+    expect(panel.parentElement).toBe(root);
+    expect(root.className).not.toContain("overflow-hidden");
+    const row = Array.from(root.children).find((el) => el.classList.contains("overflow-hidden"));
+    expect(row).toBeTruthy();
+    expect(row!.contains(panel)).toBe(false);
   });
 
   it("lets the SSH remote badge shrink and hides the host in a narrow main column", () => {
