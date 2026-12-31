@@ -11,7 +11,7 @@ import {
 import { createSubagentTraceController } from "./useSubagentTrace";
 import { InferenceTelemetryStore } from "../lib/inferenceTelemetry";
 import { SubagentRailStore } from "../lib/subagents";
-import { LOCAL_SLOT } from "../lib/slots";
+import { LOCAL_SLOT, type Slot } from "../lib/slots";
 import { ThreadStore } from "../lib/threadStore";
 import type { RpcClient } from "../lib/rpc";
 import type { ApprovalRequest, ThreadSummary, WorkspaceGroup } from "../lib/protocol";
@@ -49,7 +49,8 @@ function storeStub(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function harness() {
+function harness(options: { activeSlot?: Slot } = {}) {
+  const activeSlot = options.activeSlot ?? LOCAL_SLOT;
   const trace = createSubagentTraceController();
   // 列表刷新的次数是这两个用例唯一要断言的副作用；默认空实现会让断言无从写起。
   const refreshThreads = vi.fn();
@@ -74,7 +75,7 @@ function harness() {
     },
   };
   const connection = {
-    slot: LOCAL_SLOT,
+    slot: activeSlot,
     serverBindingGeneration: 0,
     connectionGeneration: 1,
     client: client as never,
@@ -84,13 +85,20 @@ function harness() {
   const sess = {
     groupsRef: { current: [] as WorkspaceGroup[] },
     pinnedRef: { current: [] as ThreadSummary[] },
+    groupsBySlotRef: {
+      current: {} as Record<Slot, WorkspaceGroup[] | undefined>,
+    },
+    pinnedBySlotRef: {
+      current: {} as Record<Slot, ThreadSummary[] | undefined>,
+    },
     currentIdRef: { current: "t1" },
     refreshThreads,
     setRunningSubagents: vi.fn(),
   };
+  const activeSlotRef = { current: activeSlot };
   const store = storeStub();
   const router = createNotificationRouter({
-    activeSlotRef: { current: LOCAL_SLOT },
+    activeSlotRef,
     sess: sess as never,
     prefs: { repairingRef: { current: false }, repairDismissedRef: { current: false } } as never,
     proc: {} as never,
@@ -115,9 +123,20 @@ function harness() {
   });
 
   // 把 router 挂到那条客户端上，并取出它注册的回调。
-  router(client as unknown as RpcClient, LOCAL_SLOT);
+  router(client as unknown as RpcClient, activeSlot);
 
-  return { trace, railStore, handlers, connection, client, router, refreshThreads, sess, store };
+  return {
+    trace,
+    railStore,
+    handlers,
+    connection,
+    client,
+    router,
+    refreshThreads,
+    sess,
+    store,
+    activeSlotRef,
+  };
 }
 
 /** 等 watch 落定：帧只在订阅进入 ready 之后才会被接受。 */
@@ -316,6 +335,100 @@ describe("列表结构变更的通知路由", () => {
     });
 
     expect(refreshThreads).not.toHaveBeenCalled();
+  });
+});
+
+describe("非活动槽位通知按来源槽位刷新列表", () => {
+  it("refreshes the source slot on thread/status/updated(running) for an inactive slot", () => {
+    const { router, client, handlers, sess, store } = harness();
+    // 活动槽位仍是 local，通知来自另一台服务器 srv-1。
+    router(client as unknown as RpcClient, "srv-1");
+
+    handlers.notification!({
+      method: "thread/status/updated",
+      params: { thread_id: "t1", status: "running" },
+    });
+
+    expect(sess.refreshThreads).toHaveBeenCalledTimes(1);
+    expect(sess.refreshThreads).toHaveBeenCalledWith("srv-1");
+    expect(store.applyNotification).not.toHaveBeenCalled();
+  });
+
+  it("refreshes the source slot on thread/started for an unknown thread", () => {
+    const { router, client, handlers, sess, store } = harness();
+    router(client as unknown as RpcClient, "srv-1");
+    sess.groupsBySlotRef.current["srv-1"] = [];
+    sess.pinnedBySlotRef.current["srv-1"] = [];
+
+    handlers.notification!({
+      method: "thread/started",
+      params: { thread_id: "remote-new", cwd: "/srv/proj", model: "m" },
+    });
+
+    expect(sess.refreshThreads).toHaveBeenCalledTimes(1);
+    expect(sess.refreshThreads).toHaveBeenCalledWith("srv-1");
+    expect(store.applyNotification).not.toHaveBeenCalled();
+  });
+
+  it("does not refresh the source slot on thread/started when the thread is known there", () => {
+    const { router, client, handlers, sess } = harness();
+    router(client as unknown as RpcClient, "srv-1");
+    sess.groupsBySlotRef.current["srv-1"] = [
+      {
+        workspace: "/srv/proj",
+        exists: true,
+        threads: [{ thread_id: "remote-known" } as never],
+      },
+    ];
+    sess.pinnedBySlotRef.current["srv-1"] = [
+      { thread_id: "remote-pinned" } as never,
+    ];
+
+    handlers.notification!({
+      method: "thread/started",
+      params: { thread_id: "remote-known", cwd: "/srv/proj", model: "m" },
+    });
+    handlers.notification!({
+      method: "thread/started",
+      params: { thread_id: "remote-pinned", cwd: "/srv/proj", model: "m" },
+    });
+
+    expect(sess.refreshThreads).not.toHaveBeenCalled();
+  });
+
+  it("refreshes the source slot on turn/completed for an inactive slot", () => {
+    const { router, client, handlers, sess, store } = harness();
+    router(client as unknown as RpcClient, "srv-1");
+
+    handlers.notification!({
+      method: "turn/completed",
+      params: { thread_id: "t1", turn_id: "turn-1", status: "completed" },
+    });
+
+    expect(sess.refreshThreads).toHaveBeenCalledTimes(1);
+    expect(sess.refreshThreads).toHaveBeenCalledWith("srv-1");
+    expect(store.applyNotification).not.toHaveBeenCalled();
+  });
+
+  it("refreshes only once per notification on the active remote slot", () => {
+    const { handlers, sess } = harness({ activeSlot: "srv-1" });
+
+    handlers.notification!({
+      method: "thread/status/updated",
+      params: { thread_id: "t1", status: "running" },
+    });
+
+    expect(sess.refreshThreads).toHaveBeenCalledTimes(1);
+    expect(sess.refreshThreads).toHaveBeenCalledWith("srv-1");
+
+    sess.refreshThreads.mockClear();
+    handlers.notification!({
+      method: "turn/completed",
+      params: { thread_id: "t1", turn_id: "turn-1", status: "completed" },
+    });
+
+    expect(sess.refreshThreads).toHaveBeenCalledTimes(1);
+    expect(sess.refreshThreads).toHaveBeenCalledWith("srv-1");
   });
 });
 
