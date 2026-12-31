@@ -164,3 +164,10 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.zune-jpeg]
 opt-level = 2
+
+# 远端 SSH 安装与 CLI 分发体积优化：thin LTO + 单 CGU + 剥离符号表，
+# 在不显著拖慢发布编译的前提下缩小 release 二进制体积。
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
