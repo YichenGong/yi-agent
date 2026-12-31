@@ -946,6 +946,22 @@ where
                     // 并 `await`，与下面 `peer_rx` 分支逐字同一条实现。
                     crate::rpc::Domain::Peer => {
                         if method == "peer/deliverMessage" {
+                            // 投递会把一条 `userMessage` 灌进任意普通会话（必要时冷
+                            // 启动并起一轮 agent），能力面等同 `turn/start`，因此必须
+                            // 与 `turn/*` 同门：只读配对客户端（`Scope::Observe`）不得
+                            // 借这条 RPC 绕过 `turn/start` 的 Control 门。
+                            if client_scope < Scope::Control {
+                                write_response(
+                                    &hub,
+                                    &client,
+                                    err_response(
+                                        id,
+                                        RpcError::insufficient_scope(Scope::Control),
+                                    ),
+                                )
+                                .await?;
+                                continue;
+                            }
                             match crate::rpc::peer::parse_deliver_message(&req.params) {
                                 Err(error) => {
                                     write_response(&hub, &client, err_response(id, error)).await?;
@@ -1025,24 +1041,35 @@ where
                         // 桌面端中继握手（spec §2.2）：`peerRelay: true` 声明本连接
                         // 能承接反向请求，`slotId` / `slotLabel` 是本槽位标识与
                         // 显示名。三个字段**全部可选**——老客户端与无头宿主不带
-                        // 它们 ⇒ 按 `false` / "local" / "local" 落定，于是本进程
-                        // 永不发起反向请求，线上行为与改动前逐字一致。
-                        peer_relay.configure(
-                            req.params
-                                .get("peerRelay")
-                                .and_then(|value| value.as_bool())
-                                .unwrap_or(false),
-                            req.params
-                                .get("slotId")
-                                .and_then(|value| value.as_str())
-                                .unwrap_or("local")
-                                .to_string(),
-                            req.params
-                                .get("slotLabel")
-                                .and_then(|value| value.as_str())
-                                .unwrap_or("local")
-                                .to_string(),
-                        );
+                        // 它们 ⇒ 保持 `false` / "local" / "local"（`PeerRelayConfig`
+                        // 的默认值），于是本进程永不发起反向请求，线上行为与改动
+                        // 前逐字一致。
+                        //
+                        // 只在**显式声明**且具备 Control 权限时才写：中继配置是
+                        // 进程级的（一个 app-server 同时服务桌面 + 配对手机/CLI），
+                        // 若把「没带字段」也当成声明去落定，后连上的手机端一次
+                        // `initialize {}` 就会把桌面端已开好的中继静默关掉，跨环境
+                        // 互聊当场失效；只读客户端也不该有权改它。
+                        if client_scope >= Scope::Control
+                            && req.params.get("peerRelay").is_some()
+                        {
+                            peer_relay.configure(
+                                req.params
+                                    .get("peerRelay")
+                                    .and_then(|value| value.as_bool())
+                                    .unwrap_or(false),
+                                req.params
+                                    .get("slotId")
+                                    .and_then(|value| value.as_str())
+                                    .unwrap_or("local")
+                                    .to_string(),
+                                req.params
+                                    .get("slotLabel")
+                                    .and_then(|value| value.as_str())
+                                    .unwrap_or("local")
+                                    .to_string(),
+                            );
+                        }
                         // 客户端在**第一帧**声明它手上有什么（spec §4.1）：这不需要
                         // 新增往返——initialize 是连上那一刻必发的帧。仅手机端会带
                         // `resumeHints`；桌面/老客户端不带 ⇒ 空 plan，零回归。

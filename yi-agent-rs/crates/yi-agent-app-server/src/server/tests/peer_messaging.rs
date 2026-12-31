@@ -1372,3 +1372,113 @@ async fn peer_req_client_response_does_not_broadcast_approval_resolved() {
 
     h.shutdown().await;
 }
+
+/// Review fix (Task 3): `peer/deliverMessage` injects a `userMessage` turn into
+/// an arbitrary ordinary thread, which is the same capability surface as
+/// `turn/start`. A read-only (`Scope::Observe`) client must therefore be
+/// rejected with `insufficient_scope` before the params are even parsed.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_deliver_message_requires_control_scope() {
+    let mut h = Harness::with_scope(Scope::Observe).await;
+    initialize(&mut h).await;
+
+    let resp = rpc(
+        &mut h,
+        30,
+        "peer/deliverMessage",
+        json!({
+            "from_environment": "local",
+            "from_thread_id": "thread-origin",
+            "to_thread_id": "thread-target",
+            "message": "an observe client must not drive a turn"
+        }),
+    )
+    .await;
+    assert_eq!(
+        resp["error"]["code"],
+        json!(-32014),
+        "peer/deliverMessage must require Scope::Control: {resp}"
+    );
+
+    // `peer/listSessions` stays readable: it only lists sessions, no turn is driven.
+    let listed = rpc(&mut h, 31, "peer/listSessions", json!({})).await;
+    assert!(
+        listed.get("error").is_none(),
+        "peer/listSessions must remain available to a read-only client: {listed}"
+    );
+
+    h.shutdown().await;
+}
+
+/// Review fix (Task 3): the relay config is process-wide (one app-server serves
+/// Desktop plus paired mobile/CLI clients). A later client's `initialize {}`
+/// — which omits all three optional relay fields — must leave an already
+/// declared relay untouched instead of silently disabling cross-environment
+/// messaging. Only an explicit, Control-scoped declaration may write it.
+#[tokio::test(flavor = "multi_thread")]
+async fn initialize_without_peer_relay_fields_preserves_relay_config() {
+    let mut h = Harness::with_cfg_and_peer_flag(test_config(), true).await;
+
+    h.send(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "peerRelay": true, "slotId": "srv-a", "slotLabel": "Server A" }
+        })
+        .to_string(),
+    )
+    .await;
+    let first = h
+        .read_matching(64, |v| v.get("id") == Some(&json!(1)))
+        .await;
+    assert!(
+        first.get("result").is_some(),
+        "initialize with peerRelay fields must succeed: {first}"
+    );
+    let declared = h.peer_relay.config();
+    assert!(declared.enabled && declared.slot_id == "srv-a" && declared.slot_label == "Server A");
+
+    // A plain `initialize {}` (mobile / CLI / old client) must not clobber it.
+    h.send(&json!({ "jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {} }).to_string())
+        .await;
+    let second = h
+        .read_matching(64, |v| v.get("id") == Some(&json!(2)))
+        .await;
+    assert!(
+        second.get("result").is_some(),
+        "plain initialize must still succeed: {second}"
+    );
+    let after_plain = h.peer_relay.config();
+    assert!(
+        after_plain.enabled,
+        "a client that omits peerRelay must not disable an active relay"
+    );
+    assert_eq!(after_plain.slot_id, "srv-a");
+    assert_eq!(after_plain.slot_label, "Server A");
+
+    // An explicit `peerRelay: false` from a Control client is still honoured.
+    h.send(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "initialize",
+            "params": { "peerRelay": false }
+        })
+        .to_string(),
+    )
+    .await;
+    let third = h
+        .read_matching(64, |v| v.get("id") == Some(&json!(3)))
+        .await;
+    assert!(
+        third.get("result").is_some(),
+        "explicit peerRelay:false initialize must succeed: {third}"
+    );
+    assert!(
+        !h.peer_relay.config().enabled,
+        "an explicit peerRelay:false declaration must disable the relay"
+    );
+
+    h.shutdown().await;
+}
