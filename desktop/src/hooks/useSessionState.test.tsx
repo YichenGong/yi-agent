@@ -433,6 +433,7 @@ describe("useSessionState per-slot state", () => {
       await result.current.refreshWorkspaces("gpu");
     });
     expect(result.current.workspaces).toEqual([{ path: "/local", exists: true }]);
+    expect(result.current.localWorkspaces).toEqual([{ path: "/local", exists: true }]);
     expect(result.current.remoteWorkspacesBySlot["gpu"]).toEqual([
       { path: "/gpu", exists: true },
     ]);
@@ -441,6 +442,10 @@ describe("useSessionState per-slot state", () => {
     expect(result.current.groups).toEqual(gpuGroups);
     expect(result.current.pinned).toEqual(gpuPinned);
     expect(result.current.workspaces).toEqual([{ path: "/gpu", exists: true }]);
+    // 统一工作区视图永远要本机的最近目录：活动槽位切到远端后
+    // `workspaces` 是远端视图，`localWorkspaces` 仍须是 LOCAL_SLOT 的那份，
+    // 否则远端目录会被当成本机目录重复发射。
+    expect(result.current.localWorkspaces).toEqual([{ path: "/local", exists: true }]);
     expect(result.current.groupsRef.current).toEqual(gpuGroups);
     expect(result.current.pinnedRef.current).toEqual(gpuPinned);
   });
@@ -478,7 +483,6 @@ describe("useSessionState per-slot state", () => {
   });
 
   it("clearSlot drops one slot and clearRemoteSlots drops every non-local slot", async () => {
-    localGroups; // keep fixture referenced for clarity
     const local = clientFor(localGroups, localPinned, [{ path: "/local", exists: true }]);
     const gpu = clientFor(gpuGroups, gpuPinned, [{ path: "/gpu", exists: true }]);
     const other = clientFor(

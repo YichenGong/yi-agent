@@ -677,7 +677,11 @@ export function useSessionState({
     remoteWorkspacesBySlot,
     // 全局运行中的 subagent 总数（侧栏指示器与「会话数」并列展示）。
     runningSubagents,
+    // 当前活动槽位的最近目录（旧调用方沿用）。
     workspaces: activeWorkspaces,
+    // LOCAL_SLOT 的最近目录：统一工作区视图（本机 + 远端）永远只把这份当
+    // 「本机」；活动槽位切到远端时不能用 `workspaces`（那是远端那份）冒充。
+    localWorkspaces: workspaces,
     sidebarOpen,
     sidebarCollapsed,
     // 当前对话的子 agent 行。状态栏入口（数量徽标、是否有内容）与右侧面板共用同一份，

@@ -174,8 +174,11 @@ export function useSlotSwitching({
       // 运行中 subagent 数属于旧环境：新环境的快照由随后 selectThread 的列表刷新
       // 或后台通知带回来。
       sess.setRunningSubagents(0);
+      // 本机槽位没有「远端模型未配置」这回事：聚焦回本机时清掉，别让标记跨槽位
+      // 残留（与 `switchSlot` 同一口径）。
+      if (slot === LOCAL_SLOT) setRemoteNeedsModels(false);
     },
-    [sess],
+    [sess, setRemoteNeedsModels],
   );
 
   const switchSlot = useCallback(
@@ -212,9 +215,10 @@ export function useSlotSwitching({
             const { invoke } = await import("@tauri-apps/api/core");
             await invoke("remote_connect", { serverId: target });
           }
-          // 期间用户可能又切走了：那这次建连属于一个已经离开的槽位，仍要建
-          // （它自己的连接），但**不能**让它把 clientRef 抢回去。
-          const client = connectSlotRef.current(target);
+          // await 期间可能有别的路径（例如 `ensureSlotConnected`）已经为该槽位
+          // 建好了连接：复用现有实例，别再造第二条并覆盖它（旧连接会一直消费)。
+          let client = registryRef.current.get(target);
+          if (client === undefined) client = connectSlotRef.current(target);
           await handshakeRef.current(client);
         } catch (e) {
           setCurrentError(formatError(e));

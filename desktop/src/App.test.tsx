@@ -144,7 +144,7 @@ const { clients, state, dragDrop, runtimeNative, tauriEvents } = vi.hoisted(() =
     // 除 `remote_enabled` 外的调用都不该出现，行为与「没有 Tauri host」一致。
     remote: {
       enabled: false,
-      servers: [] as Array<{ id: string; label: string; host: string }>,
+      servers: [] as Array<{ id: string; label: string; host: string; workspaces?: string[] }>,
       slots: {} as Record<string, { status: string; errorCode?: string }>,
       connectCalls: [] as string[],
       /** `remote_connect` 的返回值；用例挂住它来制造切换竞态。 */
@@ -161,6 +161,50 @@ const { clients, state, dragDrop, runtimeNative, tauriEvents } = vi.hoisted(() =
 // 内容缓存模块级替换：每个用例本地/远端各一份内存实现。App 懒建，故用
 // `??=` 记录「本次用例创建的那个」，用例既可读它、也可在 `beforeEach` 里清空
 // 后由用例自己塞一份预置内容（见 "App mobile local cache"）。
+const { unifiedWorkspaceCalls, selectionCapture } = vi.hoisted(() => ({
+  // 每次 `mergeUnifiedWorkspaces` 调用留痕：用来断言 App 传进去的
+  // `localWorkspaces` 确实是 local 槽位那份，而不是活动槽位的派生视图。
+  unifiedWorkspaceCalls: [] as Array<{
+    localPaths: string[];
+    result: Array<{ kind: string; key: string; path: string; slot: string }>;
+  }>,
+  // 捕获 App 交给 `useWorkspaceActions` 的 `selectThread`（即槽位感知包装），
+  // 以便直接驱动跨槽位选择的竞态用例——侧栏当前还没有带 slot 的调用点。
+  selectionCapture: {
+    selectThread: null as null | ((
+      id: string,
+      opts?: { slot?: string; reveal?: boolean; forceResume?: boolean },
+    ) => Promise<unknown>),
+  },
+}));
+
+vi.mock("./lib/unifiedWorkspace", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./lib/unifiedWorkspace")>();
+  return {
+    ...actual,
+    mergeUnifiedWorkspaces: (...args: Parameters<typeof actual.mergeUnifiedWorkspaces>) => {
+      const result = actual.mergeUnifiedWorkspaces(...args);
+      unifiedWorkspaceCalls.push({
+        localPaths: args[0].map((w) => w.path),
+        result: result.map((w) => ({ kind: w.kind, key: w.key, path: w.path, slot: w.slot })),
+      });
+      return result;
+    },
+  };
+});
+
+vi.mock("./hooks/useWorkspaceActions", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./hooks/useWorkspaceActions")>();
+  return {
+    ...actual,
+    useWorkspaceActions: (deps: Parameters<typeof actual.useWorkspaceActions>[0]) => {
+      selectionCapture.selectThread = deps.selection
+        .selectThread as unknown as NonNullable<typeof selectionCapture.selectThread>;
+      return actual.useWorkspaceActions(deps);
+    },
+  };
+});
+
 const { contentStore } = vi.hoisted(() => ({
   contentStore: {
     current: null as null | import("./lib/contentStore").AsyncContentStore,
@@ -701,6 +745,8 @@ beforeEach(() => {
   state.remote.slots = {};
   state.remote.connectCalls = [];
   state.remote.connectGate = undefined;
+  unifiedWorkspaceCalls.length = 0;
+  selectionCapture.selectThread = null;
   dragDrop.fn = null;
   tauriEvents.handlers.clear();
   contentStore.current = null;
@@ -12479,6 +12525,110 @@ describe("App 远端槽位隐式路由接线", () => {
         .filter((e) => e.getAttribute("aria-current") === "true")
         .map((e) => e.getAttribute("data-thread-row"));
     expect(selectedRows()).toEqual(["t2"]);
+  });
+
+  it("keeps local workspaces in the unified view while the active slot is remote", async () => {
+    const REMOTE_WORKSPACE = "/srv/remote";
+    state.remote.enabled = true;
+    state.remote.servers = [{ ...GPU, workspaces: [REMOTE_WORKSPACE] }];
+    state.picks = ["/local-proj"];
+    state.dataSources["workspace/list"] = () => ({
+      workspaces: [
+        {
+          path:
+            state.remote.connectCalls.length > 0
+              ? REMOTE_WORKSPACE
+              : "/local-proj",
+          exists: true,
+        },
+      ],
+    });
+    await ready();
+
+    // Populate the local slot's workspaces first (native picker → workspace/add →
+    // refreshWorkspaces), then focus the remote slot so it owns the active view.
+    fireEvent.click(document.querySelector("[data-sidebar-add-workspace]")!);
+    await waitFor(() =>
+      expect(
+        unifiedWorkspaceCalls.some((c) => c.localPaths.includes("/local-proj")),
+      ).toBe(true),
+    );
+    await openRemoteThread();
+    await waitFor(() =>
+      expect(document.querySelector("[data-remote-badge]")).not.toBeNull(),
+    );
+
+    await waitFor(() => {
+      const last = unifiedWorkspaceCalls[unifiedWorkspaceCalls.length - 1];
+      expect(last.localPaths).toEqual(["/local-proj"]);
+      expect(last.result).toContainEqual({
+        kind: "remote",
+        key: `remote:gpu-1:${REMOTE_WORKSPACE}`,
+        path: REMOTE_WORKSPACE,
+        slot: "gpu-1",
+      });
+    });
+    const last = unifiedWorkspaceCalls[unifiedWorkspaceCalls.length - 1];
+    // The remote workspace is emitted only as remote; never misclassified local.
+    expect(last.result.filter((w) => w.kind === "local")).toEqual([
+      { kind: "local", key: "/local-proj", path: "/local-proj", slot: "local" },
+    ]);
+    expect(last.result.filter((w) => w.path === REMOTE_WORKSPACE)).toEqual([
+      {
+        kind: "remote",
+        key: `remote:gpu-1:${REMOTE_WORKSPACE}`,
+        path: REMOTE_WORKSPACE,
+        slot: "gpu-1",
+      },
+    ]);
+  });
+
+  it("drops a stale cross-slot selectThread when the user navigates while connecting", async () => {
+    state.remote.enabled = true;
+    state.remote.servers = [GPU];
+    state.threads = [
+      { thread_id: "t1", title: "one", permission_mode: "normal" },
+      { thread_id: "t2", title: "two", permission_mode: "normal" },
+    ];
+    let release!: () => void;
+    state.remote.connectGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await ready();
+    await waitFor(() => expect(selectionCapture.selectThread).not.toBeNull());
+
+    // 槽位感知的 selectThread：远端建连被挂住时用户又在本机选了 t2。
+    let pending!: Promise<unknown>;
+    act(() => {
+      pending = selectionCapture.selectThread!("t1", { slot: "gpu-1" });
+    });
+    await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
+
+    fireEvent.click(screen.getByText("two"));
+    await waitFor(() =>
+      expect(
+        document
+          .querySelector('[data-thread-row="t2"]')
+          ?.getAttribute("aria-current"),
+      ).toBe("true"),
+    );
+
+    let outcome: unknown;
+    await act(async () => {
+      release();
+      outcome = await pending;
+    });
+
+    // 迟到的建连不得把用户拽回远端槽位或选中旧目标。
+    expect(outcome).toBe("unknown");
+    expect(document.querySelector("[data-remote-badge]")).toBeNull();
+    const selectedRows = () =>
+      [...document.querySelectorAll("[data-thread-row]")]
+        .filter((e) => e.getAttribute("aria-current") === "true")
+        .map((e) => e.getAttribute("data-thread-row"));
+    expect(selectedRows()).toEqual(["t2"]);
+    const remote = clients[clients.length - 1];
+    expect(remote.requests.some((r) => r.method === "thread/resume")).toBe(false);
   });
 
   it("writes a global preference to the local sidecar even on a remote slot", async () => {

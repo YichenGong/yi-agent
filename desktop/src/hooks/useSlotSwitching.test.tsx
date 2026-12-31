@@ -1,9 +1,9 @@
 /** @vitest-environment jsdom */
 import { useState } from "react";
-import { act, renderHook } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ClientRegistry } from "../lib/clientRegistry";
+import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { LOCAL_SLOT, type Slot } from "../lib/slots";
 import type { RpcClient } from "../lib/rpc";
 import { SubagentRailStore } from "../lib/subagents";
@@ -172,10 +172,15 @@ function harness() {
     evictedTranscripts,
     onLeaveSlot,
     setCurrentError,
+    setRemoteNeedsModels,
     store,
     setActiveSlotLog,
   };
 }
+
+afterEach(() => {
+  cleanup();
+});
 
 beforeEach(() => {
   invokeSpy.mockReset();
@@ -337,5 +342,58 @@ describe("useSlotSwitching focusSlot", () => {
     });
     expect(h.onLeaveSlot).not.toHaveBeenCalled();
     expect(h.setActiveSlotLog).toEqual([]);
+  });
+
+  it("clears stale remoteNeedsModels when focusing the local slot", () => {
+    const h = harness();
+    h.registry.put("gpu", makeClient());
+    act(() => {
+      h.result.current.api.focusSlot("gpu");
+    });
+    h.setRemoteNeedsModels.mockClear();
+    act(() => {
+      h.result.current.api.focusSlot(LOCAL_SLOT);
+    });
+    expect(h.setRemoteNeedsModels).toHaveBeenCalledWith(false);
+  });
+});
+
+describe("useSlotSwitching switchSlot", () => {
+  it("reuses a client created while remote_connect was in flight", async () => {
+    const h = harness();
+    let release!: () => void;
+    invokeSpy.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const existing = makeClient({
+      groups: [groupFor("/gpu")],
+      workspaces: [{ path: "/gpu", exists: true }],
+    });
+    let pending!: Promise<void>;
+    act(() => {
+      pending = h.result.current.api.switchSlot("gpu");
+    });
+    await waitFor(() =>
+      expect(invokeSpy).toHaveBeenCalledWith("remote_connect", { serverId: "gpu" }),
+    );
+    // Another path (e.g. ensureSlotConnected) registers the slot's client while
+    // this switch is still waiting on the SSH channel.
+    h.registry.put("gpu", existing);
+    const connectSpy = vi.fn(() => {
+      throw new Error("duplicate client construction");
+    });
+    h.connectSlotRef.current = connectSpy;
+
+    await act(async () => {
+      release();
+      await pending;
+    });
+
+    expect(connectSpy).not.toHaveBeenCalled();
+    expect(h.handshakeRef.current).toHaveBeenCalledWith(existing);
+    expect(h.registry.get("gpu")).toBe(existing);
   });
 });

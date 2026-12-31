@@ -115,7 +115,7 @@ import {
 import { defaultHostInvoke } from "./RemoteSettings";
 import { createDragDropRouter, type DragDropRouter } from "./lib/dragDropRouter";
 import { DragDropProvider, useDragDropTarget } from "./contexts/DragDropContext";
-import { useRemoteEnvironments, type StatusRow } from "./hooks/useRemoteEnvironments";
+import { useRemoteEnvironments } from "./hooks/useRemoteEnvironments";
 import { mergeUnifiedWorkspaces } from "./lib/unifiedWorkspace";
 import { useWorkspaceActions } from "./hooks/useWorkspaceActions";
 import { useDynamicIsland } from "./hooks/useDynamicIsland";
@@ -385,6 +385,7 @@ export default function App() {
     warm,
     inFlightResume,
     pendingResumes,
+    selectionRevision,
     syncWatchdogs,
     toppedUp,
     resetSelectionState,
@@ -872,14 +873,14 @@ export default function App() {
   const unifiedWorkspaces = useMemo(
     () =>
       mergeUnifiedWorkspaces(
-        sess.workspaces,
+        sess.localWorkspaces,
         remoteEnabled,
         environmentServers,
         environmentStatuses,
         sess.remoteWorkspacesBySlot,
       ),
     [
-      sess.workspaces,
+      sess.localWorkspaces,
       remoteEnabled,
       environmentServers,
       environmentStatuses,
@@ -3219,7 +3220,15 @@ export default function App() {
    *
    * 建连失败时返回 `"unknown"` 且**不**改活动槽位：留在当前槽位看 banner 错误，
    * 而不是把用户切到一条死连接上。
+   *
+   * 建连（远端可能要等安装上传）期间的导航会让这次跳转过时：用户可能已经切到
+   * 别的槽位或选了别的会话。与灵动岛的跨槽跳转同一判据——快照三个导航信号，
+   * `await` 回来任一变化就放弃 `focusSlot` 与加载，只保留它自己的建连。
+   * `selectThreadBase` 每轮渲染都是新闭包，经 ref 读最新实现，避免用 `await`
+   * 之前那一帧的陈旧闭包去选会话。
    */
+  const selectThreadBaseRef = useRef(selectThreadBase);
+  selectThreadBaseRef.current = selectThreadBase;
   const selectThread = useCallback(
     async (
       id: string,
@@ -3227,14 +3236,24 @@ export default function App() {
     ): Promise<Awaited<ReturnType<typeof selectThreadBase>>> => {
       const slot = opts?.slot;
       if (slot === undefined || slot === activeSlotRef.current) {
-        return selectThreadBase(id, opts);
+        return selectThreadBaseRef.current(id, opts);
       }
+      const originRevision = selectionRevision.current;
+      const originSlot = activeSlotRef.current;
+      const originThread = store.currentId;
       const client = await ensureSlotConnected(slot);
       if (client === null) return "unknown";
+      if (
+        selectionRevision.current !== originRevision ||
+        activeSlotRef.current !== originSlot ||
+        store.currentId !== originThread
+      ) {
+        return "unknown";
+      }
       focusSlot(slot);
-      return selectThreadBase(id, opts);
+      return selectThreadBaseRef.current(id, opts);
     },
-    [ensureSlotConnected, focusSlot],
+    [ensureSlotConnected, focusSlot, selectionRevision],
   );
 
   /**
@@ -3416,7 +3435,7 @@ export default function App() {
       activeSlot,
       activeRemoteEnvironment,
       environmentServers,
-      environmentStatuses: environmentStatuses as Record<string, StatusRow>,
+      environmentStatuses,
       pendingApprovalCounts,
       pendingApprovalsBySlot,
       remoteNeedsModels,
