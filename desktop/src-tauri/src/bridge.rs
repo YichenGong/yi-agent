@@ -1500,7 +1500,7 @@ fn ensure_installed(
     let output = run_remote(
         server.host.as_str(),
         server.port,
-        crate::remote::probe::probe_command(),
+        &crate::remote::probe::probe_command(version),
     )?;
     let target = crate::remote::probe::parse_arch(&output)?;
 
