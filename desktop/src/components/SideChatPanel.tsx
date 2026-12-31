@@ -8,9 +8,13 @@
  * 正文只读快照（`sideItemsForChat` 剥掉媒体），`enableTextSelection={false}`：
  * 侧边聊天内不提供再次划词引用。
  */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import type { SideSession } from "../hooks/useSideSession";
+import {
+  computeComposerTextareaMetrics,
+  measureTextareaMinHeight,
+} from "../lib/composerHeight";
 import { useI18n } from "../lib/i18n";
 import { formatSideQuoteMessage } from "../lib/quoteFormat";
 import { sideItemsForChat } from "../lib/sideItems";
@@ -115,6 +119,58 @@ export function SideChatPanel({
     if (!active) return;
     inputRef.current?.focus();
   }, [active, side?.sideId, pendingSideQuote, quoteRevision]);
+
+  const lastWidthRef = useRef<number>(0);
+  const syncTextareaHeight = () => {
+    const el = inputRef.current;
+    if (!el) return;
+    const prevScrollTop = el.scrollTop;
+    el.style.height = "auto";
+    const minHeight = measureTextareaMinHeight(el, 3);
+    const viewportHeight = typeof window !== "undefined" ? window.innerHeight : 0;
+    const metrics = computeComposerTextareaMetrics({
+      scrollHeight: el.scrollHeight,
+      minHeight,
+      variant: "chat",
+      isMobile: false,
+      viewportHeight,
+    });
+    el.style.height = metrics.heightPx === null ? "" : `${metrics.heightPx}px`;
+    el.style.overflowY = metrics.overflowY;
+    if (metrics.overflowY === "auto") {
+      el.scrollTop = prevScrollTop;
+    }
+  };
+  const syncTextareaHeightRef = useRef(syncTextareaHeight);
+  syncTextareaHeightRef.current = syncTextareaHeight;
+
+  useLayoutEffect(() => {
+    syncTextareaHeight();
+  }, [text, active, side?.sideId]);
+
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    lastWidthRef.current = el.clientWidth;
+    const handleWindowResize = () => syncTextareaHeightRef.current();
+    window.addEventListener("resize", handleWindowResize);
+
+    if (typeof ResizeObserver === "undefined") {
+      return () => window.removeEventListener("resize", handleWindowResize);
+    }
+    const observer = new ResizeObserver(() => {
+      const width = el.clientWidth;
+      if (Math.abs(width - lastWidthRef.current) > 0.5) {
+        lastWidthRef.current = width;
+        syncTextareaHeightRef.current();
+      }
+    });
+    observer.observe(el);
+    return () => {
+      window.removeEventListener("resize", handleWindowResize);
+      observer.disconnect();
+    };
+  }, []);
 
   const running = side?.running ?? false;
   const stopping = side?.stopping ?? false;
@@ -285,7 +341,10 @@ export function SideChatPanel({
             </button>
           </div>
         )}
-        <div className="composer-card-surface rounded-2xl border border-line bg-surface transition-colors focus-within:border-line-strong">
+        <div
+          data-testid="side-composer-card"
+          className="composer-card-surface flex flex-col rounded-2xl border border-line bg-surface transition-colors focus-within:border-line-strong"
+        >
           <textarea
             ref={inputRef}
             data-testid="side-chat-input"
@@ -302,7 +361,7 @@ export function SideChatPanel({
               }
             }}
             disabled={opening}
-            rows={2}
+            rows={3}
             placeholder={
               hasQuote
                 ? t("chat.quote.sideInputPlaceholder")
