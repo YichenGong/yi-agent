@@ -28,8 +28,8 @@ export function UserMessageText({
 }) {
   const linkClassName =
     tone === "surface"
-      ? "rounded bg-raised/80 px-1 text-fg underline decoration-fg-subtle hover:bg-raised"
-      : "rounded bg-white/20 px-1 underline decoration-white/60 hover:bg-white/30";
+      ? "rounded bg-raised/80 px-1 text-fg underline decoration-fg-subtle [overflow-wrap:anywhere] hover:bg-raised"
+      : "rounded bg-white/20 px-1 underline decoration-white/60 [overflow-wrap:anywhere] hover:bg-white/30";
   const ranges = wireLinksToUtf16(text, links);
   if (ranges.length === 0) {
     return <HighlightText text={text} query={query} />;

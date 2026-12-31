@@ -4097,8 +4097,70 @@ describe("ChatView subtle scrollbar", () => {
     expect(scroller).not.toBeNull();
     expect(scroller.className).toContain("subtle-scrollbar");
     expect(scroller.className).toContain("overflow-y-auto");
-    expect(scroller.className).toContain("md:[scrollbar-gutter:stable_both-edges]");
+    expect(scroller.className).toContain("@[520px]/main:[scrollbar-gutter:stable_both-edges]");
+    expect(scroller.className).not.toContain("md:[scrollbar-gutter:stable_both-edges]");
     expect(scroller.classList.contains("flex")).toBe(false);
     expect(scroller.classList.contains("flex-col")).toBe(false);
+  });
+});
+
+describe("ChatView narrow layout wrap guards", () => {
+  it("user bubble wraps long words and paths without clipping", () => {
+    const { container } = render(
+      <ChatView items={[{ type: "userMessage", id: "u-narrow", text: "总结一下" }]} />,
+    );
+    const bubble = container.querySelector<HTMLElement>(".bg-blue-600");
+    expect(bubble).not.toBeNull();
+    expect(bubble!.className).toContain("break-words");
+    expect(bubble!.className).toContain("[overflow-wrap:anywhere]");
+    expect(bubble!.className).toContain("min-w-0");
+  });
+
+  it("user bubble attachment chip caps width and truncates", () => {
+    render(
+      <ChatView
+        items={[
+          {
+            type: "userMessage",
+            id: "u-narrow-att",
+            text: "看看",
+            attachments: [
+              { name: "very-long-attachment-name-that-overflows.pdf", path: "a/b/c.pdf", size: 1 },
+            ],
+          },
+        ]}
+      />,
+    );
+    const chip = screen.getByTestId("bubble-attachment");
+    expect(chip.className).toContain("max-w-full");
+    expect(chip.className).toContain("truncate");
+  });
+
+  it("notice pill caps width and wraps long words", () => {
+    render(
+      <ChatView
+        items={[{ type: "notice", id: "n-narrow", text: "一条很长很长的提示" }] as unknown as (
+          | Item
+          | NoticeItem
+        )[]}
+      />,
+    );
+    const notice = screen.getByTestId("notice");
+    expect(notice.className).toContain("max-w-full");
+    expect(notice.className).toContain("break-words");
+  });
+
+  it("transcript scroller uses container-query padding and gutter, stays a block scroller", () => {
+    const { container } = render(<ChatView items={[]} threadId="t-narrow" />);
+    const scroller = getScroller(container);
+    expect(scroller.className).toContain("@[520px]/main:px-4");
+    expect(scroller.className).toContain("px-2.5");
+    expect(scroller.className).not.toContain("md:[scrollbar-gutter:stable_both-edges]");
+    expect(scroller.classList.contains("flex")).toBe(false);
+    expect(scroller.classList.contains("flex-col")).toBe(false);
+
+    const content = container.querySelector<HTMLElement>("[data-transcript-content]");
+    expect(content).not.toBeNull();
+    expect(content!.className).toContain("pb-10");
   });
 });

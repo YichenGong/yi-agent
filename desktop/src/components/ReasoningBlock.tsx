@@ -350,7 +350,7 @@ export function ReasoningBlock({
         {previewViewport}
       </button>
       {expanded && (
-        <div className="mt-1 whitespace-pre-wrap">
+        <div className="mt-1 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
           {redacted
             ? t("tool.reasoning.redacted")
             : text !== ""

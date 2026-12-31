@@ -1080,6 +1080,11 @@ mark.search-hit[data-search-active="true"] {
 .prose .katex {
   color: inherit;
   font-size: 1.1em;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  display: inline-block;
+  vertical-align: middle;
 }
 
 .prose .katex-display {
@@ -1090,6 +1095,8 @@ mark.search-hit[data-search-active="true"] {
 }
 
 .prose .katex-display > .katex {
+  display: block;
+  overflow-x: visible;
   white-space: nowrap;
 }
 
