@@ -17,6 +17,16 @@ import {
   type KanbanConcurrencyWindow,
   type KanbanSettingsCall,
 } from "../lib/kanbanSettings";
+import {
+  SETTINGS_BTN_DANGER,
+  SETTINGS_BTN_PRIMARY,
+  SETTINGS_BTN_SECONDARY,
+  SETTINGS_INPUT_CLASS,
+  SettingsBanner,
+  SettingsPageContainer,
+  SettingsSection,
+  SettingsSegmentedControl,
+} from "./settings/SettingsPrimitives";
 
 /** 表单里一条时段的可编辑形态：数字与时间都以字符串保存，保留用户原始输入。 */
 interface EditableWindow {
@@ -569,42 +579,20 @@ export function SettingsKanbanTab({
     selectorActive && activeClient !== null ? selectedRemoteInfo : null;
 
   const targetSelector = selectorActive ? (
-    <div
-      data-kanban-settings-target=""
-      role="group"
-      aria-label={tr("settings.kanban.target.label")}
-      className="mb-4 flex flex-wrap gap-2"
-    >
-      <button
-        type="button"
-        aria-pressed={targetSlot === LOCAL_SLOT}
-        onClick={() => changeTarget(LOCAL_SLOT)}
-        className={`rounded-md border px-3 py-1.5 text-xs ${
-          targetSlot === LOCAL_SLOT
-            ? "border-line-strong text-fg"
-            : "border-line text-fg-muted hover:text-fg"
-        } ${touch}`}
-      >
-        {tr("settings.models.target.local")}
-      </button>
-      {remoteServers.map((server) => {
-        const label = server.label?.trim() || server.host || server.id;
-        return (
-          <button
-            key={server.id}
-            type="button"
-            aria-pressed={targetSlot === server.id}
-            onClick={() => changeTarget(server.id)}
-            className={`rounded-md border px-3 py-1.5 text-xs ${
-              targetSlot === server.id
-                ? "border-line-strong text-fg"
-                : "border-line text-fg-muted hover:text-fg"
-            } ${touch}`}
-          >
-            {label}
-          </button>
-        );
-      })}
+    <div data-kanban-settings-target="" className="flex flex-wrap items-center gap-2">
+      <SettingsSegmentedControl
+        value={targetSlot}
+        options={[
+          { value: LOCAL_SLOT, label: tr("settings.models.target.local") },
+          ...remoteServers.map((server) => ({
+            value: server.id,
+            label: server.label?.trim() || server.host || server.id,
+          })),
+        ]}
+        onChange={(slot) => changeTarget(slot)}
+        ariaLabel={tr("settings.kanban.target.label")}
+        isMobile={isMobile}
+      />
     </div>
   ) : null;
 
@@ -612,7 +600,7 @@ export function SettingsKanbanTab({
     bannerTarget !== null ? (
       <div
         data-kanban-target-banner=""
-        className="mb-4 rounded-lg border border-line-strong bg-raised px-3 py-2 text-xs text-fg-muted"
+        className="rounded-xl border border-line-strong bg-raised/70 px-4 py-3 text-xs text-fg-muted"
       >
         {tr("settings.kanban.targetBanner", {
           label: bannerTarget.label,
@@ -625,18 +613,19 @@ export function SettingsKanbanTab({
     const label = selectedRemoteInfo?.label ?? targetSlot;
     const host = selectedRemoteInfo?.host ?? "";
     return (
-      <section className="p-5">
+      <SettingsPageContainer dataPage="kanban">
         {targetSelector}
+        {targetBanner}
         <div
           data-kanban-remote-disconnected=""
           role="status"
-          className="flex flex-col gap-3 rounded-md border border-line bg-raised/40 px-3.5 py-3 text-xs"
+          className="flex flex-col gap-3 rounded-xl border border-line bg-surface/55 px-4 py-3.5 text-xs"
         >
           <p className="text-sm text-fg">
             {tr("settings.kanban.remoteDisconnected", { label, host })}
           </p>
           {connectError !== null && (
-            <p role="alert" className="text-xs text-fg">
+            <p role="alert" className="text-xs text-trace-danger">
               {connectError}
             </p>
           )}
@@ -645,7 +634,7 @@ export function SettingsKanbanTab({
               type="button"
               onClick={() => void connectTarget()}
               disabled={connecting || !onConnectServer}
-              className={`rounded-md border border-line-strong px-3 py-1.5 text-xs text-fg-muted hover:text-fg disabled:opacity-50 ${touch}`}
+              className={`${SETTINGS_BTN_SECONDARY} ${touch}`}
             >
               {connecting
                 ? tr("settings.kanban.remoteConnecting")
@@ -653,135 +642,138 @@ export function SettingsKanbanTab({
             </button>
           </div>
         </div>
-      </section>
+      </SettingsPageContainer>
     );
   }
 
   if (loading) {
-    if (!selectorActive) {
-      return (
-        <section className="p-5 text-sm text-fg-muted">
-          {tr("settings.kanban.loading")}
-        </section>
-      );
-    }
     return (
-      <section className="p-5">
+      <SettingsPageContainer dataPage="kanban">
         {targetSelector}
         {targetBanner}
         <p className="text-sm text-fg-muted">{tr("settings.kanban.loading")}</p>
-      </section>
+      </SettingsPageContainer>
     );
   }
 
   if (loadFailed) {
-    const failureCard = (
-      <div className="rounded-md border border-line bg-panel p-4">
-        <p role="alert" className="text-sm text-fg">
-          {loadError ?? tr("settings.kanban.loadFailedFallback")}
-        </p>
-        <button
-          type="button"
-          onClick={() => void load()}
-          className={`mt-3 rounded border border-line-strong px-4 py-1.5 text-sm text-fg ${touch}`}
-        >
-          {tr("settings.kanban.reload")}
-        </button>
-      </div>
-    );
-    if (!selectorActive) {
-      return <section className="p-5">{failureCard}</section>;
-    }
     return (
-      <section className="p-5">
+      <SettingsPageContainer dataPage="kanban">
         {targetSelector}
         {targetBanner}
-        {failureCard}
-      </section>
+        <SettingsSection
+          title={tr("settings.kanban.live.title")}
+          bodyClassName="space-y-3 px-4 py-3.5"
+        >
+          <SettingsBanner tone="danger" role="alert">
+            {loadError ?? tr("settings.kanban.loadFailedFallback")}
+          </SettingsBanner>
+          <button
+            type="button"
+            onClick={() => void load()}
+            className={`${SETTINGS_BTN_SECONDARY} ${touch}`}
+          >
+            {tr("settings.kanban.reload")}
+          </button>
+        </SettingsSection>
+      </SettingsPageContainer>
     );
   }
 
   return (
-    <section className="p-5">
+    <SettingsPageContainer dataPage="kanban">
       {targetSelector}
       {targetBanner}
-      <h2 className="text-sm font-medium text-fg">{tr("settings.kanban.live.title")}</h2>
-      <div className="mt-3 rounded-md border border-line bg-panel p-4">
-        <div className="flex flex-wrap gap-x-8 gap-y-3">
-          <div>
-            <div className="text-xs text-fg-muted">{tr("settings.kanban.live.effective")}</div>
-            <div className="mt-1 text-2xl font-medium text-fg" data-testid="kanban-effective-limit">
+      <SettingsSection
+        dataSection="kanban-live"
+        title={tr("settings.kanban.live.title")}
+        description={tr("settings.kanban.live.hint")}
+        action={
+          <button
+            type="button"
+            onClick={() => void refresh()}
+            disabled={refreshing}
+            className={`${SETTINGS_BTN_SECONDARY} ${touch}`}
+          >
+            {tr("settings.kanban.refresh")}
+          </button>
+        }
+        bodyClassName="space-y-3 px-4 py-3.5"
+      >
+        {/* 两个 KPI 排成等宽双列：数字本身是这一页唯一要「一眼读出」的信息。 */}
+        <div className="grid grid-cols-2 gap-3">
+          <div className="rounded-lg border border-line bg-panel/60 px-3 py-2.5">
+            <div className="text-xs text-fg-muted">
+              {tr("settings.kanban.live.effective")}
+            </div>
+            <div
+              className="mt-1 text-2xl font-medium tabular-nums text-fg"
+              data-testid="kanban-effective-limit"
+            >
               {live.effective_limit}
             </div>
           </div>
-          <div>
-            <div className="text-xs text-fg-muted">{tr("settings.kanban.live.running")}</div>
-            <div className="mt-1 text-2xl font-medium text-fg" data-testid="kanban-running-sessions">
+          <div className="rounded-lg border border-line bg-panel/60 px-3 py-2.5">
+            <div className="text-xs text-fg-muted">
+              {tr("settings.kanban.live.running")}
+            </div>
+            <div
+              className="mt-1 text-2xl font-medium tabular-nums text-fg"
+              data-testid="kanban-running-sessions"
+            >
               {live.running_sessions}
             </div>
           </div>
         </div>
-        <p className="mt-3 text-xs text-fg-subtle">
-          {tr("settings.kanban.live.hint")}
-        </p>
-        <button
-          type="button"
-          onClick={() => void refresh()}
-          disabled={refreshing}
-          className={`mt-3 rounded border border-line-strong px-4 py-1.5 text-sm text-fg disabled:opacity-50 ${touch}`}
-        >
-          {tr("settings.kanban.refresh")}
-        </button>
         {refreshError && (
-          <p role="alert" className="mt-3 text-xs text-fg">
+          <SettingsBanner tone="danger" role="alert">
             {refreshError}
-          </p>
+          </SettingsBanner>
         )}
-      </div>
+      </SettingsSection>
 
-      <h2 className="mt-8 text-sm font-medium text-fg">
-        {tr("settings.kanban.default.title")}
-      </h2>
-      <div
-        className="mt-3 rounded-md border border-line bg-panel p-4"
-        aria-busy={defaultSaving}
+      <SettingsSection
+        dataSection="kanban-default"
+        title={tr("settings.kanban.default.title")}
+        description={tr("settings.kanban.default.hint")}
+        ariaBusy={defaultSaving}
+        bodyClassName="space-y-3 px-4 py-3.5"
       >
-        <input
-          type="number"
-          aria-label={tr("settings.kanban.default.aria")}
-          min={0}
-          max={65535}
-          step={1}
-          value={defaultMaxTasksDraft}
-          onChange={(e) => {
-            setDefaultMaxTasksDraft(e.target.value);
-            defaultDraftRef.current = e.target.value;
-            setDefaultError(null);
-          }}
-          onBlur={() => commitDefaultMaxTasks()}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") commitDefaultMaxTasks();
-          }}
-          className={`w-32 rounded border border-line bg-surface px-3 py-1.5 text-sm text-fg ${touch}`}
-        />
-        <p className="mt-3 text-xs text-fg-subtle">
-          {tr("settings.kanban.default.hint")}
-        </p>
+        <div className="w-32">
+          <input
+            type="number"
+            aria-label={tr("settings.kanban.default.aria")}
+            min={0}
+            max={65535}
+            step={1}
+            value={defaultMaxTasksDraft}
+            onChange={(e) => {
+              setDefaultMaxTasksDraft(e.target.value);
+              defaultDraftRef.current = e.target.value;
+              setDefaultError(null);
+            }}
+            onBlur={() => commitDefaultMaxTasks()}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") commitDefaultMaxTasks();
+            }}
+            className={`${SETTINGS_INPUT_CLASS} ${touch}`}
+          />
+        </div>
         {defaultError && (
-          <p role="alert" className="mt-3 text-xs text-fg">
+          <SettingsBanner tone="danger" role="alert">
             {defaultError}
-          </p>
+          </SettingsBanner>
         )}
-      </div>
+      </SettingsSection>
 
-      <h2 className="mt-8 text-sm font-medium text-fg">
-        {tr("settings.kanban.autoMerge.title")}
-      </h2>
-      <div
-        className="mt-3 rounded-md border border-line bg-panel p-4"
-        aria-busy={autoMergeSaving}
+      <SettingsSection
+        dataSection="kanban-auto-merge"
+        title={tr("settings.kanban.autoMerge.title")}
+        description={tr("settings.kanban.autoMerge.hint")}
+        ariaBusy={autoMergeSaving}
+        bodyClassName="space-y-3 px-4 py-3.5"
       >
-        <label className="flex cursor-pointer select-none items-center gap-2 text-sm text-fg">
+        <label className="flex w-fit cursor-pointer select-none items-center gap-2 text-sm text-fg">
           <Checkbox
             aria-label={tr("settings.kanban.autoMerge.label")}
             checked={autoMerge}
@@ -790,30 +782,25 @@ export function SettingsKanbanTab({
           />
           {tr("settings.kanban.autoMerge.label")}
         </label>
-        <p className="mt-3 text-xs text-fg-subtle">
-          {tr("settings.kanban.autoMerge.hint")}
-        </p>
         {autoMergeError && (
-          <p role="alert" className="mt-3 text-xs text-fg">
+          <SettingsBanner tone="danger" role="alert">
             {autoMergeError}
-          </p>
+          </SettingsBanner>
         )}
-      </div>
+      </SettingsSection>
 
-      <h2 className="mt-8 text-sm font-medium text-fg">
-        {tr("settings.kanban.windows.title")}
-      </h2>
-      <p className="mt-2 text-xs text-fg-subtle">
-        {tr("settings.kanban.windows.hint")}
-      </p>
-
-      <div className="mt-3 flex flex-col gap-3">
+      <SettingsSection
+        dataSection="kanban-windows"
+        title={tr("settings.kanban.windows.title")}
+        description={tr("settings.kanban.windows.hint")}
+        bodyClassName="divide-y divide-line"
+      >
         {windowsDraft.map((window, index) => {
           const flags = parseDays(window.days);
           const n = index + 1;
           return (
-            <div key={index} className="rounded-md border border-line bg-panel p-4">
-              <div className="flex items-center justify-between">
+            <div key={index} className="space-y-3 px-4 py-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-sm font-medium text-fg">
                   {tr("settings.kanban.window.title", { n })}
                 </span>
@@ -823,7 +810,7 @@ export function SettingsKanbanTab({
                     aria-label={tr("settings.kanban.window.moveUp", { n })}
                     disabled={index === 0}
                     onClick={() => moveWindow(index, -1)}
-                    className={`rounded border border-line-strong px-3 py-1 text-xs text-fg disabled:opacity-40 ${touch}`}
+                    className={`${SETTINGS_BTN_SECONDARY} ${touch}`}
                   >
                     {tr("settings.kanban.moveUp")}
                   </button>
@@ -832,7 +819,7 @@ export function SettingsKanbanTab({
                     aria-label={tr("settings.kanban.window.moveDown", { n })}
                     disabled={index === windowsDraft.length - 1}
                     onClick={() => moveWindow(index, 1)}
-                    className={`rounded border border-line-strong px-3 py-1 text-xs text-fg disabled:opacity-40 ${touch}`}
+                    className={`${SETTINGS_BTN_SECONDARY} ${touch}`}
                   >
                     {tr("settings.kanban.moveDown")}
                   </button>
@@ -840,14 +827,14 @@ export function SettingsKanbanTab({
                     type="button"
                     aria-label={tr("settings.kanban.window.remove", { n })}
                     onClick={() => removeWindow(index)}
-                    className={`rounded border border-line-strong px-3 py-1 text-xs text-fg ${touch}`}
+                    className={`${SETTINGS_BTN_DANGER} ${touch}`}
                   >
                     {tr("common.delete")}
                   </button>
                 </div>
               </div>
 
-              <div className="mt-3 flex flex-wrap gap-1">
+              <div className="flex flex-wrap gap-1">
                 {WEEKDAYS.map((day, dayIndex) => {
                   const active = flags[dayIndex];
                   const lastSelected = active && flags.filter(Boolean).length === 1;
@@ -862,10 +849,10 @@ export function SettingsKanbanTab({
                       aria-pressed={active}
                       disabled={lastSelected}
                       onClick={() => toggleDay(index, dayIndex)}
-                      className={`rounded px-3 py-1 text-xs ${
+                      className={`rounded-md border px-3 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-fg-muted/40 ${
                         active
-                          ? "bg-raised text-fg"
-                          : "border border-line text-fg-muted hover:bg-raised/50"
+                          ? "border-line-strong bg-raised font-medium text-fg"
+                          : "border-line text-fg-muted hover:bg-raised/50 hover:text-fg"
                       } disabled:opacity-50 ${touch}`}
                     >
                       {weekdayLabel(dayIndex)}
@@ -874,7 +861,7 @@ export function SettingsKanbanTab({
                 })}
               </div>
 
-              <div className="mt-3 flex flex-wrap items-center gap-3">
+              <div className="flex flex-wrap items-center gap-3">
                 <label className="flex cursor-pointer select-none items-center gap-2 text-xs text-fg-muted">
                   <Checkbox
                     aria-label={tr("settings.kanban.window.allDayAria", { n })}
@@ -885,78 +872,85 @@ export function SettingsKanbanTab({
                   {tr("settings.kanban.allDay")}
                 </label>
 
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  aria-label={tr("settings.kanban.window.startAria", { n })}
-                  placeholder="00:00"
-                  value={window.start}
-                  disabled={window.all_day}
-                  onChange={(e) => updateWindow(index, { start: e.target.value })}
-                  className={`w-24 rounded border border-line bg-surface px-3 py-1.5 text-sm text-fg disabled:opacity-40 ${touch}`}
-                />
+                <div className="w-24">
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    aria-label={tr("settings.kanban.window.startAria", { n })}
+                    placeholder="00:00"
+                    value={window.start}
+                    disabled={window.all_day}
+                    onChange={(e) => updateWindow(index, { start: e.target.value })}
+                    className={`${SETTINGS_INPUT_CLASS} ${touch}`}
+                  />
+                </div>
                 <span className="text-xs text-fg-faint">
                   {tr("settings.kanban.timeRangeSeparator")}
                 </span>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  aria-label={tr("settings.kanban.window.endAria", { n })}
-                  placeholder="24:00"
-                  value={window.end}
-                  disabled={window.all_day}
-                  onChange={(e) => updateWindow(index, { end: e.target.value })}
-                  className={`w-24 rounded border border-line bg-surface px-3 py-1.5 text-sm text-fg disabled:opacity-40 ${touch}`}
-                />
+                <div className="w-24">
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    aria-label={tr("settings.kanban.window.endAria", { n })}
+                    placeholder="24:00"
+                    value={window.end}
+                    disabled={window.all_day}
+                    onChange={(e) => updateWindow(index, { end: e.target.value })}
+                    className={`${SETTINGS_INPUT_CLASS} ${touch}`}
+                  />
+                </div>
 
                 <label className="flex items-center gap-2 text-xs text-fg-muted">
                   {tr("settings.kanban.maxTasks")}
-                  <input
-                    type="number"
-                    aria-label={tr("settings.kanban.window.maxAria", { n })}
-                    min={0}
-                    max={65535}
-                    step={1}
-                    value={window.max_tasks}
-                    onChange={(e) => updateWindow(index, { max_tasks: e.target.value })}
-                    className={`w-24 rounded border border-line bg-surface px-3 py-1.5 text-sm text-fg ${touch}`}
-                  />
+                  <span className="w-24">
+                    <input
+                      type="number"
+                      aria-label={tr("settings.kanban.window.maxAria", { n })}
+                      min={0}
+                      max={65535}
+                      step={1}
+                      value={window.max_tasks}
+                      onChange={(e) => updateWindow(index, { max_tasks: e.target.value })}
+                      className={`${SETTINGS_INPUT_CLASS} ${touch}`}
+                    />
+                  </span>
                 </label>
               </div>
             </div>
           );
         })}
-      </div>
 
-      <button
-        type="button"
-        onClick={addWindow}
-        className={`mt-3 rounded border border-line-strong px-4 py-1.5 text-sm text-fg ${touch}`}
-      >
-        {tr("settings.kanban.addWindow")}
-      </button>
+        <div className="flex flex-wrap items-center gap-3 px-4 py-3.5">
+          <button
+            type="button"
+            onClick={addWindow}
+            className={`${SETTINGS_BTN_SECONDARY} ${touch}`}
+          >
+            {tr("settings.kanban.addWindow")}
+          </button>
+          <button
+            type="button"
+            onClick={saveWindows}
+            disabled={windowsSaving || !windowsDirty}
+            className={`${SETTINGS_BTN_PRIMARY} ${touch}`}
+          >
+            {windowsSaving ? tr("settings.kanban.saving") : tr("settings.kanban.save")}
+          </button>
+          {windowsToast && (
+            <span role="status" className="text-xs text-fg-muted">
+              {windowsToast}
+            </span>
+          )}
+        </div>
 
-      <div className="mt-8 flex flex-wrap items-center gap-3 border-t border-line pt-4">
-        <button
-          type="button"
-          onClick={saveWindows}
-          disabled={windowsSaving || !windowsDirty}
-          className={`rounded bg-raised px-4 py-1.5 text-sm text-fg disabled:opacity-50 ${touch}`}
-        >
-          {windowsSaving ? tr("settings.kanban.saving") : tr("settings.kanban.save")}
-        </button>
-        {windowsToast && (
-          <span role="status" className="text-xs text-fg-muted">
-            {windowsToast}
-          </span>
+        {windowsError && (
+          <div className="px-4 py-3.5">
+            <SettingsBanner tone="danger" role="alert">
+              {windowsError}
+            </SettingsBanner>
+          </div>
         )}
-      </div>
-
-      {windowsError && (
-        <p role="alert" className="mt-3 text-xs text-fg">
-          {windowsError}
-        </p>
-      )}
-    </section>
+      </SettingsSection>
+    </SettingsPageContainer>
   );
 }

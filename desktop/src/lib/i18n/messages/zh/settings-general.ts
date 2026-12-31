@@ -1,5 +1,6 @@
 /** 「设置 → 通用」页：主题、字体大小、界面语言。 */
 export const zhSettingsGeneral = {
+  "settings.general.appearance": "外观",
   "settings.general.theme": "主题",
   "settings.general.theme.auto": "跟随系统",
   "settings.general.theme.dark": "深色",

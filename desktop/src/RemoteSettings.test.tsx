@@ -403,6 +403,37 @@ describe("RemoteSettings", () => {
     expect(screen.queryByLabelText(/显示名/)).toBeNull();
   });
 
+  it("renders the add form flush inside the card when no server row precedes it", async () => {
+    const { invoke } = fakeInvoke({
+      remote_enabled: true,
+      remote_list: { enabled: true, servers: [] },
+      remote_status: { slots: {} },
+    });
+    const { container } = render(<RemoteSettings invoke={invoke} autoOpenAddForm />);
+
+    const form = (await screen.findByLabelText(/显示名/)).closest("form") as HTMLFormElement;
+    expect(form).toBeTruthy();
+    const formClasses = form.className.split(/\s+/);
+    // 空列表里表单是卡片唯一的孩子：再叠一条 border-t 会把卡片顶边画成双线。
+    expect(formClasses).not.toContain("border-t");
+    // 卡片自己裁掉底部直角：表单的半透明底色不能溢出圆角。
+    expect(form.parentElement?.className.split(/\s+/)).toContain("overflow-hidden");
+    expect(container.querySelector("ul")).toBeNull();
+  });
+
+  it("keeps the separator when a server row precedes the add form", async () => {
+    const { invoke } = fakeInvoke({
+      remote_enabled: true,
+      remote_list: { enabled: true, servers: [FOO] },
+      remote_status: { slots: { "build-box": { status: "disconnected" } } },
+    });
+    render(<RemoteSettings invoke={invoke} />);
+    fireEvent.click(await screen.findByRole("button", { name: "新增" }));
+
+    const form = (await screen.findByLabelText(/显示名/)).closest("form") as HTMLFormElement;
+    expect(form.className.split(/\s+/)).toContain("border-t");
+  });
+
   it("creates a server with only label/host/port/binary_version", async () => {
     const { invoke, calls } = fakeInvoke({
       remote_enabled: true,
@@ -444,10 +475,16 @@ describe("RemoteSettings", () => {
     render(<RemoteSettings invoke={invoke} />);
     fireEvent.click(await screen.findByRole("button", { name: "新增" }));
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
-    expect(await screen.findByRole("alert")).toHaveProperty(
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveProperty(
       "textContent",
       expect.stringContaining("bad server id"),
     );
+
+    // 空列表 + 表单开着时，横幅紧贴在表单顶边上：横幅容器要自己给出下间距，
+    // 否则错误文案和表单的第一行挤成一团。
+    expect(alert.parentElement?.className.split(/\s+/)).toContain("p-4");
+    expect(document.querySelector("form")?.className.split(/\s+/)).toContain("border-t");
   });
 
   it("preserves server id when editing an existing server", async () => {
@@ -524,6 +561,45 @@ describe("RemoteSettings", () => {
       serverId: "build-box",
       fromPath: null,
     });
+  });
+
+  /**
+   * 状态色一律走语义 token（`trace-success`/`trace-warning`/`trace-danger`），
+   * 不许出现 Tailwind 字面色阶：亮/暗主题共用同一套语义变量，字面色阶在暗色下
+   * 对比度会失控。
+   */
+  it("uses semantic status tokens instead of literal red/emerald classes", async () => {
+    const { invoke } = fakeInvoke({
+      remote_enabled: true,
+      remote_list: {
+        enabled: true,
+        servers: [
+          { id: "s1", label: "Prod", host: "10.0.0.1" },
+          { id: "s2", label: "Stage", host: "10.0.0.2" },
+          { id: "s3", label: "Lab", host: "10.0.0.3" },
+        ],
+      },
+      remote_status: {
+        slots: {
+          s1: { status: "connected" },
+          s2: { status: "error", lastError: "auth failed" },
+          // 未受信主机指纹走 `tone="warning"` 横幅：它同样是状态色，必须一起
+          // 落在「无字面色阶」的红线内。
+          s3: {
+            status: "error",
+            lastError: "Host key verification failed.",
+            errorCode: "host_key_untrusted",
+          },
+        },
+      },
+    });
+    const { container } = render(<RemoteSettings invoke={invoke} />);
+
+    // 等三张卡都渲染出来再断言：空面板的 innerHTML 也能通过否定断言。
+    expect(await screen.findByText("已连接")).toBeTruthy();
+    expect(screen.getByText("auth failed")).toBeTruthy();
+    expect(screen.getByText(/主机密钥尚未被信任/)).toBeTruthy();
+    expect(container.innerHTML).not.toMatch(/(bg|text|border)-(emerald|red|amber)-/);
   });
 });
 

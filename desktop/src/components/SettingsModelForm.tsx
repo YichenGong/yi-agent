@@ -60,7 +60,7 @@ const CONTROL_CLASS =
   "w-full rounded border border-line-strong bg-raised px-2.5 py-1.5 text-sm text-fg outline-none focus:border-fg-subtle disabled:opacity-50";
 
 export const ALERT_ERROR_CLASS =
-  "rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-400";
+  "rounded-md border border-trace-danger/35 bg-trace-danger/10 px-3 py-2 text-xs text-trace-danger";
 
 /**
  * 新增 / 编辑模型子视图。
@@ -93,7 +93,7 @@ export function SettingsModelForm({
   const buttonPad = isMobile ? "px-3.5 py-2 text-sm" : "px-3 py-1.5 text-sm";
 
   return (
-    <section className="space-y-5 p-5">
+    <section className="space-y-5 p-6">
       <div className="flex items-center gap-2 border-b border-line pb-3">
         <button
           type="button"
@@ -187,7 +187,7 @@ export function SettingsModelForm({
               />
             </label>
             {showMissingV1Hint && (
-              <p className="text-xs text-amber-400">
+              <p className="text-xs text-trace-warning">
                 {t("settings.models.missingV1Hint")}
               </p>
             )}
@@ -311,7 +311,7 @@ export function SettingsModelForm({
           role="status"
           className={
             testResult.ok
-              ? "rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-green-400"
+              ? "rounded-md border border-trace-success/35 bg-trace-success/10 px-3 py-2 text-xs text-trace-success"
               : ALERT_ERROR_CLASS
           }
         >

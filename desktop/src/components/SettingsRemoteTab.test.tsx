@@ -192,6 +192,63 @@ describe("SettingsRemoteTab", () => {
     expect(await screen.findByText(/已保存/)).toBeTruthy();
   });
 
+  it("drops the save button back to secondary once the typed url has been saved", async () => {
+    // 宿主不一定会立刻把新值回灌成 `initialRelayUrl`：脏标记不能只看 prop，
+    // 否则按钮一边显示「已保存」、一边还亮着「有事要做」的主按钮样式。
+    const saveRelayUrl = vi.fn(async () => {});
+    const call = rpcStub({ "device/list": () => ({ devices: [] }) });
+    render(<SettingsRemoteTab call={call} saveRelayUrl={saveRelayUrl} />);
+
+    const saveBtn = () => screen.getByRole("button", { name: "保存" }) as HTMLButtonElement;
+    // 没有未保存改动时是次按钮。
+    expect(saveBtn().className.split(/\s+/)).not.toContain("bg-fg");
+
+    fireEvent.change(screen.getByLabelText("中继地址"), {
+      target: { value: "wss://r/connect?session=x" },
+    });
+    // 有改动 → 主按钮。
+    expect(saveBtn().className.split(/\s+/)).toContain("bg-fg");
+
+    fireEvent.click(saveBtn());
+
+    expect(await screen.findByText(/已保存/)).toBeTruthy();
+    expect(saveBtn().disabled).toBe(false);
+    expect(saveBtn().className.split(/\s+/)).not.toContain("bg-fg");
+    expect(saveBtn().className.split(/\s+/)).toContain("bg-raised/70");
+
+    // 再改一次才算又脏了：主按钮重新亮起。
+    fireEvent.change(screen.getByLabelText("中继地址"), {
+      target: { value: "wss://r/connect?session=y" },
+    });
+    expect(saveBtn().className.split(/\s+/)).toContain("bg-fg");
+  });
+
+  it("does not treat surrounding whitespace as a pending change", () => {
+    // 首尾空白不算改动：`" wss://r "` 与 `"wss://r"` 是同一个要保存的值。
+    const saveRelayUrl = vi.fn(async () => {});
+    const call = rpcStub({ "device/list": () => ({ devices: [] }) });
+    render(
+      <SettingsRemoteTab call={call} saveRelayUrl={saveRelayUrl} initialRelayUrl="wss://r" />,
+    );
+
+    const saveBtn = () => screen.getByRole("button", { name: "保存" }) as HTMLButtonElement;
+    fireEvent.change(screen.getByLabelText("中继地址"), { target: { value: "  wss://r  " } });
+    expect(saveBtn().className.split(/\s+/)).not.toContain("bg-fg");
+  });
+
+  it("hides the relay label visually so the section title is not printed twice", () => {
+    const { container } = render(
+      <SettingsRemoteTab call={vi.fn()} initialRelayUrl="wss://relay.example.com/ws" />,
+    );
+
+    const label = container.querySelector('label[for="remote-relay-url"]') as HTMLLabelElement;
+    expect(label).toBeTruthy();
+    expect(label.className.split(/\s+/)).toContain("sr-only");
+    // 视觉上只出现一次（区块标题），读屏仍能靠 label 说出这个输入框是什么。
+    expect(screen.getAllByText("中继地址")).toHaveLength(2);
+    expect(screen.getByLabelText("中继地址")).toBeTruthy();
+  });
+
   it("reports a failed save instead of the reconnecting state", async () => {
     const saveRelayUrl = vi.fn(async () => {
       throw new Error("disk full");
@@ -304,5 +361,57 @@ describe("SettingsRemoteTab", () => {
     fireEvent.click(await screen.findByRole("button", { name: "生成配对码" }));
     await screen.findByText("ABCD-EFGH");
     expect(screen.queryByLabelText("配对二维码")).toBeNull();
+  });
+
+  it("renders the QR code image inside a white quiet-zone frame", async () => {
+    // 深色主题下二维码直接裸在暗底上识别率差：白色静区外框（`bg-white`）是
+    // 扫码对比度的硬要求，因此它是唯一被允许的字面颜色类。
+    const call = rpcStub({
+      "device/list": () => ({ devices: [] }),
+      "pair/create": () => ({ code: "ABCD-EFGH", expires_in: 300 }),
+    });
+    const { container } = render(
+      <SettingsRemoteTab
+        call={call}
+        initialRelayUrl="wss://relay.example.com/connect?session=abc"
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "生成配对码" }));
+
+    const qrImg = await screen.findByRole("img");
+    expect(qrImg.parentElement?.className).toContain("bg-white");
+    // 独立的 SVG data URL：应用内的 CSS 不会渗进码图（对比度/字体都靠它保证）。
+    expect((qrImg as HTMLImageElement).getAttribute("src") ?? "").toMatch(
+      /^data:image\/svg\+xml;charset=utf-8,/,
+    );
+    expect(container.innerHTML).not.toMatch(/(bg|text|border)-(emerald|red|amber)-/);
+  });
+
+  it("renders error feedback with semantic tokens, not literal color scales", async () => {
+    const call = rpcStub({
+      "device/list": () => ({ devices: [] }),
+      "pair/create": () => {
+        throw { code: -32603, message: "internal error" };
+      },
+    });
+    const saveRelayUrl = vi.fn(async () => {
+      throw new Error("disk full");
+    });
+    const { container } = render(
+      <SettingsRemoteTab call={call} saveRelayUrl={saveRelayUrl} />,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "生成配对码" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("internal error");
+
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() =>
+      expect(screen.getAllByRole("alert").map((node) => node.textContent)).toContain(
+        "disk full",
+      ),
+    );
+
+    expect(container.innerHTML).not.toMatch(/(bg|text|border)-(emerald|red|amber)-/);
   });
 });

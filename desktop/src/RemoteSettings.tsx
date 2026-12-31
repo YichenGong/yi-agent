@@ -3,6 +3,17 @@ import { getActiveLocale, t as translate, useI18n } from "./lib/i18n";
 import { InstallProgressBar } from "./components/InstallProgressBar";
 import type { RemoteInstallProgress } from "./lib/formatTransfer";
 import { normalizeInstallProgress } from "./hooks/useRemoteEnvironments";
+import {
+  SETTINGS_BTN_DANGER,
+  SETTINGS_BTN_GHOST,
+  SETTINGS_BTN_PRIMARY,
+  SETTINGS_BTN_SECONDARY,
+  SETTINGS_INPUT_CLASS,
+  SettingsBanner,
+  SettingsEmptyState,
+  SettingsSection,
+} from "./components/settings/SettingsPrimitives";
+import { PlusIcon, ServerIcon } from "./components/settings/SettingsIcons";
 
 /**
  * 「远程服务器」设置面板：增删 SSH 服务器、看连接/安装状态、手动连接、管理远程工作区与模型配置入口。
@@ -362,31 +373,41 @@ export function RemoteSettings({
     });
 
   return (
-    <section className="flex flex-col gap-4">
-      <header className="flex items-center justify-between gap-2">
-        <h3 className="text-sm font-medium">{t("settings.remoteServer.title")}</h3>
-        <button
-          type="button"
-          className="rounded border border-line px-2 py-1 text-xs"
-          disabled={busy}
-          onClick={() => setDraft(emptyDraft())}
-        >
-          {t("settings.remoteServer.add")}
-        </button>
-      </header>
-
+    <SettingsSection
+      title={t("settings.remoteServer.title")}
+      ariaBusy={busy}
+      action={
+        draft === null ? (
+          <button
+            type="button"
+            className={SETTINGS_BTN_PRIMARY}
+            disabled={busy}
+            onClick={() => setDraft(emptyDraft())}
+          >
+            <PlusIcon />
+            {t("settings.remoteServer.add")}
+          </button>
+        ) : null
+      }
+    >
       {error !== null ? (
-        <p role="alert" className="text-xs text-trace-danger">
-          {error}
-        </p>
+        <div className="p-4">
+          <SettingsBanner tone="danger" role="alert">
+            {error}
+          </SettingsBanner>
+        </div>
       ) : null}
 
-      {servers.length === 0 ? (
-        <p className="text-xs text-fg-subtle">
-          {t("settings.remoteServer.emptyState")}
-        </p>
-      ) : (
-        <ul className="flex flex-col gap-3">
+      {/* 表单开着时不显示空状态：用户已经在填了，再劝他「新增」是噪音。 */}
+      {servers.length === 0 && draft === null ? (
+        <SettingsEmptyState
+          icon={<ServerIcon />}
+          title={t("settings.remoteServer.emptyState")}
+        />
+      ) : null}
+
+      {servers.length > 0 ? (
+        <ul className="divide-y divide-line">
           {servers.map((server) => (
             <ServerRow
               key={server.id}
@@ -448,18 +469,21 @@ export function RemoteSettings({
             />
           ))}
         </ul>
-      )}
+      ) : null}
 
       {draft !== null ? (
         <ServerForm
           draft={draft}
           onChange={setDraft}
           busy={busy}
+          // 只有上面真的排了东西（服务器行或错误横幅）才画那条分隔线：空列表里
+          // 表单是卡片唯一的孩子，一条 border-t 会把卡片顶边描成双线。
+          separated={servers.length > 0 || error !== null}
           onSave={() => void save()}
           onCancel={() => setDraft(null)}
         />
       ) : null}
-    </section>
+    </SettingsSection>
   );
 }
 
@@ -498,24 +522,32 @@ function ServerRow({
   const stage = slot?.stage ?? null;
   const untrustedHostKey = slot?.errorCode === "host_key_untrusted";
   const target = server.port == null ? server.host : `${server.host}:${server.port}`;
+  const connectPrimary = status === "disconnected" || status === "error";
   return (
-    <li className="rounded border border-line p-3">
-      <div className="flex items-center justify-between gap-2">
-        <div className="min-w-0">
-          <p className="truncate text-sm">{server.label || server.id}</p>
-          <p className="truncate text-xs text-fg-subtle">
+    <li className="p-4">
+      <div className="flex items-center gap-2.5">
+        <ServerIcon className="h-4 w-4 text-fg-subtle shrink-0" />
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <p className="truncate text-sm font-medium text-fg">
+              {server.label || server.id}
+            </p>
+            <StatusPill status={status} />
+          </div>
+          <p className="mt-0.5 truncate text-xs font-mono text-fg-subtle">
             {target}
             {server.binary_version
               ? t("settings.remoteServer.version", { version: server.binary_version })
               : ""}
           </p>
         </div>
-        <StatusPill status={status} />
       </div>
 
       {/* 断线时必须给出原因：只说「已断开」用户唯一能做的只有等待。 */}
       {status !== "connected" && reason !== null ? (
-        <p className="mt-2 break-words text-xs text-trace-danger">{reason}</p>
+        <SettingsBanner tone="danger" role="alert" className="mt-2.5">
+          {reason}
+        </SettingsBanner>
       ) : null}
 
       {/*
@@ -525,28 +557,30 @@ function ServerRow({
        * `ssh-keyscan`，而是给一个明确的「信任并重试」。
        */}
       {untrustedHostKey ? (
-        <div className="mt-2 flex flex-wrap items-center gap-2 rounded border border-amber-400/40 bg-amber-500/10 p-2">
-          <p className="min-w-0 flex-1 text-xs text-fg-muted">
-            {t("settings.remoteServer.trustHint")}
-          </p>
-          <button
-            type="button"
-            className="shrink-0 rounded border border-line-strong px-2 py-1 text-xs"
-            disabled={busy}
-            onClick={onTrustAndRetry}
-          >
-            {t("settings.remoteServer.trustAndRetry")}
-          </button>
-        </div>
+        <SettingsBanner tone="warning" className="mt-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="min-w-0 flex-1">
+              {t("settings.remoteServer.trustHint")}
+            </p>
+            <button
+              type="button"
+              className={SETTINGS_BTN_SECONDARY}
+              disabled={busy}
+              onClick={onTrustAndRetry}
+            >
+              {t("settings.remoteServer.trustAndRetry")}
+            </button>
+          </div>
+        </SettingsBanner>
       ) : null}
 
       {/* 路径 3（spec §2.4.2）的入口。只在已经失败过时出现：能自动装成的
           情况下给一个「手动选文件」按钮，只会让用户以为必须自己准备二进制。 */}
       {status !== "connected" && reason !== null && !untrustedHostKey ? (
-        <div className="mt-2 flex flex-wrap items-center gap-2">
+        <div className="mt-2.5 flex flex-wrap items-center gap-2">
           <button
             type="button"
-            className="rounded border border-line px-2 py-1 text-xs"
+            className={SETTINGS_BTN_SECONDARY}
             disabled={busy}
             onClick={async () => {
               const picked = await pickLocalBinary();
@@ -557,10 +591,12 @@ function ServerRow({
           </button>
           {fromPath !== null ? (
             <>
-              <span className="truncate text-xs text-fg-subtle">{t("settings.remoteServer.willUpload", { path: fromPath })}</span>
+              <span className="min-w-0 truncate font-mono text-xs text-fg-subtle">
+                {t("settings.remoteServer.willUpload", { path: fromPath })}
+              </span>
               <button
                 type="button"
-                className="rounded border border-line px-2 py-1 text-xs"
+                className={SETTINGS_BTN_GHOST}
                 disabled={busy}
                 onClick={() => onPickFrom(null)}
               >
@@ -572,14 +608,14 @@ function ServerRow({
       ) : null}
 
       {status === "installing" ? (
-        <div className="mt-2">
+        <div className="mt-2.5">
           <InstallProgressBar
             label={stageLabel(stage ?? "probing")}
             progress={slot?.progress}
           />
         </div>
       ) : status !== "connected" && stage !== null && stage !== "done" ? (
-        <p className="mt-2 text-xs text-fg-subtle">{stageLabel(stage)}</p>
+        <p className="mt-2.5 text-xs text-fg-subtle">{stageLabel(stage)}</p>
       ) : null}
 
       {/*
@@ -588,20 +624,23 @@ function ServerRow({
        * `workspace/remove` + 刷新列表），这里只负责展示与触发。
        */}
       {(server.workspaces ?? []).length > 0 ? (
-        <div className="mt-2">
+        <div className="mt-3 rounded-lg border border-line bg-panel/45 p-2.5">
           <p className="text-xs text-fg-subtle">
             {t("settings.remoteServer.workspaces")}
           </p>
-          <ul className="mt-1 flex flex-col gap-1">
+          <ul className="mt-1.5 flex flex-col gap-1">
             {(server.workspaces ?? []).map((path) => (
               <li key={path} className="flex items-center justify-between gap-2">
-                <span className="min-w-0 flex-1 truncate text-xs" title={path}>
+                <span
+                  className="min-w-0 flex-1 truncate font-mono text-xs text-fg-muted"
+                  title={path}
+                >
                   {path}
                 </span>
                 <button
                   type="button"
                   aria-label={t("settings.remoteServer.removeWorkspaceAria", { path })}
-                  className="shrink-0 rounded border border-line px-2 py-1 text-xs"
+                  className={SETTINGS_BTN_GHOST}
                   disabled={busy}
                   onClick={() => onRemoveWorkspace(path)}
                 >
@@ -613,71 +652,105 @@ function ServerRow({
         </div>
       ) : null}
 
-      <div className="mt-2 flex flex-wrap gap-2">
-        {status === "connected" ? (
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-line/60 pt-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          {status === "connected" ? (
+            <button
+              type="button"
+              className={SETTINGS_BTN_SECONDARY}
+              disabled={busy}
+              onClick={onDisconnect}
+            >
+              {t("settings.remoteServer.disconnect")}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className={connectPrimary ? SETTINGS_BTN_PRIMARY : SETTINGS_BTN_SECONDARY}
+              disabled={busy}
+              onClick={onConnect}
+            >
+              {t("settings.remoteServer.connect")}
+            </button>
+          )}
           <button
             type="button"
-            className="rounded border border-line px-2 py-1 text-xs"
+            className={SETTINGS_BTN_SECONDARY}
             disabled={busy}
-            onClick={onDisconnect}
+            onClick={onAddFolder}
           >
-            {t("settings.remoteServer.disconnect")}
+            {t("settings.remoteServer.addFolder")}
           </button>
-        ) : (
           <button
             type="button"
-            className="rounded border border-line px-2 py-1 text-xs"
+            className={SETTINGS_BTN_SECONDARY}
             disabled={busy}
-            onClick={onConnect}
+            onClick={onConfigureModels}
           >
-            {t("settings.remoteServer.connect")}
+            {t("settings.remoteServer.configureModels")}
           </button>
-        )}
-        <button
-          type="button"
-          className="rounded border border-line px-2 py-1 text-xs"
-          disabled={busy}
-          onClick={onAddFolder}
-        >
-          {t("settings.remoteServer.addFolder")}
-        </button>
-        <button
-          type="button"
-          className="rounded border border-line px-2 py-1 text-xs"
-          disabled={busy}
-          onClick={onConfigureModels}
-        >
-          {t("settings.remoteServer.configureModels")}
-        </button>
-        <button
-          type="button"
-          className="rounded border border-line px-2 py-1 text-xs"
-          disabled={busy}
-          onClick={onEdit}
-        >
-          {t("settings.remoteServer.edit")}
-        </button>
-        <button
-          type="button"
-          className="rounded border border-line px-2 py-1 text-xs"
-          disabled={busy}
-          onClick={onRemove}
-        >
-          {t("settings.remoteServer.remove")}
-        </button>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            className={SETTINGS_BTN_GHOST}
+            disabled={busy}
+            onClick={onEdit}
+          >
+            {t("settings.remoteServer.edit")}
+          </button>
+          <button
+            type="button"
+            className={SETTINGS_BTN_DANGER}
+            disabled={busy}
+            onClick={onRemove}
+          >
+            {t("settings.remoteServer.remove")}
+          </button>
+        </div>
       </div>
     </li>
   );
 }
 
+/**
+ * 状态徽章：颜色一律取语义 token（`trace-*`），亮/暗主题各自换值而不用改代码。
+ * 字面色阶（形如 emerald-500 的固定色）在暗色下对比度失控，所以全局禁用。
+ */
+const STATUS_TONE_NEUTRAL = {
+  badge: "border-line bg-raised text-fg-subtle",
+  dot: "bg-fg-subtle",
+};
+const STATUS_TONE_WARNING = {
+  badge: "border-trace-warning/30 bg-trace-warning/10 text-trace-warning",
+  dot: "bg-trace-warning animate-pulse",
+};
+const STATUS_TONE: Record<string, { badge: string; dot: string }> = {
+  connected: {
+    badge: "border-trace-success/30 bg-trace-success/10 text-trace-success",
+    dot: "bg-trace-success",
+  },
+  connecting: STATUS_TONE_WARNING,
+  // 安装中同样是「正在进行」的活跃态：跟连接中共用告警色 + 呼吸点。
+  installing: STATUS_TONE_WARNING,
+  error: {
+    badge: "border-trace-danger/30 bg-trace-danger/10 text-trace-danger",
+    dot: "bg-trace-danger",
+  },
+  disconnected: STATUS_TONE_NEUTRAL,
+};
+
 function StatusPill({ status }: { status: string }) {
   const { locale } = useI18n();
-  const tone = status === "connected" ? "emerald" : status === "error" ? "red" : "fg";
-  const dot =
-    tone === "emerald" ? "bg-emerald-500" : tone === "red" ? "bg-red-500" : "bg-fg-faint";
+  const tone = STATUS_TONE[status] ?? STATUS_TONE_NEUTRAL;
   return (
-    <span className="inline-flex shrink-0 items-center gap-1 rounded bg-surface px-2 py-0.5 text-xs">
-      <span aria-hidden="true" className={`inline-block size-2 rounded-full ${dot}`} />
+    <span
+      className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-xs ${tone.badge}`}
+    >
+      <span
+        aria-hidden="true"
+        className={`inline-block size-2 rounded-full ${tone.dot}`}
+      />
       {statusLabel(status, locale)}
     </span>
   );
@@ -687,12 +760,15 @@ function ServerForm({
   draft,
   onChange,
   busy,
+  separated,
   onSave,
   onCancel,
 }: {
   draft: RemoteServerDraft;
   onChange: (next: RemoteServerDraft) => void;
   busy: boolean;
+  /** 上方是否已有内容：有才需要那条与上方隔开的 `border-t`。 */
+  separated: boolean;
   onSave: () => void;
   onCancel: () => void;
 }) {
@@ -705,55 +781,45 @@ function ServerForm({
 
   return (
     <form
-      className="flex flex-col gap-2 rounded border border-line p-3"
+      className={`space-y-3.5 bg-panel/45 p-4 ${separated ? "border-t border-line" : ""}`.trim()}
       onSubmit={(event) => {
         event.preventDefault();
         onSave();
       }}
     >
-      <label className="text-xs">
-        {t("settings.remoteServer.form.label")}
-        <input
-          className="mt-1 w-full rounded border border-line bg-transparent px-2 py-1"
-          {...field("label")}
-        />
-      </label>
-      <label className="text-xs">
-        {t("settings.remoteServer.form.host")}
-        <input
-          className="mt-1 w-full rounded border border-line bg-transparent px-2 py-1"
-          {...field("host")}
-        />
-      </label>
-      <label className="text-xs">
-        {t("settings.remoteServer.form.port")}
-        <input
-          className="mt-1 w-full rounded border border-line bg-transparent px-2 py-1"
-          inputMode="numeric"
-          {...field("port")}
-        />
-      </label>
-      <label className="text-xs">
-        {t("settings.remoteServer.form.binaryVersion")}
-        <input
-          className="mt-1 w-full rounded border border-line bg-transparent px-2 py-1"
-          {...field("binary_version")}
-        />
-      </label>
-      <div className="flex gap-2">
+      {/* 四个字段两两成行：宽屏两列省纵向空间，窄屏回落单列。 */}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <label className="flex flex-col gap-1.5 text-xs text-fg-muted">
+          <span>{t("settings.remoteServer.form.label")}</span>
+          <input className={SETTINGS_INPUT_CLASS} {...field("label")} />
+        </label>
+        <label className="flex flex-col gap-1.5 text-xs text-fg-muted">
+          <span>{t("settings.remoteServer.form.host")}</span>
+          <input className={SETTINGS_INPUT_CLASS} {...field("host")} />
+        </label>
+        <label className="flex flex-col gap-1.5 text-xs text-fg-muted">
+          <span>{t("settings.remoteServer.form.port")}</span>
+          <input
+            className={SETTINGS_INPUT_CLASS}
+            inputMode="numeric"
+            {...field("port")}
+          />
+        </label>
+        <label className="flex flex-col gap-1.5 text-xs text-fg-muted">
+          <span>{t("settings.remoteServer.form.binaryVersion")}</span>
+          <input className={SETTINGS_INPUT_CLASS} {...field("binary_version")} />
+        </label>
+      </div>
+      <div className="flex items-center justify-end gap-2">
+        <button type="button" className={SETTINGS_BTN_GHOST} onClick={onCancel}>
+          {t("settings.remoteServer.cancel")}
+        </button>
         <button
           type="submit"
-          className="rounded border border-line px-2 py-1 text-xs"
+          className={SETTINGS_BTN_PRIMARY}
           disabled={busy}
         >
           {t("settings.remoteServer.action.save")}
-        </button>
-        <button
-          type="button"
-          className="rounded border border-line px-2 py-1 text-xs"
-          onClick={onCancel}
-        >
-          {t("settings.remoteServer.cancel")}
         </button>
       </div>
     </form>

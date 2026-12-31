@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import { useI18n } from "../lib/i18n";
 import { Checkbox } from "../ui/Checkbox";
+import {
+  SETTINGS_INPUT_CLASS,
+  SettingsBanner,
+  SettingsEmptyState,
+  SettingsPageContainer,
+  SettingsSection,
+} from "./settings/SettingsPrimitives";
 
 export type FlagRow = {
   name: string;
@@ -104,104 +111,115 @@ export function SettingsFlagsTab({ call }: { call: FlagsCall }) {
 
   if (error) {
     return (
-      <p role="alert" className="p-4 text-sm text-red-400">
-        {t("settings.flags.readFailed", { message: error })}
-      </p>
+      <SettingsPageContainer dataPage="flags">
+        <SettingsBanner tone="danger" role="alert">
+          {t("settings.flags.readFailed", { message: error })}
+        </SettingsBanner>
+      </SettingsPageContainer>
     );
   }
   if (!rows) {
-    return <p className="p-4 text-sm text-fg-muted">{t("settings.flags.loading")}</p>;
+    return (
+      <SettingsPageContainer dataPage="flags">
+        <p className="text-sm text-fg-muted">{t("settings.flags.loading")}</p>
+      </SettingsPageContainer>
+    );
   }
   if (rows.length === 0) {
     return (
-      <p className="p-4 text-sm text-fg-muted">
-        {t("settings.flags.empty")}
-      </p>
+      <SettingsPageContainer dataPage="flags">
+        <SettingsEmptyState title={t("settings.flags.empty")} />
+      </SettingsPageContainer>
     );
   }
 
   return (
-    <div className="flex flex-col gap-2 p-4">
-      <p className="text-xs text-fg-muted">
-        {t("settings.flags.intro")}
-      </p>
-      {rows.map((row) => (
-        <div
-          key={row.name}
-          className="flex items-center justify-between gap-3 rounded border border-line p-3"
-        >
-          <div className="min-w-0">
-            <div className="truncate text-sm text-fg">{row.name}</div>
-            <div className="truncate text-xs text-fg-muted">{row.summary}</div>
-            <div className="text-xs text-fg-subtle">
-              {t("settings.flags.sourceExpiry", { source: row.source, expires: row.expires_on })}
-            </div>
-            {/*
-              组长开关不是「立刻改掉所有已开会话的工具集」那种开关：工具集与系统
-              提示词都在装配期定值。写清生效范围，否则用户拨完开关、看到当前会话
-              没变，会以为开关没生效。
-            */}
-            {row.name === "lead_agent" && (
-              <>
-                <div data-lead-flag-hint="" className="mt-1 text-xs text-fg-subtle">
-                  {t("settings.flags.leadHint")}
-                </div>
-                <div className="mt-2">
-                  <label
-                    htmlFor="lead-max-auto-exchanges"
-                    className="block text-xs text-fg-muted"
-                  >
-                    {t("settings.flags.leadLimitLabel")}
-                  </label>
-                  <input
-                    id="lead-max-auto-exchanges"
-                    type="number"
-                    min={LEAD_LIMIT_MIN}
-                    max={LEAD_LIMIT_MAX}
-                    aria-label={t("settings.flags.leadLimitAria")}
-                    value={leadLimitDraft}
-                    onChange={(event) => setLeadLimitDraft(event.target.value)}
-                    onBlur={() => void commitLeadLimit()}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") void commitLeadLimit();
-                    }}
-                    className="mt-1 w-24 rounded border border-line bg-surface px-2 py-1 text-sm text-fg"
-                  />
-                  <p className="mt-1 text-xs text-fg-subtle">
-                    {t("settings.flags.leadLimitHelp", {
-                      min: LEAD_LIMIT_MIN,
-                      max: LEAD_LIMIT_MAX,
-                      default: LEAD_LIMIT_DEFAULT,
-                    })}
-                  </p>
-                  {leadLimitError && (
-                    <p role="alert" className="mt-1 text-xs text-red-400">
-                      {leadLimitError}
-                    </p>
-                  )}
-                </div>
-              </>
-            )}
-            {/*
-              持久模式开关本身只决定 `/persistent` 能不能用：真正的开启/关闭
-              在对话输入框里按会话做，本页拨开关不会立刻改任何会话。不写清这层
-              关系，用户会以为拨了就等于已经开了持久模式。
-            */}
-            {row.name === "persistent_mode" && (
-              <div data-persistent-flag-hint="" className="mt-1 text-xs text-fg-subtle">
-                {t("settings.flags.persistentModeHint")}
+    <SettingsPageContainer dataPage="flags">
+      <SettingsSection
+        title={t("settings.tabs.flags")}
+        description={t("settings.flags.intro")}
+        bodyClassName="divide-y divide-line"
+      >
+        {rows.map((row) => (
+          <div
+            key={row.name}
+            className="flex items-start justify-between gap-4 px-4 py-3.5"
+          >
+            <div className="min-w-0">
+              <div className="truncate text-sm font-medium text-fg">{row.name}</div>
+              <div className="truncate text-xs text-fg-muted">{row.summary}</div>
+              <div className="text-xs text-fg-subtle">
+                {t("settings.flags.sourceExpiry", { source: row.source, expires: row.expires_on })}
               </div>
-            )}
+              {/*
+                组长开关不是「立刻改掉所有已开会话的工具集」那种开关：工具集与系统
+                提示词都在装配期定值。写清生效范围，否则用户拨完开关、看到当前会话
+                没变，会以为开关没生效。
+              */}
+              {row.name === "lead_agent" && (
+                <>
+                  <div data-lead-flag-hint="" className="mt-1 text-xs text-fg-subtle">
+                    {t("settings.flags.leadHint")}
+                  </div>
+                  <div className="mt-2">
+                    <label
+                      htmlFor="lead-max-auto-exchanges"
+                      className="block text-xs text-fg-muted"
+                    >
+                      {t("settings.flags.leadLimitLabel")}
+                    </label>
+                    <div className="mt-1.5 w-24">
+                      <input
+                        id="lead-max-auto-exchanges"
+                        type="number"
+                        min={LEAD_LIMIT_MIN}
+                        max={LEAD_LIMIT_MAX}
+                        aria-label={t("settings.flags.leadLimitAria")}
+                        value={leadLimitDraft}
+                        onChange={(event) => setLeadLimitDraft(event.target.value)}
+                        onBlur={() => void commitLeadLimit()}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") void commitLeadLimit();
+                        }}
+                        className={SETTINGS_INPUT_CLASS}
+                      />
+                    </div>
+                    <p className="mt-1.5 text-xs text-fg-subtle">
+                      {t("settings.flags.leadLimitHelp", {
+                        min: LEAD_LIMIT_MIN,
+                        max: LEAD_LIMIT_MAX,
+                        default: LEAD_LIMIT_DEFAULT,
+                      })}
+                    </p>
+                    {leadLimitError && (
+                      <SettingsBanner tone="danger" role="alert" className="mt-1.5">
+                        {leadLimitError}
+                      </SettingsBanner>
+                    )}
+                  </div>
+                </>
+              )}
+              {/*
+                持久模式开关本身只决定 `/persistent` 能不能用：真正的开启/关闭
+                在对话输入框里按会话做，本页拨开关不会立刻改任何会话。不写清这层
+                关系，用户会以为拨了就等于已经开了持久模式。
+              */}
+              {row.name === "persistent_mode" && (
+                <div data-persistent-flag-hint="" className="mt-1 text-xs text-fg-subtle">
+                  {t("settings.flags.persistentModeHint")}
+                </div>
+              )}
+            </div>
+            <label className="inline-flex shrink-0 cursor-pointer items-center">
+              <Checkbox
+                aria-label={t("settings.flags.switchAria", { name: row.name })}
+                checked={row.enabled}
+                onChange={(next) => void toggle(row, next)}
+              />
+            </label>
           </div>
-          <label className="inline-flex shrink-0 cursor-pointer items-center">
-            <Checkbox
-              aria-label={t("settings.flags.switchAria", { name: row.name })}
-              checked={row.enabled}
-              onChange={(next) => void toggle(row, next)}
-            />
-          </label>
-        </div>
-      ))}
-    </div>
+        ))}
+      </SettingsSection>
+    </SettingsPageContainer>
   );
 }

@@ -1197,3 +1197,37 @@ describe("SettingsDialog AppServicesContext wiring", () => {
     expect(rpcCall).toHaveBeenCalledWith("model/list", {});
   });
 });
+
+describe("SettingsDialog redesigned shell", () => {
+  it("displays the active category title in the desktop header and wraps remote tab in unified container", () => {
+    renderS(
+      <SettingsDialog
+        open
+        theme="dark"
+        onThemeChange={() => {}}
+        onClose={() => {}}
+        initialTab="remote"
+      />,
+    );
+
+    // 桌面端头部栏要给出「设置 / 当前分类」的面包屑，用户不必回头看左侧选中的是哪一项。
+    const header = document.querySelector(".settings-header");
+    expect(header?.textContent).toContain("远程访问");
+
+    // 根标签不许被长分类名挤压换行：`shrink-0` 让它保持单行，由分类名自己截断。
+    const rootLabel = Array.from(header?.querySelectorAll("span") ?? []).find(
+      (node) => node.textContent === "设置",
+    );
+    expect(rootLabel).toBeTruthy();
+    expect(rootLabel!.className.split(/\s+/)).toContain("shrink-0");
+
+    // 「远程访问」页的两块内容（远端服务器 + 中继配对）统一收进共享页面容器。
+    const remotePage = document.querySelector('[data-settings-page="remote"]');
+    expect(remotePage).toBeTruthy();
+
+    // Tab 上带图标装饰，但图标必须对读屏隐藏，可访问名仍是文案本身。
+    const remoteTab = screen.getByRole("tab", { name: "远程访问" });
+    expect(remoteTab.getAttribute("aria-selected")).toBe("true");
+    expect(remoteTab.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+  });
+});

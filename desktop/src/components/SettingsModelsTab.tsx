@@ -29,12 +29,12 @@ import { LOCAL_SLOT, type Slot } from "../lib/slots";
 import type { EnvironmentServer } from "../hooks/useRemoteEnvironments";
 import type { RpcClient } from "../lib/rpc";
 import { SettingsModelList } from "./SettingsModelList";
+import { SettingsModelForm, UNSET, type ModelDraft } from "./SettingsModelForm";
 import {
-  ALERT_ERROR_CLASS,
-  SettingsModelForm,
-  UNSET,
-  type ModelDraft,
-} from "./SettingsModelForm";
+  SETTINGS_SELECT_CLASS,
+  SettingsBanner,
+  SettingsPageContainer,
+} from "./settings/SettingsPrimitives";
 
 /**
  * 宿主注入的模型 RPC 接缝。
@@ -54,9 +54,6 @@ const EMPTY: ModelList = {
 
 /** 「跟随全局默认」哨兵值：模型名不可能是空串（宿主拒绝空名），故 `""` 安全。 */
 const FOLLOW_GLOBAL = "";
-
-const SELECT_CLASS =
-  "w-full rounded border border-line-strong bg-raised px-2.5 py-1.5 text-xs text-fg outline-none focus:border-fg-subtle disabled:opacity-50";
 
 /** 空白的新增草稿（未选择复制来源）。 */
 function emptyAddDraft(): ModelDraft {
@@ -651,7 +648,7 @@ export function SettingsModelsTab({
     if (bannerTarget === null) return form;
     return (
       <div className="flex flex-col">
-        <div className="px-5 pt-5">
+        <div className="px-6 pt-6">
           <TargetServerBanner target={bannerTarget} />
         </div>
         {form}
@@ -660,7 +657,7 @@ export function SettingsModelsTab({
   }
 
   return (
-    <section className="space-y-6 p-5">
+    <SettingsPageContainer dataPage="models">
       {/* 顶栏 */}
       <div className="flex items-start justify-between gap-4">
         <div className="min-w-0">
@@ -729,9 +726,9 @@ export function SettingsModelsTab({
 
       {/* 全局提示区 */}
       {actionError !== null && (
-        <p role="alert" className={ALERT_ERROR_CLASS}>
+        <SettingsBanner tone="danger" role="alert">
           {actionError}
-        </p>
+        </SettingsBanner>
       )}
 
       {selectorActive && selectedRemoteInfo !== null && activeClient === null ? (
@@ -753,9 +750,9 @@ export function SettingsModelsTab({
               })}
             </p>
             {connectError !== null && (
-              <p role="alert" className={`mt-2 ${ALERT_ERROR_CLASS}`}>
+              <SettingsBanner tone="danger" role="alert" className="mt-2">
                 {connectError}
-              </p>
+              </SettingsBanner>
             )}
           </div>
           <div>
@@ -774,15 +771,16 @@ export function SettingsModelsTab({
       ) : loading ? (
         <p className="text-xs text-fg-subtle">{t("settings.models.loading")}</p>
       ) : loadError !== null ? (
-        <p role="alert" className={ALERT_ERROR_CLASS}>
+        <SettingsBanner tone="danger" role="alert">
           {loadError}
-        </p>
+        </SettingsBanner>
       ) : (
         <>
           {catalog.models.length > 0 && catalog.default_model === null && (
-            <div
+            <SettingsBanner
+              tone="warning"
               role="status"
-              className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-400"
+              className="flex flex-wrap items-center justify-between gap-2"
             >
               <span>{t("settings.models.noDefaultWarning")}</span>
               <button
@@ -792,7 +790,7 @@ export function SettingsModelsTab({
               >
                 {t("settings.models.setDefaultAction", { name: catalog.models[0].name })}
               </button>
-            </div>
+            </SettingsBanner>
           )}
 
           {catalog.effective?.source === "env" && (
@@ -841,7 +839,7 @@ export function SettingsModelsTab({
                     value={catalog.default_model ?? FOLLOW_GLOBAL}
                     onChange={(e) => void changeDefault(e.target.value)}
                     disabled={!rpc || busy}
-                    className={SELECT_CLASS}
+                    className={SETTINGS_SELECT_CLASS}
                   >
                     <option value={FOLLOW_GLOBAL}>{t("settings.models.followGlobal")}</option>
                     {catalog.models.map((entry) => (
@@ -868,7 +866,7 @@ export function SettingsModelsTab({
                     value={catalog.subagent_model ?? FOLLOW_GLOBAL}
                     onChange={(e) => void changeSubagent(e.target.value)}
                     disabled={!rpc || busy}
-                    className={SELECT_CLASS}
+                    className={SETTINGS_SELECT_CLASS}
                   >
                     <option value={FOLLOW_GLOBAL}>{t("settings.models.followGlobal")}</option>
                     {catalog.models.map((entry) => (
@@ -918,7 +916,7 @@ export function SettingsModelsTab({
                         value={roleOverrides[meta.role] ?? FOLLOW_GLOBAL}
                         onChange={(e) => void changeSubagentRole(meta.role, e.target.value)}
                         disabled={!rpc || busy}
-                        className={SELECT_CLASS}
+                        className={SETTINGS_SELECT_CLASS}
                       >
                         <option value={FOLLOW_GLOBAL}>{t("settings.models.followSubagent")}</option>
                         {catalog.models.map((entry) => (
@@ -962,6 +960,6 @@ export function SettingsModelsTab({
           </div>
         </>
       )}
-    </section>
+    </SettingsPageContainer>
   );
 }
