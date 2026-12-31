@@ -70,7 +70,6 @@ export function SettingsTagsTab({
       <SettingsSection
         title={t("settings.tags.title")}
         description={t("settings.tags.hint")}
-        bodyClassName="divide-y divide-line"
       >
         <ul className="divide-y divide-line">
           {TAG_IDS.map((id) => (

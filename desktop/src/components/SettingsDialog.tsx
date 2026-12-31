@@ -436,7 +436,8 @@ export function SettingsDialog({
               // 桌面端头部栏带上当前分类：宽栏下左侧 Tab 与内容相距更远，读屏与
               // 视觉上都靠这段面包屑确认「我在设置里的哪一页」。
               <>
-                <span className="text-xs text-fg-subtle">
+                {/* `shrink-0`：宽分类名很长时，由分类名自己截断，别把根标签挤成两行。 */}
+                <span className="shrink-0 text-xs text-fg-subtle">
                   {tr("settings.dialog.title")}
                 </span>
                 {activeTab && (

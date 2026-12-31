@@ -73,8 +73,10 @@ export function SettingsSection({
         </div>
         {action && <div className="shrink-0">{action}</div>}
       </div>
+      {/* `overflow-hidden`：卡片里的满宽子块（如 RemoteSettings 的表单）自带底色，
+          不裁溢出就会把圆角填成直角，并且让卡片的描边和子块的 border-t 叠成双线。 */}
       <div
-        className={`rounded-xl border border-line bg-surface/55 ${bodyClassName}`.trim()}
+        className={`overflow-hidden rounded-xl border border-line bg-surface/55 ${bodyClassName}`.trim()}
       >
         {children}
       </div>

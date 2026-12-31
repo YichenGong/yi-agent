@@ -270,7 +270,8 @@ describe("SettingsKanbanTab", () => {
     const liveCard = view.container.querySelector<HTMLElement>(
       '[data-settings-section="kanban-live"]',
     );
-    expect(liveCard?.innerHTML).toContain("bg-surface/55");
+    expect(liveCard).not.toBeNull();
+    expect(liveCard!.innerHTML).toContain("bg-surface/55");
 
     fireEvent.click(screen.getByRole("button", { name: "刷新" }));
 

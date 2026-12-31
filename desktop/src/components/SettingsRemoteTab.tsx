@@ -106,6 +106,19 @@ export function SettingsRemoteTab({
   const [revokingId, setRevokingId] = useState<string | null>(null);
   // 保存状态：null 未保存过、true「已保存，正在重连」、字符串为失败原因。
   const [saveState, setSaveState] = useState<null | true | string>(null);
+  /**
+   * 上一次「已经落盘」的中继地址（首尾已 trim）。
+   *
+   * 脏标记不能直接对着 `initialRelayUrl` 比：宿主不一定会立刻把新值回灌成 prop，
+   * 那时保存按钮会一边显示「已保存」、一边还亮着「有事要做」的主按钮样式。
+   */
+  const [savedRelayUrl, setSavedRelayUrl] = useState(() =>
+    (initialRelayUrl ?? "").trim(),
+  );
+  // 宿主后来把新配置读回来时，以它为准。
+  useEffect(() => {
+    setSavedRelayUrl((initialRelayUrl ?? "").trim());
+  }, [initialRelayUrl]);
 
   // 倒计时句柄。每次铸新码都先清旧的，卸载时也必须清——否则测试会看到悬挂的定时器。
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -219,6 +232,7 @@ export function SettingsRemoteTab({
     const value = relayUrl.trim();
     try {
       await saveRelayUrl(value.length === 0 ? null : value);
+      setSavedRelayUrl(value);
       setSaveState(true);
     } catch (e) {
       setSaveState(errorText(e));
@@ -226,7 +240,7 @@ export function SettingsRemoteTab({
   };
 
   // 「有未保存改动」时才用主按钮：保存按钮的主/次态本身就是「是否有事要做」的提示。
-  const dirty = relayUrl.trim() !== (initialRelayUrl ?? "").trim();
+  const dirty = relayUrl.trim() !== savedRelayUrl;
 
   return (
     <div className="space-y-6">
@@ -309,13 +323,14 @@ export function SettingsRemoteTab({
       >
         <div className="space-y-3 p-4">
           <div className="space-y-1.5">
-            <label
-              htmlFor="remote-relay-url"
-              className="block text-sm font-medium text-fg"
-            >
-              {t("settings.remote.relayLabel")}
-            </label>
             <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+              {/* 区块标题已经是同一句话，可见的 label 只会把标题重复印一遍；保留
+                  `sr-only` 的 label，输入框的可访问名依然是它。放在这一行里（绝对
+                  定位，不占位）而不是外层 `space-y` 栈里：否则它虽然不可见，
+                  `space-y-1.5` 仍会给下一个兄弟补出 6px 的空档。 */}
+              <label htmlFor="remote-relay-url" className="sr-only">
+                {t("settings.remote.relayLabel")}
+              </label>
               <input
                 id="remote-relay-url"
                 type="text"

@@ -43,7 +43,7 @@ describe("RuntimeFieldRow", () => {
 
   it("shows customised badge, dirty badge, host override badge and restore button", () => {
     const onRestore = vi.fn();
-    render(
+    const { container } = render(
       <RuntimeFieldRow
         field={makeField({
           value: 500,
@@ -60,7 +60,12 @@ describe("RuntimeFieldRow", () => {
     );
 
     expect(screen.getByText("已设为 500")).toBeTruthy();
-    expect(screen.getByText("未保存")).toBeTruthy();
+    const dirty = screen.getByText("未保存");
+    expect(dirty).toBeTruthy();
+    // 未保存徽标走语义警示色：字面色阶（`bg-amber-500/15`）在亮/暗主题下失控。
+    expect(dirty.className).toContain("text-trace-warning");
+    expect(dirty.className).toContain("bg-trace-warning/15");
+    expect(container.innerHTML).not.toMatch(/(bg|text|border)-(emerald|red|amber)-/);
     expect(screen.getByText("宿主启动覆盖：999")).toBeTruthy();
 
     const restoreBtn = screen.getByRole("button", { name: "恢复默认" });

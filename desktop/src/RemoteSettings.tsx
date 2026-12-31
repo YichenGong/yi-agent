@@ -391,7 +391,7 @@ export function RemoteSettings({
       }
     >
       {error !== null ? (
-        <div className="px-4 pt-4">
+        <div className="p-4">
           <SettingsBanner tone="danger" role="alert">
             {error}
           </SettingsBanner>
@@ -476,6 +476,9 @@ export function RemoteSettings({
           draft={draft}
           onChange={setDraft}
           busy={busy}
+          // 只有上面真的排了东西（服务器行或错误横幅）才画那条分隔线：空列表里
+          // 表单是卡片唯一的孩子，一条 border-t 会把卡片顶边描成双线。
+          separated={servers.length > 0 || error !== null}
           onSave={() => void save()}
           onCancel={() => setDraft(null)}
         />
@@ -757,12 +760,15 @@ function ServerForm({
   draft,
   onChange,
   busy,
+  separated,
   onSave,
   onCancel,
 }: {
   draft: RemoteServerDraft;
   onChange: (next: RemoteServerDraft) => void;
   busy: boolean;
+  /** 上方是否已有内容：有才需要那条与上方隔开的 `border-t`。 */
+  separated: boolean;
   onSave: () => void;
   onCancel: () => void;
 }) {
@@ -775,7 +781,7 @@ function ServerForm({
 
   return (
     <form
-      className="space-y-3.5 border-t border-line bg-panel/45 p-4"
+      className={`space-y-3.5 bg-panel/45 p-4 ${separated ? "border-t border-line" : ""}`.trim()}
       onSubmit={(event) => {
         event.preventDefault();
         onSave();
