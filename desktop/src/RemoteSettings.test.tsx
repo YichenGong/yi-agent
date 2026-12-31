@@ -194,6 +194,30 @@ describe("RemoteSettings", () => {
     expect(screen.getByText("正在下载远端组件…")).toBeTruthy();
   });
 
+  it("treats malformed progress as indeterminate and clears it once connected", async () => {
+    const bus = fakeBus();
+    const { invoke } = fakeInvoke({
+      remote_enabled: true,
+      remote_list: { enabled: true, servers: [FOO] },
+      remote_status: { slots: { "build-box": { status: "connecting" } } },
+    });
+    render(<RemoteSettings invoke={invoke} listen={bus.listen} />);
+    await waitFor(() => expect(bus.events()).toContain("app-server://status/build-box"));
+
+    bus.emit("app-server://status/build-box", {
+      state: "installing",
+      stage: "probing",
+      progress: "bad",
+    });
+    const bar = await screen.findByRole("progressbar");
+    expect(bar.getAttribute("aria-valuenow")).toBeNull();
+    expect(screen.getByText("正在探测远端平台…")).toBeTruthy();
+
+    bus.emit("app-server://status/build-box", { state: "connected" });
+    await waitFor(() => expect(screen.queryByRole("progressbar")).toBeNull());
+    expect(await screen.findByText("已连接")).toBeTruthy();
+  });
+
   it("connects and disconnects through the server id", async () => {
     const { invoke, calls } = fakeInvoke({
       remote_enabled: true,

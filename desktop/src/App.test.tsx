@@ -14951,7 +14951,8 @@ describe("App 统一工作区与远程草稿（Task 6）", () => {
     await sendRemoteStatus({ state: "installing", stage: "uploading" });
     await waitFor(() => {
       const el = document.querySelector('[data-remote-status-row="installing"]');
-      expect(el?.textContent).toContain("uploading");
+      expect(el?.textContent).toContain("正在上传到远端…");
+      expect(el?.textContent).not.toContain("uploading");
     });
 
     await sendRemoteStatus({

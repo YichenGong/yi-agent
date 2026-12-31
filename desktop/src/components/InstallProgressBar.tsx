@@ -10,7 +10,7 @@ export interface InstallProgressBarProps {
   /** 当前阶段的可读文案（如「正在下载远端组件…」）。 */
   label: string;
   progress?: RemoteInstallProgress | null;
-  /** 侧边栏用的紧凑模式：2px 细条 + 单行截断文案。 */
+  /** 侧边栏用的紧凑模式：2px 细条 + 单行文案（标签截断，百分比/速度钉住）。 */
   compact?: boolean;
 }
 
@@ -66,12 +66,24 @@ export function InstallProgressBar({
   );
 
   if (compact) {
-    const detail = speed ? `${percent ?? 0}% · ${speed}` : `${percent ?? 0}%`;
+    if (!determinate) {
+      return (
+        <div className="flex min-w-0 flex-col gap-1">
+          {track}
+          <div className="min-w-0 truncate text-[11px] leading-tight text-fg-subtle tabular-nums">
+            {label}
+          </div>
+        </div>
+      );
+    }
+    // 确定进度：标签可截断，百分比（含速度）钉在右侧，窄侧栏也看得到。
+    const detail = speed ? `${percent}% · ${speed}` : `${percent}%`;
     return (
       <div className="flex min-w-0 flex-col gap-1">
         {track}
-        <div className="min-w-0 truncate text-[11px] leading-tight text-fg-subtle tabular-nums">
-          {determinate ? `${label} · ${detail}` : label}
+        <div className="flex min-w-0 items-center gap-1 text-[11px] leading-tight text-fg-subtle tabular-nums">
+          <span className="min-w-0 flex-1 truncate">{label}</span>
+          <span className="shrink-0">{detail}</span>
         </div>
       </div>
     );

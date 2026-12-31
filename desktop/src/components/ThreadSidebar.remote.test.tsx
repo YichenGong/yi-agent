@@ -254,6 +254,16 @@ describe("ThreadSidebar remote workspaces", () => {
     expect(bar).not.toBeNull();
     expect(bar!.getAttribute("aria-valuenow")).toBe("42");
     expect(row!.textContent).toContain("42%");
+    // Stage is localized (no raw `uploading` suffix), and the pinned percent
+    // detail lives outside the truncating label node.
+    expect(row!.textContent).toContain("正在上传到远端…");
+    expect(row!.textContent).not.toContain("uploading");
+    const labelEl = row!.querySelector(".truncate");
+    expect(labelEl).not.toBeNull();
+    expect(labelEl!.textContent).toContain("正在安装远端组件");
+    expect(labelEl!.textContent).not.toContain("42%");
+    const detailEl = row!.querySelector(".shrink-0.tabular-nums, .tabular-nums > .shrink-0");
+    expect(detailEl?.textContent).toBe("42% · 320 KB/s");
   });
 
   it("shows error with retry, trust host (only for host_key_untrusted) and settings", () => {

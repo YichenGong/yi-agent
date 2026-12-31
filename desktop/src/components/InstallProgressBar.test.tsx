@@ -70,8 +70,36 @@ describe("InstallProgressBar", () => {
     expect(bar.className).toContain("h-0.5");
     expect(document.body.textContent).toContain("正在下载远端组件…");
     expect(document.body.textContent).toContain("42%");
-    // Compact mode drops the full size detail and stays single-line/truncated.
+    // Compact mode drops the full size detail; the label truncates and the
+    // percent/speed detail stays pinned outside the truncating node.
     expect(document.body.textContent).not.toContain("15.2 MB");
-    expect(container.querySelector(".truncate")).toBeTruthy();
+    const labelEl = screen.getByText("正在下载远端组件…");
+    expect(labelEl.className).toContain("truncate");
+    expect(labelEl.className).toContain("min-w-0");
+    expect(labelEl.className).toContain("flex-1");
+    const detailEl = screen.getByText("42% · 320 KB/s");
+    expect(detailEl.className).toContain("shrink-0");
+    expect(labelEl.contains(detailEl)).toBe(false);
+    const row = labelEl.parentElement!;
+    expect(row.className).toContain("flex");
+    expect(row.className).toContain("min-w-0");
+    expect(row.className).not.toContain("flex-col");
+    expect(container.querySelectorAll(".truncate")).toHaveLength(1);
+  });
+
+  it("renders a compact indeterminate layout as a single truncated label", () => {
+    render(
+      <InstallProgressBar
+        compact
+        label="正在探测远端平台…"
+        progress={{ transferredBytes: 0 }}
+      />,
+    );
+    const bar = screen.getByRole("progressbar");
+    expect(bar.getAttribute("aria-valuenow")).toBeNull();
+    const labelEl = screen.getByText("正在探测远端平台…");
+    expect(labelEl.className).toContain("truncate");
+    expect(labelEl.className).toContain("min-w-0");
+    expect(document.body.textContent).not.toContain("%");
   });
 });
