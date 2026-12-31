@@ -21,6 +21,8 @@ import type { KanbanSyncNotice } from "../hooks/useKanbanBoard";
 export interface KanbanHeaderProps {
   /** 项目根绝对路径；顶栏只展示最后一段名字，完整路径放 `title`。 */
   project: string;
+  /** 远端服务器显示名；非空时在项目名旁渲染服务器徽章，本机看板不传。 */
+  serverLabel?: string | null;
   totalCount: number;
   filteredCount: number;
   /** 需要用户关注的卡数（失败 / 待合并 / 需要处理 / 失联）。 */
@@ -122,6 +124,7 @@ function SearchIcon() {
 
 export function KanbanHeader({
   project,
+  serverLabel,
   totalCount,
   filteredCount,
   attentionCount,
@@ -184,6 +187,14 @@ export function KanbanHeader({
       <h2 className="truncate text-sm font-medium text-fg" title={project}>
         {displayName}
       </h2>
+      {serverLabel ? (
+        <span
+          data-kanban-server-badge=""
+          className="max-w-[110px] shrink-0 truncate rounded bg-raised px-1.5 py-0.5 text-[10px] font-normal text-fg-subtle"
+        >
+          {serverLabel}
+        </span>
+      ) : null}
       <span className="shrink-0 rounded-full bg-raised px-2 py-0.5 text-[11px] tabular-nums text-fg-muted">
         {isReadyBoard && filterActive ? filteredCountLabel : countLabel}
       </span>

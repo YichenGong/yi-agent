@@ -253,6 +253,49 @@ describe("KanbanHeader concurrency settings shortcut", () => {
   });
 });
 
+describe("KanbanHeader server badge", () => {
+  it("renders a server badge when serverLabel is provided and hides it for local boards", () => {
+    const { rerender } = render(
+      <KanbanHeader
+        project="/srv/app"
+        totalCount={3}
+        filteredCount={3}
+        attentionCount={0}
+        isReadyBoard={true}
+        isMobile={false}
+        syncNotice={null}
+        searchQuery=""
+        onSearchQueryChange={() => {}}
+        onlyAttention={false}
+        onToggleOnlyAttention={() => {}}
+        onRefresh={() => {}}
+      />,
+    );
+    expect(document.querySelector("[data-kanban-server-badge]")).toBeNull();
+
+    rerender(
+      <KanbanHeader
+        project="/srv/app"
+        serverLabel="构建机"
+        totalCount={3}
+        filteredCount={3}
+        attentionCount={0}
+        isReadyBoard={true}
+        isMobile={false}
+        syncNotice={null}
+        searchQuery=""
+        onSearchQueryChange={() => {}}
+        onlyAttention={false}
+        onToggleOnlyAttention={() => {}}
+        onRefresh={() => {}}
+      />,
+    );
+    const badge = document.querySelector("[data-kanban-server-badge]");
+    expect(badge).not.toBeNull();
+    expect(badge?.textContent).toBe("构建机");
+  });
+});
+
 describe("KanbanHeader activity shortcut", () => {
   it("renders an 活跃度 button that fires onOpenActivity when the board is ready", () => {
     const onOpenActivity = vi.fn();

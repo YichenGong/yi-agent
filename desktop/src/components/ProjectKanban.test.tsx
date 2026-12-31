@@ -1237,6 +1237,24 @@ describe("ProjectKanban", () => {
   });
 });
 
+describe("ProjectKanban server badge", () => {
+  it("forwards serverLabel to KanbanHeader and renders the badge", async () => {
+    const call = callWith({ state: "ok", board: { cards: [] } });
+    render(
+      <ProjectKanban
+        enabled
+        project="/srv/app"
+        serverLabel="gpu-box"
+        call={call}
+      />,
+    );
+    await waitFor(() => expect(call).toHaveBeenCalled());
+    const badge = document.querySelector("[data-kanban-server-badge]");
+    expect(badge).not.toBeNull();
+    expect(badge?.textContent).toBe("gpu-box");
+  });
+});
+
 describe("ProjectKanban (mobile)", () => {
   it("isMobile=true 时渲染手机单列视图而非四列网格，标题完整换行且状态可见", async () => {
     const call = callWith({
