@@ -1526,7 +1526,14 @@ fn ensure_installed(
         version,
         target,
         from,
-        Some(progress),
+        None,
+        None,
+        None,
+        Some(&|event| {
+            if let crate::remote::install::InstallEvent::Stage(stage) = event {
+                progress(stage);
+            }
+        }),
     )?;
     Ok(Some(target.to_string()))
 }

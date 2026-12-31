@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use super::argv::{control_master_options, remote_binary_expr};
+use super::argv::control_master_options;
 use super::profile::{version_is_safe, RemoteServer};
 
 /// ssh 命令的 watchdog。`ConnectTimeout=20` 只盖住建连；host 可达但远端卡住
@@ -25,6 +25,7 @@ use super::profile::{version_is_safe, RemoteServer};
 const SSH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// scp 的 watchdog。十几 MB 在慢链路上需要时间，但 3 分钟仍不结束就是坏了。
+#[allow(dead_code)]
 const SCP_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// ssh-keyscan 自身的 `-T`（秒）。
@@ -64,14 +65,17 @@ fn temp_path(prefix: &str, suffix: &str) -> String {
     )
 }
 
+#[allow(dead_code)]
 pub(crate) fn tar_temp_path() -> String {
     temp_path("", "tar.gz")
 }
 
+#[allow(dead_code)]
 pub(crate) fn stage_temp_path() -> String {
     temp_path("stage-", "d")
 }
 
+#[allow(dead_code)]
 pub(crate) fn from_temp_path() -> String {
     temp_path("from-", "bin")
 }
@@ -329,7 +333,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// 给子进程加 `CREATE_NO_WINDOW`（仅 Windows 生效）。所有 `Command::new` 站点
 /// 都必须调用它，否则用户每点一次连接/信任/安装都会看到一个控制台窗口闪一下。
-fn configure_no_window(cmd: &mut Command) {
+pub(crate) fn configure_no_window(cmd: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -397,7 +401,21 @@ pub(crate) fn ensure_ssh_client_available_for(program: &str, windows: bool) -> R
     }
 }
 
+/// 安装过程事件：阶段切换与结构化进度。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallEvent {
+    Stage(&'static str),
+    Progress(crate::remote::transfer::TransferProgress),
+}
+
 /// 执行安装，成功返回 `Ok(())`（远端路径由 `argv::remote_binary_expr` 唯一给出）。
+///
+/// - `mux`：Unix ControlMaster socket，`None` 表示不复用连接。
+/// - `probe`：合并探测结果（工具 / 旧版本）。`None` 是兼容旧调用方的降级形态：
+///   工具全视为不可用、无旧版本基线，走最保守的 gzip / raw 路径。
+/// - `local_sidecar`：本机同架构二进制（任务 6 传入）；给了就跳过下载，按原始二进制选路。
+/// - `progress`：阶段与字节进度回调（节流由桥接层负责）。
+#[allow(clippy::too_many_arguments)]
 pub fn install_for_server(
     fetcher: &dyn crate::remote::fetch::Fetcher,
     home: &Path,
@@ -405,16 +423,19 @@ pub fn install_for_server(
     version: &str,
     target: &str,
     from: Option<&Path>,
-    progress: Option<&dyn Fn(&str)>,
+    mux: Option<&Path>,
+    probe: Option<&crate::remote::probe::RemoteProbe>,
+    local_sidecar: Option<&Path>,
+    progress: Option<&dyn Fn(InstallEvent)>,
 ) -> Result<(), String> {
     if !version_is_safe(version) {
         return Err(format!(
             "binary version `{version}` is not a safe path segment"
         ));
     }
-    let report = |stage: &str| {
+    let report_stage = |stage: &'static str| {
         if let Some(callback) = progress {
-            callback(stage);
+            callback(InstallEvent::Stage(stage));
         }
     };
 
@@ -423,59 +444,73 @@ pub fn install_for_server(
         .lock()
         .map_err(|poisoned| format!("install lock poisoned: {poisoned}"))?;
 
-    let install_dir = format!("\"$HOME/.yi-agent/bin/{version}\"");
-    let binary = format!("\"{}\"", remote_binary_expr(version));
+    // 来源：`from` / 本地 sidecar 是原始二进制（免下载）；否则用本地缓存的 .tar.gz。
+    let (source_path, is_raw_source) = if let Some(path) = from {
+        (path.to_path_buf(), true)
+    } else if let Some(path) = local_sidecar {
+        (path.to_path_buf(), true)
+    } else {
+        let cached = crate::remote::cache::cache_path(home, version, target);
+        if !cached.exists() {
+            report_stage("downloading");
+            let download_progress = |down: crate::remote::fetch::DownloadProgress| {
+                if let Some(callback) = progress {
+                    callback(InstallEvent::Progress(
+                        crate::remote::transfer::TransferProgress {
+                            transferred_bytes: down.transferred_bytes,
+                            total_bytes: down.total_bytes,
+                            bytes_per_sec: None,
+                            resumed: down.resumed,
+                            mode: crate::remote::transfer::DOWNLOAD_MODE,
+                        },
+                    ));
+                }
+            };
+            crate::remote::fetch::download_verified_with_progress(
+                fetcher,
+                &crate::remote::fetch::resolve_release_base(),
+                target,
+                version,
+                &cached,
+                Some(&download_progress),
+            )?;
+        }
+        (cached, false)
+    };
 
-    match choose_route(from) {
-        InstallRoute::FromFile => {
-            let source = from.expect("route implies a source");
-            let remote_tmp = from_temp_path();
-            report("uploading");
-            scp_to_remote(source, &server.host, server.port, &remote_tmp)?;
-            report("unpacking");
-            run_remote(
-                &server.host,
-                server.port,
-                &format!(
-                    "trap 'rm -f {tmp}' EXIT; \
-                     mkdir -p {install_dir} && chmod +x {tmp} && mv -f {tmp} {binary}",
-                    tmp = sh_quote(&remote_tmp),
-                ),
-            )?;
+    let tools = probe.map(|probe| probe.tools.clone()).unwrap_or_default();
+    let prev_version = probe.and_then(|probe| probe.prev_version.clone());
+    let source = if is_raw_source {
+        crate::remote::transfer::TransferSource::RawBinary(&source_path)
+    } else {
+        crate::remote::transfer::TransferSource::CachedTar(&source_path)
+    };
+    let transfer_progress = |event: crate::remote::transfer::TransferProgress| {
+        if let Some(callback) = progress {
+            callback(InstallEvent::Progress(event));
         }
-        InstallRoute::LocalDownload => {
-            let cached = crate::remote::cache::cache_path(home, version, target);
-            if !cached.exists() {
-                report("downloading");
-                crate::remote::fetch::download_verified(
-                    fetcher,
-                    crate::remote::fetch::RELEASE_BASE,
-                    target,
-                    version,
-                    &cached,
-                )?;
-            }
-            let remote_tar = tar_temp_path();
-            let remote_stage = stage_temp_path();
-            report("uploading");
-            scp_to_remote(&cached, &server.host, server.port, &remote_tar)?;
-            report("unpacking");
-            run_remote(
-                &server.host,
-                server.port,
-                &format!(
-                    "trap 'rm -rf {tar} {stage}' EXIT; \
-                     mkdir -p {install_dir} && mkdir -p {stage} && \
-                     tar -xzf {tar} -C {stage} && chmod +x {stage}/yi-agent && \
-                     mv -f {stage}/yi-agent {binary}",
-                    stage = sh_quote(&remote_stage),
-                    tar = sh_quote(&remote_tar),
-                ),
-            )?;
-            // 装完清掉旧版本缓存，避免每次升级多留十几 MB。
-            let _ = crate::remote::cache::prune(home, version);
-        }
-    }
+    };
+    let stage_callback = |stage: &'static str| report_stage(stage);
+
+    report_stage("uploading");
+    crate::remote::transfer::upload_resumable_and_install(
+        &crate::remote::transfer::UploadRequest {
+            home,
+            host: &server.host,
+            port: server.port,
+            mux,
+            version,
+            target,
+            source,
+            tools: &tools,
+            prev_version: prev_version.as_deref(),
+            progress: Some(&transfer_progress),
+            on_stage: Some(&stage_callback),
+        },
+    )?;
+
+    // 装完只留当前版本 + 最近 1 个旧版本缓存，避免每次升级多留十几 MB。
+    let _ = crate::remote::cache::prune_keeping_recent(home, version, 2);
     Ok(())
 }
 
@@ -527,6 +562,8 @@ fn run_remote_once(
     run_guarded("ssh", builder, &label, SSH_TIMEOUT)
 }
 
+/// 旧 scp 上传路径。安装链路已改走 [`super::transfer`]，保留该函数仅作备用/对照。
+#[allow(dead_code)]
 pub fn scp_to_remote(
     local: &Path,
     host: &str,
@@ -1190,7 +1227,11 @@ mod tests {
     fn a_cold_install_reports_download_before_upload() {
         let dir = tempfile::TempDir::new().unwrap();
         let seen = std::sync::Mutex::new(Vec::new());
-        let record = |stage: &str| seen.lock().unwrap().push(stage.to_string());
+        let record = |event: InstallEvent| {
+            if let InstallEvent::Stage(stage) = event {
+                seen.lock().unwrap().push(stage.to_string());
+            }
+        };
 
         // 一个必然失败的 fetcher：我们只关心失败前报过的阶段，不关心 ssh。
         struct EmptyFetch;
@@ -1205,6 +1246,9 @@ mod tests {
             &server(),
             "0.1.19",
             "x86_64-unknown-linux-gnu",
+            None,
+            None,
+            None,
             None,
             Some(&record),
         );
@@ -1232,6 +1276,9 @@ mod tests {
             &server(),
             "../../etc",
             "x86_64-unknown-linux-gnu",
+            None,
+            None,
+            None,
             None,
             None,
         );
