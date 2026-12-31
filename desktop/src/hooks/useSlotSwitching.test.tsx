@@ -25,6 +25,8 @@ type Group = {
     model: string;
     created_at: number;
     updated_at: number;
+    /** 服务端权威状态；省略时 `ThreadStore.seed` 按 `idle` 处理。 */
+    status?: string;
   }>;
 };
 
@@ -38,6 +40,22 @@ const groupFor = (workspace: string): Group => ({
       model: "m",
       created_at: 1,
       updated_at: 1,
+    },
+  ],
+});
+
+/** 后台期间已跑完：`thread/listAll` 回报 `t1` 为 `idle` 的本机分组。 */
+const idleLocalGroup = (threadId = "t1"): Group => ({
+  workspace: "/local",
+  exists: true,
+  threads: [
+    {
+      thread_id: threadId,
+      cwd: "/local",
+      model: "m",
+      created_at: 1,
+      updated_at: 2,
+      status: "idle",
     },
   ],
 });
@@ -83,16 +101,36 @@ function makeClient(
   };
 }
 
-function harness() {
+function harness(
+  options: {
+    /** 起始活动槽位（默认本机）；非本机时自动为该槽位登记一条客户端。 */
+    initialActiveSlot?: Slot;
+    /** 本机槽位 `thread/listAll` 返回的分组（默认 `groupFor("/local")`）。 */
+    localGroups?: Group[];
+    /** 热会话集合（`useSlotSwitching` 的 `warm` 依赖）。 */
+    warm?: { current: Set<string> };
+  } = {},
+) {
+  const startSlot = options.initialActiveSlot ?? LOCAL_SLOT;
   const localClient = makeClient({
-    groups: [groupFor("/local")],
+    groups: options.localGroups ?? [groupFor("/local")],
     workspaces: [{ path: "/local", exists: true }],
     runningSubagents: 3,
   });
   const registry = new ClientRegistry<RpcClient>();
   registry.put(LOCAL_SLOT, localClient);
-  const activeSlotRef = { current: LOCAL_SLOT as Slot };
-  const clientRef = { current: localClient as RpcClient | null };
+  if (startSlot !== LOCAL_SLOT) {
+    registry.put(
+      startSlot,
+      makeClient({
+        groups: [groupFor(`/${startSlot}`)],
+        workspaces: [{ path: `/${startSlot}`, exists: true }],
+      }),
+    );
+  }
+  registry.setActive(startSlot);
+  const activeSlotRef = { current: startSlot as Slot };
+  const clientRef = { current: registry.current() ?? null };
   const registryRef = { current: registry };
   const slotThreadMemory = { current: new Map<Slot, string | null>() };
   const switchRunRef = { current: 0 };
@@ -136,7 +174,7 @@ function harness() {
   };
 
   const hook = renderHook(() => {
-    const [activeSlot, setActiveSlotState] = useState<Slot>(LOCAL_SLOT);
+    const [activeSlot, setActiveSlotState] = useState<Slot>(startSlot);
     const sess = useSessionState({
       rpc: () => clientRef.current,
       store,
@@ -170,6 +208,7 @@ function harness() {
       setRemoteNeedsModels,
       setCurrentError,
       onLeaveSlot,
+      warm: options.warm,
     });
     return { sess, api, activeSlot };
   });
@@ -514,6 +553,44 @@ describe("useSlotSwitching focusSlot", () => {
 
     expect(h.setRemoteNeedsModels).not.toHaveBeenCalledWith(true);
   });
+
+  it("focusSlot forgets stale live running status, clears warm, synchronously seeds cached slot groups, and refreshes", async () => {
+    const warm = { current: new Set<string>(["t1"]) };
+    const h = harness({
+      warm,
+      initialActiveSlot: "remote-1",
+      localGroups: [idleLocalGroup()],
+    });
+    h.store.applyNotification({
+      method: "turn/started",
+      params: { thread_id: "t1", turn_id: "turn-1" },
+    });
+    expect(h.store.peek("t1")?.status).toBe("running");
+    expect(h.store.peek("t1")?.session.turnActive).toBe(true);
+
+    // 用户已在远端槽位：本机槽位在后台拉到最新的 `idle` 快照。非活动槽位只写
+    // 自己的列表缓存、不 seed store，所以此刻 store 里仍是陈旧的 live `running`。
+    await act(async () => {
+      await h.result.current.sess.refreshThreads(LOCAL_SLOT);
+    });
+    expect(h.store.peek("t1")?.status).toBe("running");
+    h.localClient.request.mockClear();
+
+    act(() => {
+      h.result.current.api.focusSlot(LOCAL_SLOT);
+    });
+
+    // 同步断言：`App.tsx` 紧随 `focusSlot` 同步调用 `selectThreadBase`，它必须
+    // 立刻看到权威状态（`idle` / `turnActive = false`），而不是陈旧的 `running`。
+    expect(warm.current.has("t1")).toBe(false);
+    expect(h.store.peek("t1")?.status).toBe("idle");
+    expect(h.store.peek("t1")?.session.turnActive).toBe(false);
+    // 异步兜底：仍要为目标槽位拉一次列表，覆盖切回瞬间后台刷新未完成的窗口。
+    expect(h.localClient.request).toHaveBeenCalledWith(
+      "thread/listAll",
+      expect.anything(),
+    );
+  });
 });
 
 describe("useSlotSwitching ensureSlotConnected", () => {
@@ -579,5 +656,51 @@ describe("useSlotSwitching switchSlot", () => {
     expect(connectSpy).not.toHaveBeenCalled();
     expect(h.handshakeRef.current).toHaveBeenCalledWith(existing);
     expect(h.registry.get("gpu")).toBe(existing);
+  });
+
+  it("switchSlot forgets stale live running status, clears warm, and still pops the target slot's pending approval", async () => {
+    const warm = { current: new Set<string>(["t1"]) };
+    const h = harness({
+      warm,
+      initialActiveSlot: "remote-1",
+      localGroups: [idleLocalGroup()],
+    });
+    h.store.applyNotification({
+      method: "turn/started",
+      params: { thread_id: "t1", turn_id: "turn-1" },
+    });
+    expect(h.store.peek("t1")?.status).toBe("running");
+    expect(h.store.peek("t1")?.session.turnActive).toBe(true);
+
+    // 本机槽位在后台已缓存最新的 `idle` 快照（非活动槽位不 seed store）。
+    await act(async () => {
+      await h.result.current.sess.refreshThreads(LOCAL_SLOT);
+    });
+    expect(h.store.peek("t1")?.status).toBe("running");
+
+    // 后台排队收到一条审批：`forgetPushStatuses` 会清掉视图上的审批框，所以它
+    // 必须在之后被重新弹出，绝不能因为清理而丢失。
+    const approval = {
+      id: "ap-local",
+      params: {
+        thread_id: "t1",
+        turn_id: "turn-1",
+        request_id: 1,
+        tool_name: "bash",
+        tool_input: { command: "ls" },
+        prefix_suggestion: null,
+        kind: "Normal",
+      },
+    } as ApprovalRequest;
+    h.pendingApprovalsRef.current = { [LOCAL_SLOT]: [approval] };
+
+    await act(async () => {
+      await h.result.current.api.switchSlot(LOCAL_SLOT);
+    });
+
+    expect(warm.current.has("t1")).toBe(false);
+    expect(h.store.peek("t1")?.status).toBe("idle");
+    expect(h.store.peek("t1")?.session.turnActive).toBe(false);
+    expect(h.store.peek("t1")?.approval).toEqual(approval);
   });
 });

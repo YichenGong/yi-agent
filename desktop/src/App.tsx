@@ -3471,6 +3471,7 @@ export default function App() {
     store,
     residencyRef,
     evictedTranscripts,
+    warm: selectionLedger.warm,
     pendingApprovalsRef,
     setPendingApprovalsBySlot,
     setRemoteNeedsModels,
