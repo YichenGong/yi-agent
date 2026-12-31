@@ -3,8 +3,9 @@
 //! 进程意外重启后，[`ActiveSessionLedger`] 里仍记录着上次处于 `Running` 的会话。
 //! `serve()` 在所有共享状态就绪、进入 `select!` 主循环与首次 `driver_tick` 之前
 //! 调用 [`run_boot_auto_resume`]，把可续跑的会话冷装配回 `threads` 并投递一条
-//! 恢复提示词。受 `auto_resume_on_restart` 开关门控：开关关闭时不读盘、不删账本、
-//! 不产生任何副作用。
+//! 恢复提示词。启动阶段因 `thread.lock` 被占用而 `Busy` 的条目不删账本，延后到
+//! 主循环 [`retry_deferred_auto_resume`] 定时重试。受 `auto_resume_on_restart`
+//! 开关门控：开关关闭时不读盘、不删账本、不产生任何副作用。
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -38,7 +39,20 @@ const KANBAN_RECOVERY_PROMPT: &str = "[系统自动恢复] 上一轮看板卡片
 
 /// 启动续跑遇到跨进程 `thread.lock` 瞬时竞争（例如旧 sidecar 尚未完全退出）时的
 /// 有界退避重试序列：最多重试 4 次、总等待上限 1.5s，避免正常启动被长时间阻塞。
+/// 退避耗尽仍为 `Busy` 的条目不删账本，转入 [`DeferredAutoResume`] 交主循环重试。
 const BOOT_LOCK_RETRY_DELAYS_MS: &[u64] = &[100, 200, 400, 800];
+
+/// 主循环延迟重试间隔与最大次数：2s × 6 = 12s，覆盖无头 `kanban-host`
+/// 最多 1s lifecycle tick + 10s `DRAIN_BUDGET` 的让位排空窗口。
+pub(crate) const DEFERRED_RESUME_INTERVAL: Duration = Duration::from_secs(2);
+pub(crate) const DEFERRED_RESUME_MAX_ATTEMPTS: u32 = 6;
+
+/// 因 `thread.lock` 瞬时占用而延后到主循环重试的账本条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeferredAutoResume {
+    pub(crate) entry: ActiveSessionEntry,
+    pub(crate) attempts: u32,
+}
 
 /// 该错误是不是「会话正被另一个 writer 占着」这类可重试的瞬时竞争？
 fn is_busy_driver_error(error: &anyhow::Error) -> bool {
@@ -64,12 +78,14 @@ fn epoch_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// [`run_boot_auto_resume`] 的汇总结果：便于日志打印与集成测试断言。
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// [`run_boot_auto_resume`] / [`retry_deferred_auto_resume`] 的汇总结果：
+/// 便于日志打印与集成测试断言。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct BootAutoResumeReport {
     pub(crate) resumed: usize,
     pub(crate) skipped: usize,
     pub(crate) failed: usize,
+    pub(crate) deferred: Vec<DeferredAutoResume>,
 }
 
 /// 启动自动续跑所需的全部主循环局部量。
@@ -147,6 +163,62 @@ impl<'a, F: ?Sized> BootAutoResumeCtx<'a, F> {
     }
 }
 
+/// 冷装配一条账本条目并投递恢复提示词（启动阶段与主循环延迟重试共用）。
+///
+/// `retry_delays_ms` 仅在启动阶段传入 [`BOOT_LOCK_RETRY_DELAYS_MS`]；主循环重试
+/// 传空切片表示「本拍只试一次、不 sleep」，避免阻塞主循环。
+async fn restore_and_deliver_once<F>(
+    ctx: &mut BootAutoResumeCtx<'_, F>,
+    entry: &ActiveSessionEntry,
+    retry_delays_ms: &[u64],
+) -> anyhow::Result<()>
+where
+    F: Fn(
+        Option<yi_agent_core::Session>,
+        &Path,
+        crate::thread_store::ThreadMode,
+        &SessionAssembleContext,
+    ) -> anyhow::Result<BuiltAgent>,
+{
+    let persistent_gate = ctx.persistent_gate;
+    let mut launcher = ctx.launcher();
+    let mut attempt_idx = 0usize;
+    let restore_res = loop {
+        match launcher
+            .restore_driver_thread(
+                &entry.thread_id,
+                &entry.cwd,
+                entry.extra_session_env.clone(),
+            )
+            .await
+        {
+            Ok(()) => break Ok(()),
+            Err(error) if is_busy_driver_error(&error) && attempt_idx < retry_delays_ms.len() => {
+                let delay_ms = retry_delays_ms[attempt_idx];
+                attempt_idx += 1;
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            Err(error) => break Err(error),
+        }
+    };
+    restore_res?;
+    if entry.persistent_mode
+        && (persistent_gate)()
+        && let Some(session) = launcher.threads.get(&entry.thread_id)
+    {
+        session.persistent_mode.set_enabled(true);
+    }
+    let prompt = build_recovery_prompt(entry);
+    let recovery = RecoveryContext {
+        root_turn_id: entry.root_turn_id.clone(),
+        attempt: entry.recovery_attempts.saturating_add(1),
+    };
+    launcher
+        .prepare_and_deliver_with_recovery(&entry.thread_id, &prompt, Some(recovery))
+        .await
+        .map(|_| ())
+}
+
 /// 启动自动续跑调度器（Spec §3.3）。
 ///
 /// 门控检查在最前：开关关闭时直接返回空报告（不读盘、不删账本、不建 launcher）。
@@ -173,7 +245,6 @@ where
     let mut report = BootAutoResumeReport::default();
     let mut to_remove: Vec<String> = Vec::new();
     // 提前取出 Copy 引用，避免在 launcher 的 `&mut ctx` 借用期间再读 ctx 字段。
-    let persistent_gate = ctx.persistent_gate;
     let active_ledger = ctx.active_ledger;
 
     for (entry, reason) in selection.dropped {
@@ -200,62 +271,19 @@ where
             continue;
         }
 
-        // launcher 借用了 ctx 的 `&mut` 局部量，故把「冷装配 + 持久模式 + 投递」
-        // 整个收敛在一个作用域里，出作用域后再访问 ctx（下一条目 / remove_many）。
-        let outcome: anyhow::Result<()> = {
-            let mut launcher = ctx.launcher();
-            // 旧 sidecar 可能还没完全退出：对 `Busy` 做有界退避重试，其余错误
-            // 立刻放弃（该条目会被清出账本，`.partial.json` 保持原样）。
-            let mut attempt_idx = 0usize;
-            let restore_res = loop {
-                match launcher
-                    .restore_driver_thread(
-                        &entry.thread_id,
-                        &entry.cwd,
-                        entry.extra_session_env.clone(),
-                    )
-                    .await
-                {
-                    Ok(()) => break Ok(()),
-                    Err(error)
-                        if is_busy_driver_error(&error)
-                            && attempt_idx < BOOT_LOCK_RETRY_DELAYS_MS.len() =>
-                    {
-                        let delay_ms = BOOT_LOCK_RETRY_DELAYS_MS[attempt_idx];
-                        attempt_idx += 1;
-                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                    }
-                    Err(error) => break Err(error),
-                }
-            };
-            match restore_res {
-                Ok(()) => {
-                    if entry.persistent_mode
-                        && (persistent_gate)()
-                        && let Some(session) = launcher.threads.get(&entry.thread_id)
-                    {
-                        session.persistent_mode.set_enabled(true);
-                    }
-                    let prompt = build_recovery_prompt(&entry);
-                    let recovery = RecoveryContext {
-                        root_turn_id: entry.root_turn_id.clone(),
-                        attempt: entry.recovery_attempts.saturating_add(1),
-                    };
-                    launcher
-                        .prepare_and_deliver_with_recovery(
-                            &entry.thread_id,
-                            &prompt,
-                            Some(recovery),
-                        )
-                        .await
-                        .map(|_| ())
-                }
-                Err(error) => Err(error),
-            }
-        };
-
-        match outcome {
+        // 旧 sidecar 排空期间 `thread.lock` 可能仍被占用：先做有界退避重试；
+        // 退避耗尽仍 `Busy` 的条目绝不删账本，延后到主循环 `retry_deferred_auto_resume`。
+        match restore_and_deliver_once(&mut ctx, &entry, BOOT_LOCK_RETRY_DELAYS_MS).await {
             Ok(()) => report.resumed += 1,
+            Err(error) if is_busy_driver_error(&error) => {
+                eprintln!(
+                    "[app-server] auto-resume deferred for {}: thread lock busy, will retry in main loop",
+                    entry.thread_id
+                );
+                report
+                    .deferred
+                    .push(DeferredAutoResume { entry, attempts: 0 });
+            }
             Err(error) => {
                 eprintln!(
                     "[app-server] auto-resume skipped for {}: {error}",
@@ -268,6 +296,71 @@ where
     }
 
     active_ledger.remove_many(&to_remove);
+    report
+}
+
+/// 主循环延迟重试（Spec §3.3.3）：对启动阶段因 `Busy` 延后的条目每拍尝试一次
+/// 单发恢复（不 sleep，避免堵住主循环）。
+///
+/// - 会话已进入 `threads`（被其它路径加载）→ 移出 `deferred`，计入 `skipped`；
+/// - 恢复并投递成功 → 移出 `deferred`，计入 `resumed`；
+/// - 再次 `Busy` → `attempts += 1`；未达 [`DEFERRED_RESUME_MAX_ATTEMPTS`] 留待
+///   下一拍，耗尽则移出并计入 `failed`，但**绝不删除账本条目**（另一个进程仍
+///   持有该会话的锁，应由它负责清理）；
+/// - 非 `Busy` 终态错误 → 移出并计入 `failed`，同时清理账本条目。
+pub(crate) async fn retry_deferred_auto_resume<F>(
+    ctx: &mut BootAutoResumeCtx<'_, F>,
+    deferred: &mut Vec<DeferredAutoResume>,
+) -> BootAutoResumeReport
+where
+    F: Fn(
+        Option<yi_agent_core::Session>,
+        &Path,
+        crate::thread_store::ThreadMode,
+        &SessionAssembleContext,
+    ) -> anyhow::Result<BuiltAgent>,
+{
+    if deferred.is_empty() {
+        return BootAutoResumeReport::default();
+    }
+    let mut report = BootAutoResumeReport::default();
+    let mut remaining = Vec::new();
+    let mut to_remove = Vec::new();
+
+    for mut item in std::mem::take(deferred) {
+        if ctx.threads.contains_key(&item.entry.thread_id) {
+            report.skipped += 1;
+            continue;
+        }
+        match restore_and_deliver_once(ctx, &item.entry, &[]).await {
+            Ok(()) => {
+                report.resumed += 1;
+            }
+            Err(error) if is_busy_driver_error(&error) => {
+                item.attempts = item.attempts.saturating_add(1);
+                if item.attempts < DEFERRED_RESUME_MAX_ATTEMPTS {
+                    remaining.push(item);
+                } else {
+                    eprintln!(
+                        "[app-server] auto-resume gave up waiting for busy thread {} after {} retries (ledger entry preserved)",
+                        item.entry.thread_id, item.attempts
+                    );
+                    report.failed += 1;
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "[app-server] auto-resume skipped for {}: {error}",
+                    item.entry.thread_id
+                );
+                to_remove.push(item.entry.thread_id);
+                report.failed += 1;
+            }
+        }
+    }
+
+    ctx.active_ledger.remove_many(&to_remove);
+    *deferred = remaining;
     report
 }
 
