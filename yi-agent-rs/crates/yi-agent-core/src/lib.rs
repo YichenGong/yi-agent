@@ -4,6 +4,7 @@ pub mod agent;
 pub mod autonomy;
 pub mod compact;
 pub mod context_status;
+pub(crate) mod dangling_promise;
 pub mod image_projection;
 pub mod live_settings;
 pub mod managed_run;
