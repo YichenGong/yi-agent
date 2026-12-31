@@ -71,6 +71,7 @@ impl Board {
             detail: None,
             title: None,
             merge_queued_at: None,
+            merge_priority: None,
             depends_on: Vec::new(),
             auto_merge_opt_out: false,
         });
@@ -115,6 +116,7 @@ impl Board {
             detail: None,
             title: None,
             merge_queued_at: Some(now),
+            merge_priority: None,
             depends_on: Vec::new(),
             auto_merge_opt_out: false,
         });
@@ -153,6 +155,7 @@ impl Board {
             detail: None,
             title: Some(title),
             merge_queued_at: None,
+            merge_priority: None,
             depends_on: Vec::new(),
             auto_merge_opt_out: false,
         });
