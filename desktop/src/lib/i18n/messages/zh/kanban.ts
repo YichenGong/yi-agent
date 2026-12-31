@@ -323,4 +323,15 @@ export const zhKanban = {
   "remote.file": "文件",
   "remote.notLoaded": "尚未读取目录",
   "remote.select": "选择此目录",
+  "remote.newFolder": "新建文件夹",
+  "remote.newFolderName": "文件夹名称",
+  "remote.createFolder": "创建",
+  "remote.creating": "正在创建…",
+  "remote.cancelCreate": "取消新建",
+  "remote.emptySubdir": "空目录",
+  "remote.createUnsupported":
+    "当前远端版本不支持新建文件夹，请在设置中更新远端组件",
+  "remote.createFailed": "新建文件夹失败：{reason}",
+  "remote.expand": "展开",
+  "remote.collapse": "折叠",
 } as const;

@@ -311,4 +311,15 @@ export const enKanban: Record<keyof typeof zhKanban, string> = {
   "remote.file": "File",
   "remote.notLoaded": "No directory read yet",
   "remote.select": "Choose this directory",
+  "remote.newFolder": "New folder",
+  "remote.newFolderName": "Folder name",
+  "remote.createFolder": "Create",
+  "remote.creating": "Creating…",
+  "remote.cancelCreate": "Cancel new folder",
+  "remote.emptySubdir": "Empty folder",
+  "remote.createUnsupported":
+    "This remote version does not support creating folders; update the remote component in Settings",
+  "remote.createFailed": "Could not create folder: {reason}",
+  "remote.expand": "Expand",
+  "remote.collapse": "Collapse",
 };
