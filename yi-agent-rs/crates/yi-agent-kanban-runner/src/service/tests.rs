@@ -958,6 +958,213 @@ fn merge_cancel_and_finish_boundaries() {
     }
 }
 
+/// 直接读盘上那张卡的持久字段（`merge_priority` 这类不进 `list` 的内部事实）。
+fn stored_card(service: &BoardService, id: &str) -> yi_agent_kanban_core::card::Card {
+    persist::load_board_strict(&service.state_dir.join("board.json"))
+        .unwrap()
+        .get(&CardId::new(id))
+        .unwrap_or_else(|| panic!("card {id} not on the board"))
+        .clone()
+}
+
+/// 给后加的一张卡绑上真实开发树与指定 thread，让它能被合并队列正常推进。
+fn bind_merge_card(service: &BoardService, project: &std::path::Path, id: &str, thread_id: &str) {
+    let card_id = CardId::new(id);
+    let branch = format!("kanban/{}", crate::worktree::slugify(&card_id));
+    let tree = crate::worktree::ensure_worktree(project, &card_id, &branch).unwrap();
+    persist::with_board(&service.state_dir, |board| {
+        board
+            .set_workdir(&card_id, tree)
+            .map_err(|error| error.to_string())?;
+        board
+            .set_thread_id(&card_id, thread_id.to_string())
+            .map_err(|error| error.to_string())
+    })
+    .unwrap();
+}
+
+#[test]
+fn merge_prioritize_moves_card_to_front_and_preserves_merge_queued_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_with_worktree(dir.path());
+    let service = service_with_card(&project);
+    for (id, thread_id) in [("a", "thread-a"), ("b", "thread-b"), ("c", "thread-c")] {
+        service.enqueue_card_for_test(id);
+        bind_merge_card(&service, &project, id, thread_id);
+        service
+            .set_state(id, CardState::AwaitingMerge, None)
+            .unwrap();
+    }
+    for id in ["a", "b", "c"] {
+        service.merge_request(id).unwrap();
+    }
+    assert_eq!(merge_position_of(&service, "a"), json!(1));
+    assert_eq!(merge_position_of(&service, "b"), json!(2));
+    assert_eq!(merge_position_of(&service, "c"), json!(3));
+
+    let c_queued_at = listed_card(&service, "c")["merge_queued_at"].clone();
+    assert_eq!(service.merge_prioritize("c").unwrap(), 0);
+    assert_eq!(merge_position_of(&service, "c"), json!(1));
+    assert_eq!(merge_position_of(&service, "a"), json!(2));
+    assert_eq!(merge_position_of(&service, "b"), json!(3));
+    assert_eq!(
+        listed_card(&service, "c")["merge_queued_at"],
+        c_queued_at,
+        "prioritizing must not rewrite the real enqueue time"
+    );
+
+    assert_eq!(service.merge_prioritize("b").unwrap(), 0);
+    assert_eq!(merge_position_of(&service, "b"), json!(1));
+    assert_eq!(merge_position_of(&service, "c"), json!(2));
+    assert_eq!(merge_position_of(&service, "a"), json!(3));
+
+    let action = resume_action(&service, &[]).expect("the queue head starts merging");
+    assert!(
+        matches!(action, DriverAction::ResumeAppend { ref card_id, .. } if card_id == "b"),
+        "promote_merge_queue must pick the prioritized head B: {action:?}"
+    );
+}
+
+#[test]
+fn merge_prioritize_is_idempotent_for_head_and_rejects_non_queued_cards() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_with_worktree(dir.path());
+    let service = service_with_card(&project);
+    for id in ["a", "b"] {
+        service.enqueue_card_for_test(id);
+        service
+            .set_state(id, CardState::AwaitingMerge, None)
+            .unwrap();
+    }
+    service.merge_request("a").unwrap();
+    service.merge_request("b").unwrap();
+
+    assert_eq!(
+        service.merge_prioritize("a").unwrap(),
+        0,
+        "the head is already first"
+    );
+    assert_eq!(
+        stored_card(&service, "a").merge_priority,
+        None,
+        "prioritizing the head must be idempotent and leave merge_priority untouched"
+    );
+    assert_eq!(merge_position_of(&service, "a"), json!(1));
+
+    service.enqueue_card_for_test("d");
+    service
+        .set_state("d", CardState::AwaitingMerge, None)
+        .unwrap();
+    let error = service.merge_prioritize("d").unwrap_err();
+    assert!(
+        error.contains("not merge_queued"),
+        "an awaiting_merge card cannot be prioritized: {error}"
+    );
+
+    service.set_state("b", CardState::Running, None).unwrap();
+    let error = service.merge_prioritize("b").unwrap_err();
+    assert!(
+        error.contains("not merge_queued"),
+        "a running card cannot be prioritized: {error}"
+    );
+
+    let error = service.merge_prioritize("nope").unwrap_err();
+    assert!(
+        error.contains("unknown card"),
+        "an unknown card is rejected: {error}"
+    );
+}
+
+#[test]
+fn merge_cancel_clears_merge_priority_so_re_request_goes_to_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_with_worktree(dir.path());
+    let service = service_with_card(&project);
+    for id in ["a", "b", "c"] {
+        service.enqueue_card_for_test(id);
+        service
+            .set_state(id, CardState::AwaitingMerge, None)
+            .unwrap();
+        service.merge_request(id).unwrap();
+    }
+    assert_eq!(service.merge_prioritize("c").unwrap(), 0);
+    assert_eq!(merge_position_of(&service, "c"), json!(1));
+
+    service.merge_cancel("c").unwrap();
+    assert_eq!(state_of(&service, "c"), "awaiting_merge");
+    assert_eq!(
+        stored_card(&service, "c").merge_priority,
+        None,
+        "cancelling must clear the priority pin"
+    );
+
+    assert_eq!(
+        service.merge_request("c").unwrap(),
+        MergeRequest::Queued { position: 2 },
+        "re-requested card lands behind both queued cards"
+    );
+    assert_eq!(merge_position_of(&service, "c"), json!(3));
+    assert_eq!(merge_position_of(&service, "a"), json!(1));
+    assert_eq!(merge_position_of(&service, "b"), json!(2));
+}
+
+#[test]
+fn busy_merge_requeue_preserves_merge_priority() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_with_worktree(dir.path());
+    let (service, _source) = service_with_merge_bound_card(&project);
+    service.enqueue_card_for_test("card-2");
+    bind_merge_card(&service, &project, "card-2", "thread-2");
+    service
+        .set_state("card-2", CardState::AwaitingMerge, None)
+        .unwrap();
+    service.merge_request("card-1").unwrap();
+    service.merge_request("card-2").unwrap();
+    assert_eq!(
+        service.merge_prioritize("card-2").unwrap(),
+        0,
+        "card-2 jumps ahead of card-1"
+    );
+    assert_eq!(merge_position_of(&service, "card-2"), json!(1));
+    assert_eq!(merge_position_of(&service, "card-1"), json!(2));
+
+    let action = resume_action(
+        &service,
+        &[facts("thread-1", true, true), facts("thread-2", true, true)],
+    )
+    .expect("the prioritized card must be dispatched first");
+    let DriverAction::ResumeAppend {
+        action_id, card_id, ..
+    } = &action
+    else {
+        panic!("expected a resume action, got {action:?}");
+    };
+    assert_eq!(card_id, "card-2");
+
+    let busy = DriverResult {
+        action_id: action_id.clone(),
+        ok: false,
+        thread_id: None,
+        error: Some("the session is busy".to_string()),
+        error_code: Some("busy".to_string()),
+    };
+    service
+        .driver_step(&[], &[busy], Some(0), &caps(&["resume_append"]))
+        .unwrap();
+
+    assert_eq!(state_of(&service, "card-2"), "merge_queued");
+    assert_eq!(
+        merge_position_of(&service, "card-2"),
+        json!(1),
+        "a busy requeue must restore the priority pin so B stays ahead of A"
+    );
+    assert_eq!(merge_position_of(&service, "card-1"), json!(2));
+    assert!(
+        stored_card(&service, "card-2").merge_priority.is_some(),
+        "the priority pin itself must survive the busy requeue"
+    );
+}
+
 /// 实现卡没有 `source_ref`,它的分支是 `kanban/<slug>`。指令里若拼进空串,
 /// 模型就会去合一个不存在的分支——而这是合并回合唯一的输入。
 #[test]
@@ -1599,6 +1806,7 @@ fn attempt_for(
         expected_workdir: PathBuf::from("/dev/tree"),
         phase,
         merge_queued_at: None,
+        merge_priority: None,
         reason: None,
     }
 }
@@ -2095,6 +2303,7 @@ fn attempt_bound_to(
         expected_workdir: live.workdir.clone().expect("the card has a workdir"),
         phase,
         merge_queued_at: None,
+        merge_priority: None,
         reason: None,
     }
 }
@@ -4181,6 +4390,7 @@ fn observation_sidecar_only_admits_owned_action_results() {
                         action_id: "act-resume".to_string(),
                         card_id: "card-1".to_string(),
                         merge_queued_at: None,
+                        merge_priority: None,
                         expected_workdir: service.project_root.clone(),
                         thread_id: Some("thread-1".to_string()),
                         mode: MergeMode::Resume(ResumeLedger {
@@ -4188,6 +4398,7 @@ fn observation_sidecar_only_admits_owned_action_results() {
                             thread_id: "thread-1".to_string(),
                             expected_workdir: service.project_root.clone(),
                             merge_queued_at: None,
+                            merge_priority: None,
                         }),
                     }),
                 );
@@ -4575,6 +4786,7 @@ fn kanban_observation_purge_drops_only_unreferenced_observations() {
             expected_workdir: project.canonicalize().unwrap(),
             phase: crate::merge_attempt::MergePhase::Uncertain,
             merge_queued_at: None,
+            merge_priority: None,
             reason: None,
         },
     )
@@ -6059,6 +6271,7 @@ fn rollback_undelivered_launch_ignores_merge_actions_and_already_bound_cards() {
             action_id: "act-merge-1".to_string(),
             card_id: "card-1".to_string(),
             merge_queued_at: None,
+            merge_priority: None,
             expected_workdir: project.clone(),
             thread_id: None,
             mode: MergeMode::Standalone,

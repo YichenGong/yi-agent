@@ -65,6 +65,7 @@ impl BoardService {
                     thread_id: thread_id.to_string(),
                     expected_workdir: self.project_root.clone(),
                     merge_queued_at: None,
+                    merge_priority: None,
                 }),
                 dispatched_at_tick,
                 dispatched_at: std::time::Instant::now(),

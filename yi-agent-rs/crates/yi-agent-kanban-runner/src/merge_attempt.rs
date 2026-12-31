@@ -52,6 +52,9 @@ pub struct MergeAttemptRecord {
     pub phase: MergePhase,
     /// 卡片入队时刻。退回队列时用它**保留原顺位**。
     pub merge_queued_at: Option<DateTime<Local>>,
+    /// 卡片置顶优先级。退回队列时与 `merge_queued_at` 一并保留原顺位。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_priority: Option<i64>,
     /// 为什么这条记录停在 `Uncertain`。没有原因就是 `None`（旧版记录读出来也是
     /// `None`）；有原因时它会一直跟着记录，供 `list` 与桌面端直接展示。
     ///
@@ -368,6 +371,7 @@ mod tests {
             expected_workdir: PathBuf::from("/tmp/project/card-1"),
             phase,
             merge_queued_at: Local.with_ymd_and_hms(2026, 10, 1, 9, 0, 0).single(),
+            merge_priority: None,
             reason: None,
         }
     }

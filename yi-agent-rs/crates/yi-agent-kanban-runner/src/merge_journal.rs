@@ -479,6 +479,7 @@ mod tests {
             merge_queued_at: chrono::Local
                 .with_ymd_and_hms(2026, 10, 1, 9, 0, 0)
                 .single(),
+            merge_priority: None,
             reason: None,
         }
     }

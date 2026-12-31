@@ -2310,6 +2310,7 @@ mod tests {
                 expected_workdir: std::path::PathBuf::from("/w/card-1"),
                 phase: MergePhase::Uncertain,
                 merge_queued_at: None,
+                merge_priority: None,
                 reason: None,
             },
         )
