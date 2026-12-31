@@ -352,6 +352,11 @@ export function SideChatPanel({
           </div>
         </div>
       </div>
+      <div
+        data-side-chat-footer=""
+        aria-hidden="true"
+        className="flex h-[var(--app-footer-height)] shrink-0 items-center border-t border-line bg-panel px-3"
+      />
     </div>
   );
 }
