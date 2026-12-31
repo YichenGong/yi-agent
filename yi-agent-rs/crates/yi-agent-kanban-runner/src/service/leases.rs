@@ -349,6 +349,14 @@ impl BoardService {
                 PendingKind::Merge(merge) => RollbackPlan::Merge(merge),
                 PendingKind::ResumeForStale => {
                     let lease = inner.leases.remove(&pending.card_id);
+                    // `pending_stale_resumes` 是唯一的失联恢复准入队列（派发时已被
+                    // `pop_front` 摘走），且插件不会自动扫描失联卡：请求写回失败时
+                    // 必须放回队首，下一拍才会重派。
+                    if !inner.pending_stale_resumes.contains(&pending.card_id) {
+                        inner
+                            .pending_stale_resumes
+                            .push_front(pending.card_id.clone());
+                    }
                     RollbackPlan::ResumeForStale {
                         card_id: pending.card_id,
                         lease,
@@ -396,7 +404,7 @@ impl BoardService {
                 self.rollback_undelivered_merge(&merge);
             }
             RollbackPlan::ResumeForStale { card_id, lease } => {
-                // 锁外释放文件锁租约；卡片保持 Running，下一拍按正常失联恢复重派。
+                // 锁外释放文件锁租约；卡片保持 Running，请求已放回队首由下一拍重派。
                 drop(lease);
                 eprintln!(
                     "yi-agent kanban: rolled back undelivered stale-resume {action_id} for {}",

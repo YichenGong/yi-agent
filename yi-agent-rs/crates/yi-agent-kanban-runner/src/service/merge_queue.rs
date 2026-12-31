@@ -455,7 +455,15 @@ impl BoardService {
             let _ = board.set_detail(&id, None);
             let cleared =
                 journal.clear_if_matches_in_board(tx, &merge.card_id, &merge.action_id)?;
-            Ok(cleared)
+            if !cleared {
+                // 校验与删除同在一把 `board.lock` 内，正常不可达；真发生时宁可
+                // 中止整笔提交（`with_board` 不落盘看板），也不留半回滚的看板。
+                return Err(format!(
+                    "merge attempt changed concurrently while rolling back {}",
+                    merge.action_id
+                ));
+            }
+            Ok(true)
         });
         match rolled_back {
             Ok(true) => {
