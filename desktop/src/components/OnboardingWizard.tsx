@@ -46,12 +46,18 @@ export function OnboardingWizard({
   reasons = [],
   onDone,
   targetServer = null,
+  onConfigureInSettings,
 }: {
   call?: OnboardingRpc;
   reasons?: string[];
   onDone: (result?: OnboardingOutcome) => void;
   /** 非空时文案改为「为服务器 <label> (<host>) 配置」，并声明不复制本机密钥。 */
   targetServer?: OnboardingTargetServer | null;
+  /**
+   * 远端目标的「配置模型」入口：直接打开 设置 → 模型 并预选该服务器。
+   * 缺省不渲染（本机引导没有这个跳转，手机端也不提供）。
+   */
+  onConfigureInSettings?: () => void;
 }) {
   const { t } = useI18n();
   const [step, setStep] = useState<Step>("welcome");
@@ -179,13 +185,24 @@ export function OnboardingWizard({
                 ))}
               </ul>
             )}
-            <button
-              type="button"
-              onClick={() => setStep("provider")}
-              className="mt-4 rounded-md border border-line-strong px-3 py-1.5 text-sm hover:text-fg"
-            >
-              {t("onboarding.start")}
-            </button>
+            <div className="mt-4 flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => setStep("provider")}
+                className="rounded-md border border-line-strong px-3 py-1.5 text-sm hover:text-fg"
+              >
+                {t("onboarding.start")}
+              </button>
+              {targetServer && onConfigureInSettings ? (
+                <button
+                  type="button"
+                  onClick={onConfigureInSettings}
+                  className="rounded-md border border-line px-3 py-1.5 text-sm text-fg-muted hover:text-fg"
+                >
+                  {t("onboarding.target.configureInSettings")}
+                </button>
+              ) : null}
+            </div>
           </div>
         )}
 

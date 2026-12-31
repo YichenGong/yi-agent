@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   CONTEXT_LENGTH_MAX,
   CONTEXT_LENGTH_MIN,
@@ -24,6 +24,9 @@ import {
 import { REASONING_EFFORTS, supportedEffortsOf } from "../lib/modelPicker";
 import { onModelCapabilitiesChanged } from "../lib/modelCapabilitiesBus";
 import { getActiveLocale, t as translate, useI18n } from "../lib/i18n";
+import { LOCAL_SLOT, type Slot } from "../lib/slots";
+import type { EnvironmentServer } from "../hooks/useRemoteEnvironments";
+import type { RpcClient } from "../lib/rpc";
 import { SettingsModelList } from "./SettingsModelList";
 import {
   ALERT_ERROR_CLASS,
@@ -113,17 +116,144 @@ export function SettingsModelsTab({
   call,
   isMobile = false,
   targetServer = null,
+  remoteEnabled = false,
+  remoteServers = [],
+  initialTargetSlot = null,
+  getClientForSlot,
+  onConnectServer,
+  onTargetChange,
 }: {
   call?: ModelsCall;
   isMobile?: boolean;
   /**
    * 非空时表示本页读写的是该服务器上的模型清单（文案见 `TargetServerBanner`）。
-   * 缺省（`null`/`undefined`）行为逐字节不变：仍是本机全局清单。
+   * 仅在目标选择器未激活（没有可用远程服务器）时生效，保持旧调用方逐字节不变：
+   * 仍是本机全局清单。
    */
   targetServer?: ModelsTargetServer | null;
+  /** 远端环境闸门：关闭时不渲染目标选择器。 */
+  remoteEnabled?: boolean;
+  /** 已配置的远程服务器；`remoteEnabled && remoteServers.length > 0` 才出选择器。 */
+  remoteServers?: EnvironmentServer[];
+  /** 打开时预选的目标槽位（`"local"` 或 server id）；来自 `remoteNeedsModels` / RemoteSettings。 */
+  initialTargetSlot?: Slot | null;
+  /** 按槽位取已连接的客户端（未连接返回 null）。 */
+  getClientForSlot?: (slot: Slot) => RpcClient | null;
+  /** 目标未连接时的一键连接接缝：成功返回新客户端，失败返回 null。 */
+  onConnectServer?: (slot: Slot) => Promise<RpcClient | null>;
+  /** 用户切换目标时通知宿主，便于再次进入本页时保持选择。 */
+  onTargetChange?: (slot: Slot) => void;
 }) {
   const { t, locale } = useI18n();
-  const rpc = call as ModelRpc | undefined;
+
+  /**
+   * 目标选择器只在远端环境开着且确实有服务器时出现。否则维持旧行为：整页是
+   * 本机清单（或宿主显式指定的 `targetServer`），不渲染任何选择器控件。
+   */
+  const selectorActive = remoteEnabled && remoteServers.length > 0;
+  const [targetSlot, setTargetSlot] = useState<Slot>(
+    () => (selectorActive ? (initialTargetSlot ?? LOCAL_SLOT) : LOCAL_SLOT),
+  );
+  // 一站式连接返回的客户端：注册表可能尚未被宿主同步，直接持有返回值最稳。
+  const [connectedClient, setConnectedClient] = useState<{
+    slot: Slot;
+    client: RpcClient;
+  } | null>(null);
+  const [connecting, setConnecting] = useState(false);
+  const [connectError, setConnectError] = useState<string | null>(null);
+
+  // 宿主请求「跳到某台服务器」（RemoteSettings 配置模型 / remoteNeedsModels 提示）。
+  useEffect(() => {
+    if (initialTargetSlot != null) setTargetSlot(initialTargetSlot);
+  }, [initialTargetSlot]);
+
+  // 服务器被删掉后选择器里不再有该目标：回落到本机，别停在虚空目标上。
+  useEffect(() => {
+    if (!selectorActive) return;
+    if (targetSlot !== LOCAL_SLOT && !remoteServers.some((s) => s.id === targetSlot)) {
+      setTargetSlot(LOCAL_SLOT);
+    }
+  }, [selectorActive, remoteServers, targetSlot]);
+
+  // 换目标时清掉编辑态与一次性连接态：草稿只能写回它打开时的那台机器。
+  useEffect(() => {
+    setCatalog(EMPTY);
+    setLoadError(null);
+    setActionError(null);
+    setDraft(null);
+    setTestResult(null);
+    setConnectError(null);
+    setConnectedClient(null);
+    setProbing(new Set());
+  }, [targetSlot]);
+
+  const selectedRemote =
+    selectorActive && targetSlot !== LOCAL_SLOT
+      ? (remoteServers.find((s) => s.id === targetSlot) ?? null)
+      : null;
+  const selectedRemoteInfo: ModelsTargetServer | null = selectedRemote
+    ? {
+        label: selectedRemote.label?.trim() || selectedRemote.host || selectedRemote.id,
+        host: selectedRemote.host,
+      }
+    : null;
+
+  const activeClient: RpcClient | null = !selectorActive
+    ? null
+    : targetSlot === LOCAL_SLOT
+      ? (getClientForSlot?.(LOCAL_SLOT) ?? null)
+      : ((connectedClient && connectedClient.slot === targetSlot ? connectedClient.client : null) ??
+        getClientForSlot?.(targetSlot) ??
+        null);
+
+  // `ModelsCall` 的稳定包装：只有目标 client（或降级用的 `call`）变化才换身份，
+  // 否则下面依赖 `rpc` 的加载 effect 会被每次渲染的新函数反复触发。
+  const rpc = useMemo<ModelsCall | undefined>(() => {
+    if (!selectorActive) return call;
+    if (activeClient) {
+      return (method: string, params: unknown) => activeClient.request(method, params);
+    }
+    return targetSlot === LOCAL_SLOT ? call : undefined;
+  }, [selectorActive, activeClient, targetSlot, call]) as ModelRpc | undefined;
+
+  /** 远端横幅只在真的连着、用着那台服务器的 client 时出现；旧调用方沿用 `targetServer`。 */
+  const bannerTarget: ModelsTargetServer | null = selectorActive
+    ? activeClient !== null
+      ? selectedRemoteInfo
+      : null
+    : targetServer;
+  /** 副标题按所选目标说话：选中远端（不论是否已连接）都不是本机清单。 */
+  const displayTarget: ModelsTargetServer | null = selectorActive
+    ? selectedRemoteInfo
+    : targetServer;
+
+  const changeTarget = (slot: Slot) => {
+    setTargetSlot(slot);
+    onTargetChange?.(slot);
+  };
+
+  const connectTarget = async () => {
+    if (targetSlot === LOCAL_SLOT || !onConnectServer) return;
+    setConnecting(true);
+    setConnectError(null);
+    try {
+      const client = await onConnectServer(targetSlot);
+      if (client) {
+        setConnectedClient({ slot: targetSlot, client });
+      } else {
+        setConnectError(t("settings.models.remoteConnectFailed"));
+      }
+    } catch (error) {
+      const message = (error as { message?: unknown } | null)?.message;
+      setConnectError(
+        typeof message === "string" && message.length > 0
+          ? message
+          : t("settings.models.remoteConnectFailed"),
+      );
+    } finally {
+      setConnecting(false);
+    }
+  };
 
   const [catalog, setCatalog] = useState<ModelList>(EMPTY);
   const [loading, setLoading] = useState(true);
@@ -448,11 +578,11 @@ export function SettingsModelsTab({
       />
     );
     // 远端目标：表单上方多一条横幅，说明这条配置写在哪台机器上；本机目标原样返回。
-    if (targetServer === null) return form;
+    if (bannerTarget === null) return form;
     return (
       <div className="flex flex-col">
         <div className="px-5 pt-5">
-          <TargetServerBanner target={targetServer} />
+          <TargetServerBanner target={bannerTarget} />
         </div>
         {form}
       </div>
@@ -466,10 +596,10 @@ export function SettingsModelsTab({
         <div className="min-w-0">
           <h2 className="text-sm font-medium text-fg">{t("settings.models.title")}</h2>
           <p className="mt-1 text-xs text-fg-subtle">
-            {targetServer
+            {displayTarget
               ? t("settings.models.subtitle.server", {
-                  label: targetServer.label,
-                  host: targetServer.host,
+                  label: displayTarget.label,
+                  host: displayTarget.host,
                 })
               : t("settings.models.subtitle.local")}
           </p>
@@ -486,7 +616,46 @@ export function SettingsModelsTab({
         </button>
       </div>
 
-      {targetServer !== null && <TargetServerBanner target={targetServer} />}
+      {selectorActive && (
+        <div
+          role="group"
+          aria-label={t("settings.models.target.label")}
+          className="flex flex-wrap gap-2"
+        >
+          <button
+            type="button"
+            aria-pressed={targetSlot === LOCAL_SLOT}
+            onClick={() => changeTarget(LOCAL_SLOT)}
+            className={`rounded-md border px-3 py-1.5 text-xs ${
+              targetSlot === LOCAL_SLOT
+                ? "border-line-strong text-fg"
+                : "border-line text-fg-muted hover:text-fg"
+            }`}
+          >
+            {t("settings.models.target.local")}
+          </button>
+          {remoteServers.map((server) => {
+            const label = server.label?.trim() || server.host || server.id;
+            return (
+              <button
+                key={server.id}
+                type="button"
+                aria-pressed={targetSlot === server.id}
+                onClick={() => changeTarget(server.id)}
+                className={`rounded-md border px-3 py-1.5 text-xs ${
+                  targetSlot === server.id
+                    ? "border-line-strong text-fg"
+                    : "border-line text-fg-muted hover:text-fg"
+                }`}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {bannerTarget !== null && <TargetServerBanner target={bannerTarget} />}
 
       {/* 全局提示区 */}
       {actionError !== null && (
@@ -495,7 +664,42 @@ export function SettingsModelsTab({
         </p>
       )}
 
-      {!rpc ? (
+      {selectorActive && selectedRemoteInfo !== null && activeClient === null ? (
+        // 目标服务器尚未连接：给出引导与一键连接，连上后自动加载它的模型清单。
+        <div
+          role="status"
+          className="flex flex-col gap-3 rounded-md border border-line bg-raised/40 px-3.5 py-3 text-xs"
+        >
+          <div className="min-w-0">
+            <p className="text-sm text-fg">
+              {t("settings.models.remoteConnectTitle", {
+                label: selectedRemoteInfo.label,
+              })}
+            </p>
+            <p className="mt-1 text-fg-subtle">
+              {t("settings.models.remoteConnectBody", {
+                label: selectedRemoteInfo.label,
+                host: selectedRemoteInfo.host,
+              })}
+            </p>
+            {connectError !== null && (
+              <p role="alert" className={`mt-2 ${ALERT_ERROR_CLASS}`}>
+                {connectError}
+              </p>
+            )}
+          </div>
+          <div>
+            <button
+              type="button"
+              onClick={() => void connectTarget()}
+              disabled={connecting || !onConnectServer}
+              className="rounded-md border border-line-strong px-3 py-1.5 text-xs text-fg-muted hover:text-fg disabled:opacity-50"
+            >
+              {t("settings.models.remoteConnectAction")}
+            </button>
+          </div>
+        </div>
+      ) : !rpc ? (
         <p className="text-xs text-fg-subtle">{t("settings.models.notConnected")}</p>
       ) : loading ? (
         <p className="text-xs text-fg-subtle">{t("settings.models.loading")}</p>

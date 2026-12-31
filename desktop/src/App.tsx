@@ -696,6 +696,20 @@ export default function App() {
     SettingsTabId | undefined
   >(undefined);
   /**
+   * 本次打开设置时「模型」Tab 预选的目标槽位。
+   *
+   * 两个来源：① 远程设置页「配置模型」→ serverId；② `remoteNeedsModels` 提示条
+   * 的「配置模型」→ 当前活动远端槽位。关闭时清掉，普通入口不再被拽到远端目标。
+   */
+  const [settingsInitialModelsSlot, setSettingsInitialModelsSlot] =
+    useState<Slot | null>(null);
+  /**
+   * 打开「远程」设置 Tab 时是否自动展开新增服务器表单（从新建会话的
+   * 「添加远程工作区…」且没有服务器时跳入）。关闭时清掉。
+   */
+  const [settingsAutoAddRemoteServer, setSettingsAutoAddRemoteServer] =
+    useState(false);
+  /**
    * 关掉引导，并**顺手记为已读**。
    *
    * 所有关闭路径（「开始使用」/ 右上角 × / Esc / 点遮罩 / 一键安装）都走这里：
@@ -3316,11 +3330,12 @@ export default function App() {
     [sess, refreshRemoteEnvironments],
   );
 
-  /** 跳转 设置 → 远程（`autoOpenAddForm` 由 Task 7 的设置页集成消费）。 */
+  /** 跳转 设置 → 远程；`autoOpenAddForm` 时自动展开新增服务器表单。 */
   const onOpenRemoteSettings = useCallback(
     (autoOpenAddForm?: boolean) => {
-      void autoOpenAddForm;
       setSettingsInitialTab("remote");
+      setSettingsAutoAddRemoteServer(Boolean(autoOpenAddForm));
+      setSettingsInitialModelsSlot(null);
       prefs.setSettingsOpen(true);
     },
     [prefs, setSettingsInitialTab],
@@ -3382,23 +3397,21 @@ export default function App() {
    * best-effort 通知服务端 `workspace/remove`（离线时仅移除本机记忆）。
    */
   const onRemoveRemoteWorkspace = useCallback(
-    (serverId: Slot, path: string) => {
-      void (async () => {
-        try {
-          await remoteEnvironments.removeRemoteWorkspace(serverId, path);
-        } catch (e) {
-          setCurrentError(formatError(e));
-          return;
-        }
-        const client = registryRef.current.get(serverId);
-        if (client) {
-          await client.request("workspace/remove", { path }).catch(() => {});
-          await Promise.all([
-            sess.refreshWorkspaces(serverId),
-            sess.refreshThreads(serverId),
-          ]);
-        }
-      })();
+    async (serverId: Slot, path: string) => {
+      try {
+        await remoteEnvironments.removeRemoteWorkspace(serverId, path);
+      } catch (e) {
+        setCurrentError(formatError(e));
+        return;
+      }
+      const client = registryRef.current.get(serverId);
+      if (client) {
+        await client.request("workspace/remove", { path }).catch(() => {});
+        await Promise.all([
+          sess.refreshWorkspaces(serverId),
+          sess.refreshThreads(serverId),
+        ]);
+      }
     },
     [remoteEnvironments, sess, setCurrentError],
   );
@@ -3587,7 +3600,10 @@ export default function App() {
       onRemoveRemoteWorkspace,
       browseRemoteServer,
       expandWorkspaceRequest,
-      switchSlot,
+      settingsInitialModelsSlot,
+      setSettingsInitialModelsSlot,
+      settingsAutoAddRemoteServer,
+      setSettingsAutoAddRemoteServer,
       refreshKanbanAdded,
     },
     kanban: {

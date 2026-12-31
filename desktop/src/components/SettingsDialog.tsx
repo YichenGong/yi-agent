@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Modal } from "../ui/Modal";
 import type { KeyboardEvent } from "react";
 import type { Theme } from "../lib/theme";
@@ -23,6 +23,9 @@ import { useAppServices } from "../contexts/AppServicesContext";
 import type { Language } from "../lib/language";
 import { useI18n, type MessageKey } from "../lib/i18n";
 import { isTauriRuntime } from "../lib/platform";
+import { LOCAL_SLOT, type Slot } from "../lib/slots";
+import type { RpcClient } from "../lib/rpc";
+import type { EnvironmentServer } from "../hooks/useRemoteEnvironments";
 
 /**
  * 左侧 Tab 栏。加一个 Tab 只需往这张表里加项，再在下面渲染它的面板。
@@ -73,9 +76,15 @@ export function SettingsDialog({
   cesDemoEnabled,
   onToggleCesDemo,
   onClose,
-  onSwitchSlot,
   onServerRemoved,
   modelsTargetServer,
+  initialModelsSlot,
+  autoAddRemoteServer,
+  remoteEnabled,
+  remoteServers,
+  onBrowseRemoteServer,
+  onRemoveRemoteWorkspace,
+  onConnectServer,
   skillsProjects,
   skillsDefaultProject,
   mcpProjects,
@@ -138,17 +147,24 @@ export function SettingsDialog({
   cesDemoEnabled?: boolean;
   onToggleCesDemo?: (next: boolean) => void;
   onClose: () => void;
-  /**
-   * 「切到这台服务器」：由宿主把活动槽位换过去（并关掉设置对话框）。
-   *
-   * 面板自己切不了槽位——槽位牵动活动客户端、diff 归属、审批归属与三份列表，
-   * 只有 `App.tsx` 的 `switchSlot` 一处能按正确顺序做完。
-   */
-  onSwitchSlot?: (slot: string) => void;
   /** 远端服务器被删除（`remote_remove` 成功）后通知宿主清理该槽位。 */
   onServerRemoved?: (slot: string) => void;
   /** 非空时「模型」Tab 显示远端横幅，标明当前读写的是该服务器的 models.json。 */
   modelsTargetServer?: ModelsTargetServer | null;
+  /** 打开时「模型」Tab 预选的目标槽位（`"local"` 或 server id）。 */
+  initialModelsSlot?: Slot | null;
+  /** 打开「远程」Tab 时自动展开新增服务器表单（来自「添加远程工作区…」）。 */
+  autoAddRemoteServer?: boolean;
+  /** 远端环境闸门：关闭时远程相关入口不出现。 */
+  remoteEnabled?: boolean;
+  /** 已配置的远程服务器（目标选择器与远程工作区列表用）。 */
+  remoteServers?: EnvironmentServer[];
+  /** 某台服务器的「添加文件夹」：按需建连后打开绑定该槽位的目录选择器。 */
+  onBrowseRemoteServer?: (serverId: Slot) => void | Promise<void>;
+  /** 移除某台服务器已保存的远程工作区。 */
+  onRemoveRemoteWorkspace?: (serverId: Slot, path: string) => void | Promise<void>;
+  /** 模型页目标未连接时的一键连接接缝。 */
+  onConnectServer?: (slot: Slot) => Promise<RpcClient | null>;
   /** 「技能」Tab 可选的配置项目（绝对路径）。 */
   skillsProjects?: string[];
   /** 「技能」Tab 首选项目（当前对话的工作目录）。 */
@@ -199,12 +215,26 @@ export function SettingsDialog({
    * `SkillsCall` 等），与这里的 `rpcCall` 兼容，子面板隔离不被破坏。
    */
   const {
+    registry,
     rpcCall,
+    localRpc,
     hostInvoke,
     runtimeSettingsSubscribe,
     kanbanSettingsCall,
     flagsCall,
   } = useAppServices();
+
+  /**
+   * 模型页按槽位取客户端：远端取注册表里的活连接，本机固定取本地槽位
+   * （不能用随活动槽位漂移的 `rpc()`，否则在远端会话里会写错机器）。
+   */
+  const getClientForSlot = useCallback(
+    (slot: Slot): RpcClient | null => {
+      if (slot === LOCAL_SLOT) return registry.get(LOCAL_SLOT) ?? localRpc() ?? null;
+      return registry.get(slot) ?? null;
+    },
+    [registry, localRpc],
+  );
   /**
    * 手机端的两级导航位置。桌面端恒为 `"panel"`（从不渲染分类列表）。
    *
@@ -226,6 +256,11 @@ export function SettingsDialog({
   });
   const [active, setActive] = useState<TabId>("general");
   const [phonePane, setPhonePane] = useState<"list" | "panel">("panel");
+  /**
+   * 「模型」Tab 当前预选的目标槽位。`initialModelsSlot` 只在本次打开时生效；
+   * 用户在页内切换目标后由 `onTargetChange` 回写，切走再回来仍保持选择。
+   */
+  const [modelsSlot, setModelsSlot] = useState<Slot | null>(initialModelsSlot ?? null);
   /** 从子页返回后要重新落焦的分类。`null` = 无需落焦。 */
   const [pendingFocus, setPendingFocus] = useState<TabId | null>(null);
   /** 分类行的 DOM 句柄，返回时把焦点还给对应行。 */
@@ -244,6 +279,7 @@ export function SettingsDialog({
 
   useEffect(() => {
     if (!open) return;
+    setModelsSlot(initialModelsSlot ?? null);
     // 桌面端恒为 "panel"（从不渲染分类列表）；手机端每次打开都从分类列表起步——
     // 上次停在哪个子页与本次打开无关，留着会让人以为设置只有那一页。
     const requested =
@@ -263,7 +299,8 @@ export function SettingsDialog({
     // 关闭（open 转 false）或卸载时把焦点还给来处。
     return () => restoreRef.current?.focus();
     // `visibleTabs` 由 props 推导、无独立身份，故依赖表只列输入本身。
-  }, [open, isMobile, initialTab]);
+    // `initialModelsSlot` 同属「本次打开」的快照，一并列出。
+  }, [open, isMobile, initialTab, initialModelsSlot]);
   // 手机端进子页后落焦在「返回」：这是该页唯一的导航控件，键盘/读屏用户一进来就能
   // 退回去。桌面端没有返回按钮，该 effect 自然不生效。
   useEffect(() => {
@@ -459,9 +496,20 @@ export function SettingsDialog({
               <div className="flex flex-col gap-6">
                 <RemoteSettings
                   invoke={hostInvoke}
-                  onSwitchSlot={onSwitchSlot}
                   onServerRemoved={onServerRemoved}
-                  onClose={onClose}
+                  autoOpenAddForm={autoAddRemoteServer}
+                  onAddFolder={
+                    onBrowseRemoteServer
+                      ? (serverId) => onBrowseRemoteServer(serverId)
+                      : undefined
+                  }
+                  onConfigureModels={(serverId) => {
+                    // 切到「模型」并把目标预选为这台服务器：用户点的是「给这台
+                    // 机器配模型」，不是继续看远程服务器列表。
+                    setModelsSlot(serverId);
+                    setActive("models");
+                  }}
+                  onRemoveRemoteWorkspace={onRemoveRemoteWorkspace}
                 />
                 <SettingsRemoteTab
                   call={rpcCall}
@@ -474,6 +522,12 @@ export function SettingsDialog({
                 call={rpcCall}
                 isMobile={isMobile}
                 targetServer={modelsTargetServer}
+                remoteEnabled={remoteEnabled}
+                remoteServers={remoteServers}
+                initialTargetSlot={modelsSlot}
+                getClientForSlot={getClientForSlot}
+                onConnectServer={onConnectServer}
+                onTargetChange={setModelsSlot}
               />
             ) : active === "skills" ? (
               <SettingsSkillsTab

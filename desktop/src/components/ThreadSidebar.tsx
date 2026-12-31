@@ -570,7 +570,7 @@ export const ThreadSidebar = memo(function ThreadSidebar({
   /** 断开某台远程服务器的连接（`remote_disconnect`）。 */
   onDisconnectRemoteServer?: (serverId: Slot) => void;
   /** 从列表移除某台服务器上的远程工作区（`remote_workspace_remove`）。 */
-  onRemoveRemoteWorkspace?: (serverId: Slot, path: string) => void;
+  onRemoveRemoteWorkspace?: (serverId: Slot, path: string) => void | Promise<void>;
   /** 外部请求展开某个工作区（按 `ws.key`，如远端目录选择器选定后自动展开）。 */
   expandWorkspaceRequest?: { key: string; nonce: number } | null;
 }) {

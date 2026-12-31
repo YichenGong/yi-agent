@@ -239,13 +239,17 @@ export interface MainLayoutModel {
     /** 侧栏远程错误行「信任主机」并重连。 */
     onTrustRemoteHost: (serverId: Slot) => void;
     /** 侧栏远程工作区「从列表移除」。 */
-    onRemoveRemoteWorkspace: (serverId: Slot, path: string) => void;
+    onRemoveRemoteWorkspace: (serverId: Slot, path: string) => void | Promise<void>;
     /** 从侧栏 `+` / 气泡菜单为指定服务器打开目录选择器。 */
     browseRemoteServer: (serverId: Slot) => Promise<void>;
     /** 外部请求侧栏展开某工作区（picker 确认后自动展开）。 */
     expandWorkspaceRequest: { key: string; nonce: number } | null;
-    /** 全量切换（保留给设置页「切换到此服务器」等剩余入口）。 */
-    switchSlot: (slot: Slot) => Promise<void>;
+    /** 设置页跳转：模型 Tab 预选的目标槽位（`null` = 不指定）。 */
+    settingsInitialModelsSlot: Slot | null;
+    setSettingsInitialModelsSlot: (slot: Slot | null) => void;
+    /** 设置页跳转：打开「远程」Tab 时自动展开新增服务器表单。 */
+    settingsAutoAddRemoteServer: boolean;
+    setSettingsAutoAddRemoteServer: (open: boolean) => void;
     refreshKanbanAdded: () => Promise<unknown>;
   };
 
@@ -503,7 +507,10 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     onRemoveRemoteWorkspace,
     browseRemoteServer,
     expandWorkspaceRequest,
-    switchSlot,
+    settingsInitialModelsSlot,
+    setSettingsInitialModelsSlot,
+    settingsAutoAddRemoteServer,
+    setSettingsAutoAddRemoteServer,
     refreshKanbanAdded,
   } = model.environments;
   const {
@@ -1142,6 +1149,15 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
           targetServer={activeRemoteEnvironment}
           reasons={["model"]}
           call={(m, p) => (rpc() as RpcClient).request(m, p)}
+          onConfigureInSettings={() => {
+            // 提示条里的「配置模型」：不走向导，直接打开 设置 → 模型 并预选
+            // 当前这台远端服务器；关掉提示避免向导压在设置对话框上面。
+            setRemoteNeedsModels(false);
+            setSettingsInitialModelsSlot(model.environments.activeSlot);
+            setSettingsAutoAddRemoteServer(false);
+            setSettingsInitialTab("models");
+            prefs.setSettingsOpen(true);
+          }}
           onDone={() => {
             setRemoteNeedsModels(false);
             // 远端侧车在每次新会话时读清单，无需重启；刷一次下拉即可。
@@ -1885,15 +1901,6 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
       />
       <SettingsDialog
         open={prefs.settingsOpen}
-        // 「切换到此服务器」：面板自己切不了槽位（牵动活动客户端、审批归属与
-        // 三份列表），交回唯一的 `switchSlot`，并顺手关掉对话框
-        // ——用户要的是去那台机器上工作，不是继续看设置。
-        onSwitchSlot={(slot) => {
-          // 这也是关闭设置的一条路径：不清掉的话，下次普通打开会莫名落到「看板」页。
-          setSettingsInitialTab(undefined);
-          prefs.setSettingsOpen(false);
-          void switchSlot(slot);
-        }}
         onServerRemoved={onRemoteServerRemoved}
         // 手机端把设置改成全屏页（见 index.css 的 [data-mobile="true"] .settings-shell）。
         // 复用上面已有的 `isMobile`，不在这里新探测。
@@ -1926,8 +1933,19 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
         onToggleCesDemo={isMobile ? undefined : onToggleCesDemo}
         // 看板顶栏来时落到「看板」页；关闭时清掉，下次普通打开仍回通用页。
         initialTab={settingsInitialTab}
+        initialModelsSlot={settingsInitialModelsSlot}
+        autoAddRemoteServer={settingsAutoAddRemoteServer}
+        remoteEnabled={remoteEnabled}
+        remoteServers={environmentServers}
+        onBrowseRemoteServer={browseRemoteServer}
+        onRemoveRemoteWorkspace={onRemoveRemoteWorkspace}
+        onConnectServer={ensureSlotConnected}
         onClose={() => {
+          // 三条跳转状态一并清掉：否则下次普通打开会莫名落到上次的 Tab/目标，
+          // 或（autoAdd）又弹出一张新增服务器表单。
           setSettingsInitialTab(undefined);
+          setSettingsInitialModelsSlot(null);
+          setSettingsAutoAddRemoteServer(false);
           prefs.setSettingsOpen(false);
         }}
         // 远端槽位下告诉「模型」Tab 当前读写的是哪台服务器的 models.json。

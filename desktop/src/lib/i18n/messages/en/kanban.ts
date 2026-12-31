@@ -254,6 +254,7 @@ export const enKanban: Record<keyof typeof zhKanban, string> = {
   "onboarding.later": "Set up later",
   "onboarding.target.introPrefix": "Configuring for server {label} ({host}) ",
   "onboarding.target.introSuffix": " — remote only, your local keys are not copied.",
+  "onboarding.target.configureInSettings": "Configure models",
   "onboarding.target.body":
     "The model config and keys on this machine are not synced to this server; enter a separate set here.",
   "onboarding.welcome.body":

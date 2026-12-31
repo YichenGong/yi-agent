@@ -15416,3 +15416,109 @@ describe("App unified sidebar review fixes", () => {
     );
   });
 });
+
+/**
+ * Task 7：设置页联动（RemoteSettings 自动展开新增表单 / 配置模型跳转到指定
+ * 服务器目标）。断言落在可观察行为：DOM 锚点、壳命令留痕与远端 client 收到的
+ * `model/list`。
+ */
+describe("App 设置页联动（Task 7）", () => {
+  const GPU = { id: "gpu-1", label: "构建机", host: "dev@build-box" };
+  const REMOTE_PATH = "/srv/app";
+
+  async function ready() {
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+  }
+
+  it("adding a remote workspace with no servers opens Settings remote tab with the add form", async () => {
+    state.remote.enabled = true;
+    state.remote.servers = [];
+    await ready();
+
+    fireEvent.click(await screen.findByRole("button", { name: /新建会话/ }));
+    await screen.findByTestId("workspace-bubble");
+    fireEvent.click(screen.getByRole("button", { name: "选择工作区" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "添加远程工作区…" }));
+
+    await waitFor(() =>
+      expect(document.querySelector("#settings-tab-remote")?.getAttribute("aria-selected")).toBe(
+        "true",
+      ),
+    );
+    // autoOpenAddForm：直接展开新增表单，不必再点「新增」。
+    expect(await screen.findByLabelText(/显示名/)).toBeTruthy();
+
+    // 关闭设置会清掉跳转状态：再次正常打开时表单不再自动展开。
+    fireEvent.click(screen.getByRole("button", { name: "关闭设置" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "设置" })).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    await screen.findByRole("dialog", { name: "设置" });
+    await waitFor(() =>
+      expect(document.querySelector("#settings-tab-remote")?.getAttribute("aria-selected")).toBe(
+        "true",
+      ),
+    );
+    expect(screen.queryByLabelText(/显示名/)).toBeNull();
+  });
+
+  it("Configure models jumps to the models tab targeted at that remote server", async () => {
+    state.remote.enabled = true;
+    state.remote.servers = [{ ...GPU, workspaces: [REMOTE_PATH] }];
+    state.dataSources["model/list"] = () => ({
+      models: [
+        {
+          name: "m",
+          provider: "anthropic",
+          api_url: "u",
+          model: "m",
+          has_key: true,
+          api_key_masked: "••••",
+        },
+      ],
+      default_model: "m",
+      subagent_model: null,
+      subagent_role_models: {},
+      effective: null,
+    });
+    await ready();
+
+    let row: HTMLElement | null = null;
+    await waitFor(() => {
+      row = document.querySelector(
+        `[data-remote-workspace="remote:gpu-1:${REMOTE_PATH}"]`,
+      ) as HTMLElement | null;
+      expect(row).not.toBeNull();
+    });
+    fireEvent.click(row!.querySelector("button")!);
+    await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
+    await waitFor(() => expect(clients.length).toBeGreaterThan(1));
+    const remoteClient = clients[clients.length - 1];
+    const localModelCalls = clients[0].requests.filter((r) => r.method === "model/list").length;
+
+    const addBtn = document.querySelector("[data-sidebar-add-workspace]")!;
+    await waitFor(() => expect(addBtn.getAttribute("aria-haspopup")).toBe("menu"));
+    fireEvent.click(addBtn);
+    await waitFor(() =>
+      expect(document.querySelector("[data-sidebar-manage-remote]")).not.toBeNull(),
+    );
+    fireEvent.click(document.querySelector("[data-sidebar-manage-remote]")!);
+
+    fireEvent.click(await screen.findByRole("button", { name: "配置模型" }));
+    await waitFor(() =>
+      expect(document.querySelector("#settings-tab-models")?.getAttribute("aria-selected")).toBe(
+        "true",
+      ),
+    );
+    await waitFor(() =>
+      expect(remoteClient.requests.some((r) => r.method === "model/list")).toBe(true),
+    );
+    expect(await screen.findByText(/正在为服务器 构建机 \(dev@build-box\) 配置/)).toBeTruthy();
+    // 本机 client 没有被误用来读远端目标。
+    expect(clients[0].requests.filter((r) => r.method === "model/list").length).toBe(
+      localModelCalls,
+    );
+  });
+});

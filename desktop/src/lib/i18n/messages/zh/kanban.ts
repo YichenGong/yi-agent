@@ -266,6 +266,7 @@ export const zhKanban = {
   "onboarding.target.introSuffix": " —— 仅写入远端，不会复制本机密钥。",
   "onboarding.target.body":
     "本机已有的模型配置与密钥不会同步到这台服务器，需要在这里单独填写一组。",
+  "onboarding.target.configureInSettings": "配置模型",
   "onboarding.welcome.body":
     "配置一个模型就能开始对话。所有信息存在本机，写入 `~/.yi-agent/models.json`。",
   "onboarding.start": "开始",
