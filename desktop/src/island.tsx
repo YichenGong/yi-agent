@@ -117,6 +117,9 @@ export function IslandRoot() {
       });
       const unlistenScreen = await listen<ScreenNotchInfo>("island://screen", (event) => {
         screenPushed = true;
+        // 屏幕变化（外接屏插拔/切主屏）后即便宽高不变（如展开态 492px 或两块无刘海屏），
+        // 也要放行下一次尺寸上报以协同 Rust 重定位；隐藏态（"0x0"）保持静默不发多余 IPC。
+        if (lastSize !== "0x0") lastSize = "";
         setScreen(event.payload);
       });
       if (disposed) {

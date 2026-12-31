@@ -69,6 +69,8 @@ pub fn run() {
         .manage(island::IslandSnapshot::new())
         // 最近一次探测到的主屏刘海几何：屏幕变化时据此判断要不要推 island://screen。
         .manage(island::IslandScreenSnapshot::new())
+        // 显示器变更尾随校正的去抖代次器。
+        .manage(island::ScreenReconcileCoalescer::new())
         .invoke_handler(tauri::generate_handler![
             bridge::rpc,
             bridge::rpc_respond,
@@ -120,6 +122,14 @@ pub fn run() {
             // 功能」写入，默认关闭），因此这里直接读那份文件，不再问 flags 注册表。
             //
             // 灵动岛只在 macOS 存在（刘海专属）；其他平台不读偏好也不建窗。
+            #[cfg(target_os = "macos")]
+            {
+                let screen_handle = app.handle().clone();
+                let screen_observer = island_macos::register_screen_change_observer(move || {
+                    island::schedule_screen_reconcile(&screen_handle);
+                });
+                tauri::Manager::manage(app, screen_observer);
+            }
             #[cfg(target_os = "macos")]
             if bridge::load_dynamic_island_enabled() {
                 if let Err(err) = island::ensure_window(app.handle()) {

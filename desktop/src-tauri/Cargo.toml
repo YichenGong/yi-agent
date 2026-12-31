@@ -78,10 +78,11 @@ windows-sys = { version = "0.61", features = [
 # 物理刘海探测与 NSWindow 层级：必须直接持有 AppKit 绑定，Tauri 的
 # `always_on_top` 只到 `NSFloatingWindowLevel`(3)，压不住菜单栏(24)。
 # 版本刻意与 Cargo.lock 现有条目对齐（objc2 0.6.4 / objc2-app-kit 0.3.2 /
-# objc2-foundation 0.3.2），不引入新的依赖树。
+# objc2-foundation 0.3.2 / block2 0.6.2），不引入新的依赖树。
+block2 = "0.6"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSScreen"] }
-objc2-foundation = { version = "0.3", features = ["NSGeometry", "NSProcessInfo", "NSString", "objc2-core-foundation"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSWindow", "NSScreen"] }
+objc2-foundation = { version = "0.3", features = ["NSGeometry", "NSNotification", "NSOperation", "NSProcessInfo", "NSString", "block2", "objc2-core-foundation"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 # 仅桌面端启用应用内自动更新与重启；iOS 走 App Store / TestFlight，不编译 updater。

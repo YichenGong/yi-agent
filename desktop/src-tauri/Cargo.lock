@@ -752,6 +752,7 @@ dependencies = [
 name = "desktop"
 version = "0.1.30"
 dependencies = [
+ "block2",
  "dirs 6.0.0",
  "libc",
  "objc2",
