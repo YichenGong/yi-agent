@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../lib/i18n";
+import { HighlightText } from "./HighlightText";
 import { prefersReducedMotion } from "../lib/prefersReducedMotion";
 import {
   PREVIEW_LINES,
@@ -36,13 +37,24 @@ export function ReasoningBlock({
   text,
   redacted = false,
   streaming = false,
+  query = "",
+  searchRevealKey = null,
 }: {
   text: string;
   redacted?: boolean;
   streaming?: boolean;
+  /** 会话内搜索关键词；非空时在静态预览与展开全文中高亮匹配片段。 */
+  query?: string;
+  /** 当前搜索命中落在本思考块时的唯一键；每次变化自动展开一次，不阻止用户随后收起。 */
+  searchRevealKey?: string | null;
 }) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
+  const [lastRevealKey, setLastRevealKey] = useState<string | null>(null);
+  if (searchRevealKey && searchRevealKey !== lastRevealKey) {
+    setLastRevealKey(searchRevealKey);
+    if (!expanded) setExpanded(true);
+  }
   const reduced = prefersReducedMotion();
 
   const chars = useMemo(() => Array.from(text), [text]);
@@ -291,7 +303,7 @@ export function ReasoningBlock({
                 className="block truncate whitespace-nowrap"
                 style={{ height: "1lh" }}
               >
-                {row.text}
+                <HighlightText text={row.text} query={query} />
               </span>
             );
           }
@@ -351,11 +363,13 @@ export function ReasoningBlock({
       </button>
       {expanded && (
         <div className="mt-1 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
-          {redacted
-            ? t("tool.reasoning.redacted")
-            : text !== ""
-              ? text
-              : t("tool.reasoning.empty")}
+          {redacted ? (
+            t("tool.reasoning.redacted")
+          ) : text !== "" ? (
+            <HighlightText text={text} query={query} />
+          ) : (
+            t("tool.reasoning.empty")
+          )}
         </div>
       )}
     </div>
