@@ -1672,3 +1672,65 @@ async fn explicit_turn_interrupt_still_removes_ledger_entry() {
         ledger_entries(resident_dir.path())
     );
 }
+
+/// 写帧失败（本地输出通道断开：桌面壳被杀 / 崩溃）路径上的账本保留。
+///
+/// `turn_driver` 的两处 `write_notification(...).is_err()` 分支只说明**本地
+/// 通道**没了，不是用户主动取消，因此不得再 `ledger.remove(thread_id)`：条目要
+/// 留在 `active-sessions.json` 上供重启自动续跑。两处共用
+/// `abandon_turn_on_write_failure`；该分支目前无法经 hub 触发
+/// （`write_notification` 只在序列化失败时返回 `Err`，本地出口泵死掉只是注销
+/// 客户端），故直接对共用收尾函数做判别性测试。
+#[tokio::test]
+async fn write_frame_failure_preserves_ledger_entry() {
+    const THREAD_ID: &str = "thread-write-fail";
+    const TURN_ID: &str = "turn-write-fail";
+
+    let resident = tempfile::TempDir::new().unwrap();
+    let store_dir = tempfile::TempDir::new().unwrap();
+    let store = crate::thread_store::ThreadStore::new(store_dir.path());
+
+    // 写帧失败前盘上的状态：该 thread 有一条 Running 条目。
+    let ledger = ActiveSessionLedger::new(resident.path());
+    let now_secs = crate::thread_store::now_millis() / 1000;
+    ledger.record_running(ActiveSessionEntry {
+        thread_id: THREAD_ID.into(),
+        cwd: store_dir.path().to_string_lossy().into_owned(),
+        turn_id: TURN_ID.into(),
+        root_turn_id: TURN_ID.into(),
+        recovery_attempts: 0,
+        status: LedgerSessionStatus::Running,
+        started_at: now_secs,
+        updated_at: now_secs,
+        driver_project: None,
+        driver_ref: None,
+        extra_session_env: Vec::new(),
+        persistent_mode: false,
+    });
+
+    let (turn_tx, mut turn_rx) = mpsc::channel::<TurnEvent>(8);
+    crate::server::driver::turn_driver::abandon_turn_on_write_failure(
+        &store,
+        THREAD_ID,
+        TURN_ID,
+        &turn_tx,
+        Some(&ledger),
+    )
+    .await;
+
+    // 既有语义不变：仍先上报 Finished（避免 active_turn_id 永久卡住）。
+    let ev = turn_rx
+        .try_recv()
+        .expect("the write-failure teardown must report TurnEvent::Finished");
+    assert!(
+        matches!(ev, TurnEvent::Finished { ref turn_id, .. } if turn_id == TURN_ID),
+        "expected a TurnEvent::Finished for {TURN_ID}"
+    );
+
+    // 写帧失败不是用户取消：盘上的账本条目必须原样保留。
+    let entries = ActiveSessionLedger::new(resident.path()).load_from_disk();
+    assert!(
+        entries.iter().any(|e| e.thread_id == THREAD_ID),
+        "a write-frame failure must preserve the ledger entry for restart auto-resume: {entries:?}"
+    );
+}
