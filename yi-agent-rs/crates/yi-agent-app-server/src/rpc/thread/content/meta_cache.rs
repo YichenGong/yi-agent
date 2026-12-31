@@ -4,8 +4,10 @@
 //! `.meta.json` 并逐个反序列化。多项目多会话时，每次握手/前台刷新都在重复做
 //! 同一批文件读取，而其中绝大多数文件根本没变。
 //!
-//! 为什么按 `(mtime, len)` 而不是靠写路径清缓存：`ThreadStore` 的每一处写 meta
+//! 为什么按文件指纹而不是靠写路径清缓存：`ThreadStore` 的每一处写 meta
 //! 都走 `tempfile + rename` 原子替换，写入必然产生新 inode 与新的 `mtime`。
+//! 指纹还计入 Unix 的 `(dev, ino)`：即使 `mtime` 与字节长度都没变（粗粒度
+//! 时钟下等长字段重写），新 inode 也能让缓存立即失效。
 //! 因此「文件没变 ⇒ 缓存有效」是结构上成立的，不需要在 `rename` / `delete` /
 //! `mark_read` / `set_tag` / `touch` 等十几处写路径手动失效——那种做法漏一处
 //! 就是脏读，且没有任何手段能证明没漏。
@@ -30,22 +32,56 @@ use std::time::SystemTime;
 #[cfg(test)]
 type ScanHook = Box<dyn Fn(&Path) + Send>;
 
+/// 文件指纹：命中缓存的唯一凭据。
+///
+/// 在 Unix 上同时比对 `(mtime, len, dev, ino)`：`write_atomic` 每次 `tempfile +
+/// rename` 必然产生新 inode，即使在粗粒度时钟（如 Linux 4ms/秒级 mtime）下更新
+/// 等长字段（例如 13 位 `last_input_at`），也能零额外 syscall 立即失效缓存。
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileFingerprint {
+    modified: SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileFingerprint {
+    fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
+        let modified = meta.modified().ok()?;
+        let len = meta.len();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Some(Self {
+                modified,
+                len,
+                dev: meta.dev(),
+                ino: meta.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self { modified, len })
+        }
+    }
+}
+
 /// 一个已解析的 meta 及其用于判定的文件指纹。
 ///
 /// `meta` 用 `Arc` 装：扫描前要按目录整体快照一份旧条目，克隆 `Arc` 只是加一次
 /// 引用计数，不必把每条 meta 的字符串都复制一遍。
 #[derive(Clone)]
 struct CachedEntry {
-    /// 写入时的 `mtime`。`None` 的条目永不命中（见模块注释的 fail-safe）。
-    modified: Option<SystemTime>,
-    len: u64,
+    fingerprint: FileFingerprint,
     meta: Arc<ThreadMeta>,
 }
 
 impl CachedEntry {
     /// 指纹相同 ⇒ 磁盘上还是这份内容，缓存条目可直接复用。
     fn same_fingerprint(&self, other: &CachedEntry) -> bool {
-        self.modified == other.modified && self.len == other.len
+        self.fingerprint == other.fingerprint
     }
 }
 
@@ -129,13 +165,15 @@ impl ThreadMetaCache {
                 continue;
             }
             seen.insert(name.clone());
-            // 指纹取不到（stat 失败 / 无 mtime）时 `stats` 为 `None`，本轮该文件
+            // 指纹取不到（stat 失败 / 无 mtime）时 `fingerprint` 为 `None`，本轮该文件
             // 既不命中缓存、也不写入缓存——纯读盘，行为与改造前等价。
-            let stats = entry.metadata().ok().map(|m| (m.modified().ok(), m.len()));
-            if let Some((Some(modified), len)) = stats
+            let fingerprint = entry
+                .metadata()
+                .ok()
+                .and_then(|m| FileFingerprint::from_metadata(&m));
+            if let Some(fp) = fingerprint
                 && let Some(cached) = snapshot.get(&name)
-                && cached.modified == Some(modified)
-                && cached.len == len
+                && cached.fingerprint == fp
             {
                 out.push((*cached.meta).clone());
                 continue;
@@ -148,21 +186,20 @@ impl ThreadMetaCache {
                 .and_then(|text| serde_json::from_str::<ThreadMeta>(&text).ok());
             match parsed {
                 Some(meta) => {
-                    match stats {
+                    match fingerprint {
                         // 只有「下次能用来比对的指纹」齐备时才缓存。
-                        Some((Some(modified), len)) => {
+                        Some(fp) => {
                             updates.insert(
                                 name,
                                 Some(CachedEntry {
-                                    modified: Some(modified),
-                                    len,
+                                    fingerprint: fp,
                                     meta: Arc::new(meta.clone()),
                                 }),
                             );
                         }
                         // 无 mtime / 无 stat：不缓存，并清掉旧条目，避免下次
                         // 拿着这个文件名误命中一份对不上当前文件的旧内容。
-                        _ => {
+                        None => {
                             updates.insert(name, None);
                         }
                     }
@@ -336,8 +373,14 @@ mod tests {
     /// 造一个指纹固定的缓存条目，供合并逻辑的单测使用。
     fn entry(secs: u64, len: u64, id: &str, title: &str) -> CachedEntry {
         CachedEntry {
-            modified: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)),
-            len,
+            fingerprint: FileFingerprint {
+                modified: std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs),
+                len,
+                #[cfg(unix)]
+                dev: 1,
+                #[cfg(unix)]
+                ino: secs,
+            },
             meta: Arc::new(meta(id, 10, title)),
         }
     }
@@ -595,7 +638,7 @@ mod tests {
             Some("newer"),
             "a stale scan must not roll back an entry another scan already refreshed"
         );
-        assert_eq!(cache["x"].len, 20);
+        assert_eq!(cache["x"].fingerprint.len, 20);
     }
 
     /// 合并阶段的并发安全：较早的扫描不能复活一个较新扫描已判定删除的条目。
@@ -649,5 +692,63 @@ mod tests {
 
         cache.evict_dir(dir.path());
         assert_eq!(cache.cached_files(dir.path()), 0);
+    }
+
+    /// 原子替换后即便 `mtime` 与字节长度都与旧文件完全一致，新 inode 也必须
+    /// 使缓存失效并读出更新后的 `last_input_at`（模拟 Linux 粗粒度时钟下同槽
+    /// 写入 13 位毫秒戳：字节数不变、`mtime` 不变）。
+    #[cfg(unix)]
+    #[test]
+    fn atomic_replace_with_same_mtime_and_len_invalidates_cache_via_inode() {
+        use std::fs::FileTimes;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::thread_store::ThreadStore::new(dir.path());
+        let mut m1 = meta("t1", 1_700_000_000_001, "t1");
+        m1.last_input_at = 1_700_000_000_001;
+        store.create(&m1).unwrap();
+
+        let mut m2 = meta("t2", 1_700_000_000_500, "t2");
+        m2.last_input_at = 1_700_000_000_500;
+        store.create(&m2).unwrap();
+
+        let cache = ThreadMetaCache::new();
+        let first = cache.list_dir(store.root()).unwrap();
+        assert_eq!(first[0].thread_id, "t2");
+        assert_eq!(cache.disk_reads(), 2);
+
+        // 记录 t1 旧文件的 mtime 与字节长度。
+        let t1_path = store.root().join("t1.meta.json");
+        let old_stat = std::fs::metadata(&t1_path).unwrap();
+        let old_mtime = old_stat.modified().unwrap();
+        let old_len = old_stat.len();
+
+        // 构造同长度的新 13 位毫秒戳，经原子替换写入新 inode，再强制把 mtime
+        // 设回与旧文件完全一致，模拟 Linux 粗粒度时钟同槽写入。
+        let mut updated = m1.clone();
+        updated.last_input_at = 1_700_000_000_999;
+        let bytes = serde_json::to_vec_pretty(&updated).unwrap();
+        assert_eq!(
+            bytes.len() as u64,
+            old_len,
+            "payload length must stay identical"
+        );
+        let tmp_path = store.root().join("t1.meta.json.tmp.test");
+        std::fs::write(&tmp_path, &bytes).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&tmp_path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(old_mtime))
+            .unwrap();
+        std::fs::rename(&tmp_path, &t1_path).unwrap();
+
+        let second = cache.list_dir(store.root()).unwrap();
+        assert_eq!(
+            second[0].thread_id, "t1",
+            "new inode must invalidate cache even when mtime and len match"
+        );
+        assert_eq!(second[0].last_input_at, 1_700_000_000_999);
+        assert_eq!(cache.disk_reads(), 3, "only t1 should be re-read from disk");
     }
 }
