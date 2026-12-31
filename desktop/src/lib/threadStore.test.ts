@@ -1260,6 +1260,28 @@ describe("persistent mode session state", () => {
   });
 });
 
+describe("seed clears sleeping badge restored from snapshot", () => {
+  it("seed clears sleeping badge when snapshot transitions thread back to idle", () => {
+    const store = new ThreadStore();
+    store.applyNotification({
+      method: "turn/started",
+      params: { thread_id: "t1", turn_id: "turn-1" },
+    });
+    store.applyNotification({
+      method: "turn/sleepStarted",
+      params: { threadId: "t1", turnId: "turn-1", seconds: 60, reason: "waiting" },
+    });
+    expect(store.peek("t1")?.sleeping).not.toBeNull();
+
+    store.forgetPushStatuses();
+    store.seed([summary("t1", "idle")]);
+
+    expect(store.peek("t1")?.status).toBe("idle");
+    expect(store.peek("t1")?.session.turnActive).toBe(false);
+    expect(store.peek("t1")?.sleeping).toBeNull();
+  });
+});
+
 describe("status-driven Session.turnActive sync", () => {
   it("syncs session.turnActive when seeding threads after reconnect", () => {
     const store = new ThreadStore();
