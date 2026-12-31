@@ -241,6 +241,7 @@ pub(crate) async fn handle(
                 state.live_settings,
                 state.live_side_parents,
                 state.live_sessions,
+                Some(state.peer_relay),
                 state.peer_inbox,
                 state.peer_gate,
                 state.persistent_gate,

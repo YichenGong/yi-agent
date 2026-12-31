@@ -333,6 +333,12 @@ pub(crate) struct RuntimeAttachments {
     /// [`crate::feature_gates::constant`] 或自己的闭包（无头单项目驱动固定注入
     /// `constant(false)`）。
     pub(crate) peer_gate: crate::feature_gates::FeatureGate,
+    /// 桌面端中继的反向请求桥（`peerRelay` 握手 + `peer-req-*` 响应路由）。
+    /// `None` = 由 `serve()` 自建一份（进程内唯一）；测试注入同一实例即可在
+    /// 主循环之外主动发起反向请求并断言 `ClientResponse` 的路由（与
+    /// `live_side_parents` 同一注入理由：注入者必须用主循环同一个 `hub` 构造它，
+    /// 否则反向请求帧广播不到真实连接）。
+    pub(crate) peer_relay: Option<std::sync::Arc<crate::peer_messaging::PeerRelayClient>>,
     /// 主会话持久模式总开关。**判定函数**而不是 `bool`，理由同 `peer_gate`：
     /// `initialize` 能力位与 `thread/setPersistentMode` 门控、以及每次 `sleep`
     /// 前的自动退场检查都现读它。

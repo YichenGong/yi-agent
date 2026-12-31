@@ -207,6 +207,11 @@ pub(crate) fn build_runtime_tooling(
     peer_gate: Option<&crate::feature_gates::FeatureGate>,
     // 宿主级活会话表（只读视图），给 `list_sessions` 报实时状态用。
     live_sessions: Option<Arc<crate::live_sessions::LiveSessions>>,
+    // 桌面端中继的反向请求桥（`initialize` 握手写入，进程级唯一一份）。交给
+    // `list_sessions` / `send_to_session`：`Some` 且配置 `enabled` 时，普通会话
+    // 才能汇总其他环境的会话、把消息转发到其他环境（spec §4.2）。`None` = 该
+    // 宿主没有中继（裸装配的测试、无头单项目驱动），行为与改动前逐字一致。
+    peer_relay: Option<Arc<crate::peer_messaging::PeerRelayClient>>,
 ) -> Result<RuntimeTooling, String> {
     // The tools get the root handle itself, not its snapshot: they re-resolve
     // the live socket and this conversation's own root on every call.
@@ -303,18 +308,24 @@ pub(crate) fn build_runtime_tooling(
         let live_gate = peer_gate
             .cloned()
             .unwrap_or_else(|| crate::feature_gates::constant(false));
-        registry.register(Arc::new(crate::peer_messaging::ListSessionsTool::new(
-            thread_id.to_string(),
-            Arc::clone(workspaces),
-            live_sessions.clone(),
-            Arc::clone(&live_gate),
-        )));
-        registry.register(Arc::new(crate::peer_messaging::SendToSessionTool::new(
-            peer_inbox,
-            thread_id.to_string(),
-            session_cwd.to_path_buf(),
-            live_gate,
-        )));
+        registry.register(Arc::new(
+            crate::peer_messaging::ListSessionsTool::with_relay(
+                thread_id.to_string(),
+                Arc::clone(workspaces),
+                live_sessions.clone(),
+                Arc::clone(&live_gate),
+                peer_relay.clone(),
+            ),
+        ));
+        registry.register(Arc::new(
+            crate::peer_messaging::SendToSessionTool::with_relay(
+                peer_inbox,
+                thread_id.to_string(),
+                session_cwd.to_path_buf(),
+                live_gate,
+                peer_relay,
+            ),
+        ));
     }
     // lead_memory 只给组长:普通会话与子 worker 一律看不到(spec §7.5)。判定用
     // 落盘的 `ThreadMeta.role`(唯一权威),不靠标题/名字/cwd 猜——判定函数见

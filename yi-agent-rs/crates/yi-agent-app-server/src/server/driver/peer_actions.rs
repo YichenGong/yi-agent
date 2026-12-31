@@ -58,6 +58,9 @@ pub(crate) struct PeerActionCtx<'a> {
     pub(crate) workspaces: &'a Arc<WorkspaceIndex>,
     pub(crate) live_side_parents: Option<&'a Arc<crate::side_conversation::LiveSideParents>>,
     pub(crate) live_sessions: Option<&'a Arc<crate::live_sessions::LiveSessions>>,
+    /// 桌面端中继。冷启动的目标会话要拿到它，互聊工具才能继续发反向请求
+    /// （spec §4.2）；`None` = 该宿主没有中继。
+    pub(crate) peer_relay: Option<&'a Arc<crate::peer_messaging::PeerRelayClient>>,
     /// 与 `rpc::BuildAgent` 同一份工厂类型（理由见 `LeadActionCtx::build_agent`）。
     pub(crate) build_agent: crate::rpc::BuildAgent<'a>,
     pub(crate) lead_inbox: &'a crate::lead::LeadInbox,
@@ -153,6 +156,7 @@ impl PeerActionCtx<'_> {
             workspaces: self.workspaces,
             live_side_parents: self.live_side_parents,
             live_sessions: self.live_sessions,
+            peer_relay: self.peer_relay,
             build_agent: self.build_agent,
             lead_inbox: self.lead_inbox,
             lead_action_inbox: self.lead_action_inbox,

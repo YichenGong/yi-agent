@@ -320,6 +320,9 @@ pub(crate) async fn attach_delegation_async(
     peer_inbox: &crate::peer_messaging::PeerInbox,
     peer_gate: &crate::feature_gates::FeatureGate,
     live_sessions: Option<&Arc<crate::live_sessions::LiveSessions>>,
+    // 桌面端中继。转交 `build_runtime_tooling`，使普通会话的互聊工具能发反向请求
+    // （spec §4.2）；`None` = 该宿主没有中继，工具只看得见本环境。
+    peer_relay: Option<&Arc<crate::peer_messaging::PeerRelayClient>>,
     // 本 agent 是否由 `defer_tool_setup` 建出（工厂跳过了工具/权限装配）。
     defer_tool_setup: bool,
     built: BuiltAgent,
@@ -362,6 +365,7 @@ pub(crate) async fn attach_delegation_async(
     let peer_inbox_for_task = peer_inbox.clone();
     let peer_gate_for_task = Arc::clone(peer_gate);
     let live_sessions_for_task = live_sessions.cloned();
+    let peer_relay_for_task = peer_relay.cloned();
     let yolo_for_task = built.yolo.clone();
 
     let outcome = tokio::task::spawn_blocking(
@@ -416,6 +420,7 @@ pub(crate) async fn attach_delegation_async(
                 peer_inbox_for_task,
                 Some(&peer_gate_for_task),
                 live_sessions_for_task,
+                peer_relay_for_task,
             ) {
                 Ok(tooling) => Ok((root, tooling)),
                 Err(cause) => {

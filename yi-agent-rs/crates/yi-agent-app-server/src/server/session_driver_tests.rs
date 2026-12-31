@@ -123,6 +123,7 @@ impl Host {
             workspaces: &self.workspaces,
             live_side_parents: None,
             live_sessions: None,
+            peer_relay: None,
             build_agent,
             #[cfg(test)]
             before_prompt_send: None,

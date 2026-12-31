@@ -114,6 +114,9 @@ pub(crate) struct BootAutoResumeCtx<'a, F: ?Sized> {
     pub(crate) workspaces: &'a Arc<WorkspaceIndex>,
     pub(crate) live_side_parents: Option<&'a Arc<crate::side_conversation::LiveSideParents>>,
     pub(crate) live_sessions: Option<&'a Arc<crate::live_sessions::LiveSessions>>,
+    /// 桌面端中继：交给 `ServeLauncher` → `start_thread_core`，使冷启动续跑的
+    /// 会话同样能发互聊反向请求（spec §4.2）。
+    pub(crate) peer_relay: Option<&'a Arc<crate::peer_messaging::PeerRelayClient>>,
     pub(crate) build_agent: &'a F,
     pub(crate) lead_inbox: &'a crate::lead::LeadInbox,
     pub(crate) lead_action_inbox: &'a crate::lead::LeadActionInbox,
@@ -148,6 +151,7 @@ impl<'a, F: ?Sized> BootAutoResumeCtx<'a, F> {
             workspaces: self.workspaces,
             live_side_parents: self.live_side_parents,
             live_sessions: self.live_sessions,
+            peer_relay: self.peer_relay,
             build_agent: self.build_agent,
             lead_inbox: self.lead_inbox,
             lead_action_inbox: self.lead_action_inbox,

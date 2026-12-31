@@ -487,6 +487,8 @@ pub(crate) async fn driver_tick<F>(
     // 必须能被 `/side` 看到；`None` = 宿主无旁问能力。
     live_side_parents: Option<&Arc<crate::side_conversation::LiveSideParents>>,
     live_sessions: Option<&Arc<crate::live_sessions::LiveSessions>>,
+    // 桌面端中继：转发给被驱动会话的装配（互聊工具发反向请求用，spec §4.2）。
+    peer_relay: Option<&Arc<crate::peer_messaging::PeerRelayClient>>,
     // 普通会话互聊的信箱与开关：转交给被驱动会话的装配（与 `lead_gate` 同口径，
     // 每请求现读；单项目宿主传恒关判定）。
     peer_inbox: &crate::peer_messaging::PeerInbox,
@@ -544,6 +546,7 @@ pub(crate) async fn driver_tick<F>(
         lead_gate,
         live_side_parents,
         live_sessions,
+        peer_relay,
         peer_inbox,
         peer_gate,
         persistent_gate,
@@ -590,6 +593,8 @@ pub(crate) async fn driver_tick_for_projects<F>(
     lead_gate: &crate::feature_gates::FeatureGate,
     live_side_parents: Option<&Arc<crate::side_conversation::LiveSideParents>>,
     live_sessions: Option<&Arc<crate::live_sessions::LiveSessions>>,
+    // 桌面端中继：转发给被驱动会话的装配（互聊工具发反向请求用，spec §4.2）。
+    peer_relay: Option<&Arc<crate::peer_messaging::PeerRelayClient>>,
     // 普通会话互聊的信箱与开关：转交给被驱动会话的装配（与 `lead_gate` 同口径，
     // 每请求现读；单项目宿主传恒关判定）。
     peer_inbox: &crate::peer_messaging::PeerInbox,
@@ -646,6 +651,7 @@ pub(crate) async fn driver_tick_for_projects<F>(
         lead_gate,
         live_side_parents,
         live_sessions,
+        peer_relay,
         peer_inbox,
         peer_gate,
         persistent_gate,
@@ -690,6 +696,8 @@ pub(crate) async fn apply_driver_poll_results<F>(
     lead_gate: &crate::feature_gates::FeatureGate,
     live_side_parents: Option<&Arc<crate::side_conversation::LiveSideParents>>,
     live_sessions: Option<&Arc<crate::live_sessions::LiveSessions>>,
+    // 桌面端中继：转发给被驱动会话的装配（互聊工具发反向请求用，spec §4.2）。
+    peer_relay: Option<&Arc<crate::peer_messaging::PeerRelayClient>>,
     peer_inbox: &crate::peer_messaging::PeerInbox,
     peer_gate: &crate::feature_gates::FeatureGate,
     persistent_gate: &crate::feature_gates::FeatureGate,
@@ -748,6 +756,7 @@ pub(crate) async fn apply_driver_poll_results<F>(
             workspaces,
             live_side_parents,
             live_sessions,
+            peer_relay,
             build_agent,
             lead_inbox,
             lead_action_inbox,

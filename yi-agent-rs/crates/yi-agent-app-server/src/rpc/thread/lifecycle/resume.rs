@@ -264,6 +264,7 @@ pub(crate) async fn handle(
                     peer_inbox: state.peer_inbox,
                     peer_gate: state.peer_gate,
                     live_sessions: state.live_sessions,
+                    peer_relay: Some(state.peer_relay),
                     persistent_gate: state.persistent_gate,
                 },
             )

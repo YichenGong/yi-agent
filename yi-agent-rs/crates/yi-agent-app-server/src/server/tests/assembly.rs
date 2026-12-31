@@ -106,6 +106,7 @@ async fn a_git_project_gets_the_delegation_tools() {
         crate::peer_messaging::PeerInbox::new(),
         None,
         None,
+        None, /* peer_relay: 这些夹具不接桌面端中继 */
     )
     .expect("tooling");
     let names = tooling.registry.names();
@@ -201,6 +202,7 @@ fn delegation_tooling_uses_the_threads_live_yolo_switch() {
         crate::peer_messaging::PeerInbox::new(),
         None,
         None,
+        None, /* peer_relay: 这些夹具不接桌面端中继 */
     )
     .expect("tooling");
     let bash = tooling.registry.get("bash").expect("bash is registered");
@@ -269,6 +271,7 @@ async fn the_session_env_reaches_the_bash_child() {
         crate::peer_messaging::PeerInbox::new(),
         None,
         None,
+        None, /* peer_relay: 这些夹具不接桌面端中继 */
     )
     .expect("tooling");
 
@@ -342,6 +345,7 @@ async fn a_non_git_cwd_attaches_in_place_with_the_delegation_tools() {
         crate::peer_messaging::PeerInbox::new(),
         None,
         None,
+        None, /* peer_relay: 这些夹具不接桌面端中继 */
     )
     .expect("tooling");
     let names = tooling.registry.names();
@@ -466,6 +470,7 @@ async fn runtime_tooling_in_a_git_subdirectory_anchors_tools_to_the_subdirectory
         crate::peer_messaging::PeerInbox::new(),
         None,
         None,
+        None, /* peer_relay: 这些夹具不接桌面端中继 */
     )
     .expect("tooling");
 
@@ -558,6 +563,7 @@ async fn runtime_tooling_anchors_on_the_session_workdir_not_the_handle_workspace
         crate::peer_messaging::PeerInbox::new(),
         None,
         None,
+        None, /* peer_relay: 这些夹具不接桌面端中继 */
     )
     .expect("tooling");
 
@@ -684,6 +690,7 @@ async fn two_threads_in_one_cwd_share_the_daemon_but_not_the_root() {
         &crate::peer_messaging::PeerInbox::new(),
         &crate::feature_gates::constant(false),
         None,
+        None, /* peer_relay */
         // 这些用例不涉延迟装配：工厂建完整工具集后再委派覆盖。
         false,
         build_test_agent(
@@ -722,6 +729,7 @@ async fn two_threads_in_one_cwd_share_the_daemon_but_not_the_root() {
         &crate::peer_messaging::PeerInbox::new(),
         &crate::feature_gates::constant(false),
         None,
+        None, /* peer_relay */
         // 这些用例不涉延迟装配：工厂建完整工具集后再委派覆盖。
         false,
         build_test_agent(
@@ -796,6 +804,7 @@ async fn a_read_only_baseline_wins_over_todays_default_sandbox() {
         &crate::peer_messaging::PeerInbox::new(),
         &crate::feature_gates::constant(false),
         None,
+        None, /* peer_relay */
         // 这些用例不涉延迟装配：工厂建完整工具集后再委派覆盖。
         false,
         build_test_agent(
@@ -1349,6 +1358,7 @@ fn delegation_tooling_carries_the_theme_tool() {
         crate::peer_messaging::PeerInbox::new(),
         None,
         None,
+        None, /* peer_relay: 这些夹具不接桌面端中继 */
     )
     .expect("tooling");
     assert!(
@@ -1659,6 +1669,7 @@ async fn deferred_attach_success_ends_with_full_tools_and_real_checker() {
         &crate::peer_messaging::PeerInbox::new(),
         &crate::feature_gates::constant(false),
         None,
+        None, /* peer_relay */
         true,
         built,
     )
@@ -1750,6 +1761,7 @@ async fn deferred_attach_failure_falls_back_to_full_tools() {
         &crate::peer_messaging::PeerInbox::new(),
         &crate::feature_gates::constant(false),
         None,
+        None, /* peer_relay */
         true,
         built,
     )
