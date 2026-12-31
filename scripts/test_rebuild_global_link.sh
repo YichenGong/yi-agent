@@ -35,6 +35,40 @@ else
   bad "rebuild.sh has bash-only syntax; \`sh scripts/rebuild.sh\` fails with a syntax error"
 fi
 
+# --- 用例 0b：禁止 scripts/*.sh 出现无花括号 $VAR 紧跟非 ASCII 字符 -----------
+# macOS 默认 /bin/bash 为 bash 3.2.57，解析无花括号变量名时不识别 UTF-8 多字节
+# 边界：`$VAR（` 或 `$VAR：` 会把首字节（如 0xEF）吞进变量名，在 `set -u` 下直接
+# 报 `VAR: unbound variable`，在 `set +u` 下静默展开为空串与乱码。
+unbraced_non_ascii="$(
+  python3 - "$HERE" <<'PY'
+import os, re, sys
+scripts_dir = sys.argv[1]
+pat = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7f]")
+hits = []
+for fn in sorted(os.listdir(scripts_dir)):
+    if not fn.endswith(".sh"):
+        continue
+    p = os.path.join(scripts_dir, fn)
+    if not os.path.isfile(p):
+        continue
+    with open(p, "r", encoding="utf-8") as f:
+        for i, line in enumerate(f, 1):
+            if line.lstrip().startswith("#"):
+                continue
+            if pat.search(line):
+                hits.append(f"{fn}:{i}: {line.rstrip()}")
+if hits:
+    print("\n".join(hits))
+    sys.exit(1)
+PY
+)"
+if [ $? -eq 0 ]; then
+  ok "scripts/*.sh have no unbraced \$VAR followed by non-ASCII chars"
+else
+  bad "scripts/*.sh have unbraced \$VAR followed by non-ASCII chars (breaks macOS bash 3.2 under set -u):
+$unbraced_non_ascii"
+fi
+
 root="$(mktemp -d "${HERE}/.selftest.XXXXXX")" || { echo "FAIL: mktemp"; exit 1; }
 trap 'rm -rf "$root"' EXIT
 
@@ -65,7 +99,9 @@ load_script() { # load_script <profile>
   # shellcheck source=/dev/null
   . "$SCRIPT"
   PROFILE="$1"
-  set +e +u +o pipefail
+  # 只关 -e（预期失败的用例不能让测试进程静默退出），保留 -u -o pipefail，
+  # 否则 bash 3.2 下的 unbound variable（如 $VAR 紧跟中文标点）会被测试漏掉。
+  set +e
 }
 
 link_target() { readlink "$GLOBAL_BIN" 2>/dev/null || true; }
@@ -433,12 +469,17 @@ fi
 # 11b) reopen_desktop_app_if_killed：KILLED_DESKTOP_APP=1 时后台拉起（open -g）
 rm -f "$open_log"
 KILLED_DESKTOP_APP=1
-( reopen_desktop_app_if_killed ) >/dev/null 2>&1
+reopen_out="$( ( set -euo pipefail; reopen_desktop_app_if_killed ) 2>&1 )"
 expect_exit "reopen: exits 0 when KILLED_DESKTOP_APP=1" 0 $?
 if [ -f "$open_log" ] && [ "$(cat "$open_log")" = "-g $fake_app" ]; then
   ok "reopen: invokes open -g <APP_DEST>"
 else
   bad "reopen: expected '-g $fake_app' in log, got '$(cat "$open_log" 2>/dev/null)'"
+fi
+if [ "$reopen_out" = "已重新打开 -> ${fake_app}（后台启动）" ]; then
+  ok "reopen: prints intact path with fullwidth parens under set -euo pipefail"
+else
+  bad "reopen: unexpected output under set -euo pipefail: '$reopen_out'"
 fi
 
 # 11c) KILLED_DESKTOP_APP=0 时不调用 open

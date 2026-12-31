@@ -481,7 +481,7 @@ reopen_desktop_app_if_killed() {
     return 0
   fi
   if "$OPEN_CMD" -g "$APP_DEST"; then
-    echo "已重新打开 -> $APP_DEST（后台启动）"
+    echo "已重新打开 -> ${APP_DEST}（后台启动）"
   else
     warn "自动重新打开桌面 App 失败，请手动执行：open -g \"$APP_DEST\""
   fi
@@ -707,15 +707,15 @@ cleanup_legacy_kanban() {
     stale="$(stale_manifests_referencing_legacy_bin)"
     if [ -n "$stale" ]; then
       # 清单还指着它 -> 不删。告诉用户要么重启 App（新版会自动改写），要么重装 App。
-      warn "保留 $LEGACY_KANBAN_BIN：以下监督清单仍指向它，删了看板就起不来（重装/升级 App 后由 harness 自动改写清单）："
+      warn "保留 ${LEGACY_KANBAN_BIN}：以下监督清单仍指向它，删了看板就起不来（重装/升级 App 后由 harness 自动改写清单）："
       local m
       while IFS= read -r m; do
         printf '  %s\n' "$m"
       done <<< "$stale"
     elif rm -f "$LEGACY_KANBAN_BIN" 2>/dev/null; then
-      echo "遗留清理 -> $LEGACY_KANBAN_BIN（看板已并入 yi-agent kanban）"
+      echo "遗留清理 -> ${LEGACY_KANBAN_BIN}（看板已并入 yi-agent kanban）"
     else
-      warn "遗留清理失败：$LEGACY_KANBAN_BIN（权限不足？不影响本次构建）"
+      warn "遗留清理失败：${LEGACY_KANBAN_BIN}（权限不足？不影响本次构建）"
     fi
   fi
 
@@ -723,9 +723,9 @@ cleanup_legacy_kanban() {
     if rm -f "$LEGACY_KANBAN_SKILL" 2>/dev/null; then
       # 只在目录空了才删；目录里还有用户自己的东西（备份、草稿）就留着。
       rmdir "$(dirname "$LEGACY_KANBAN_SKILL")" 2>/dev/null || true
-      echo "遗留清理 -> $LEGACY_KANBAN_SKILL（下次启动 yi-agent 时释放内置版到系统层）"
+      echo "遗留清理 -> ${LEGACY_KANBAN_SKILL}（下次启动 yi-agent 时释放内置版到系统层）"
     else
-      warn "遗留清理失败：$LEGACY_KANBAN_SKILL（权限不足？不影响本次构建）"
+      warn "遗留清理失败：${LEGACY_KANBAN_SKILL}（权限不足？不影响本次构建）"
     fi
   fi
 }
