@@ -222,6 +222,63 @@ describe("boardColumns", () => {
       expect(boardColumns(toCards({ cards })).done.map((c) => c.id), label).toEqual(expected);
     }
   });
+
+  it("doing 列稳定排序: running → merging → merge_queued 按队列号升序", () => {
+    const cards = toCards({
+      cards: [
+        { id: "mq-3", state: "merge_queued", merge_queue_position: 3 },
+        { id: "running-a", state: "running" },
+        { id: "mq-1", state: "merge_queued", merge_queue_position: 1 },
+        { id: "merging-x", state: "running", merging: true },
+        { id: "running-b", state: "running" },
+        { id: "mq-2", state: "merge_queued", merge_queue_position: 2 },
+      ],
+    });
+    expect(boardColumns(cards).doing.map((c) => c.id)).toEqual([
+      "running-a",
+      "running-b",
+      "merging-x",
+      "mq-1",
+      "mq-2",
+      "mq-3",
+    ]);
+  });
+
+  it("doing 列: 没有 mergeQueuePosition 的 merge_queued 卡排在有号的之后，保持原始相对顺序", () => {
+    const cards = toCards({
+      cards: [
+        { id: "mq-no-pos-a", state: "merge_queued" },
+        { id: "running-a", state: "running" },
+        { id: "mq-2", state: "merge_queued", merge_queue_position: 2 },
+        { id: "mq-no-pos-b", state: "merge_queued" },
+        { id: "mq-1", state: "merge_queued", merge_queue_position: 1 },
+      ],
+    });
+    expect(boardColumns(cards).doing.map((c) => c.id)).toEqual([
+      "running-a",
+      "mq-1",
+      "mq-2",
+      "mq-no-pos-a",
+      "mq-no-pos-b",
+    ]);
+  });
+
+  it("doing 列排序不影响 queued / needDecision 列的原有顺序", () => {
+    const cards = toCards({
+      cards: [
+        { id: "q-z", state: "queued" },
+        { id: "q-a", state: "queued" },
+        { id: "n-b", state: "awaiting_merge" },
+        { id: "n-a", state: "needs_you" },
+        { id: "done-a", state: "done", terminal_at: "2026-11-29T10:00:00Z" },
+        { id: "done-b", state: "done", terminal_at: "2026-11-29T11:00:00Z" },
+      ],
+    });
+    const columns = boardColumns(cards);
+    expect(columns.queued.map((c) => c.id)).toEqual(["q-z", "q-a"]);
+    expect(columns.needDecision.map((c) => c.id)).toEqual(["n-b", "n-a"]);
+    expect(columns.done.map((c) => c.id)).toEqual(["done-b", "done-a"]);
+  });
 });
 
 describe("visibleDoneCards", () => {

@@ -8,10 +8,12 @@
  * `done`。放进 `done` 会让人误以为完成了而漏掉，放进 `doing` 最坏只是「看着
  * 还在跑」。
  *
- * 列内排序：`queued` / `doing` / `needDecision` 保持看板给的顺序（那是 FIFO
- * 顺序）；只有 `done` 列按**最新完成在前**重排——排序键取 `terminalAt ??
- * enqueuedAt`，两者皆无（旧 daemon）时按传入顺序倒序兜底。`done` 列只留最新
- * {@link DONE_COLLAPSED_LIMIT} 张可见，详见 {@link visibleDoneCards}。
+ * 列内排序：`queued` / `needDecision` 保持看板给的顺序（那是 FIFO 顺序）。
+ * `doing` 分三档稳定排序：普通执行中 → `merging` 合并中 → `merge_queued`
+ * 按队列号升序（无号排在有号之后，保持原相对顺序）。只有 `done` 列按**最新
+ * 完成在前**重排——排序键取 `terminalAt ?? enqueuedAt`，两者皆无（旧 daemon）
+ * 时按传入顺序倒序兜底。`done` 列只留最新 {@link DONE_COLLAPSED_LIMIT} 张可见，
+ * 详见 {@link visibleDoneCards}。
  */
 
 import { t } from "./i18n";
@@ -426,9 +428,22 @@ function doneTimestampMs(card: KanbanCard): number | null {
   return parseTimestampMs(card.terminalAt) ?? parseTimestampMs(card.enqueuedAt);
 }
 
+/** `doing` 列的三档：0 普通执行中、1 合并中、2 合并队列等待。 */
+function doingSortBucket(card: KanbanCard): 0 | 1 | 2 {
+  if (card.merging) return 1;
+  if (card.state === "merge_queued") return 2;
+  return 0;
+}
+
 /**
- * 按列分组。`queued` / `doing` / `needDecision` 保持传入顺序（看板给的顺序
- * 就是 FIFO 顺序）；`done` 列按最新完成在前重排。
+ * 按列分组。`queued` / `needDecision` 保持传入顺序（看板给的顺序就是 FIFO
+ * 顺序）；`doing` 按 {@link doingSortBucket} 分档稳定排序，队列档内按
+ * `mergeQueuePosition` 升序；`done` 列按最新完成在前重排。
+ *
+ * `doing` 的档内规则：
+ * - 普通执行中 / 合并中：保持传入相对顺序；
+ * - 合并队列：有号按号升序，都有号相等或无号时保持传入相对顺序；
+ *   有号的排在没号的之前（没号的通常来自旧 daemon，位置未知）。
  *
  * `done` 的降序规则：
  * - 两边都有时间戳且不等：毫秒数大的在前；
@@ -466,6 +481,24 @@ export function boardColumns(
     return right.index - left.index;
   });
   columns.done = doneIndexed.map((item) => item.card);
+
+  const doingIndexed = columns.doing.map((card, index) => ({
+    card,
+    index,
+    bucket: doingSortBucket(card),
+  }));
+  doingIndexed.sort((left, right) => {
+    if (left.bucket !== right.bucket) return left.bucket - right.bucket;
+    if (left.bucket === 2) {
+      const lp = left.card.mergeQueuePosition ?? null;
+      const rp = right.card.mergeQueuePosition ?? null;
+      if (lp !== null && rp !== null && lp !== rp) return lp - rp;
+      if (lp !== null && rp === null) return -1;
+      if (lp === null && rp !== null) return 1;
+    }
+    return left.index - right.index;
+  });
+  columns.doing = doingIndexed.map((item) => item.card);
   return columns;
 }
 
