@@ -183,6 +183,7 @@ beforeEach(() => {
   h.resizes.length = 0;
   h.reconcile.calls = 0;
   h.state.model = EMPTY;
+  h.state.screen = { hasNotch: false, notchWidth: 0, notchHeight: 0, screenWidth: 1512 };
   document.body.innerHTML = '<div id="root"></div>';
   vi.stubGlobal("ResizeObserver", FakeResizeObserver);
   intervalSpy = vi.spyOn(globalThis, "setInterval");
@@ -327,5 +328,78 @@ describe("island ResizeObserver rAF coalescing", () => {
 
     flushFrame();
     expect(h.resizes).toEqual([]);
+  });
+});
+
+describe("island screen change handling", () => {
+  it("resizes from no-notch compact width to notch compact width when HDMI disconnects", async () => {
+    h.state.model = runningModel;
+    h.state.screen = {
+      hasNotch: false,
+      notchWidth: 0,
+      notchHeight: 0,
+      screenWidth: 2560,
+    };
+    stubRootHeight(290);
+
+    await mountIsland();
+    expect(h.resizes[h.resizes.length - 1]).toEqual({ width: 220, height: 290 });
+
+    // 模拟拔掉 HDMI：主屏切回 MacBook Pro 14" 刘海屏（1512, notchWidth=180, notchHeight=38）
+    await emit("island://screen", {
+      hasNotch: true,
+      notchWidth: 180,
+      notchHeight: 38,
+      screenWidth: 1512,
+    });
+    await flushMicrotasks();
+
+    // 有刘海收起宽 = notchWidth(180) + 2*wing(84) + 2*ear(10) = 368
+    expect(h.resizes[h.resizes.length - 1]).toEqual({ width: 368, height: 290 });
+  });
+
+  it("still reports island_resize on screen change even when width and height are unchanged", async () => {
+    h.state.model = runningModel;
+    h.state.screen = {
+      hasNotch: false,
+      notchWidth: 0,
+      notchHeight: 0,
+      screenWidth: 2560,
+    };
+    stubRootHeight(295);
+
+    await mountIsland();
+    const countBefore = h.resizes.length;
+    expect(h.resizes[h.resizes.length - 1]).toEqual({ width: 220, height: 295 });
+
+    // 从 2560 无刘海屏切到 1440 无刘海屏：宽高仍是 220x295，但必须重报以触发重定位
+    await emit("island://screen", {
+      hasNotch: false,
+      notchWidth: 0,
+      notchHeight: 0,
+      screenWidth: 1440,
+    });
+    await flushMicrotasks();
+
+    expect(h.resizes.length).toBeGreaterThan(countBefore);
+    expect(h.resizes[h.resizes.length - 1]).toEqual({ width: 220, height: 295 });
+  });
+
+  it("does not emit redundant 0x0 resize when screen changes while hidden", async () => {
+    h.state.model = EMPTY;
+    stubRootHeight(0);
+
+    await mountIsland();
+    const countBefore = h.resizes.length;
+
+    await emit("island://screen", {
+      hasNotch: true,
+      notchWidth: 180,
+      notchHeight: 38,
+      screenWidth: 1512,
+    });
+    await flushMicrotasks();
+
+    expect(h.resizes.length).toBe(countBefore);
   });
 });
