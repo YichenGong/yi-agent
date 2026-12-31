@@ -12,11 +12,11 @@
  *
  *   div.app-shell         flex h-screen flex-col bg-surface text-fg
  *     div                 flex min-h-0 flex-1 flex-row
- *       div.app-main      relative flex min-w-0 flex-1 flex-col
+ *       div.app-main      @container/main relative flex min-w-0 flex-1 flex-col
  *         div.app-titlebar relative flex h-9 shrink-0 items-center justify-end px-3
  *         div             relative flex min-h-0 min-w-0 flex-1 flex-col   (chat state)
  *           ChatView
- *           div[key=composer]      w-full px-4
+ *           div[key=composer]      w-full px-2.5 @[520px]/main:px-4
  *             div[data-composer-inner]  mx-auto w-full max-w-3xl
  *               MessageInput variant="chat"
  *
@@ -24,7 +24,8 @@
  * and `[data-testid="composer-card"]` (inside `MessageInput`) resolve to the same
  * left/right edges. That only holds if the two gutters sit on mirrored layers, which is
  * exactly what this fixture reproduces without the sidebar: the transcript scroller
- * supplies `px-4` and the composer's outer wrapper supplies `px-4`.
+ * supplies `px-2.5 @[520px]/main:px-4` and the composer's outer wrapper supplies the
+ * same responsive gutter.
  *
  * The fixture deliberately sets no width on anything between the viewport and the
  * components, so the check can drive width through the viewport alone.
@@ -217,7 +218,7 @@ function Fixture() {
             style={{ width: leftSidebarWidth }}
           />
         )}
-        <div className="app-main relative flex min-w-0 flex-1 flex-col">
+        <div className="app-main @container/main relative flex min-w-0 flex-1 flex-col">
           {/* Transparent desktop drag strip: part of the real shell geometry. */}
           <div
             data-main-topbar=""
@@ -228,7 +229,7 @@ function Fixture() {
             <ChatView items={ITEMS} threadId="alignment-fixture" call={inertImageCall} />
             {/* Two-layer composer stack, verbatim from App.tsx. The outer layer owns
                 the horizontal gutter; the inner layer owns the centered max width. */}
-            <div key="composer" className="w-full px-4">
+            <div key="composer" className="w-full px-2.5 @[520px]/main:px-4">
               <div data-composer-inner="" className="mx-auto w-full max-w-3xl">
                 <MessageInput
                   variant="chat"

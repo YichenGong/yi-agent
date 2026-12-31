@@ -59,7 +59,7 @@ const VIEWPORTS = [
     centered: true,
     overflow: true,
   },
-  { name: "narrow", width: 420, height: 800, contentWidth: 420 - 32, centered: false, overflow: false },
+  { name: "narrow", width: 420, height: 800, contentWidth: 420 - 20, centered: false, overflow: false },
 ];
 
 // Reads both horizontal edges of the three elements this check cares about, plus
@@ -218,27 +218,28 @@ try {
         `PASS ${viewport.name} centering: slack ${leftSlack} on each side`,
       );
     } else {
-      // Narrow: the cap never bites, so the width is exactly `100% - 32px`. The gutter
-      // is then measurable on its own: it must be exactly 16px per side, which pins it
-      // to the scroller. If the padding ever drifts back inside the column, the card
-      // and the content disagree by 32px and this is the assertion that catches it.
+      // Narrow: the cap never bites, so the width is exactly `100% - 20px`. The gutter
+      // is then measurable on its own: it must be exactly 10px per side (`px-2.5`, the
+      // `@container/main` < 520px compact gutter), which pins it to the scroller. If the
+      // padding ever drifts back inside the column, the card and the content disagree by
+      // 20px and this is the assertion that catches it.
       assert.equal(
         content.left - scroller.left,
-        16,
-        `${viewport.name}: the 16px gutter must sit on [data-transcript-scroller], got ${content.left - scroller.left}px`,
+        10,
+        `${viewport.name}: the 10px gutter must sit on [data-transcript-scroller], got ${content.left - scroller.left}px`,
       );
       assert.equal(
         content.left,
-        16,
-        `${viewport.name}: content left must be 16px from the viewport edge, got ${content.left}`,
+        10,
+        `${viewport.name}: content left must be 10px from the viewport edge, got ${content.left}`,
       );
       assert.equal(
         content.right,
-        viewport.width - 16,
-        `${viewport.name}: content right must be 16px inside the viewport edge, got ${content.right}`,
+        viewport.width - 10,
+        `${viewport.name}: content right must be 10px inside the viewport edge, got ${content.right}`,
       );
       console.log(
-        `PASS ${viewport.name} gutter: 16px on each side (content ${content.left}..${content.right})`,
+        `PASS ${viewport.name} gutter: 10px on each side (content ${content.left}..${content.right})`,
       );
     }
   }

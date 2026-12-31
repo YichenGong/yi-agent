@@ -1607,9 +1607,16 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                       </div>
                     </>
                   )}
+                  {/* 输入卡的横向 gutter 必须与转录滚动容器镜像（见 ChatView 的
+                      `px-2.5 @[520px]/main:px-4`）：窄主区收紧到 10px、宽主区恢复 16px，
+                      否则窄主列下正文列与输入卡左右缘会错开 6px。 */}
                   <div
                     key="composer"
-                    className={isHomeEmpty ? "mb-auto w-full max-w-3xl shrink-0" : "w-full px-4"}
+                    className={
+                      isHomeEmpty
+                        ? "mb-auto w-full max-w-3xl shrink-0"
+                        : "w-full px-2.5 @[520px]/main:px-4"
+                    }
                   >
                     <div
                       data-composer-inner=""
