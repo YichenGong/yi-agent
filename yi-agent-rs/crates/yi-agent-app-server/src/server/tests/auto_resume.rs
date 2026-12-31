@@ -1427,3 +1427,248 @@ async fn boot_auto_resume_retries_transient_busy_thread_lock() {
 
     h.shutdown().await;
 }
+
+/// 客户端输入流关闭（桌面壳被杀 / 崩溃）触发的 `serve()` EOF 关停会走真实的
+/// `teardown_threads` 路径中断在途 turn。账本必须在收尾前冻结，使
+/// `persist_and_finish_turn` 的移除成为 no-op：该会话仍留在 `active-sessions.json`
+/// 中，重启后照常被自动续跑。
+#[tokio::test(flavor = "multi_thread")]
+async fn eof_teardown_preserves_running_session_for_restart_resume() {
+    const USER_TEXT: &str = "turn still running when the client pipe closes";
+    let dir = tempfile::TempDir::new().unwrap();
+    let workdir = dir.path().to_path_buf();
+
+    // Server 1: 首次 provider 调用被 0 许可信号量挡住，让 turn 在客户端断开时
+    // 仍处于运行中（账本条目是 Running）。
+    let blocked_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let provider1 = Arc::new(AutoResumeProvider {
+        hold_first_call: Some(Arc::clone(&blocked_gate)),
+        ..Default::default()
+    });
+    let mut h1 = Harness::with_boot_auto_resume(
+        auto_resume_cfg(&workdir),
+        provider_factory(Arc::clone(&provider1)),
+        crate::auto_resume_gate::constant(true),
+        false,
+        |_resident_dir, _workdir| {},
+    )
+    .await;
+    let init = initialize_response(&mut h1).await;
+    assert!(
+        init.get("result").is_some(),
+        "initialize must succeed: {init}"
+    );
+
+    let start = rpc(&mut h1, 2, "thread/start", json!({})).await;
+    let tid = start["result"]["thread_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("thread/start must return a thread_id: {start}"))
+        .to_string();
+    let turn = rpc(
+        &mut h1,
+        3,
+        "turn/start",
+        json!({
+            "threadId": tid,
+            "input": [{ "type": "text", "text": USER_TEXT }]
+        }),
+    )
+    .await;
+    assert!(
+        turn.get("error").is_none(),
+        "turn/start must succeed: {turn}"
+    );
+
+    let resident1 = h1.resident_dir.path().to_path_buf();
+    wait_until(
+        || {
+            provider1.call_count() >= 1
+                && ledger_entries(&resident1)
+                    .iter()
+                    .any(|e| e.thread_id == tid && e.status == LedgerSessionStatus::Running)
+        },
+        "the held first turn to record a Running ledger entry",
+    )
+    .await;
+
+    // 关闭客户端写入端 = 真实 stdio EOF：主循环退出 → 冻结账本 → `teardown_threads`
+    // 取消在途 turn 并等它发出 `TurnEvent::Finished`。
+    let Harness {
+        client_w,
+        handle,
+        resident_dir,
+        ..
+    } = h1;
+    drop(client_w);
+    let res = tokio::time::timeout(EVENT_WAIT, handle)
+        .await
+        .expect("server must shut down within the timeout")
+        .expect("server task must not panic");
+    assert!(res.is_ok(), "serve() must return Ok on client EOF: {res:?}");
+
+    // TempDir 仍活着：直接在盘上读 `serve()` 返回后的账本。
+    let resident1 = resident_dir.path().to_path_buf();
+    let entries = ledger_entries(&resident1);
+    assert!(
+        entries.iter().any(|e| e.thread_id == tid),
+        "teardown must preserve the running session's ledger entry for restart auto-resume: {entries:?}"
+    );
+    let ledger_bytes =
+        std::fs::read(resident1.join(crate::active_session_ledger::LEDGER_FILE_NAME))
+            .expect("server 1 must still have the active-session ledger on disk");
+    drop(resident_dir);
+
+    // Server 2: 同一个 workdir + 关停后留下的账本字节，重启自动续跑必须找回该会话。
+    let provider2 = Arc::new(AutoResumeProvider::new());
+    let mut h2 = Harness::with_boot_auto_resume(
+        auto_resume_cfg(&workdir),
+        provider_factory(Arc::clone(&provider2)),
+        crate::auto_resume_gate::constant(true),
+        false,
+        move |resident_dir, _workdir| {
+            std::fs::write(
+                resident_dir.join(crate::active_session_ledger::LEDGER_FILE_NAME),
+                &ledger_bytes,
+            )
+            .unwrap();
+        },
+    )
+    .await;
+    let init = initialize_response(&mut h2).await;
+    assert!(
+        init.get("result").is_some(),
+        "initialize must succeed: {init}"
+    );
+
+    let resident2 = h2.resident_dir.path().to_path_buf();
+    let recovery_workdir = h2.workdir.clone();
+    wait_until(
+        || {
+            provider2.saw_exact_user_text(NORMAL_RECOVERY_PROMPT)
+                && ledger_entries(&resident2).is_empty()
+                && transcript_has(&recovery_workdir, &tid, "ok")
+        },
+        "boot auto-resume to recover the session preserved by the EOF teardown",
+    )
+    .await;
+
+    assert!(
+        provider2.saw_exact_user_text(NORMAL_RECOVERY_PROMPT),
+        "the recovered turn must receive the exact normal recovery prompt; calls={:?}",
+        provider2.calls()
+    );
+    assert!(
+        ledger_entries(&resident2).is_empty(),
+        "the ledger entry must be cleared after the recovered turn completes"
+    );
+    assert!(
+        transcript_has(&recovery_workdir, &tid, "ok"),
+        "the recovered turn's assistant output must be persisted"
+    );
+
+    h2.shutdown().await;
+}
+
+/// 反向保证：正常运行时用户主动发起的 `turn/interrupt` 仍须移除账本条目——冻结
+/// 只发生在进程关停收尾，不能让「用户取消的 turn」变成重启续跑目标。
+#[tokio::test(flavor = "multi_thread")]
+async fn explicit_turn_interrupt_still_removes_ledger_entry() {
+    const USER_TEXT: &str = "turn cancelled by an explicit turn/interrupt";
+    let dir = tempfile::TempDir::new().unwrap();
+    let workdir = dir.path().to_path_buf();
+
+    // 首次 provider 调用被 0 许可信号量挡住，让 turn 停在运行中以便在取消前
+    // 观察到账本条目。
+    let blocked_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let provider = Arc::new(AutoResumeProvider {
+        hold_first_call: Some(Arc::clone(&blocked_gate)),
+        ..Default::default()
+    });
+    let mut h = Harness::with_boot_auto_resume(
+        auto_resume_cfg(&workdir),
+        provider_factory(Arc::clone(&provider)),
+        crate::auto_resume_gate::constant(true),
+        false,
+        |_resident_dir, _workdir| {},
+    )
+    .await;
+    let init = initialize_response(&mut h).await;
+    assert!(
+        init.get("result").is_some(),
+        "initialize must succeed: {init}"
+    );
+
+    let start = rpc(&mut h, 2, "thread/start", json!({})).await;
+    let tid = start["result"]["thread_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("thread/start must return a thread_id: {start}"))
+        .to_string();
+    let turn = rpc(
+        &mut h,
+        3,
+        "turn/start",
+        json!({
+            "threadId": tid,
+            "input": [{ "type": "text", "text": USER_TEXT }]
+        }),
+    )
+    .await;
+    assert!(
+        turn.get("error").is_none(),
+        "turn/start must succeed: {turn}"
+    );
+
+    let resident = h.resident_dir.path().to_path_buf();
+    wait_until(
+        || {
+            provider.call_count() >= 1
+                && ledger_entries(&resident).iter().any(|e| e.thread_id == tid)
+        },
+        "the blocked turn to record its ledger entry",
+    )
+    .await;
+
+    h.send(&format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"turn/interrupt","params":{{"threadId":"{tid}"}}}}"#
+    ))
+    .await;
+    let completed = h.read_until_turn_completed().await;
+    assert_eq!(
+        completed["params"]["status"],
+        json!("interrupted"),
+        "turn/interrupt must end the turn as interrupted: {completed}"
+    );
+
+    // `turn/completed` 广播早于 `persist_and_finish_turn` 的账本移除，故轮询等它落定。
+    wait_until(
+        || !ledger_entries(&resident).iter().any(|e| e.thread_id == tid),
+        "the interrupted turn to remove its ledger entry",
+    )
+    .await;
+    assert!(
+        !ledger_entries(&resident).iter().any(|e| e.thread_id == tid),
+        "an explicit turn/interrupt must remove the ledger entry: {:?}",
+        ledger_entries(&resident)
+    );
+
+    // 随后的 EOF 收尾也不得让已移除的条目复活（账本条目已不存在，与冻结无关）。
+    let Harness {
+        client_w,
+        handle,
+        resident_dir,
+        ..
+    } = h;
+    drop(client_w);
+    let res = tokio::time::timeout(EVENT_WAIT, handle)
+        .await
+        .expect("server must shut down within the timeout")
+        .expect("server task must not panic");
+    assert!(res.is_ok(), "serve() must return Ok on client EOF: {res:?}");
+    assert!(
+        !ledger_entries(resident_dir.path())
+            .iter()
+            .any(|e| e.thread_id == tid),
+        "the removed entry must not come back after serve() teardown: {:?}",
+        ledger_entries(resident_dir.path())
+    );
+}

@@ -1434,10 +1434,9 @@ impl ThreadDriver {
                                         if let Err(e) = store.clear_partial(thread_id) {
                                             eprintln!("[app-server] failed to clear turn checkpoint ({thread_id}): {e}");
                                         }
-                                        // 本轮已被放弃：账本条目一并移除，避免重启后被误续跑。
-                                        if let Some(ledger) = active_ledger.as_ref() {
-                                            ledger.remove(thread_id);
-                                        }
+                                        // 写帧失败只说明**本地输出通道**断了（桌面壳被杀
+                                        // 或崩溃），不是用户主动取消：保留账本条目，
+                                        // 供重启后自动续跑。
                                         return DriveFlow::Exit;
                                     }
                                 }
@@ -1514,10 +1513,8 @@ impl ThreadDriver {
                                 "[app-server] failed to clear turn checkpoint ({thread_id}): {e}"
                             );
                         }
-                        // 本轮已被放弃：账本条目一并移除，避免重启后被误续跑。
-                        if let Some(ledger) = active_ledger.as_ref() {
-                            ledger.remove(thread_id);
-                        }
+                        // 写帧失败只说明**本地输出通道**断了（桌面壳被杀或崩溃），
+                        // 不是用户取消；保留账本条目供重启后自动续跑。
                         return DriveFlow::Exit;
                     }
                 }

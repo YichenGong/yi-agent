@@ -1488,6 +1488,11 @@ where
     }
     .await;
 
+    // 进程即将退出：在 `teardown_threads` 主动取消在途 turn 之前冻结账本，
+    // 避免 `persist_and_finish_turn` 把因关停被打断的运行中会话从
+    // `active-sessions.json` 中误删，导致重启后无法自动续跑。
+    active_ledger.freeze_for_teardown();
+
     // 显式释放断言，再拆项目 root。
     //
     // 顺序有讲究：`detach()` 会停掉本进程起的 daemon，那是「本进程还在干活」的
