@@ -436,7 +436,7 @@ export function TurnMilestoneRail({
     return null;
   }
 
-  const railLeftPx = Math.max(8, Math.min(Math.floor(leftSlack / 2) - 10, leftSlack - 28));
+  const railLeftPx = Math.max(4, Math.min(Math.floor((leftSlack - 36) / 2), leftSlack - 36));
 
   return (
     <div

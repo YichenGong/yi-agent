@@ -75,4 +75,25 @@ describe("SearchBar", () => {
       true,
     );
   });
+
+  it("renders in document flow without absolute positioning and lets the input shrink", () => {
+    setup();
+    const container = screen.getByRole("search");
+    const containerClasses = container.className.split(/\s+/).filter(Boolean);
+    expect(containerClasses).not.toContain("absolute");
+    expect(containerClasses).toEqual(
+      expect.arrayContaining(["flex", "w-full", "shrink-0", "justify-end"]),
+    );
+
+    const input = screen.getByRole("searchbox");
+    const inputClasses = input.className.split(/\s+/).filter(Boolean);
+    expect(inputClasses).toContain("min-w-0");
+    expect(inputClasses).toContain("flex-1");
+    expect(inputClasses).not.toContain("w-40");
+
+    const controls = input.parentElement as HTMLElement;
+    expect(controls.className.split(/\s+/).filter(Boolean)).toEqual(
+      expect.arrayContaining(["flex", "w-full", "max-w-sm", "min-w-0", "items-center", "gap-2"]),
+    );
+  });
 });

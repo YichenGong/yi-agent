@@ -46,58 +46,62 @@ export function SearchBar({
     <div
       role="search"
       aria-label={t("search.aria")}
-      className="absolute right-3 top-3 z-20 flex items-center gap-2 rounded-md border border-line-strong bg-panel px-2 py-1 shadow-lg"
+      className="flex w-full shrink-0 items-center justify-end border-b border-line bg-panel px-3 py-1.5"
     >
-      <input
-        ref={inputRef}
-        type="search"
-        role="searchbox"
-        aria-label={t("search.inputAria")}
-        value={value}
-        placeholder={t("search.placeholder")}
-        onChange={(e) => onChange(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key !== "Enter") return;
-          // IME 确认键（中文输入法回车上屏）不是导航。
-          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-          e.preventDefault();
-          if (e.shiftKey) onPrev();
-          else onNext();
-        }}
-        className="w-40 bg-transparent text-sm text-fg outline-none placeholder:text-fg-subtle"
-      />
-      <span
-        aria-live="polite"
-        className={hasHits ? "shrink-0 text-xs text-fg-muted" : "shrink-0 text-xs text-amber-400"}
-      >
-        {hasHits ? `${active + 1}/${total}` : value.trim() === "" ? "" : t("search.noResults")}
-      </span>
-      <button
-        type="button"
-        aria-label={t("search.prev")}
-        disabled={!hasHits}
-        onClick={onPrev}
-        className="rounded px-1 text-fg-muted hover:text-fg disabled:opacity-40"
-      >
-        ↑
-      </button>
-      <button
-        type="button"
-        aria-label={t("search.next")}
-        disabled={!hasHits}
-        onClick={onNext}
-        className="rounded px-1 text-fg-muted hover:text-fg disabled:opacity-40"
-      >
-        ↓
-      </button>
-      <button
-        type="button"
-        aria-label={t("search.close")}
-        onClick={onClose}
-        className="rounded px-1 text-fg-muted hover:text-fg"
-      >
-        ✕
-      </button>
+      <div className="flex w-full max-w-sm min-w-0 items-center gap-2 rounded-md border border-line-strong bg-surface px-2 py-1">
+        <input
+          ref={inputRef}
+          type="search"
+          role="searchbox"
+          aria-label={t("search.inputAria")}
+          value={value}
+          placeholder={t("search.placeholder")}
+          onChange={(e) => onChange(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key !== "Enter") return;
+            // IME 确认键（中文输入法回车上屏）不是导航。
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+            e.preventDefault();
+            if (e.shiftKey) onPrev();
+            else onNext();
+          }}
+          className="min-w-0 flex-1 bg-transparent text-sm text-fg outline-none placeholder:text-fg-subtle"
+        />
+        <span
+          aria-live="polite"
+          className={
+            hasHits ? "shrink-0 text-xs text-fg-muted" : "shrink-0 text-xs text-amber-400"
+          }
+        >
+          {hasHits ? `${active + 1}/${total}` : value.trim() === "" ? "" : t("search.noResults")}
+        </span>
+        <button
+          type="button"
+          aria-label={t("search.prev")}
+          disabled={!hasHits}
+          onClick={onPrev}
+          className="rounded px-1 text-fg-muted hover:text-fg disabled:opacity-40"
+        >
+          ↑
+        </button>
+        <button
+          type="button"
+          aria-label={t("search.next")}
+          disabled={!hasHits}
+          onClick={onNext}
+          className="rounded px-1 text-fg-muted hover:text-fg disabled:opacity-40"
+        >
+          ↓
+        </button>
+        <button
+          type="button"
+          aria-label={t("search.close")}
+          onClick={onClose}
+          className="rounded px-1 text-fg-muted hover:text-fg"
+        >
+          ✕
+        </button>
+      </div>
     </div>
   );
 }

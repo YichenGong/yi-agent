@@ -1377,6 +1377,15 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                           onBack={() => sideSessionRef.current.closeSide("back")}
                         />
                       )}
+                      {/*
+                       会话内搜索只覆盖**父**的转录：旁支正文不在搜索索引里
+                       （不进 ThreadStore/搜索/未读/排序，spec §5.1）。在旁支里
+                       还显示一条父的搜索栏会让用户以为在搜旁支。
+
+                       放在转录 scroller **之上**的文档流里（不是 absolute 浮在
+                       正文上），窄主区下不会遮住消息文字。
+                      */}
+                      {searchBar}
                       <ErrorBoundary
                         // 切会话必须清掉错误位，否则切到好会话仍是错误页。
                         // 用 resetKey 而不是 key：key 会连 ChatView 一起重挂，
@@ -1554,12 +1563,6 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                           }}
                         </ThreadContentBoundary>
                       )}
-                      {/*
-                       会话内搜索只覆盖**父**的转录：旁支正文不在搜索索引里
-                       （不进 ThreadStore/搜索/未读/排序，spec §5.1）。在旁支里
-                       还显示一条父的搜索栏会让用户以为在搜旁支。
-                      */}
-                      {searchBar}
                       {/*
                        父审批的**操作 UI 只在父视图**（spec §4.1）。旁支里显示它
                        会让一次批准落到错误的线程上——approval id 属于父会话。

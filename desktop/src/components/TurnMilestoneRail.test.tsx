@@ -429,20 +429,39 @@ describe("TurnMilestoneRail", () => {
     expect(rail.className.split(" ")).toEqual(
       expect.arrayContaining(["pointer-events-auto", "max-h-[65%]"]),
     );
-    // leftSlack 100 → min(floor(50) - 10, 72) = 40
-    expect(outer.style.paddingLeft).toBe("40px");
+    // leftSlack 100 → min(floor((100 - 36) / 2), 64) = 32
+    expect(outer.style.paddingLeft).toBe("32px");
 
     rerender(<TurnMilestoneRail {...props} leftSlackOverride={MIN_RAIL_SLACK_PX} />);
     expect(
       (container.querySelector("[data-turn-milestone-rail]")!.parentElement as HTMLElement).style
         .paddingLeft,
-    ).toBe("14px");
+    ).toBe("6px");
 
     rerender(<TurnMilestoneRail {...props} leftSlackOverride={300} />);
     expect(
       (container.querySelector("[data-turn-milestone-rail]")!.parentElement as HTMLElement).style
         .paddingLeft,
-    ).toBe("140px");
+    ).toBe("132px");
+  });
+
+  it("keeps the rail inside the left slack at the minimum threshold so it never intrudes into content", () => {
+    const scrollerRef = { current: null };
+    const { container } = render(
+      <TurnMilestoneRail
+        milestones={makeMilestones(2)}
+        scrollerRef={scrollerRef}
+        isMobile={false}
+        onJump={vi.fn()}
+        leftSlackOverride={MIN_RAIL_SLACK_PX}
+      />,
+    );
+    const rail = container.querySelector<HTMLElement>("[data-turn-milestone-rail]")!;
+    const outer = rail.parentElement as HTMLElement;
+    const railLeft = Number.parseFloat(outer.style.paddingLeft);
+    expect(railLeft).toBeGreaterThanOrEqual(0);
+    // 轨道本体约 36px 宽，left + 36 不得越过 leftSlack 进入正文列。
+    expect(railLeft + 36).toBeLessThanOrEqual(MIN_RAIL_SLACK_PX);
   });
 
   it("measures the left slack from the transcript content via ResizeObserver and window resize", () => {
@@ -471,8 +490,8 @@ describe("TurnMilestoneRail", () => {
     const { container, unmount } = render(<RailHarness milestones={makeMilestones(2)} />);
     const rail = container.querySelector<HTMLElement>("[data-turn-milestone-rail]");
     expect(rail).toBeTruthy();
-    // 140 - 20 = 120 → min(floor(60) - 10, 92) = 50
-    expect((rail!.parentElement as HTMLElement).style.paddingLeft).toBe("50px");
+    // 140 - 20 = 120 → min(floor((120 - 36) / 2), 84) = 42
+    expect((rail!.parentElement as HTMLElement).style.paddingLeft).toBe("42px");
     expect(observed).toContain(container.querySelector("[data-transcript-scroller]"));
     expect(observed).toContain(container.querySelector("[data-transcript-content]"));
 
@@ -686,8 +705,8 @@ describe("TurnMilestoneRail", () => {
     frames.flush();
     const rail = container.querySelector<HTMLElement>("[data-turn-milestone-rail]");
     expect(rail).toBeTruthy();
-    // 140 - 20 = 120 → min(floor(60) - 10, 92) = 50
-    expect((rail!.parentElement as HTMLElement).style.paddingLeft).toBe("50px");
+    // 140 - 20 = 120 → min(floor((120 - 36) / 2), 84) = 42
+    expect((rail!.parentElement as HTMLElement).style.paddingLeft).toBe("42px");
     expect(observed).toContain(scroller);
     expect(observed).toContain(scroller.querySelector("[data-transcript-content]"));
 
