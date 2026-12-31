@@ -66,6 +66,14 @@ vi.mock("./lib/rpc", () => ({
     onStatus() {
       return () => {};
     }
+    /** 与真实 `RpcClient` 同形：跨环境会话中继按 method 过筛订阅反向请求。 */
+    onReverseRequest() {
+      return () => {};
+    }
+    /** 回帧出口（中继处理器唯一会用到的）；本假实现不接反向请求，记录为 no-op。 */
+    async respondRaw() {
+      return undefined;
+    }
     dispose() {}
     async requestRaw(method: string, params: unknown) {
       return this.request(method, params);

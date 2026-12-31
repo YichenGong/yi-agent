@@ -16,6 +16,8 @@ import { useAppRpcSeams } from "./hooks/useAppServices";
 import { createNotificationRouter } from "./hooks/notificationRouter";
 import { createHandshakeRecovery } from "./hooks/handshakeRecovery";
 import { createConnectionLifecycle } from "./hooks/connectionLifecycle";
+import { PeerRelayHub } from "./lib/peerRelay";
+import { peerRelayConnectedSlots, peerRelaySlotLabel } from "./lib/peerRelayHost";
 import { useProcessState } from "./hooks/useProcessState";
 import { usePreviewState } from "./hooks/usePreviewState";
 import { useSessionState } from "./hooks/useSessionState";
@@ -490,6 +492,7 @@ export default function App() {
     listSyncedRef.current = v;
     setListSynced(v);
   }, []);
+
   // 首屏先画快照。Desktop local 使用独立键，绝不读配对远端的列表。
   const initialListCache = useRef(
     isRemoteClient() ? readListCache() : readListCache(localStorage, DESKTOP_THREAD_LIST_CACHE_KEY),
@@ -728,6 +731,59 @@ export default function App() {
   // 手机端软键盘弹出时 `100dvh` 不收缩：把真实可视高度写进 `--mobile-vvh`
   // 供 `[data-mobile="true"] body` 跟随，避免底部输入区被键盘遮住。
   useMobileViewport(isMobile);
+  /**
+   * 跨环境会话互通的**唯一**中继枢纽（spec §6）。
+   *
+   * 整个 App 只有这一份实例：熔断计数活在它内部，而握手声明（`initialize` 的
+   * `peerRelay` / `slotId` / `slotLabel`）、各槽位 client 的反向请求注册
+   * （`attachSlot`）与用户介入后的重置（`resetThread`）**必须**打在同一个对象
+   * 上——各建一份会变成「重置清的不是真正在计数的那一份」。
+   *
+   * 三个依赖都用 ref 转发：它们读的是渲染态（本机握手状态、远端状态行、远端
+   * profile 清单），而枢纽只建一次。用闭包快照会把标签冻在建连那一刻，用户
+   * 重命名远端服务器后气泡与回帧里仍是旧名字。
+   */
+  const peerRelaySlotLabelRef = useRef<(slot: Slot) => string>(() => "");
+  peerRelaySlotLabelRef.current = (slot) => peerRelaySlotLabel(slot, environmentServers);
+  const peerRelayConnectedRef = useRef<Slot[]>([]);
+  peerRelayConnectedRef.current = peerRelayConnectedSlots({
+    localStatus: status,
+    remoteStatuses: environmentStatuses,
+  });
+  const peerRelayHub = useMemo(
+    () =>
+      new PeerRelayHub({
+        getClient: (slot) => registryRef.current.get(slot),
+        listConnectedSlots: () => peerRelayConnectedRef.current,
+        labelOf: (slot) => peerRelaySlotLabelRef.current(slot),
+      }),
+    [],
+  );
+  /**
+   * 跨环境互通的 `initialize` 字段（常规握手与自愈重握手共用一份）。
+   *
+   * 手机端**不声明**：它只有一条连接、没有第二个环境可中继，声明了反而会让
+   * 服务端把 `peer/*` 反向请求发到一个答不上来的客户端上（发起方要悬挂到 5 秒
+   * 超时才降级）。不声明即退化为仅同环境互聊（spec §7）。
+   */
+  const peerRelayInitializeParams = useCallback(
+    (slot: Slot): Record<string, unknown> =>
+      isMobile
+        ? {}
+        : {
+            peerRelay: true,
+            slotId: slot,
+            slotLabel: peerRelaySlotLabelRef.current(slot),
+          },
+    [isMobile],
+  );
+  /** 用户手工介入（发消息 / 删会话）后清掉该会话的跨端熔断计数（spec §6.4）。 */
+  const onPeerRelayThreadReset = useCallback(
+    (threadId: string, slot?: Slot) => {
+      peerRelayHub.resetThread(slot ?? activeSlotRef.current, threadId);
+    },
+    [peerRelayHub],
+  );
   // 自动更新：Tauri 桌面端静默检查（5s 后首次、此后每 4h），结果供侧栏右下角按钮消费。
   const appUpdater = useAppUpdater();
   // 桌面壳默认右键菜单（WebView2 的后退/刷新/打印/检查；WKWebView 亦无桌面应用
@@ -2061,6 +2117,8 @@ export default function App() {
     maybePrewarmRuntime,
     ensureDraftCwd,
   } = useThreadMutations({
+    // 用户删会话 = 手工介入：清掉该会话的跨端熔断计数（spec §6.4）。
+    onPeerRelayThreadReset,
     // ConnectionContext 的窄切片
     activeSlotRef: connectionContext.activeSlotRef,
     clientRef: connectionContext.clientRef,
@@ -2121,6 +2179,8 @@ export default function App() {
     stopTurn,
     stopping,
   } = useComposerActions({
+    // 用户亲手发消息 = 手工介入：清掉该会话的跨端熔断计数（spec §6.4）。
+    onPeerRelayThreadReset,
     // ConnectionContext 的窄切片
     clientRef: connectionContext.clientRef,
     store: connectionContext.store,
@@ -2319,6 +2379,9 @@ export default function App() {
         attempt.current = 0;
       },
       setListSynced: updateListSynced,
+      // 跨环境互通握手声明（spec §2.2）：每个槽位连上都告诉服务端「我是谁」。
+      peerRelayHandshakeParams: (slot) =>
+        isMobile ? undefined : peerRelayInitializeParams(slot),
       sideCapability: sideCapabilityRef.current,
       // 按 client 的握手 epoch：同一条连接上后一轮握手会让前一轮的「就绪」失效。
       onTraceHandshakeStart: (client) => handshakeEpochFor(client),
@@ -2343,6 +2406,11 @@ export default function App() {
       recoveryRef,
       handshake,
       wireClient,
+      // 跨端中继：每个槽位的连接建好就挂上 `peer/*` 反向请求处理器（spec §6.1），
+      // 换连接时由 `connectSlot` 先摘旧注册（见那里的注释）。
+      peerRelayAttach: isMobile
+        ? undefined
+        : (slot, client) => peerRelayHub.attachSlot(slot, client),
       sideCapability: sideCapabilityRef.current,
       onTraceConnection: (connection) => {
         // Preparation is a native promise, so disposing an RPC client cannot
@@ -2468,7 +2536,9 @@ export default function App() {
       const epoch = handshakeEpochFor(client);
       let initialized: unknown;
       try {
-        initialized = await raw("initialize", {});
+        // 自愈重握手与常规握手同口径：新进程的 `PeerRelayState` 是空的，不重放
+        // 这三个字段的话，一次桥接重启就会让这条连接永久退化成仅同环境互聊。
+        initialized = await raw("initialize", peerRelayInitializeParams(slot));
         const win = subWindow.current.current();
         if (win.length > 0) await raw("thread/subscribe", { threadIds: win });
       } catch (e) {
@@ -3535,7 +3605,12 @@ export default function App() {
       changeThreadEffort,
       setThreadMode,
     },
-    seams: { rpcCall, loadFullToolItem },
+    seams: {
+      rpcCall,
+      loadFullToolItem,
+      // 气泡上的来源环境徽标：与握手/回帧共用同一份标签算法（见 peerRelayHost）。
+      environmentLabelOf: (env) => peerRelaySlotLabelRef.current(env),
+    },
     composer: {
       send,
       onSlashCommand,

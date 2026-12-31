@@ -212,6 +212,14 @@ export interface ComposerActionsDeps
    * 可解释的反馈，所以这里必须拿到权威值。
    */
   persistentModeFlagEnabled: boolean | null;
+  /**
+   * 用户亲手往某会话发了消息：清掉跨端熔断计数（spec §6.4）。
+   *
+   * 熔断暂停的是**自动**投递，用户介入后计数就该从零开始——不清的话，一次被
+   * 拦下的对轰会在接下来整个进程生命周期里永久锁死这一对会话。
+   * 缺省（单测夹具）不做事。
+   */
+  onPeerRelayThreadReset?: (threadId: string, slot?: Slot) => void;
 }
 
 export interface ComposerActions {
@@ -278,6 +286,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     clearDraft,
     setDraftError = () => {},
     persistentModeFlagEnabled,
+    onPeerRelayThreadReset,
   } = deps;
   /** 写错误：草稿态走 draft error，不往 fake id 写 `setSessionError`。 */
   const reportError = (targetId: string | null, msg: string | null): void => {
@@ -965,6 +974,9 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     for (let hop = 0; hop < 2; hop += 1) {
       try {
         await c.request(method, withAnchor(method));
+        // 用户介入：清掉这一对会话的跨端熔断计数（spec §6.4）。只在发成功时清，
+        // 失败的回滚路径不算「用户已经接手」。
+        onPeerRelayThreadReset?.(id);
         // 草稿、链接与待发附件已在发包前的同一次 `batch` 里乐观清空，这里不再
         // 重复写——重复写反而会误清用户在 RPC 飞行期间键入的新草稿。
         // 侧栏顺序的键是「用户最后一次输入」，服务端在 `prepare_turn_core` /

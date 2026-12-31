@@ -172,6 +172,8 @@ export interface MainLayoutModel {
     /** 转发到当前活动 client 的单一 RPC 接缝（模型/技能/看板/图片/宿主设置共用）。 */
     rpcCall: RpcCall;
     loadFullToolItem: (itemId: string) => Promise<void>;
+    /** 来源环境 id → 展示名（跨端来信气泡的环境徽标，spec §2.2）。 */
+    environmentLabelOf: (env: string) => string;
   };
   composer: Pick<
     ComposerActions,
@@ -447,9 +449,21 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
   // 对照 git 历史能一眼看出这是纯搬移。
   const { sess, prefs, proc, trace, search, telemetrySnapshot, preview } = model;
   const { selectThread, loadOlderItems } = model.selection;
+  /**
+   * 跨会话来信气泡的跳转。
+   *
+   * 跨端来信会带上来源环境（spec §5.2）：`selectThread(id, { slot })` 是隐式
+   * 槽位路由的唯一入口——槽位不一致时它先按需建连、静默对齐活动槽位，最后才
+   * 加载会话；同端（老格式没有 `environment`）时行为与从前完全一致。
+   */
   const handleOpenIncomingThread = useCallback(
-    (targetThreadId: string) => {
-      void selectThread(targetThreadId, { reveal: true });
+    (targetThreadId: string, environment?: string) => {
+      void selectThread(
+        targetThreadId,
+        environment === undefined
+          ? { reveal: true }
+          : { reveal: true, slot: environment },
+      );
     },
     [selectThread],
   );
@@ -461,7 +475,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     changeThreadEffort,
     setThreadMode,
   } = model.mutations;
-  const { rpcCall, loadFullToolItem } = model.seams;
+  const { rpcCall, loadFullToolItem, environmentLabelOf } = model.seams;
   const {
     send,
     onSlashCommand,
@@ -1541,6 +1555,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                                   onLoadFullItem={loadFullToolItem}
                                   // 跨会话来信气泡的来源徽标：点击切到来源会话并定位。
                                   onOpenThread={handleOpenIncomingThread}
+                                  environmentLabelOf={environmentLabelOf}
                                   structuralVersion={view?.session.structuralVersion ?? 0}
                                   // 折叠态 CoT 走马灯只驱动「仍在流式思考」的那一块：只有尾部
                                   // 且 id 命中 activeReasoningId 的块会拿到 streaming=true，

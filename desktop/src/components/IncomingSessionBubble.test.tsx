@@ -11,7 +11,8 @@ const noopCall = vi.fn();
 function renderBubble(
   text: string,
   opts: {
-    onOpenThread?: (id: string) => void;
+    onOpenThread?: (id: string, environment?: string) => void;
+    environmentLabelOf?: (env: string) => string;
     query?: string;
     attachments?: Array<{ path: string; name: string; size: number }>;
   } = {},
@@ -31,6 +32,7 @@ function renderBubble(
       call={noopCall}
       query={opts.query ?? ""}
       onOpenThread={opts.onOpenThread}
+      environmentLabelOf={opts.environmentLabelOf}
       renderImage={(p) => <img data-testid="mock-img" alt={p} />}
       fileNameOf={(p) => p.split("/").pop() ?? p}
     />,
@@ -54,7 +56,33 @@ describe("IncomingSessionBubble", () => {
 
     const jumpBtn = screen.getByTestId("incoming-session-jump");
     fireEvent.click(jumpBtn);
-    expect(onOpenThread).toHaveBeenCalledWith("thread-42");
+    expect(onOpenThread).toHaveBeenCalledWith("thread-42", undefined);
+  });
+
+  it("shows the environment badge via environmentLabelOf and forwards the environment on jump", () => {
+    const onOpenThread = vi.fn();
+    renderBubble("[来自会话 srv-gpu:thread-9 | 训练任务 @ trainer] loss 降了", {
+      onOpenThread,
+      environmentLabelOf: (env) => (env === "srv-gpu" ? "GPU 机器" : env),
+    });
+
+    const bubble = screen.getByTestId("incoming-session-bubble");
+    const badge = screen.getByTestId("incoming-session-environment");
+    expect(badge.textContent).toBe("GPU 机器");
+    expect(bubble.textContent).toContain("训练任务");
+
+    fireEvent.click(screen.getByTestId("incoming-session-jump"));
+    expect(onOpenThread).toHaveBeenCalledWith("thread-9", "srv-gpu");
+  });
+
+  it("falls back to the raw environment id when no label resolver is given", () => {
+    renderBubble("[来自会话 srv-gpu:thread-9] loss 降了");
+    expect(screen.getByTestId("incoming-session-environment").textContent).toBe("srv-gpu");
+  });
+
+  it("omits the environment badge for same-environment (legacy) headers", () => {
+    renderBubble("[来自会话 thread-42 | 后端重构 @ api-server] 正文");
+    expect(screen.queryByTestId("incoming-session-environment")).toBeNull();
   });
 
   it("omits jump button when onOpenThread is not provided", () => {

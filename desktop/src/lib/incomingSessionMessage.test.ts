@@ -64,6 +64,51 @@ describe("parseIncomingSessionMessage", () => {
     });
   });
 
+  it("parses cross-environment peer header with environment prefix", () => {
+    const raw = "[来自会话 prod-gpu:thread-42 | 训练任务 @ trainer] loss 降了";
+    expect(parseIncomingSessionMessage(raw)).toEqual({
+      origin: {
+        kind: "peer",
+        environment: "prod-gpu",
+        threadId: "thread-42",
+        title: "训练任务",
+        project: "trainer",
+      },
+      body: "loss 降了",
+      bodyByteOffset: encoder
+        .encode("[来自会话 prod-gpu:thread-42 | 训练任务 @ trainer] ")
+        .length,
+    });
+  });
+
+  it("parses the local environment as an explicit environment prefix", () => {
+    const raw = "[来自会话 local:thread-1] hi";
+    expect(parseIncomingSessionMessage(raw)).toEqual({
+      origin: { kind: "peer", environment: "local", threadId: "thread-1" },
+      body: "hi",
+      bodyByteOffset: encoder.encode("[来自会话 local:thread-1] ").length,
+    });
+  });
+
+  it("keeps legacy headers without an environment prefix", () => {
+    const raw = "[来自会话 thread-1 | 标题 @ proj] hi";
+    const parsed = parseIncomingSessionMessage(raw);
+    expect(parsed).toEqual({
+      origin: { kind: "peer", threadId: "thread-1", title: "标题", project: "proj" },
+      body: "hi",
+      bodyByteOffset: encoder.encode("[来自会话 thread-1 | 标题 @ proj] ").length,
+    });
+    // 同端（老格式）消息不携带 environment：键必须缺省，而不是空串。
+    expect(parsed!.origin).not.toHaveProperty("environment");
+  });
+
+  it("rejects an environment prefix with an empty side of the colon", () => {
+    expect(parseIncomingSessionMessage("[来自会话 :thread-1] hi")).toBeNull();
+    expect(parseIncomingSessionMessage("[来自会话 local:] hi")).toBeNull();
+    expect(parseIncomingSessionMessage("[来自会话 :] hi")).toBeNull();
+    expect(parseIncomingSessionMessage("[来自会话 :thread-1 | 标题] hi")).toBeNull();
+  });
+
   it("parses project lead message", () => {
     const raw = "[来自项目组长] 先跑一遍测试";
     expect(parseIncomingSessionMessage(raw)).toEqual({

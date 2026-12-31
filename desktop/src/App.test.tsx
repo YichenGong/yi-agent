@@ -47,6 +47,12 @@ const { clients, state, dragDrop, runtimeNative, tauriEvents } = vi.hoisted(() =
     threads: null as ThreadSeed[] | null,
     notifHandlers: [] as Array<(n: unknown) => void>,
     approvalHandlers: [] as Array<(r: unknown) => void>,
+    /**
+     * 反向请求订阅者（Task 4 起审批与 `peer/*` 中继帧共用一条分发面）。
+     * 中继挂载时会为每个槽位的连接注册两个 `peer/*` 处理器，这里记下来好让
+     * 用例能像真实客户端那样把它们摘掉（`dispose`）。
+     */
+    reverseHandlers: [] as Array<(r: { method: string; id: string }) => void>,
     // Status callbacks the App registers on each client; a test fires an
     // "exited" status to simulate a sidecar crash + host restart.
     statusHandlers: [] as Array<(s: unknown) => void>,
@@ -339,6 +345,18 @@ vi.mock("./lib/rpc", () => ({
     }
     onStatus(cb: (s: unknown) => void) {
       return this.track(state.statusHandlers, cb);
+    }
+    /** 与真实 `RpcClient` 同形：按 `method` 过筛的反向请求订阅。 */
+    onReverseRequest(method: string, cb: (r: { method: string; id: string }) => void) {
+      const filtered = (request: { method: string; id: string }) => {
+        if (request.method !== method) return;
+        cb(request);
+      };
+      return this.track(state.reverseHandlers, filtered);
+    }
+    /** 回帧（中继处理器唯一会用到的出口）；本假实现只记录、不核查。 */
+    async respondRaw() {
+      return undefined;
     }
     dispose() {
       this.dead = true;
@@ -735,6 +753,7 @@ beforeEach(() => {
   state.threads = null;
   state.notifHandlers.length = 0;
   state.approvalHandlers.length = 0;
+  state.reverseHandlers.length = 0;
   state.statusHandlers.length = 0;
   state.rejectCode = {};
   state.listStatus = "idle";
