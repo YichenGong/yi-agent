@@ -1,5 +1,11 @@
 # yi-agent-tools
 
+## WebSearch 配置热读（spec 2026-12-31-websearch-hot-reload-design）
+
+设计见 [WebSearch 配置热读（保存即生效）设计文档](../superpowers/specs/2026-12-31-websearch-hot-reload-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-31-websearch-hot-reload.md)。保存 API Key / 端点 / 条数 / 时效 / 开关后，当前会话无需重启或新建会话即可生效。
+
+- [x] **`WebSearchTool` 每次 `call()` 热读 `websearch.json`** — `web/search.rs:17` 新增私有 `SearchSource::{Static, LiveConfig}`：`LiveConfig` 持有 `path` 与复用的 `reqwest::Client`，`resolve_provider`（`search.rs:65`）每次调用经 `load_websearch_config_from` 重新读取配置——`enabled == false` 直接返回「web search is disabled in Settings > 网页搜索」且不发任何请求，无 key 走既有 `UnconfiguredProvider`，有 key 构造 `BochaSearchProvider::with_client`（`web/bocha.rs:39`，连接池来自 `build_default_client` `bocha.rs:17`）；新增 `WebSearchTool::from_config_path`（`search.rs:49`），`new`/`with_default_count` 签名不变；`register_web_search_from`（`lib.rs:227`）改为注册 `from_config_path`，启动期 `enabled == false` 仍不注册。判据：`cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-tools -E 'test(web::search) | test(bocha) | test(registered_web_search_tool_hot_reloads_after_saving_key)'`（含 `live_config_picks_up_saved_api_key_without_recreating_tool` `search.rs:291`、`live_config_picks_up_key_rotation_count_freshness_and_disable`、`live_config_corrupt_json_falls_back_to_not_configured`、`registered_web_search_tool_hot_reloads_after_saving_key` `lib.rs:349`、`with_client_reuses_injected_client_for_search` `bocha.rs:225`）；`just test-crate yi-agent-tools`（530 passed，1 skipped）— [spec](../superpowers/specs/2026-12-31-websearch-hot-reload-design.md) · [plan](../superpowers/plans/2026-12-31-websearch-hot-reload.md) Tasks 1–3
+
 ## 后端服务与存储层收敛（spec 2026-12-28-batch2-backend-storage-convergence）
 
 设计见 [后端服务与存储层收敛设计](../superpowers/specs/2026-12-28-batch2-backend-storage-convergence-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-28-batch2-backend-storage-convergence.md)。WebSearch 收敛为单引擎 Bocha，磁盘 JSON 与 `websearch/{get,set,test}` RPC 100% 向后兼容。

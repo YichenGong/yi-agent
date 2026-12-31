@@ -14,6 +14,13 @@ pub struct BochaSearchProvider {
     freshness: Freshness,
 }
 
+pub(crate) fn build_default_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("failed to build reqwest client")
+}
+
 impl BochaSearchProvider {
     pub fn new(api_key: String) -> Self {
         Self::with_options(
@@ -25,10 +32,16 @@ impl BochaSearchProvider {
 
     /// 带完整参数的构造：设置页可改端点与时效，这两个曾经是硬编码。
     pub fn with_options(api_key: String, base_url: String, freshness: Freshness) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .expect("failed to build reqwest client");
+        Self::with_client(build_default_client(), api_key, base_url, freshness)
+    }
+
+    /// 允许调用方（如热读 `WebSearchTool`）复用同一个 `reqwest::Client` 连接池。
+    pub fn with_client(
+        client: reqwest::Client,
+        api_key: String,
+        base_url: String,
+        freshness: Freshness,
+    ) -> Self {
         Self {
             client,
             api_key,
@@ -208,6 +221,42 @@ mod tests {
         .to_string()
     }
 
+    #[tokio::test]
+    async fn with_client_reuses_injected_client_for_search() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/web-search"))
+            .and(header("authorization", "Bearer shared-client-key"))
+            .and(body_json(serde_json::json!({
+                "query": "rust",
+                "summary": true,
+                "count": 4,
+                "freshness": "oneDay",
+            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_string(sample_response()),
+            )
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .no_proxy()
+            .build()
+            .unwrap();
+        let provider = BochaSearchProvider::with_client(
+            client,
+            "shared-client-key".to_string(),
+            server.uri(),
+            Freshness::OneDay,
+        );
+        let results = provider.search("rust", 4).await.unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].title, "Result One");
+    }
+
     /// `freshness` 曾是硬编码 "noLimit"，用户改不了。现在必须随构造参数走，
     /// 否则设置页里的时效下拉框就是个摆设。
     #[tokio::test]
@@ -228,7 +277,13 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = BochaSearchProvider::with_options(
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .no_proxy()
+            .build()
+            .unwrap();
+        let provider = BochaSearchProvider::with_client(
+            client,
             "test-key".to_string(),
             server.uri(),
             Freshness::OneWeek,

@@ -220,28 +220,17 @@ fn register_builtin_tools_with_options(
 
 /// 按配置注册网页搜索工具。
 ///
-/// 三种情形，都刻意与「静默消失」不同：
-/// - `enabled == false`：用户明确关掉了，不注册。
-/// - `enabled == true` 且无 key：注册占位实现，调用时给出「未配置」原因。
-/// - `enabled == true` 且有 key：注册真实的 Bocha provider。
+/// - 启动时 `enabled == false`：用户明确关掉了，不注册。
+/// - 启动时 `enabled == true`（含首次无文件或尚未配 key）：注册热读配置的
+///   `WebSearchTool::from_config_path`，每次调用实时读取 `websearch.json`，
+///   在设置页保存 API Key 后当前会话立即生效。
 pub fn register_web_search_from(registry: &mut ToolRegistry, path: &Path) {
     let cfg = web::config::load_websearch_config_from(path);
     if !cfg.enabled {
         return;
     }
-    let engine = &cfg.bocha;
-    let default_count = engine.clamped_count();
-    let provider: Arc<dyn WebSearchProvider> = match engine.resolved_api_key() {
-        Some(key) => Arc::new(BochaSearchProvider::with_options(
-            key,
-            engine.resolved_base_url(),
-            engine.freshness,
-        )),
-        None => Arc::new(UnconfiguredProvider),
-    };
-    registry.register(Arc::new(WebSearchTool::with_default_count(
-        provider,
-        default_count,
+    registry.register(Arc::new(WebSearchTool::from_config_path(
+        path.to_path_buf(),
     )));
 }
 
@@ -349,6 +338,49 @@ mod tests {
         assert!(out.is_error);
         if let yi_agent_core::ContentBlock::Text(s) = &out.content[0] {
             assert!(!s.contains("not configured"), "should have hit HTTP: {s}");
+        } else {
+            panic!("expected text block");
+        }
+    }
+
+    /// 先在未配置 key 时注册工具，再落盘写入 key：同一个已注册工具实例必须立刻生效，
+    /// 无需重新装配会话。
+    #[tokio::test]
+    async fn registered_web_search_tool_hot_reloads_after_saving_key() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg = dir.path().join("websearch.json");
+        std::fs::write(
+            &cfg,
+            r#"{"enabled":true,"engines":{"bocha":{"api_key":""}}}"#,
+        )
+        .unwrap();
+
+        let mut registry = yi_agent_core::ToolRegistry::new();
+        register_web_search_from(&mut registry, &cfg);
+        let tool = registry.get("web_search").expect("registered");
+
+        // 首次调用尚未配置 key。
+        let before = tool.call(serde_json::json!({"query": "x"})).await;
+        assert!(before.is_error);
+        if let yi_agent_core::ContentBlock::Text(s) = &before.content[0] {
+            assert!(s.contains("not configured"), "got: {s}");
+        } else {
+            panic!("expected text block");
+        }
+
+        // 落盘写入 key 与不可达端点；复用同一个 tool 应直接命中 HTTP 层而非「未配置」。
+        std::fs::write(
+            &cfg,
+            r#"{"enabled":true,"engines":{"bocha":{"api_key":"k","base_url":"http://127.0.0.1:1","count":9}}}"#,
+        )
+        .unwrap();
+        let after = tool.call(serde_json::json!({"query": "x"})).await;
+        assert!(after.is_error);
+        if let yi_agent_core::ContentBlock::Text(s) = &after.content[0] {
+            assert!(
+                !s.contains("not configured"),
+                "should hot-reload and hit HTTP: {s}"
+            );
         } else {
             panic!("expected text block");
         }
