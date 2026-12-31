@@ -452,15 +452,23 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
         // 远端新建会话、回合收尾都属于「该槽位列表顺序/摘要变化」，必须在
         // `ownsThreadView` 之前按来源 `slot` 刷新，但**不**提前 return——非活动槽位
         // 随后仍会被 `ownsThreadView` 拦下，绝不把内容/状态写入当前活动视图。
-        if (n.method === "thread/status/updated" && n.params.status === "running") {
-          // 起轮即重拉：**所有**客户端都会收到这条帧（`Delivery::List`），
-          // 而侧栏顺序的键是「用户最后一次输入」，起轮正是它变化的时刻。
+        if (n.method === "thread/status/updated") {
+          // 任一状态转换都要重拉：**所有**客户端都会收到这条帧（`Delivery::List`），
+          // 而槽位列表快照（状态徽章、侧栏排序）只认这份权威值。
+          //
+          // 不只是 `running`：服务端真正翻回 `idle` 或进入 `awaiting_approval` 的
+          // 信号正是这条帧。只在 `running` 上刷新时，非活动槽位的
+          // `groupsBySlot[slot]` 会永远停在 `running`——用户切回去看到的是一条
+          // 已经跑完却仍显示运行态的会话。`turn/completed` 也不能替代它：服务端
+          // 先广播 `turn/completed` 再落盘翻 `idle`，那一刻重拉往往还读到旧的
+          // `running`。
           //
           // 不只是「未知 thread」才重拉：看板/远端起轮时 `turn/started`
           // 按订阅过滤（`Delivery::Content`），只有这条帧能全端覆盖；也刻意不在
           // `turn/started` 上重复触发（否则一次发送并发打出多余请求，且绝不能在
           // `turn/started` 上提前 return 跳过 `store.applyNotification`）。
-          // `thread/listAll` 走 `ThreadMetaCache`（按 mtime+len 命中），代价可接受。
+          // `thread/listAll` 走 `ThreadMetaCache`（按 mtime+len 命中），且刷新自带
+          // per-slot 并发去重与 ETag，代价可接受。
           void sess.refreshThreads(slot);
         } else if (n.method === "thread/started") {
           // 另一台设备新建了会话：`thread/start` 只广播 `thread/started`（列表层
