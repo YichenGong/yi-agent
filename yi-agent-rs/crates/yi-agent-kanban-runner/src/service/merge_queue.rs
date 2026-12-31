@@ -472,6 +472,49 @@ impl BoardService {
         }
     }
 
+    /// 合并派发超过最短拍数与墙钟窗口仍未收到宿主回报（不确定宿主是否已启动合并）：
+    /// 绝不自动退回重派，只将仍处于 `Pending` 的记录降级为 `Uncertain` 并同步写入卡片
+    /// `detail`，保留安全门与租约保护，交由既有的 `merge_recover` 人工核实恢复。
+    pub(super) fn expire_unacknowledged_merge(
+        &self,
+        merge: &PendingMergeAction,
+        ticks: u64,
+        secs: u64,
+    ) {
+        let reason = format!(
+            "merge action {} received no acknowledgement from host after {ticks} ticks ({secs}s); \
+             cannot confirm whether the merge turn started — inspect repository state and run merge_recover",
+            merge.action_id
+        );
+        let journal = self.merge_journal();
+        let card_id = CardId::new(merge.card_id.clone());
+        let marked = journal.with_board(|board, tx| {
+            let transitioned = journal.mark_pending_uncertain_in_board(
+                tx,
+                &merge.card_id,
+                &merge.action_id,
+                &reason,
+            )?;
+            if transitioned && board.get(&card_id).is_some() {
+                board
+                    .set_detail(&card_id, Some(reason.clone()))
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(transitioned)
+        });
+        match marked {
+            Ok(true) => eprintln!(
+                "yi-agent kanban: expired unacknowledged merge {} for {} -> uncertain",
+                merge.action_id, merge.card_id
+            ),
+            Ok(false) => {}
+            Err(error) => eprintln!(
+                "yi-agent kanban: failed to expire unacknowledged merge {} for {}: {error}",
+                merge.action_id, merge.card_id
+            ),
+        }
+    }
+
     /// 确定不重试：交给人工，并清掉本次的资源与安全记录。
     fn hand_merge_to_human(
         &self,

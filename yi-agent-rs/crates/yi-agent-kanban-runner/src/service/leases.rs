@@ -190,22 +190,21 @@ impl BoardService {
         self.reconcile_leases(limit);
     }
 
-    /// 回收长时间未收到宿主回报的普通 `Launch` 动作（不确定宿主是否已创建会话）。
+    /// 回收长时间未收到宿主回报的在飞动作（`Launch` / `Merge` / `ResumeForStale`）。
     ///
     /// 必须在 `consume_results` 之后、`reconcile_leases` 之前调用：
     /// - 恰好在本拍到达的合法回报已被正常消费，不会误杀；
-    /// - 摘除 `pending_actions` 并把卡片转入 `NeedsYou` 后，随后的 `reconcile_leases`
-    ///   会自动释放该卡占用的全局并发租约。
-    pub(super) fn reap_expired_launches(&self, tick_seq: u64, now: std::time::Instant) {
-        let expired: Vec<(String, CardId, u64, u64)> = {
+    /// - `Launch` 与 `ResumeForStale` 摘除 `pending_actions` 并转 `NeedsYou` 后，
+    ///   随后的 `reconcile_leases` 会自动释放其并发租约；
+    /// - `Merge` 仅把 `Pending` 降级为 `Uncertain` 并保留安全门，随后的
+    ///   `reconcile_leases` 继续保护其租约，直到用户运行 `merge_recover`。
+    pub(super) fn reap_expired_pending_actions(&self, tick_seq: u64, now: std::time::Instant) {
+        let expired: Vec<(String, PendingAction, u64, u64)> = {
             let mut inner = self.lock();
             let keys: Vec<String> = inner
                 .pending_actions
                 .iter()
                 .filter_map(|(action_id, pending)| {
-                    if pending.kind != PendingKind::Launch {
-                        return None;
-                    }
                     let elapsed_ticks = tick_seq.saturating_sub(pending.dispatched_at_tick);
                     let elapsed_time = now.saturating_duration_since(pending.dispatched_at);
                     if elapsed_ticks >= LAUNCH_ACK_MIN_TICKS
@@ -224,49 +223,97 @@ impl BoardService {
                         let secs = now
                             .saturating_duration_since(pending.dispatched_at)
                             .as_secs();
-                        (action_id, pending.card_id, ticks, secs)
+                        (action_id, pending, ticks, secs)
                     })
                 })
                 .collect()
         };
 
-        for (action_id, card_id, ticks, secs) in expired {
-            let reason = format!(
-                "launch action {action_id} received no acknowledgement from host after \
-                 {ticks} ticks ({secs}s); cannot confirm whether a session was started — \
-                 inspect and re-queue manually"
-            );
-            let transitioned = persist::with_board(&self.state_dir, |board| {
-                let Some(card) = board.get(&card_id) else {
-                    return Ok(false);
-                };
-                let unbound = card
-                    .thread_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty())
-                    .is_none();
-                if card.state != CardState::Running || !unbound {
-                    return Ok(false);
+        for (action_id, pending, ticks, secs) in expired {
+            match pending.kind {
+                PendingKind::Launch => {
+                    let card_id = pending.card_id;
+                    let reason = format!(
+                        "launch action {action_id} received no acknowledgement from host after \
+                         {ticks} ticks ({secs}s); cannot confirm whether a session was started — \
+                         inspect and re-queue manually"
+                    );
+                    let transitioned = persist::with_board(&self.state_dir, |board| {
+                        let Some(card) = board.get(&card_id) else {
+                            return Ok(false);
+                        };
+                        let unbound = card
+                            .thread_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                            .is_none();
+                        if card.state != CardState::Running || !unbound {
+                            return Ok(false);
+                        }
+                        board
+                            .transition(&card_id, CardState::NeedsYou)
+                            .map_err(|error| error.to_string())?;
+                        board
+                            .set_detail(&card_id, Some(reason.clone()))
+                            .map_err(|error| error.to_string())?;
+                        Ok(true)
+                    });
+                    match transitioned {
+                        Ok(true) => eprintln!(
+                            "yi-agent kanban: expired unacknowledged launch {action_id} for {} -> needs_you",
+                            card_id.0
+                        ),
+                        Ok(false) => {}
+                        Err(error) => eprintln!(
+                            "yi-agent kanban: failed to expire launch {action_id} for {}: {error}",
+                            card_id.0
+                        ),
+                    }
                 }
-                board
-                    .transition(&card_id, CardState::NeedsYou)
-                    .map_err(|error| error.to_string())?;
-                board
-                    .set_detail(&card_id, Some(reason.clone()))
-                    .map_err(|error| error.to_string())?;
-                Ok(true)
-            });
-            match transitioned {
-                Ok(true) => eprintln!(
-                    "yi-agent kanban: expired unacknowledged launch {action_id} for {} -> needs_you",
-                    card_id.0
-                ),
-                Ok(false) => {}
-                Err(error) => eprintln!(
-                    "yi-agent kanban: failed to expire launch {action_id} for {}: {error}",
-                    card_id.0
-                ),
+                PendingKind::Merge(merge) => {
+                    self.expire_unacknowledged_merge(&merge, ticks, secs);
+                }
+                PendingKind::ResumeForStale => {
+                    let card_id = pending.card_id;
+                    let expected_thread = pending.resume.as_ref().map(|r| r.thread_id.clone());
+                    let reason = format!(
+                        "stale-resume action {action_id} received no acknowledgement from host after \
+                         {ticks} ticks ({secs}s); cannot confirm whether the session resumed — \
+                         inspect and continue manually"
+                    );
+                    let transitioned = persist::with_board(&self.state_dir, |board| {
+                        let Some(card) = board.get(&card_id) else {
+                            return Ok(false);
+                        };
+                        if card.state != CardState::Running {
+                            return Ok(false);
+                        }
+                        if let Some(ref tid) = expected_thread
+                            && card.thread_id.as_deref() != Some(tid.as_str())
+                        {
+                            return Ok(false);
+                        }
+                        board
+                            .transition(&card_id, CardState::NeedsYou)
+                            .map_err(|error| error.to_string())?;
+                        board
+                            .set_detail(&card_id, Some(reason.clone()))
+                            .map_err(|error| error.to_string())?;
+                        Ok(true)
+                    });
+                    match transitioned {
+                        Ok(true) => eprintln!(
+                            "yi-agent kanban: expired unacknowledged stale-resume {action_id} for {} -> needs_you",
+                            card_id.0
+                        ),
+                        Ok(false) => {}
+                        Err(error) => eprintln!(
+                            "yi-agent kanban: failed to expire stale-resume {action_id} for {}: {error}",
+                            card_id.0
+                        ),
+                    }
+                }
             }
         }
     }

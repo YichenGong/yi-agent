@@ -6524,7 +6524,7 @@ fn launch_result_arriving_on_expiry_tick_is_consumed_instead_of_expired() {
     service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
     service.driver_step(&[], &[], Some(0), &no_caps()).unwrap();
 
-    // 第 3 拍刚好带回成功回报：consume_results 先于 reap_expired_launches，必须正常绑定。
+    // 第 3 拍刚好带回成功回报：consume_results 先于 reap_expired_pending_actions，必须正常绑定。
     let result = DriverResult {
         action_id,
         ok: true,
@@ -6541,6 +6541,139 @@ fn launch_result_arriving_on_expiry_tick_is_consumed_instead_of_expired() {
         .clone();
     assert_eq!(card.state, CardState::Running);
     assert_eq!(card.thread_id.as_deref(), Some("thread-just-in-time"));
+}
+
+#[test]
+fn unacknowledged_merge_transitions_attempt_to_uncertain_and_preserves_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_with_worktree(dir.path());
+    let (service, _source) = service_with_merge_bound_card(&project);
+    let service = service.with_launch_ack_timeout(std::time::Duration::from_millis(20));
+    one_slot_only(&service);
+
+    // 入合并队列并派发合并动作（ResumeAppend）。
+    service.merge_request("card-1").unwrap();
+    let action = resume_action(&service, &[facts("thread-1", true, true)])
+        .expect("head card-1 should dispatch merge");
+    let action_id = match action {
+        DriverAction::ResumeAppend { action_id, .. } => action_id,
+        other => panic!("expected ResumeAppend, got {other:?}"),
+    };
+
+    // 超过墙钟窗口且经过 3 拍仍无回报：降级为 Uncertain，保留安全门与租约。
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    for _ in 0..3 {
+        let next = service
+            .driver_step(&[facts("thread-1", true, true)], &[], Some(0), &no_caps())
+            .unwrap();
+        assert!(next.is_none());
+    }
+
+    let attempt = service.merge_journal().read_attempt().unwrap().unwrap();
+    assert_eq!(attempt.action_id, action_id);
+    assert_eq!(attempt.phase, crate::merge_journal::MergePhase::Uncertain);
+    assert!(
+        attempt.reason.as_deref().is_some_and(
+            |r| r.contains("received no acknowledgement") && r.contains("merge_recover")
+        ),
+        "unexpected uncertain reason: {:?}",
+        attempt.reason
+    );
+    let card = persist::read_board(&service.state_dir)
+        .get(&CardId::new("card-1"))
+        .unwrap()
+        .clone();
+    assert_eq!(card.state, CardState::Running);
+    assert_eq!(card.detail, attempt.reason);
+    assert!(service.lock().merge_gate.is_some());
+    assert!(service.lock().pending_actions.is_empty());
+    assert!(service.lock().leases.contains_key(&CardId::new("card-1")));
+}
+
+#[test]
+fn merge_result_arriving_on_threshold_tick_is_consumed_not_expired() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_with_worktree(dir.path());
+    let (service, _source) = service_with_merge_bound_card(&project);
+    let service = service.with_launch_ack_timeout(std::time::Duration::from_millis(20));
+    one_slot_only(&service);
+
+    service.merge_request("card-1").unwrap();
+    let action = resume_action(&service, &[facts("thread-1", true, true)])
+        .expect("head card-1 should dispatch merge");
+    let action_id = match action {
+        DriverAction::ResumeAppend { action_id, .. } => action_id,
+        other => panic!("expected ResumeAppend, got {other:?}"),
+    };
+
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    // 前 2 拍不触发超时。
+    service
+        .driver_step(&[facts("thread-1", true, true)], &[], Some(0), &no_caps())
+        .unwrap();
+    service
+        .driver_step(&[facts("thread-1", true, true)], &[], Some(0), &no_caps())
+        .unwrap();
+    // 第 3 拍刚好带回成功回报：consume_results 先于 reap_expired_pending_actions，
+    // 必须正常升 Accepted，绝不被误杀为 Uncertain。
+    service
+        .driver_step(
+            &[facts("thread-1", true, false)],
+            &[DriverResult {
+                action_id,
+                ok: true,
+                thread_id: Some("thread-1".to_string()),
+                error: None,
+                error_code: None,
+            }],
+            Some(0),
+            &no_caps(),
+        )
+        .unwrap();
+
+    let attempt = service.merge_journal().read_attempt().unwrap().unwrap();
+    assert_eq!(attempt.phase, crate::merge_journal::MergePhase::Accepted);
+}
+
+#[test]
+fn unacknowledged_resume_for_stale_transitions_to_needs_you_and_releases_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let (service, _workdir) = service_with_stale_running_card(dir.path());
+    let service = service.with_launch_ack_timeout(std::time::Duration::from_millis(20));
+    one_slot_only(&service);
+
+    // 派发一条失联恢复：它持有全局名额与一条 ResumeForStale pending action。
+    let action_id = dispatch_stale_resume(&service);
+    assert!(service.lock().pending_actions.contains_key(&action_id));
+    assert!(service.lock().leases.contains_key(&CardId::new("card-1")));
+
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    // 宿主连续 3 拍无回报：转 NeedsYou + 原因，摘除 pending，租约由对账释放。
+    for _ in 0..3 {
+        service
+            .driver_step(
+                &[facts("thread-1", true, false)],
+                &[],
+                Some(0),
+                &caps(&["resume_append"]),
+            )
+            .unwrap();
+    }
+
+    let card = persist::read_board(&service.state_dir)
+        .get(&CardId::new("card-1"))
+        .unwrap()
+        .clone();
+    assert_eq!(card.state, CardState::NeedsYou);
+    assert!(
+        card.detail
+            .as_deref()
+            .is_some_and(|d| d.contains(&format!("stale-resume action {action_id}"))),
+        "unexpected detail: {:?}",
+        card.detail
+    );
+    assert!(service.lock().pending_actions.is_empty());
+    assert!(!service.lock().leases.contains_key(&CardId::new("card-1")));
 }
 
 /// 异步 worktree 预建的状态机分支表（同构场景：同一套 with_async_worktree
