@@ -1764,7 +1764,7 @@ impl yi_agent_kanban_ipc::server::Dispatch for QueryDispatch {
             return;
         }
         if let Some(action_id) = reply.get("action_id").and_then(serde_json::Value::as_str) {
-            self.service.rollback_undelivered_launch(action_id);
+            self.service.rollback_undelivered_action(action_id);
         }
     }
 }
