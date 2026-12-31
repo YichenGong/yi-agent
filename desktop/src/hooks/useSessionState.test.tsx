@@ -318,7 +318,7 @@ describe("useSessionState listAll ETag", () => {
     );
   };
 
-  it("sends ifNoneMatch on remote after receiving etag and skips re-seed on unchanged", async () => {
+  it("sends ifNoneMatch on remote after receiving etag and re-seeds on unchanged", async () => {
     enableRemote();
     const g1 = [{ workspace: "/a", exists: true, threads: [{ thread_id: "t1", cwd: "/a", model: "m", created_at: 1, updated_at: 1 }] }];
     const request = vi
@@ -360,8 +360,80 @@ describe("useSessionState listAll ETag", () => {
       ifNoneMatch: "v1:aaaaaaaaaaaaaaaa",
     });
     expect(second).toEqual(g1);
-    // 命中 304 时跳过重复 seed。
-    expect(seedSpy).toHaveBeenCalledTimes(1);
+    // 命中 304 时活动槽位仍用缓存快照重播种（幂等）：这份快照可能是该槽位在
+    // 非活动期间拿到的，切回后靠它把权威状态同步进 store。
+    expect(seedSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("re-seeds ThreadStore from the cached snapshot when an unchanged reply lands on the active slot", async () => {
+    enableRemote();
+    const store = new ThreadStore();
+    store.applyNotification({
+      method: "turn/started",
+      params: { thread_id: "t1", turn_id: "turn-1" },
+    });
+    expect(store.peek("t1")?.status).toBe("running");
+    expect(store.peek("t1")?.session.turnActive).toBe(true);
+
+    const idleGroups = [
+      {
+        workspace: "/ws",
+        exists: true,
+        threads: [
+          {
+            thread_id: "t1",
+            cwd: "/ws",
+            model: "m",
+            created_at: 1,
+            updated_at: 2,
+            status: "idle" as const,
+          },
+        ],
+      },
+    ];
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce({ groups: idleGroups, pinned: [], etag: "etag-idle" })
+      .mockResolvedValueOnce({ unchanged: true, etag: "etag-idle" });
+    const client = { request } as unknown as RpcClient;
+    // 用户此刻看着远端槽位，本机槽位退居后台（复现「在别处看着会话跑完」的场景）。
+    const activeSlotRef = { current: "remote-1" };
+
+    const { result } = renderHook(() =>
+      useSessionState({
+        rpc: () => client,
+        getClient: (slot) => (slot === "local" ? client : null),
+        activeSlotRef,
+        store,
+        setCurrentError: vi.fn(),
+        railStore: new SubagentRailStore(),
+        initialListCache: null,
+        pairingVersion: 0,
+      }),
+    );
+
+    // 非活动槽位：拉回 idle 快照与 ETag，只更新本槽位缓存，不碰共享 store。
+    await act(async () => {
+      await result.current.refreshThreads("local");
+    });
+    expect(result.current.groupsBySlot["local"]).toEqual(idleGroups);
+    expect(store.peek("t1")?.status).toBe("running");
+    // 等合并落盘的缓存写落定，避免定时器漏到后续用例里。
+    await waitFor(() => expect(readListCache()?.etag).toBe("etag-idle"));
+
+    // 切回本机槽位：推送状态锁已被清掉，下一次刷新只拿回 304（unchanged）。
+    activeSlotRef.current = "local";
+    store.forgetPushStatuses();
+    await act(async () => {
+      await result.current.refreshThreads("local");
+    });
+    expect(request).toHaveBeenNthCalledWith(2, "thread/listAll", {
+      ifNoneMatch: "etag-idle",
+    });
+
+    // 304 不代表「无事可做」：缓存快照仍要喂给 store，把滞留的 running 翻回 idle。
+    expect(store.peek("t1")?.status).toBe("idle");
+    expect(store.peek("t1")?.session.turnActive).toBe(false);
   });
 
   it("clears listEtagRef when pairingVersion increments", async () => {

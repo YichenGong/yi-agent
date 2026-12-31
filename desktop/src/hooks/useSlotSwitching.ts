@@ -41,10 +41,17 @@ export interface UseSlotSwitchingDeps {
     | "refreshWorkspaces"
     | "refreshThreads"
     | "setCurrentId"
+    | "groupsBySlotRef"
   >;
   store: ThreadStore;
   residencyRef: { current: TranscriptResidencyTracker };
   evictedTranscripts: { current: Set<string> };
+  /**
+   * 热会话集合（`selectionLedger.warm`）。内容 LRU 只服务当前活动槽位，
+   * 故切槽位时必须一并清空：否则切回曾经打开过的会话会直接命中「已热」早退，
+   * 后台期间新增的内容（含最终回复）就不会被重新拉取。
+   */
+  warm?: { current: Set<string> };
   pendingApprovalsRef: { current: Record<Slot, ApprovalRequest_[]> };
   setPendingApprovalsBySlot: (
     updater: (
@@ -88,6 +95,7 @@ export function useSlotSwitching({
   store,
   residencyRef,
   evictedTranscripts,
+  warm,
   pendingApprovalsRef,
   setPendingApprovalsBySlot,
   setRemoteNeedsModels,
@@ -225,6 +233,34 @@ export function useSlotSwitching({
     [sess, setCurrentError, probeRemoteNeedsModels],
   );
 
+  /**
+   * 换槽位时必须重置的「视图归属」状态：正文驻留、回收标记、热会话集合，以及
+   * 共享 `ThreadStore` 里陈旧的 `"live"` 状态锁。
+   *
+   * 为什么必须在这里做：所有槽位共用同一个 `ThreadStore`，而 `ownsThreadView`
+   * 只在切走期间拦截旧槽位的内容帧——旧会话在后台跑完时 `turn/completed` /
+   * `thread/status/updated(idle)` 全被拦下，`statusSource` 仍是 `"live"`，
+   * 于是回到该槽位后 `store.seed()` 的快照 `idle` 会被守卫挡回去，会话永远卡在
+   * 运行态。清掉锁之后立刻用目标槽位**已缓存**的最新列表快照同步重播种，才能让
+   * 紧随 `focusSlot` 的同步 `selectThreadBase` 立刻看到权威状态（例如后台期间
+   * 已完成的会话不再是 `running`，因而不会误走只读的 running 快照路径）。
+   */
+  const resetSlotViewState = useCallback(
+    (target: Slot): void => {
+      residencyRef.current.clear();
+      evictedTranscripts.current.clear();
+      warm?.current.clear();
+      // 清除陈旧 `"live"` 状态锁与旧槽位残留审批框（目标槽位排队的审批随后由
+      // `popPendingApproval` 重新弹出，不会丢）。
+      store.forgetPushStatuses();
+      const cachedGroups = sess.groupsBySlotRef.current[target];
+      if (cachedGroups && cachedGroups.length > 0) {
+        store.seed(cachedGroups.flatMap((g) => g.threads));
+      }
+    },
+    [residencyRef, evictedTranscripts, warm, store, sess.groupsBySlotRef],
+  );
+
   const focusSlot = useCallback(
     (slot: Slot): void => {
       if (slot === activeSlotRef.current) return;
@@ -243,9 +279,10 @@ export function useSlotSwitching({
       setActiveSlot(slot);
       registryRef.current.setActive(slot);
       syncActiveClientRef.current();
-      // 正文 LRU 与回收标记只服务正文区：换槽位后旧 id 在新机器上是另一条会话。
-      residencyRef.current.clear();
-      evictedTranscripts.current.clear();
+      // 正文 LRU、回收标记、热会话集合与陈旧 `"live"` 状态锁都只服务当前活动
+      // 槽位：换槽位后旧 id 在新机器上是另一条会话，且后台跑完的会话状态必须立刻
+      // 按目标槽位的缓存快照纠正（详见 helper）。
+      resetSlotViewState(slot);
       // 运行中 subagent 数属于旧环境：新环境的快照由随后 selectThread 的列表刷新
       // 或后台通知带回来。
       sess.setRunningSubagents(0);
@@ -255,16 +292,21 @@ export function useSlotSwitching({
       setRemoteNeedsModels(false);
       // 目标槽位若有后台审批，聚焦过来就把队首弹出来（与 `switchSlot` 同一
       // 口径）：否则侧栏红点能看见、点进来却什么也没有，那台机器上的 agent
-      // 还在等这次批准。
+      // 还在等这次批准。必须在 `resetSlotViewState` 之后：它清掉了陈旧审批框，
+      // 目标槽位排队的审批要在此重新弹出。
       popPendingApproval(slot);
       // 已连接的目标槽位立刻探一次模型清单（§6.2 引导条 + 配置模型入口）。
       void probeRemoteNeedsModels(slot, run);
+      // 异步兜底：切回瞬间后台刷新可能还没回来（例如旧槽位的列表缓存尚未包含
+      // 那次跑完的翻转），重拉一次让状态最终收敛。
+      void sess.refreshThreads(slot);
     },
     [
       sess,
       setRemoteNeedsModels,
       popPendingApproval,
       probeRemoteNeedsModels,
+      resetSlotViewState,
     ],
   );
 
@@ -319,10 +361,11 @@ export function useSlotSwitching({
       // 3) 活动客户端指向新槽位。必须在刷新列表**之前**：`refreshWorkspaces` /
       //    `refreshThreads` / `model/list` 都经 `rpc()` 读 `clientRef`。
       syncActiveClientRef.current();
-      // 4) 正文 LRU 与回收标记有主：旧槽位的 id 在新槽位上是**另一条**会话
-      //    （甚至不存在），留着只会错裁新槽位的正文或误降级读路径。
-      residencyRef.current.clear();
-      evictedTranscripts.current.clear();
+      // 4) 正文 LRU、回收标记、热会话集合与陈旧 `"live"` 状态锁有主：旧槽位的
+      //    id 在新槽位上是**另一条**会话（甚至不存在），留着只会错裁新槽位的
+      //    正文或误降级读路径；而后台跑完的会话状态必须立刻按目标槽位已缓存的
+      //    列表快照纠正，否则切回来仍卡在 `running`。
+      resetSlotViewState(target);
       // 5) 恢复目标槽位记住的会话。目标槽位没有记忆就置空——绝不保留旧槽位那条
       //    会话：它的 id 在新机器上可能是**另一条**对话。
       const remembered = slotThreadMemory.current.get(target) ?? null;
@@ -350,7 +393,7 @@ export function useSlotSwitching({
       // 7) 目标槽位若有后台审批，切过来后把队首弹出来（先移除再弹，见 helper）。
       popPendingApproval(target);
     },
-    [sess, store, probeRemoteNeedsModels, popPendingApproval],
+    [sess, store, probeRemoteNeedsModels, popPendingApproval, resetSlotViewState],
   );
 
   return { switchSlot, ensureSlotConnected, focusSlot };

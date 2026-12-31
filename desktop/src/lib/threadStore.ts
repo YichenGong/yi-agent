@@ -597,7 +597,9 @@ export class ThreadStore {
    * *seeds* a status the client has never had one for; once the push stream has
    * written one, the snapshot must not roll it back. A default `idle` from a
    * merely-created view is not "written by the push stream" — `statusSource`
-   * records which it is.
+   * records which it is. A snapshot that restores `idle` likewise clears the
+   * `sleeping` badge: the sleep-end push may never reach this client while the
+   * thread was in an inactive slot.
    *
    * The mode seed is likewise a fill-in-when-missing: a snapshot that does not
    * carry the field (an older server, or a thread it no longer lists) leaves the
@@ -615,6 +617,12 @@ export class ThreadStore {
         if (fromSnapshot) {
           v.status = t.status ?? "idle";
           this.statusSource.set(t.thread_id, "snapshot");
+          // 快照把状态翻回 `idle` 就是「已经不在睡」的更强证据（与
+          // `thread/status/updated(idle)` / `turn/completed` 同一口径）：
+          // 后台期间休眠结束的通知不会送到本端，徽章不能靠它才清掉。
+          if (v.status === "idle") {
+            v.sleeping = null;
+          }
         }
         // 权威状态为活跃态（例如重启后自动续跑成功）：快照本身就证明这一轮还活着，
         // 不等 `turn/started`，立刻清掉客户端侧红点与陈旧中断横幅。判定看生效后的
