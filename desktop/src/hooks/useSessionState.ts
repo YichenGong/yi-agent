@@ -527,9 +527,19 @@ export function useSessionState({
           if (typeof r.etag === "string" && r.etag.length > 0) {
             etagBySlotRef.current[targetSlot] = r.etag;
           }
-          // 列表未变：内存里的 groups/pinned 已是权威值，跳过重播种与重写缓存，
-          // 避免无意义的重渲染。返回值与全量响应一致，调用方无感。
-          return groupsBySlotRef.current[targetSlot] ?? EMPTY_GROUPS;
+          // 列表未变：内存里的 groups/pinned 已是权威值，跳过重写缓存，
+          // 避免无意义的重渲染与落盘。返回值与全量响应一致，调用方无感。
+          //
+          // 但该槽位此刻若是活动槽位，仍要把已缓存快照喂给 `store.seed`：这份
+          // ETag 可能是它在**非活动**期间拿到的（那时不 seed），切回后正是靠
+          // 这一步把权威状态同步进共享 `ThreadStore`——否则后台期间已经跑完的
+          // 会话会一直滞留 `running`。对已有 `statusSource === "live"` 的条目
+          // `seed` 内部有守卫，不会回滚实时状态，故重复播种是幂等的。
+          const cached = groupsBySlotRef.current[targetSlot] ?? EMPTY_GROUPS;
+          if (targetSlot === resolveActiveSlot()) {
+            store.seed(cached.flatMap((g) => g.threads));
+          }
+          return cached;
         }
         const nextEtag = typeof r.etag === "string" && r.etag.length > 0 ? r.etag : null;
         etagBySlotRef.current[targetSlot] = nextEtag;
