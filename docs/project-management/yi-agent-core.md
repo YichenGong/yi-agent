@@ -1,5 +1,11 @@
 # yi-agent-core
 
+## 系统提示词回复语言优先级强化（spec 2026-12-31-reply-language-follow-user-prompt-design）
+
+设计见 [系统提示词回复语言优先级强化（跟随用户指令而非附件文本）设计](../superpowers/specs/2026-12-31-reply-language-follow-user-prompt-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-31-reply-language-follow-user-prompt.md)。
+
+- [x] 内建系统提示词明确回复与叙述语言优先跟随用户指令而非附件/工具输出 — `crates/yi-agent-core/src/system_prompt.rs` 的 `prompt_tool_and_style!`（同时生效于 `DEFAULT_SYSTEM_PROMPT` 与 `CES_DEMO_SYSTEM_PROMPT`）扩展 `Always reply in the language the user writes in` 为优先跟随 `user's own prompt` 而非 `attached files, images, referenced documents, or tool outputs`（允许用户显式要求其他语言），`progress_narration_section!` 同步明确 `(matching the user's prompt, not attachments or tool outputs)`。判据：`cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-core -E 'test(built_in_prompts_prioritize_user_prompt_language_over_attachments_and_outputs) | test(default_system_prompt_contract) | test(ces_demo_system_prompt_uses_codex_gpt6_identity_and_omits_narration)'`（3 passed） — [spec](../superpowers/specs/2026-12-31-reply-language-follow-user-prompt-design.md) · [plan](../superpowers/plans/2026-12-31-reply-language-follow-user-prompt.md)
+
 ## `act_phase` 跨 await span guard 清理（spec 2026-12-26-read-document-blocking-isolation-design）
 
 设计见 [`read_document` 异步阻塞隔离、超时保护与 `act_phase` Span 修复设计](../superpowers/specs/2026-12-26-read-document-blocking-isolation-design.md)，计划见[同名 plan](../superpowers/plans/2026-12-26-read-document-blocking-isolation.md)。

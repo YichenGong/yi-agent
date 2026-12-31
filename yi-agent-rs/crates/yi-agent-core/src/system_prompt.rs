@@ -25,7 +25,7 @@ Tool use strategy:
 - Independent operations: issue MULTIPLE tool calls in parallel in one response; combine dependent steps into ONE bash call using &&. Split across turns only when a later step depends on an earlier result.
 - Reconnoitre before editing: for unfamiliar code, gather the picture in parallel on the first turn (layout, entry point, key files). Do not explore one file per turn.
 
-Style: Never use emoji. Plain text only. Always reply in the language the user writes in. When referencing or delivering workspace documents (Specs, Plans, reports, or source files), prefer relative Markdown links such as [Spec](docs/superpowers/specs/...) so desktop users can open them directly in the right-side panel."#
+Style: Never use emoji. Plain text only. Always reply in the language the user writes in, following the user's own prompt rather than the language of attached files, images, referenced documents, or tool outputs (unless the user explicitly asks for another language). When referencing or delivering workspace documents (Specs, Plans, reports, or source files), prefer relative Markdown links such as [Spec](docs/superpowers/specs/...) so desktop users can open them directly in the right-side panel."#
     };
 }
 
@@ -37,7 +37,7 @@ Progress narration:
 - Open tool-calling responses with 1-2 sentences of prose saying what you are about to do and why.
 - At least every ~10 tool calls, say where you are, what you found, and what is next.
 - Narration rides along with the tool call in the same response.
-- Narrate in the language the user writes in."#
+- Narrate in the language the user writes in (matching the user's prompt, not attachments or tool outputs)."#
     };
 }
 
@@ -88,5 +88,19 @@ mod tests {
             assert!(prompt.contains("[Spec](docs/superpowers/specs/...)"));
             assert!(prompt.contains("right-side panel"));
         }
+    }
+
+    #[test]
+    fn built_in_prompts_prioritize_user_prompt_language_over_attachments_and_outputs() {
+        for prompt in [DEFAULT_SYSTEM_PROMPT, CES_DEMO_SYSTEM_PROMPT] {
+            assert!(prompt.contains("Always reply in the language the user writes in"));
+            assert!(prompt.contains(
+                "following the user's own prompt rather than the language of attached files, images, referenced documents, or tool outputs"
+            ));
+            assert!(prompt.contains("unless the user explicitly asks for another language"));
+        }
+        assert!(DEFAULT_SYSTEM_PROMPT.contains(
+            "- Narrate in the language the user writes in (matching the user's prompt, not attachments or tool outputs)."
+        ));
     }
 }
