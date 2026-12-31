@@ -181,7 +181,12 @@ export interface ComposerActionsDeps
       prev: Record<string, PendingQuote[]>,
     ) => Record<string, PendingQuote[]>,
   ) => void;
-  sess: { refreshThreads: () => Promise<unknown> };
+  sess: { refreshThreads: (slot?: Slot) => Promise<unknown> };
+  /**
+   * 当前活动槽位的 ref。发送 / 建会话前捕获 `targetSlot`，RPC 飞行期间用户
+   * 切到别的槽位时，成功后的列表刷新仍指向真正发生变更的槽位。
+   */
+  activeSlotRef?: { current: Slot };
   newThread: (input?: string | ThreadStartOptions) => Promise<string | null>;
   kanbanProject: string | null;
   current: ThreadView | null;
@@ -262,6 +267,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     pendingQuotes,
     setPendingQuotes,
     sess,
+    activeSlotRef,
     newThread,
     kanbanProject,
     current,
@@ -562,6 +568,8 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
         // Capture the optional seed before the first await. Accepted-command
         // cleanup below is tied to the source id, not the fork's new thread.
         const seed = args;
+        // 发包前捕获槽位：fork 的列表刷新必须落在发起 fork 的那台服务器上。
+        const targetSlot = activeSlotRef?.current;
         let newId: string;
         try {
           const r = await c.request<{ thread_id: string; title?: string | null }>(
@@ -580,7 +588,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
         }
         // `thread/fork` 不发通知，侧栏行只能来自 listAll。先刷新再切，否则
         // 用户会短暂看到一个「列表里不存在」的会话。
-        await sess.refreshThreads();
+        await sess.refreshThreads(targetSlot);
         // 预先写进**新会话**的草稿：输入框 value 直接读 view(id).draft，先写好
         // 才能在新会话首帧就显示。此刻 currentId 仍指向源会话，不能用 changeDraft。
         if (seed) store.setDraft(newId, seed);
@@ -950,6 +958,8 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
   const runSendAttempts = async (input: {
     c: RpcClient;
     id: string;
+    /** 发包前捕获的目标槽位：成功后刷新列表只认它，不认当前活动槽位。 */
+    targetSlot?: Slot;
     method: "turn/interject" | "turn/start";
     hasFiles: boolean;
     withAnchor: (
@@ -959,7 +969,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     };
     rollbackOptimistic: () => void;
   }): Promise<boolean> => {
-    const { c, id, hasFiles, withAnchor, rollbackOptimistic } = input;
+    const { c, id, targetSlot, hasFiles, withAnchor, rollbackOptimistic } = input;
     let method = input.method;
     let lastError: unknown = null;
     for (let hop = 0; hop < 2; hop += 1) {
@@ -969,7 +979,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
         // 重复写——重复写反而会误清用户在 RPC 飞行期间键入的新草稿。
         // 侧栏顺序的键是「用户最后一次输入」，服务端在 `prepare_turn_core` /
         // `turn/interject` 里就落了盘，此刻重拉即读到新顺序。
-        void sess.refreshThreads();
+        void sess.refreshThreads(targetSlot);
         return true;
       } catch (e) {
         // 锚点已失效（会话在别处被清空）：绝不自动重发——用户的意图不该落到一个
@@ -1053,6 +1063,8 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
 
     const c = clientRef.current;
     if (!c) return false;
+    // 发包前捕获槽位：RPC 飞行期间用户可能切走，刷新必须仍指向这条连接所在槽位。
+    const targetSlot = activeSlotRef?.current;
     const connecting = !isRemoteClient() && status !== "connected";
 
     const id = threadIdOverride ?? store.currentId;
@@ -1192,6 +1204,7 @@ export function useComposerActions(deps: ComposerActionsDeps): ComposerActions {
     return runSendAttempts({
       c,
       id,
+      targetSlot,
       method,
       hasFiles,
       withAnchor,

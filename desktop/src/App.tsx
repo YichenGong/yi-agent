@@ -2126,6 +2126,7 @@ export default function App() {
     store: connectionContext.store,
     listSyncedRef: connectionContext.listSyncedRef,
     tr: connectionContext.tr,
+    activeSlotRef: connectionContext.activeSlotRef,
     // SelectionLedger 的窄切片
     warm: selectionLedger.warm,
     inFlightResume: selectionLedger.inFlightResume,

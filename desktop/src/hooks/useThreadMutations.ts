@@ -295,6 +295,9 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
   ): Promise<string | null> => {
     const c = clientRef.current;
     if (!c) return null;
+    // 发包前捕获槽位：RPC 飞行期间用户可能切走，成功后的列表刷新必须仍落在
+    // 新建会话所在的那台服务器上。
+    const targetSlot = activeSlotRef.current;
     try {
       const t = await c.request<ThreadStartResult>(
         "thread/start",
@@ -351,7 +354,7 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
       // `thread/start` 里已建好守望者，推送只在变化时发）。
       void sess.refreshSubagents(t.thread_id);
       void sess
-        .refreshThreads()
+        .refreshThreads(targetSlot)
         .then((gs) => {
           if (gs !== null) {
             const v = store.view(t.thread_id);
