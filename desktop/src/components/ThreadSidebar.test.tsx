@@ -3,6 +3,7 @@
 import { readFileSync } from "node:fs";
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { render, fireEvent, createEvent, cleanup, screen, act, waitFor } from "@testing-library/react";
+import { renderToStaticMarkup } from "react-dom/server";
 import type { ComponentProps } from "react";
 import { ThreadSidebar } from "./ThreadSidebar";
 import { LONG_PRESS_MS } from "../lib/useLongPress";
@@ -433,6 +434,21 @@ describe("ThreadSidebar width", () => {
     localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, "320");
     const { container } = renderSidebar();
     expect(aside(container).style.width).toBe("320px");
+  });
+
+  it("renders the effectiveWidth override without touching the persisted width", () => {
+    localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, "320");
+    const { container } = renderSidebar({ effectiveWidth: 213 });
+    expect(aside(container).style.width).toBe("213px");
+    expect(localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY)).toBe("320");
+  });
+
+  it("caps the mobile drawer width at min(saved, 85vw)", () => {
+    localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, "480");
+    // jsdom 的 CSSOM 不支持 `min()` 值，会把它从 `style.width` 里丢掉；改用 SSR
+    // 标记断言 React 实际下发到浏览器的内联样式，语义等价于 `style.width`。
+    const html = renderToStaticMarkup(<ThreadSidebar {...sidebarProps({ isMobile: true })} />);
+    expect(html).toMatch(/style="width:\s*min\(480px, 85vw\)"/);
   });
 });
 

@@ -325,6 +325,7 @@ interface HarnessOverrides {
   traceProps?: ComponentProps<typeof ThreadDetailPanel>["traceProps"];
   processProps?: ComponentProps<typeof ThreadDetailPanel>["processProps"];
   isMobile?: boolean;
+  effectiveWidth?: number;
   inferenceTelemetryEnabled?: boolean;
   inferenceProps?: { snapshot: ThreadTelemetrySnapshot };
   livePreviewEnabled?: boolean;
@@ -353,6 +354,7 @@ function PanelHarness({
   traceProps: trace = null,
   processProps: proc = processProps,
   isMobile = false,
+  effectiveWidth,
   inferenceTelemetryEnabled = false,
   inferenceProps: inf,
   livePreviewEnabled = false,
@@ -381,6 +383,7 @@ function PanelHarness({
       traceProps={trace}
       processProps={proc}
       isMobile={isMobile}
+      effectiveWidth={effectiveWidth}
       inferenceTelemetryEnabled={inferenceTelemetryEnabled}
       inferenceProps={inf}
       livePreviewEnabled={livePreviewEnabled}
@@ -1158,6 +1161,22 @@ describe("ThreadDetailPanel workspace", () => {
       });
       fireEvent.click(card("preview"));
       expect(sectionWidth()).toBe("");
+    });
+
+    it("renders an explicit effectiveWidth and switches drawer mode by its 480px threshold", async () => {
+      const backend = guideBackend();
+      renderPanel({ call: backend.call, effectiveWidth: 311 });
+      expect(sectionWidth()).toBe("311px");
+
+      await openGuideFile();
+      // 311 < 480 → 抽屉模式：目录树不挤成左右分栏，没有分隔条。
+      expect(screen.queryByRole("separator", { name: "调整文件目录宽度" })).toBeNull();
+
+      // 手动展开目录树 → 以抽屉覆盖，而不是硬挤左右双栏。
+      fireEvent.click(document.querySelector<HTMLButtonElement>("[data-toggle-file-tree]")!);
+      expect(document.querySelector("[data-file-tree-drawer]")).not.toBeNull();
+      expect(document.querySelector("[data-file-tree-backdrop]")).not.toBeNull();
+      expect(screen.queryByRole("separator", { name: "调整文件目录宽度" })).toBeNull();
     });
 
     it("caps a persisted normal width at 60% of the viewport", () => {

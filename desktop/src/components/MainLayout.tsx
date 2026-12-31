@@ -20,6 +20,8 @@ import {
   useEffect,
   useMemo,
   useRef,
+  useState,
+  useSyncExternalStore,
 } from "react";
 
 import type { Item } from "../lib/generated/Item";
@@ -71,6 +73,9 @@ import { isCompactBlockedByTurn } from "../hooks/useComposerActions";
 import { EMPTY_INFERENCE_SNAPSHOT } from "../lib/inferenceTelemetry";
 import { extractTurnMilestones } from "../lib/turnMilestones";
 import { DEFAULT_LIMITS } from "../lib/transcriptWindow";
+import { computeDesktopLayoutWidths } from "../lib/layoutWidthBudget";
+import { currentSidebarWidth, subscribeSidebarWidth } from "../lib/sidebarWidth";
+import { currentPanelDesiredWidth, subscribePanelDesiredWidth } from "../lib/panelWidth";
 
 import { RemoteDirPicker } from "./RemoteDirPicker";
 import { OnboardingWizard } from "./OnboardingWizard";
@@ -555,6 +560,37 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
     appVersion,
     restartSidecar,
   } = model.misc;
+
+  // 桌面端三栏（左侧栏 + 主会话区 + 右侧详情栏）共享同一份宽度预算：两栏的
+  // 期望宽度各自广播，这里统一分配并下发临时展示宽度（绝不改持久化值）。
+  const [viewportWidth, setViewportWidth] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth : 0,
+  );
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+  const sidebarDesiredWidth = useSyncExternalStore(subscribeSidebarWidth, currentSidebarWidth);
+  const detailDesiredWidth = useSyncExternalStore(
+    subscribePanelDesiredWidth,
+    currentPanelDesiredWidth,
+  );
+  const detailPanelVisible = Boolean(sess.currentId && sess.panelOpen && !isMobile);
+  const sidebarVisible = !isMobile && !sess.sidebarCollapsed;
+  const layoutBudget = useMemo(
+    () =>
+      computeDesktopLayoutWidths({
+        viewportWidth,
+        sidebarOpen: sidebarVisible,
+        desiredSidebarWidth: sidebarDesiredWidth,
+        detailOpen: detailPanelVisible,
+        desiredDetailWidth: detailDesiredWidth,
+      }),
+    [viewportWidth, sidebarVisible, sidebarDesiredWidth, detailPanelVisible, detailDesiredWidth],
+  );
+
   /*
    * `store` 与按槽位的注册表已经由 `AppServicesContext` 以稳定身份提供
    * （`App.tsx` 的 `useMemo(..., [])`），不再经 `misc` 逐字段透传——两者都是
@@ -1093,7 +1129,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
       )}
       <WorkspaceFileOpenerProvider value={fileOpener}>
         <div className="app-shell flex h-screen flex-col bg-surface text-fg">
-          <div className="flex min-h-0 flex-1 flex-row">
+          <div className="flex min-h-0 flex-1 flex-row overflow-x-hidden">
           {isMobile && sess.sidebarOpen && (
             <div
               className="app-sidebar-backdrop"
@@ -1134,6 +1170,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                   kanbanAdded={kanbanAdded}
                   // 侧栏那行要能标出「当前看的就是这个项目的板」。
                   activeKanbanProject={kanbanProject}
+                  effectiveWidth={isMobile ? undefined : layoutBudget.sidebarWidth}
                   isMobile={isMobile}
                   onCollapseSidebar={isMobile ? undefined : sess.toggleSidebarCollapsed}
                   // 手机端下拉刷新：线程列表拉到 `null`（未知/失败）算这次刷新失败，
@@ -1171,7 +1208,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
               </WorkspaceActionsProvider>
             </div>
           )}
-          <div className="app-main relative flex min-w-0 flex-1 flex-col">
+          <div className="app-main @container/main relative flex min-w-0 flex-1 flex-col overflow-x-hidden">
             {/*
               通顶壳层的主区拖拽条：`titleBarStyle: "Overlay"` 下窗口没有系统标题栏，
               可拖拽区只能自绘。高度与左侧栏那条对齐（h-9），无底边框，融进
@@ -1787,6 +1824,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                 },
               }}
               isMobile={isMobile}
+              effectiveWidth={layoutBudget.detailWidth}
               livePreviewEnabled={preview.enabled}
               previewProps={preview.props}
             />
