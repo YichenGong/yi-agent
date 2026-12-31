@@ -210,6 +210,34 @@ function Fixture() {
           sideChatBg: getComputedStyle(sideFooter).backgroundColor,
         };
       },
+      composerAlignment(): {
+        mainTop: number;
+        mainBottom: number;
+        mainHeight: number;
+        sideTop: number;
+        sideBottom: number;
+        sideHeight: number;
+        deltaTop: number;
+        deltaBottom: number;
+        deltaHeight: number;
+      } | null {
+        const mainCard = document.querySelector<HTMLElement>('[data-testid="composer-card"]');
+        const sideCard = document.querySelector<HTMLElement>('[data-testid="side-composer-card"]');
+        if (!mainCard || !sideCard) return null;
+        const m = mainCard.getBoundingClientRect();
+        const s = sideCard.getBoundingClientRect();
+        return {
+          mainTop: m.top,
+          mainBottom: m.bottom,
+          mainHeight: m.height,
+          sideTop: s.top,
+          sideBottom: s.bottom,
+          sideHeight: s.height,
+          deltaTop: Math.abs(m.top - s.top),
+          deltaBottom: Math.abs(m.bottom - s.bottom),
+          deltaHeight: Math.abs(m.height - s.height),
+        };
+      },
     },
   });
 
