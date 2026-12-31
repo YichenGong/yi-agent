@@ -408,8 +408,19 @@ export function ThreadDetailPanel({
   // 自动加宽到 `SPLIT_FILE_PANEL_WIDTH`。这里按「打开后」的宽度判定，否则桌面端
   // 默认 360px 下点文件永远会被当成抽屉而把目录树收掉。文件标签激活后它与
   // `isDrawerMode` 等价。
+  //
+  // 桌面端父级始终会下发预算宽度（`effectiveWidthProp`），但 `files` 标签下它只是
+  // 用户当前期望宽度（如 360），并不代表打开文件后的宽度；只有「已处于自动加宽态」
+  // 或「预算确实把当前宽度压得比本地计算更窄」时才用它，否则仍按打开后的投影宽度
+  // 判定，避免宽屏默认 360px 下点文件被误判为抽屉而收起目录树。
+  const budgetClampingWidth =
+    effectiveWidthProp !== undefined &&
+    !isMobile &&
+    effectiveWidthProp < viewportSafeWidth(width, viewportWidth);
   const splitWidthIfTreeOpen =
-    effectiveWidthProp !== undefined && !isMobile
+    effectiveWidthProp !== undefined &&
+    !isMobile &&
+    (fileSplitWideActive || previewDemoActive || budgetClampingWidth)
       ? effectiveWidthProp
       : splitManualWidth
         ? viewportSafeWidth(width, viewportWidth)

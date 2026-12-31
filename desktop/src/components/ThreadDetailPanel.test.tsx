@@ -1165,6 +1165,7 @@ describe("ThreadDetailPanel workspace", () => {
 
     it("renders an explicit effectiveWidth and switches drawer mode by its 480px threshold", async () => {
       const backend = guideBackend();
+      // 311 既 < 480 也小于本地 360（预算确实在钳制），按抽屉阈值判定。
       renderPanel({ call: backend.call, effectiveWidth: 311 });
       expect(sectionWidth()).toBe("311px");
 
@@ -1177,6 +1178,41 @@ describe("ThreadDetailPanel workspace", () => {
       expect(document.querySelector("[data-file-tree-drawer]")).not.toBeNull();
       expect(document.querySelector("[data-file-tree-backdrop]")).not.toBeNull();
       expect(screen.queryByRole("separator", { name: "调整文件目录宽度" })).toBeNull();
+    });
+
+    it("keeps the tree open and splits when the desktop budget passes the default files-tab width", async () => {
+      const origWidth = window.innerWidth;
+      Object.defineProperty(window, "innerWidth", { value: 1440, configurable: true });
+      try {
+        const backend = guideBackend();
+        // MainLayout 在宽屏 files 标签下下发的预算宽度就是默认 360（未钳制）。
+        const { rerender } = renderPanel({
+          call: backend.call,
+          effectiveWidth: DEFAULT_PANEL_WIDTH,
+        });
+        fireEvent.click(card("files"));
+        await waitFor(() =>
+          expect(document.querySelector('[data-fs-path="docs/guide.md"]')).not.toBeNull(),
+        );
+        fireEvent.click(document.querySelector('[data-fs-path="docs/guide.md"]')!);
+        await waitFor(() =>
+          expect(screen.getByRole("heading", { level: 1, name: "Hello" })).toBeTruthy(),
+        );
+
+        // 宽屏默认 360px 下点文件不应把目录树当抽屉收起（否则永远不会自动加宽）。
+        const host = document.querySelector<HTMLElement>("[data-files-pane-host]");
+        expect(host).not.toBeNull();
+        expect(host!.className).not.toContain("hidden");
+
+        // 分栏自动加宽广播 640 后，预算随之更新：进入左右分栏而非抽屉。
+        rerender(<PanelHarness call={backend.call} effectiveWidth={640} />);
+        expect(host!.className).toContain("border-l");
+        expect(document.querySelector("[data-file-tree-drawer]")).toBeNull();
+        expect(document.querySelector("[data-file-tree-backdrop]")).toBeNull();
+        expect(screen.queryByRole("separator", { name: "调整文件目录宽度" })).not.toBeNull();
+      } finally {
+        Object.defineProperty(window, "innerWidth", { value: origWidth, configurable: true });
+      }
     });
 
     it("caps a persisted normal width at 60% of the viewport", () => {
