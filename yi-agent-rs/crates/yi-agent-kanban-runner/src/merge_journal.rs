@@ -225,6 +225,37 @@ impl MergeJournal {
         Ok(true)
     }
 
+    /// 仅当盘上属于 `(card_id, action_id)` 的记录仍处于 `Pending` 阶段时，将其降级为
+    /// `Uncertain` 并写下原因。
+    ///
+    /// 用于待回报超时兜底：已经升为 `Accepted`、已经带有明确原因的 `Uncertain`、
+    /// 不存在或已换归属的记录一律返回 `Ok(false)` 且**不写盘**。
+    pub fn mark_pending_uncertain_in_board(
+        &self,
+        tx: &BoardTx<'_>,
+        card_id: &str,
+        action_id: &str,
+        reason: &str,
+    ) -> Result<bool, String> {
+        self.require_tx(tx)?;
+        let Some(current) = crate::merge_attempt::read(&self.state_dir)? else {
+            return Ok(false);
+        };
+        if current.card_id != card_id
+            || current.action_id != action_id
+            || current.phase != MergePhase::Pending
+        {
+            return Ok(false);
+        }
+        let uncertain = MergeAttemptRecord {
+            phase: MergePhase::Uncertain,
+            reason: Some(reason.to_string()),
+            ..current
+        };
+        crate::merge_attempt::save(&self.state_dir, &uncertain)?;
+        Ok(true)
+    }
+
     /// 在 `board.lock` 内 CAS 删除属于 `(card_id, action_id)` 的 attempt。
     ///
     /// 用于 `merge_recover` 这类「先改卡片、再删记录」必须在同一把 `board.lock`
@@ -1020,5 +1051,89 @@ mod tests {
         );
         assert!(journal.clear_holder_if_card_matches("card-2"));
         assert!(journal.read_holder().is_none());
+    }
+
+    #[test]
+    fn mark_pending_uncertain_in_board_only_transitions_matching_pending_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let journal = MergeJournal::new(&state_dir);
+
+        // 1) 无记录 -> Ok(false)
+        let missing = journal
+            .with_board(|_, tx| {
+                journal.mark_pending_uncertain_in_board(tx, "card-1", "act-1", "timed out")
+            })
+            .unwrap();
+        assert!(!missing);
+
+        // 2) 写入 Pending 记录，action_id 不匹配 -> Ok(false)，盘上仍是 Pending
+        let record = MergeAttemptRecord {
+            version: ATTEMPT_VERSION,
+            card_id: "card-1".to_string(),
+            action_id: "act-1".to_string(),
+            thread_id: Some("thread-1".to_string()),
+            expected_workdir: PathBuf::from("/tmp/wt"),
+            merge_queued_at: None,
+            merge_priority: None,
+            phase: MergePhase::Pending,
+            reason: None,
+        };
+        journal
+            .with_board(|_, tx| journal.record_pending_in_board(tx, &record))
+            .unwrap();
+
+        let wrong_action = journal
+            .with_board(|_, tx| {
+                journal.mark_pending_uncertain_in_board(tx, "card-1", "act-other", "wrong")
+            })
+            .unwrap();
+        assert!(!wrong_action);
+        assert_eq!(
+            journal.read_attempt().unwrap().unwrap().phase,
+            MergePhase::Pending
+        );
+
+        // 3) 匹配 Pending -> Ok(true)，盘上变为 Uncertain 且写入 reason
+        let marked = journal
+            .with_board(|_, tx| {
+                journal.mark_pending_uncertain_in_board(tx, "card-1", "act-1", "ack timeout")
+            })
+            .unwrap();
+        assert!(marked);
+        let after = journal.read_attempt().unwrap().unwrap();
+        assert_eq!(after.phase, MergePhase::Uncertain);
+        assert_eq!(after.reason.as_deref(), Some("ack timeout"));
+
+        // 4) 已是 Uncertain -> Ok(false)，不覆写原 reason
+        let second = journal
+            .with_board(|_, tx| {
+                journal.mark_pending_uncertain_in_board(tx, "card-1", "act-1", "overwrite")
+            })
+            .unwrap();
+        assert!(!second);
+        assert_eq!(
+            journal.read_attempt().unwrap().unwrap().reason.as_deref(),
+            Some("ack timeout")
+        );
+
+        // 5) 已升 Accepted -> Ok(false)，绝不降级
+        let accepted = MergeAttemptRecord {
+            phase: MergePhase::Accepted,
+            reason: None,
+            ..record
+        };
+        crate::merge_attempt::save(&state_dir, &accepted).unwrap();
+        let on_accepted = journal
+            .with_board(|_, tx| {
+                journal.mark_pending_uncertain_in_board(tx, "card-1", "act-1", "should not run")
+            })
+            .unwrap();
+        assert!(!on_accepted);
+        assert_eq!(
+            journal.read_attempt().unwrap().unwrap().phase,
+            MergePhase::Accepted
+        );
     }
 }
