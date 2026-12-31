@@ -76,6 +76,17 @@ function dirsOnly(entries: unknown): RemoteDirEntry[] {
   );
 }
 
+/** 只保留 `keep` 里的键，用于失效缓存（无变化时返回原对象，避免多余重渲染）。 */
+function pruneRecord<T>(prev: Record<string, T>, keep: Set<string>): Record<string, T> {
+  let changed = false;
+  const next: Record<string, T> = {};
+  for (const [key, value] of Object.entries(prev)) {
+    if (keep.has(key)) next[key] = value;
+    else changed = true;
+  }
+  return changed ? next : prev;
+}
+
 /** 目标目录位于树根之下时，返回从树根到其父目录的各级祖先路径。 */
 function ancestorPaths(rootPath: string | null, target: string): string[] {
   if (rootPath === null || target === rootPath) return [];
@@ -151,6 +162,14 @@ export function RemoteDirPicker({
     setRootError(null);
     setSelectError(null);
     setRootLoading(true);
+    // 换树根后旧目录的加载/确认/新建状态都不再适用：不清掉的话，旧请求
+    // 因世代过期不再回收状态，会让按钮永久禁用。
+    setLoadingDirs(new Set());
+    setConfirming(false);
+    setCreating(false);
+    setCreatingIn(null);
+    setNewFolderName("");
+    setCreateError(null);
     try {
       const params: { path?: string; includeHidden: boolean } = {
         includeHidden: hidden,
@@ -273,8 +292,15 @@ export function RemoteDirPicker({
     setRootError(null);
     setRootLoading(true);
     setLoadingDirs(new Set());
+    setConfirming(false);
+    setCreating(false);
     const rootToReload = rootPath;
     const expanded = Array.from(expandedDirs);
+    // 失效「不在重读集合里」的目录缓存：折叠目录里缓存的子列表是旧
+    // `includeHidden` 下的结果，留着会让再次展开直接复用旧缓存、永不重拉。
+    const keepDirs = new Set([rootToReload, ...expanded]);
+    setChildrenByDir((prev) => pruneRecord(prev, keepDirs));
+    setErrorByDir((prev) => pruneRecord(prev, keepDirs));
 
     // 重读树根（保持当前树根，而不是回到 $HOME）。
     void (async () => {
@@ -306,7 +332,7 @@ export function RemoteDirPicker({
             nextExpanded.add(resolved);
             return nextExpanded;
           });
-          if (selectedPath === rootToReload) setSelectedPath(resolved);
+          setSelectedPath((prev) => (prev === rootToReload ? resolved : prev));
         }
       } catch (e) {
         if (gen !== generationRef.current) return;
@@ -439,7 +465,8 @@ export function RemoteDirPicker({
         setCreateError(t("remote.createFailed", { reason: formatError(e) }));
       }
     } finally {
-      setCreating(false);
+      // 世代变化时状态已由 bump 方重置；这里只在仍是当前世代时回收。
+      if (gen === generationRef.current) setCreating(false);
     }
   };
 
@@ -536,6 +563,9 @@ export function RemoteDirPicker({
           onClick={() => setSelectedPath(entry.path)}
           onDoubleClick={() => toggleExpand(entry.path)}
           onKeyDown={(e) => {
+            // 子元素（chevron 按钮）的按键事件会冒泡上来；不忽略会吞掉按钮的
+            // 默认键盘激活（Enter/Space）。
+            if (e.target !== e.currentTarget) return;
             if (e.key === "Enter" || e.key === " ") {
               e.preventDefault();
               setSelectedPath(entry.path);

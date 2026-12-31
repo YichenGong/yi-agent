@@ -328,6 +328,101 @@ describe("RemoteDirPicker", () => {
     expect((screen.getByLabelText("显示隐藏项") as HTMLInputElement).checked).toBe(true);
   });
 
+  it("re-fetches a collapsed folder with includeHidden after toggling Show hidden", async () => {
+    const request = vi.fn(async (method: string, params?: unknown) => {
+      if (method !== "fs/listDir") throw new Error(`unexpected ${method}`);
+      const p = params as ListDirParams;
+      if (p?.path === "/home/dev/projects") {
+        return listing(
+          "/home/dev/projects",
+          "/home/dev",
+          p.includeHidden
+            ? [
+                ["demo", true],
+                [".hidden", true],
+              ]
+            : [["demo", true]],
+        );
+      }
+      return p?.includeHidden
+        ? listing("/home/dev", null, [
+            ["projects", true],
+            [".ssh", true],
+          ])
+        : HOME;
+    });
+    const client = { request } as unknown as RemoteDirClient;
+    renderPicker(client);
+
+    await screen.findByRole("treeitem", { name: "projects" });
+    fireEvent.click(screen.getByRole("button", { name: "展开 projects" }));
+    expect(await screen.findByRole("treeitem", { name: "demo" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "折叠 projects" }));
+
+    fireEvent.click(screen.getByLabelText("显示隐藏项"));
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith("fs/listDir", {
+        path: "/home/dev",
+        includeHidden: true,
+      }),
+    );
+
+    // 折叠时缓存的子目录（仅非隐藏项）必须被失效，重新展开要用当前
+    // `includeHidden` 重拉，而不是复用旧缓存。
+    fireEvent.click(screen.getByRole("button", { name: "展开 projects" }));
+    await waitFor(() =>
+      expect(request).toHaveBeenCalledWith("fs/listDir", {
+        path: "/home/dev/projects",
+        includeHidden: true,
+      }),
+    );
+    expect(await screen.findByRole("treeitem", { name: ".hidden" })).toBeTruthy();
+    expect(row("projects").getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("does not swallow keyboard activation of the expand chevron", async () => {
+    const tree: Record<string, RemoteDirListing> = {
+      "/home/dev/projects": listing("/home/dev/projects", "/home/dev", [["demo", true]]),
+    };
+    const { client, request } = makeClient({ tree });
+    renderPicker(client);
+
+    await screen.findByRole("treeitem", { name: "projects" });
+    const chevron = screen.getByRole("button", { name: "展开 projects" });
+    // 树行上的 Enter/Space 处理不得 preventDefault 冒泡上来的按钮按键事件；
+    // 否则真实浏览器里 chevron 按钮的默认激活会被吞掉。
+    const notPrevented = fireEvent.keyDown(chevron, { key: "Enter" });
+    expect(notPrevented).toBe(true);
+    expect(request).not.toHaveBeenCalledWith(
+      "fs/listDir",
+      expect.objectContaining({ path: "/home/dev/projects" }),
+    );
+  });
+
+  it("re-enables Select after re-rooting during an in-flight confirmation", async () => {
+    const tree: Record<string, RemoteDirListing> = {
+      "/srv/app": listing("/srv/app", "/srv", [["src", true]]),
+    };
+    const { client } = makeClient({ tree });
+    const onSelect = vi.fn(() => new Promise<void>(() => {}));
+    renderPicker(client, { onSelect });
+
+    await screen.findByRole("treeitem", { name: "projects" });
+    fireEvent.click(screen.getByRole("button", { name: "选择此目录" }));
+
+    const selectButton = screen.getByRole("button", {
+      name: "选择此目录",
+    }) as HTMLButtonElement;
+    expect(selectButton.disabled).toBe(true);
+
+    const input = screen.getByLabelText("路径") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "/srv/app" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    expect(await screen.findByRole("treeitem", { name: "src" })).toBeTruthy();
+    await waitFor(() => expect(selectButton.disabled).toBe(false));
+  });
+
   it("creates a folder inline under the root and selects it", async () => {
     const rootListing = listing("/home/dev", null, [["projects", true]]);
     const tree: Record<string, RemoteDirListing> = {
@@ -458,7 +553,7 @@ describe("RemoteDirPicker", () => {
 
   it("cancels inline creation with Escape or the cancel button without calling createDir", async () => {
     const { client, request } = makeClient();
-    renderPicker(client);
+    const { onClose } = renderPicker(client);
     await screen.findByRole("treeitem", { name: "projects" });
 
     fireEvent.click(screen.getByRole("button", { name: "新建文件夹" }));
@@ -467,6 +562,8 @@ describe("RemoteDirPicker", () => {
     fireEvent.keyDown(input, { key: "Escape" });
     await waitFor(() => expect(screen.queryByLabelText("文件夹名称")).toBeNull());
     expect(request).not.toHaveBeenCalledWith("fs/createDir", expect.anything());
+    // Escape 只取消行内新建，不得关掉整个弹窗。
+    expect(onClose).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole("button", { name: "新建文件夹" }));
     await screen.findByLabelText("文件夹名称");
