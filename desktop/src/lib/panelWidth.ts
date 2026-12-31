@@ -24,3 +24,30 @@ export const loadPanelWidth = width.load;
 
 /** Persist the width (clamped). Storage failures are non-fatal. */
 export const savePanelWidth = width.save;
+
+let livePanelDesiredWidth = DEFAULT_PANEL_WIDTH;
+const panelWidthListeners = new Set<() => void>();
+
+/** 右侧详情栏期望宽度（含自动加宽）变化时广播，供三栏共享预算计算。 */
+export function publishPanelDesiredWidth(px: number): void {
+  const next = clampPanelWidth(px);
+  if (next === livePanelDesiredWidth) return;
+  livePanelDesiredWidth = next;
+  for (const listener of [...panelWidthListeners]) listener();
+}
+
+export function currentPanelDesiredWidth(): number {
+  return livePanelDesiredWidth;
+}
+
+export function subscribePanelDesiredWidth(listener: () => void): () => void {
+  panelWidthListeners.add(listener);
+  return () => {
+    panelWidthListeners.delete(listener);
+  };
+}
+
+export function resetPanelDesiredWidthForTest(): void {
+  livePanelDesiredWidth = DEFAULT_PANEL_WIDTH;
+  for (const listener of [...panelWidthListeners]) listener();
+}
