@@ -14,6 +14,12 @@ import { CloseIcon, SettingsTabIcon } from "./SettingsIcons";
 
 afterEach(cleanup);
 
+function elementsWithClass(container: HTMLElement, className: string) {
+  return Array.from(container.querySelectorAll("*")).filter((el) =>
+    (el.getAttribute("class") ?? "").split(/\s+/).includes(className),
+  );
+}
+
 describe("SettingsPrimitives", () => {
   it("renders SettingsSection with data-settings-section and action slot", () => {
     const { container } = render(
@@ -85,6 +91,17 @@ describe("SettingsPrimitives", () => {
     expect(onChange).toHaveBeenCalledWith(true);
   });
 
+  it("does not fire onChange when SettingsSwitch is disabled", () => {
+    const onChange = vi.fn();
+    render(
+      <SettingsSwitch label="Enable server" checked={false} disabled onChange={onChange} />,
+    );
+    const sw = screen.getByRole("switch", { name: "Enable server" }) as HTMLButtonElement;
+    expect(sw.disabled).toBe(true);
+    fireEvent.click(sw);
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
   it("renders SettingsEmptyState and marks decorative icons aria-hidden", () => {
     const { container } = render(
       <>
@@ -100,5 +117,74 @@ describe("SettingsPrimitives", () => {
     for (const svg of svgs) {
       expect(svg.getAttribute("aria-hidden")).toBe("true");
     }
+  });
+
+  it("gives SettingsRow a @container ancestor for its @md variants", () => {
+    const { container } = render(
+      <SettingsRow label="Theme" description="Dark or light" className="extra-row-class">
+        <span>Control</span>
+      </SettingsRow>,
+    );
+
+    const containers = elementsWithClass(container, "@container");
+    const responsive = elementsWithClass(container, "@md:flex-row");
+    expect(containers).toHaveLength(1);
+    expect(responsive).toHaveLength(1);
+
+    const containerEl = containers[0];
+    const responsiveEl = responsive[0];
+
+    // The query container must be an ancestor, never the same node as the @md:* styles.
+    expect(responsiveEl).not.toBe(containerEl);
+    expect(containerEl.contains(responsiveEl)).toBe(true);
+    expect(containerEl.getAttribute("class")?.split(/\s+/)).not.toContain("@md:flex-row");
+
+    // The container element is the row's outer element and keeps the className passthrough.
+    expect(container.firstElementChild).toBe(containerEl);
+    expect(containerEl.getAttribute("class")?.split(/\s+/)).toContain("extra-row-class");
+
+    // The plan's row class string is preserved verbatim on the inner element.
+    const responsiveClasses = responsiveEl.getAttribute("class")?.split(/\s+/) ?? [];
+    for (const cls of [
+      "flex",
+      "flex-col",
+      "gap-2.5",
+      "px-4",
+      "py-3.5",
+      "@md:flex-row",
+      "@md:items-center",
+      "@md:justify-between",
+      "@md:gap-6",
+    ]) {
+      expect(responsiveClasses).toContain(cls);
+    }
+  });
+
+  it("associates the SettingsRow label with its input via htmlFor", () => {
+    render(
+      <SettingsRow label="Theme" htmlFor="settings-theme-select">
+        <select id="settings-theme-select" />
+      </SettingsRow>,
+    );
+
+    const label = screen.getByText("Theme").closest("label");
+    expect(label).toBeTruthy();
+    expect(label?.getAttribute("for")).toBe("settings-theme-select");
+
+    const select = document.getElementById("settings-theme-select");
+    expect(select).toBeTruthy();
+    // The label's control resolves to the row's input, and getByLabelText proves the association.
+    expect((label as HTMLLabelElement).control).toBe(select);
+    expect(screen.getByLabelText("Theme")).toBe(select);
+  });
+
+  it("renders SettingsRow label as a plain div when htmlFor is omitted", () => {
+    render(
+      <SettingsRow label="Theme">
+        <span>Control</span>
+      </SettingsRow>,
+    );
+
+    expect(screen.getByText("Theme").closest("label")).toBeNull();
   });
 });

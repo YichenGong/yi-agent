@@ -96,24 +96,24 @@ export function SettingsRow({
   className?: string;
 }) {
   return (
-    <div
-      className={`@container flex flex-col gap-2.5 px-4 py-3.5 @md:flex-row @md:items-center @md:justify-between @md:gap-6 ${className}`.trim()}
-    >
-      <div className="min-w-0 flex-1">
-        {htmlFor ? (
-          <label htmlFor={htmlFor} className="block text-sm font-medium text-fg">
-            {label}
-          </label>
-        ) : (
-          <div className="text-sm font-medium text-fg">{label}</div>
-        )}
-        {description && (
-          <p className="mt-0.5 text-xs leading-relaxed text-fg-subtle">
-            {description}
-          </p>
-        )}
+    <div className={`@container ${className}`.trim()}>
+      <div className="flex flex-col gap-2.5 px-4 py-3.5 @md:flex-row @md:items-center @md:justify-between @md:gap-6">
+        <div className="min-w-0 flex-1">
+          {htmlFor ? (
+            <label htmlFor={htmlFor} className="block text-sm font-medium text-fg">
+              {label}
+            </label>
+          ) : (
+            <div className="text-sm font-medium text-fg">{label}</div>
+          )}
+          {description && (
+            <p className="mt-0.5 text-xs leading-relaxed text-fg-subtle">
+              {description}
+            </p>
+          )}
+        </div>
+        <div className="shrink-0">{children}</div>
       </div>
-      <div className="shrink-0">{children}</div>
     </div>
   );
 }
