@@ -54,6 +54,35 @@ fn initial_dimensions() -> (f64, f64) {
 /// 复用上次探测结果，避免连续 resize 反复调 AppKit `NSScreen` API。
 const SCREEN_INFO_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// 显示器重排后的尾随校正延迟：吸收 AppKit 在同一次
+/// `NSApplicationDidChangeScreenParametersNotification` 派发中晚于本观察者执行的内部窗口营救位移。
+const SCREEN_RECONCILE_TRAILING_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// 显示器变更尾随校正的代次去抖器：短时间内连发多次屏幕通知时，只执行最后一次尾随校正。
+pub struct ScreenReconcileCoalescer(std::sync::atomic::AtomicU64);
+
+impl ScreenReconcileCoalescer {
+    pub fn new() -> Self {
+        Self(std::sync::atomic::AtomicU64::new(0))
+    }
+
+    pub fn bump(&self) -> u64 {
+        self.0
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .wrapping_add(1)
+    }
+
+    pub fn is_latest(&self, token: u64) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst) == token
+    }
+}
+
+impl Default for ScreenReconcileCoalescer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// 槽位字段缺省值。老版本前端推来的模型没有 `slot`，那时还没引入远端环境，
 /// 一律按本机处理——与 `bridge.rs` 的 `ProfileKey::Local.as_str()` 同一口径。
 fn default_local_slot() -> String {
@@ -296,6 +325,72 @@ where
     info
 }
 
+/// 将浮窗水平居中并紧贴主屏绝对顶边。
+///
+/// macOS 真实窗口优先走 `island_macos::position_window_at_primary_top`（直接按
+/// `NSScreen.screens[0].frame` 的 Cocoa 点坐标调用 `setFrameTopLeftPoint:`，
+/// 彻底规避跨 DPI `scale_factor` 失真与 `visibleFrame` 菜单栏夹取）；
+/// MockRuntime 或非 macOS 平台回退到 `window.set_position(LogicalPosition)`。
+fn reposition_window<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    info: &crate::island_macos::ScreenNotchInfo,
+    width_override: Option<f64>,
+) {
+    if crate::island_macos::position_window_at_primary_top(window, width_override) {
+        return;
+    }
+    if info.screen_width > 0.0 {
+        let width = width_override.unwrap_or_else(|| initial_dimensions().0);
+        let (x, y) = position_for_notch(info.screen_width, width);
+        let _ = window.set_position(tauri::LogicalPosition::new(x, y));
+    }
+}
+
+/// 响应显示器配置变化（外接 HDMI 插拔、主屏切换、分辨率/缩放变更）：
+/// 强制刷新主屏刘海几何（穿透 2s TTL）、推送 `island://screen`、重申菜单栏层级，
+/// 并将浮窗重新钉到新主屏绝对顶边正中。
+///
+/// 刻意不调用 `window.show()`：空闲隐藏态拔线绝不能把空窗口弹出来。
+pub fn reconcile_island_screen<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    use tauri::Manager;
+
+    let Some(window) = app.get_webview_window(ISLAND_WINDOW) else {
+        return;
+    };
+    let info = sync_screen_info_cached(app, &window, true);
+    crate::island_macos::configure_notch_window(&window);
+    reposition_window(&window, &info, None);
+}
+
+/// 立即执行一次屏幕对账，并预约一次 250ms 后的去抖尾随对账，
+/// 防止 AppKit 内部对失联屏幕窗口的延迟营救把浮窗再次推离顶边居中位置。
+pub fn schedule_screen_reconcile<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    use tauri::Manager;
+
+    reconcile_island_screen(app);
+
+    let Some(token) = app
+        .try_state::<ScreenReconcileCoalescer>()
+        .map(|c| c.bump())
+    else {
+        return;
+    };
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(SCREEN_RECONCILE_TRAILING_DELAY).await;
+        let still_latest = handle
+            .try_state::<ScreenReconcileCoalescer>()
+            .is_some_and(|c| c.is_latest(token));
+        if !still_latest {
+            return;
+        }
+        let main_handle = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            reconcile_island_screen(&main_handle);
+        });
+    });
+}
+
 /// 把模型交给浮窗：必要时建窗口、按内容设尺寸、定向推事件。
 ///
 /// 空模型不销毁窗口，只隐藏 —— WebView 冷启动有几百毫秒白屏，反复建/销毁
@@ -378,7 +473,8 @@ fn show_model<R: tauri::Runtime>(
     // 每次真正要显示之前对一次屏幕几何：插拔外接屏 / 切主屏后，浮窗的刘海
     // 占位与居中位置都要跟着变（设计文档 §2.3）。这里 `force = true`：显示前
     // 必须拿到最新的屏幕几何，不能吃 `island_resize` 留下的 2s 缓存。
-    sync_screen_info_cached(app, window, true);
+    let info = sync_screen_info_cached(app, window, true);
+    reposition_window(window, &info, None);
     window.show()?;
     Ok(())
 }
@@ -440,10 +536,7 @@ pub fn ensure_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Res
         // `force = true`：新建窗口必须拿到当前几何来定初始位置，不能复用
         // 之前窗口留下的缓存（比如关了开关又打开时屏幕已经换过）。
         let info = sync_screen_info_cached(app, &window, true);
-        if info.screen_width > 0.0 {
-            let (x, y) = position_for_notch(info.screen_width, initial_width);
-            window.set_position(tauri::LogicalPosition::new(x, y))?;
-        }
+        reposition_window(&window, &info, Some(initial_width));
 
         // 创建即隐藏：等第一份模型来了再显示，避免开关瞬间闪一个空框。
         window.hide()?;
@@ -580,6 +673,14 @@ pub fn island_resize<R: tauri::Runtime>(
         .set_size(tauri::LogicalSize::new(width, height))
         .map_err(|e| e.to_string())?;
 
+    // 每次改尺寸都顺带对一次屏幕几何并重新居中：宽度变了，居中位置就得跟着变；
+    // 屏幕本身变了，刘海占位也要同步（设计文档 §2.3 / §4.2）。
+    // 先定位再 `show()`，避免窗口先在旧坐标闪一帧再跳回顶部正中。
+    // `force = false`：这是最频繁的调用点（每次尺寸变化都来），2s 内复用缓存，
+    // 不在连续 resize 时反复问 AppKit。
+    let info = sync_screen_info_cached(&app, &window, false);
+    reposition_window(&window, &info, Some(width));
+
     // 设完正尺寸必须 `show()`，让尺寸自己把窗口叫回来。
     //
     // 不加这一句会有一个真实的时序坑：前端挂载时 `#root` 还是空的，首次测量
@@ -588,18 +689,6 @@ pub fn island_resize<R: tauri::Runtime>(
     // 模型变化（`apply_model` 里的 `show()`）才重现。用户看到的是「岛该出现
     // 却没出现」。加上这一句，正尺寸即可自愈，不依赖调用顺序。
     window.show().map_err(|e| e.to_string())?;
-
-    // 每次改尺寸都顺带对一次屏幕几何并重新居中：宽度变了，居中位置就得跟着变；
-    // 屏幕本身变了，刘海占位也要同步（设计文档 §2.3 / §4.2）。
-    // `force = false`：这是最频繁的调用点（每次尺寸变化都来），2s 内复用缓存，
-    // 不在连续 resize 时反复问 AppKit。
-    let info = sync_screen_info_cached(&app, &window, false);
-    if info.screen_width > 0.0 {
-        let (x, y) = position_for_notch(info.screen_width, width);
-        window
-            .set_position(tauri::LogicalPosition::new(x, y))
-            .map_err(|e| e.to_string())?;
-    }
     Ok(())
 }
 
@@ -1574,5 +1663,75 @@ mod tests {
         );
         assert_eq!(screens.lock().unwrap()[1]["screenWidth"], 3000.0);
         assert_eq!(probes.get(), 2);
+    }
+
+    /// 拔插外接屏触发对账时，必须绕过 2s TTL 缓存立刻重探屏幕几何并推送 `island://screen`，
+    /// 不能被上次 `island_resize` 留下的旧缓存挡住。
+    #[test]
+    fn reconcile_island_screen_forces_probe_bypassing_ttl_and_emits_screen_event() {
+        use std::sync::{Arc, Mutex};
+        use tauri::{Listener, Manager};
+
+        let app = tauri::test::mock_app();
+        app.manage(IslandSnapshot::new());
+        app.manage(IslandScreenSnapshot::new());
+        let island = tauri::WebviewWindowBuilder::new(&app, ISLAND_WINDOW, Default::default())
+            .visible(true)
+            .build()
+            .expect("mock island window");
+
+        // 模拟 0ms 前刚记录过外接屏（2560 无刘海），此时仍在 2s TTL 窗口内。
+        let external = crate::island_macos::ScreenNotchInfo {
+            has_notch: false,
+            notch_width: 0.0,
+            notch_height: 0.0,
+            screen_width: 2560.0,
+        };
+        app.state::<IslandScreenSnapshot>()
+            .record_probe(external, std::time::Instant::now());
+
+        let screens: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&screens);
+        island.listen("island://screen", move |event| {
+            sink.lock()
+                .unwrap()
+                .push(serde_json::from_str(event.payload()).unwrap_or(serde_json::Value::Null));
+        });
+
+        // 对账必须强制重探（MockRuntime 无真实屏幕，探得默认值 0 与 2560 不同 -> 必推一次事件）。
+        reconcile_island_screen(app.handle());
+        assert_eq!(
+            screens.lock().unwrap().len(),
+            1,
+            "reconcile_island_screen must bypass the 2s TTL cache and emit updated screen geometry"
+        );
+    }
+
+    /// 浮窗未创建时收到屏幕变更通知必须安全 no-op（不得凭空建窗或 panic）。
+    #[test]
+    fn reconcile_island_screen_is_noop_when_window_absent() {
+        use tauri::Manager;
+
+        let app = tauri::test::mock_app();
+        app.manage(IslandSnapshot::new());
+        app.manage(IslandScreenSnapshot::new());
+
+        reconcile_island_screen(app.handle());
+        assert!(
+            app.get_webview_window(ISLAND_WINDOW).is_none(),
+            "reconcile must never create the island window"
+        );
+    }
+
+    /// 连续多次屏幕变更通知到达时，只有最新代次的尾随校正允许执行，旧代次被去抖吸收。
+    #[test]
+    fn screen_reconcile_coalescer_only_allows_latest_generation() {
+        let coalescer = ScreenReconcileCoalescer::new();
+        let t1 = coalescer.bump();
+        assert!(coalescer.is_latest(t1));
+
+        let t2 = coalescer.bump();
+        assert!(!coalescer.is_latest(t1));
+        assert!(coalescer.is_latest(t2));
     }
 }
