@@ -158,9 +158,10 @@ export const LIVE_RATE_REFRESH_INTERVAL_MS = 1000;
 export const SAMPLE_INTERVAL_MS = 500;
 export const MAX_LIVE_DELTA_TOKENS = 128;
 export const BURST_MIN_DECODE_MS = 50;
-export const BURST_SMALL_WINDOW_MIN_TOKENS = 32;
 export const BURST_LARGE_DELTA_MIN_TOKENS = 64;
 export const BURST_LARGE_DELTA_MAX_DECODE_MS = 1000;
+export const BURST_MISMATCH_MIN_OUTPUT_TOKENS = 24;
+export const BURST_MISMATCH_MAX_RATIO = 2.5;
 
 const encoder = new TextEncoder();
 
@@ -193,10 +194,13 @@ function positiveFinite(v: number | null | undefined): number | null {
  *
  * 上游把整段输出攒成一帧下发时，`decodeMs` 会塌缩成几十毫秒（甚至 0），
  * 用它做分母会把 3500 token 算成 7000+ tok/s；这样的 rate 只能污染展示。
- * 两种典型形态：
- * 1. 极小分母：`decodeMs < 50ms` 却有超过 32 token；
+ * 三种典型形态：
+ * 1. 极小分母：`decodeMs < 50ms`（无论多少 token，分母本身不可信）；
  * 2. 单帧超大 delta（> 128 token）且后端没能用 ToolUseStart 修正 decodeMs
- *    （仍 < 1000ms）。
+ *    （仍 < 1000ms）；
+ * 3. 结算 `outputTokens` 远超本次真正流下来的估算 token（> 2.5 倍且
+ *    `outputTokens >= 24`）——隐藏推理或整包补发让上报 token 与解码时长
+ *    对不上。
  * 返回 false 表示正常结算，绝不做任何 tok/s 上限裁剪——真快的流式模型不受影响。
  */
 function isBufferedBurstCall(
@@ -204,6 +208,7 @@ function isBufferedBurstCall(
   decodeMs: number,
   callDeltaCount: number,
   callMaxDeltaTokens: number,
+  callStreamedTokens: number,
 ): boolean {
   if (outputTokens == null || !Number.isFinite(outputTokens) || outputTokens <= 0) {
     return false;
@@ -211,7 +216,7 @@ function isBufferedBurstCall(
   if (!Number.isFinite(decodeMs) || decodeMs <= 0) {
     return false;
   }
-  if (decodeMs < BURST_MIN_DECODE_MS && outputTokens > BURST_SMALL_WINDOW_MIN_TOKENS) {
+  if (decodeMs < BURST_MIN_DECODE_MS) {
     return true;
   }
   if (
@@ -219,6 +224,14 @@ function isBufferedBurstCall(
     callMaxDeltaTokens > MAX_LIVE_DELTA_TOKENS &&
     outputTokens > BURST_LARGE_DELTA_MIN_TOKENS &&
     decodeMs < BURST_LARGE_DELTA_MAX_DECODE_MS
+  ) {
+    return true;
+  }
+  if (
+    callDeltaCount > 0 &&
+    outputTokens >= BURST_MISMATCH_MIN_OUTPUT_TOKENS &&
+    callStreamedTokens > 0 &&
+    outputTokens / callStreamedTokens > BURST_MISMATCH_MAX_RATIO
   ) {
     return true;
   }
@@ -287,6 +300,8 @@ interface ThreadState {
   callDeltaCount: number;
   /** 本次 LLM 调用单帧最大估算 token 数，用于识别上游缓冲突发整包。 */
   callMaxDeltaTokens: number;
+  /** 本次 LLM 调用所有 delta 累计的估算 token 数，用于识别上报 token 与实流严重不符的失真结算。 */
+  callStreamedTokens: number;
 }
 
 function createThreadState(now: number): ThreadState {
@@ -323,6 +338,7 @@ function createThreadState(now: number): ThreadState {
     callCompleted: false,
     callDeltaCount: 0,
     callMaxDeltaTokens: 0,
+    callStreamedTokens: 0,
   };
 }
 
@@ -373,6 +389,7 @@ export class InferenceTelemetryStore {
     state.callCompleted = false;
     state.callDeltaCount = 0;
     state.callMaxDeltaTokens = 0;
+    state.callStreamedTokens = 0;
     // 回合边界没有正在进行的调用：phase 回到 idle（旧实现靠整份新状态达到同一
     // 效果）。这只影响阶段字段，不动任何已保留的读数。
     state.phase = "idle";
@@ -391,6 +408,7 @@ export class InferenceTelemetryStore {
     state.callCompleted = false;
     state.callDeltaCount = 0;
     state.callMaxDeltaTokens = 0;
+    state.callStreamedTokens = 0;
     state.phase = "idle";
     state.arrivals = [];
     state.decodeStartedAt = null;
@@ -408,6 +426,7 @@ export class InferenceTelemetryStore {
     state.callSeq += 1;
     state.callDeltaCount = 0;
     state.callMaxDeltaTokens = 0;
+    state.callStreamedTokens = 0;
     state.formatter.reset();
     state.openLines = {};
     state.arrivals = [];
@@ -434,6 +453,7 @@ export class InferenceTelemetryStore {
 
     const tokens = estimateTokens(text);
     state.callDeltaCount += 1;
+    state.callStreamedTokens += tokens;
     if (tokens > state.callMaxDeltaTokens) {
       state.callMaxDeltaTokens = tokens;
     }
@@ -484,6 +504,7 @@ export class InferenceTelemetryStore {
         decodeMs,
         state.callDeltaCount,
         state.callMaxDeltaTokens,
+        state.callStreamedTokens,
       );
     let tokPerSec: number | null = null;
     if (!aborted && !bufferedBurst && !estimated && decodeMs > 0 && outputTokens !== 0) {
@@ -583,6 +604,7 @@ export class InferenceTelemetryStore {
     state.callCompleted = true;
     state.callDeltaCount = 0;
     state.callMaxDeltaTokens = 0;
+    state.callStreamedTokens = 0;
     this.notify();
   }
 
