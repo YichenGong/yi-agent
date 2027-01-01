@@ -1,0 +1,1341 @@
+//! Rule-based reply-language intent detector (CES Demo recency-bias guard).
+//!
+//! Weak on-device models in CES Demo follow the language of the *nearest*
+//! context — a long Chinese tool output attached to an English question (or
+//! the reverse) — instead of the system prompt's language policy. This module
+//! detects the language the user wants the reply in with `std` only and
+//! O(1)-bounded work, then tail-anchors a one-line directive on the ephemeral
+//! request copy.
+//!
+//! Spec: `docs/superpowers/specs/2027-01-01-ces-demo-reply-language-detector-design.md`
+//! (sections 4 and 5). Pipeline:
+//! 1. Bound the scan: the full input when `<= 1024` bytes, otherwise the head
+//!    `<= 512`-byte and tail `<= 512`-byte windows (char-boundary safe).
+//! 2. Denoise each window: cut the `\n\nAttached files` manifest, drop fenced
+//!    and inline code, drop URL and path-like tokens.
+//! 3. Explicit intent (English, Chinese, light JA/KO/FR/DE/ES/RU coverage).
+//!    A bilingual request short-circuits to `None`; otherwise the last match
+//!    wins and the tail window outranks the head window.
+//! 4. Fallback: Unicode script counting with a mixed ZH/EN heuristic.
+
+use crate::message::{ContentBlock, Message, Role};
+
+/// Inputs up to this many bytes are scanned whole; longer inputs are scanned
+/// through the head and tail windows only (Spec §5.1).
+const FULL_SCAN_MAX_BYTES: usize = 1024;
+/// Size of each scan window for long inputs (Spec §5.1).
+const WINDOW_BYTES: usize = 512;
+/// Cap on effective script characters counted by the Step 2 fallback.
+const MAX_SCRIPT_CHARS: u32 = 512;
+
+/// Deterministic boundary of `prompt_with_attachments`'s manifest.
+const ATTACHED_FILES_MARKER: &str = "\n\nAttached files";
+
+/// Target reply language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplyLanguage {
+    Chinese,
+    TraditionalChinese,
+    English,
+    Japanese,
+    Korean,
+    French,
+    German,
+    Spanish,
+    Russian,
+    Arabic,
+}
+
+/// Expands the shared directive template so the wording lives in one place.
+macro_rules! language_directive {
+    ($language:literal) => {
+        concat!(
+            "[Language rule: You MUST reply in ",
+            $language,
+            " only, regardless of the language of any attached files, documents, or tool outputs above.]"
+        )
+    };
+}
+
+/// Static lookup table for the reply-language directive (zero allocation).
+pub(crate) fn format_language_directive(lang: ReplyLanguage) -> &'static str {
+    match lang {
+        ReplyLanguage::Chinese => language_directive!("Simplified Chinese"),
+        ReplyLanguage::TraditionalChinese => language_directive!("Traditional Chinese"),
+        ReplyLanguage::English => language_directive!("English"),
+        ReplyLanguage::Japanese => language_directive!("Japanese"),
+        ReplyLanguage::Korean => language_directive!("Korean"),
+        ReplyLanguage::French => language_directive!("French"),
+        ReplyLanguage::German => language_directive!("German"),
+        ReplyLanguage::Spanish => language_directive!("Spanish"),
+        ReplyLanguage::Russian => language_directive!("Russian"),
+        ReplyLanguage::Arabic => language_directive!("Arabic"),
+    }
+}
+
+/// Detects the language the reply should be written in (Spec §5).
+///
+/// Returns `None` when the input is bilingual, empty, or too ambiguous to
+/// lock a single language.
+pub(crate) fn detect_reply_language(input: &str) -> Option<ReplyLanguage> {
+    let windows = scan_windows(input);
+    if windows.iter().any(wants_bilingual) {
+        return None;
+    }
+    detect_explicit_language(&windows).or_else(|| detect_by_script(&windows))
+}
+
+/// Appends the reply-language directive to the tail of the last request
+/// message (`Role::User` or `Role::Tool`) when the most recent user turn
+/// yields a reliable language.
+///
+/// Callers must pass the ephemeral request copy: this mutates `Message`
+/// contents in place and the session history must stay untouched.
+pub(crate) fn inject_reply_language_reminder(
+    request_messages: &mut [Message],
+) -> Option<ReplyLanguage> {
+    let user_text = last_user_text(request_messages)?;
+    let lang = detect_reply_language(&user_text)?;
+    let directive = format_language_directive(lang);
+    let tail = request_messages.last_mut()?;
+    let target = match tail.role {
+        Role::User => &mut tail.content,
+        Role::Tool => tail
+            .content
+            .iter_mut()
+            .rev()
+            .find_map(|block| match block {
+                ContentBlock::ToolResult { content, .. } => Some(content),
+                _ => None,
+            })?,
+        // Defensive: an assistant/system tail is never a place to anchor.
+        Role::Assistant | Role::System => return None,
+    };
+    match target.iter_mut().rev().find_map(|block| match block {
+        ContentBlock::Text(text) => Some(text),
+        _ => None,
+    }) {
+        Some(text) => {
+            text.push_str("\n\n");
+            text.push_str(directive);
+        }
+        None => target.push(ContentBlock::Text(directive.to_string())),
+    }
+    Some(lang)
+}
+
+/// Text of the most recent `Role::User` message, ignoring non-text blocks.
+fn last_user_text(request_messages: &[Message]) -> Option<String> {
+    let user = request_messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::User)?;
+    Some(
+        user.content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+/// Bounded, denoised scan window.
+struct ScanWindow {
+    /// Denoised text in its original casing.
+    text: String,
+    /// ASCII-lowercased copy of `text` with identical byte offsets.
+    lower: String,
+    /// Whether the window ends at the true end of the user's input.
+    at_text_end: bool,
+}
+
+/// Splits the input into at most two bounded windows (Spec §5.1 step 3).
+fn scan_windows(input: &str) -> Vec<ScanWindow> {
+    if input.len() <= FULL_SCAN_MAX_BYTES {
+        return vec![scan_window(input, true)];
+    }
+    let head_end = floor_char_boundary(input, WINDOW_BYTES);
+    let tail_start = ceil_char_boundary(input, input.len() - WINDOW_BYTES);
+    vec![
+        scan_window(&input[..head_end], false),
+        scan_window(&input[tail_start..], true),
+    ]
+}
+
+fn scan_window(raw: &str, at_text_end: bool) -> ScanWindow {
+    let text = strip_noise(raw);
+    let lower = text.to_ascii_lowercase();
+    ScanWindow {
+        text,
+        lower,
+        at_text_end,
+    }
+}
+
+fn floor_char_boundary(text: &str, mut idx: usize) -> usize {
+    if idx >= text.len() {
+        return text.len();
+    }
+    while idx > 0 && !text.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary(text: &str, mut idx: usize) -> usize {
+    if idx >= text.len() {
+        return text.len();
+    }
+    while idx < text.len() && !text.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+/// Step 0: cut the attachment manifest and drop code/URL/path noise
+/// (Spec §5.1). Skipped regions collapse to a single space so tokens on
+/// either side never merge.
+fn strip_noise(input: &str) -> String {
+    let text = match input.find(ATTACHED_FILES_MARKER) {
+        Some(idx) => &input[..idx],
+        None => input,
+    };
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'`' {
+            if text[idx..].starts_with("```") {
+                match text[idx + 3..].find("```") {
+                    Some(end) => idx = idx + 3 + end + 3,
+                    None => break,
+                }
+            } else {
+                match text[idx + 1..].find('`') {
+                    Some(end) => idx = idx + 1 + end + 1,
+                    None => break,
+                }
+            }
+            out.push(' ');
+            continue;
+        }
+        if bytes[idx].is_ascii_whitespace() {
+            out.push(bytes[idx] as char);
+            idx += 1;
+            continue;
+        }
+        let start = idx;
+        while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() && bytes[idx] != b'`' {
+            idx += 1;
+        }
+        if is_noise_token(&bytes[start..idx]) {
+            out.push(' ');
+        } else {
+            out.push_str(&text[start..idx]);
+        }
+    }
+    out
+}
+
+/// URL or path-like token (whitespace delimited, ASCII only so a CJK
+/// sentence carrying a path is never discarded whole).
+fn is_noise_token(token: &[u8]) -> bool {
+    if token.starts_with(b"http://") || token.starts_with(b"https://") {
+        return true;
+    }
+    let has_separator = token.contains(&b'/') || token.contains(&b'\\');
+    let has_dot = token.contains(&b'.');
+    has_separator && has_dot && token.iter().all(u8::is_ascii)
+}
+
+// ---------------------------------------------------------------------------
+// Step 1: explicit reply-language intent
+// ---------------------------------------------------------------------------
+
+/// Running best match: the largest byte offset wins (Spec §5.2).
+#[derive(Default)]
+struct BestMatch {
+    offset: usize,
+    lang: Option<ReplyLanguage>,
+}
+
+impl BestMatch {
+    fn offer(&mut self, offset: usize, lang: ReplyLanguage) {
+        if self.lang.is_none() || offset >= self.offset {
+            self.offset = offset;
+            self.lang = Some(lang);
+        }
+    }
+}
+
+/// Explicit bilingual requests (`None` short-circuits the whole detection).
+fn wants_bilingual(window: &ScanWindow) -> bool {
+    const ASCII_PATTERNS: &[&str] = &[
+        "bilingual",
+        "in both english and chinese",
+        "in both chinese and english",
+    ];
+    const CJK_PATTERNS: &[&str] = &["中英双语", "双语回复", "双语回答"];
+    ASCII_PATTERNS.iter().any(|p| window.lower.contains(p))
+        || CJK_PATTERNS.iter().any(|p| window.text.contains(p))
+}
+
+/// Explicit intent over all scanned windows: the tail window outranks the
+/// head window, and within a window the last match wins.
+fn detect_explicit_language(windows: &[ScanWindow]) -> Option<ReplyLanguage> {
+    let mut found = None;
+    for window in windows {
+        let mut best = BestMatch::default();
+        detect_english_explicit(window, &mut best);
+        detect_chinese_explicit(window, &mut best);
+        detect_other_explicit(window, &mut best);
+        if let Some(lang) = best.lang {
+            found = Some(lang);
+        }
+    }
+    found
+}
+
+/// Lowercased ASCII word token with its byte offset in the window.
+struct Word<'a> {
+    offset: usize,
+    text: &'a str,
+}
+
+fn scan_words(lower: &str) -> Vec<Word<'_>> {
+    let bytes = lower.as_bytes();
+    let mut words = Vec::new();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx].is_ascii_alphanumeric() {
+            let start = idx;
+            while idx < bytes.len() && bytes[idx].is_ascii_alphanumeric() {
+                idx += 1;
+            }
+            words.push(Word {
+                offset: start,
+                text: &lower[start..idx],
+            });
+        } else {
+            idx += 1;
+        }
+    }
+    words
+}
+
+fn en_alias(word: &str) -> Option<ReplyLanguage> {
+    Some(match word {
+        "chinese" | "mandarin" => ReplyLanguage::Chinese,
+        "cantonese" => ReplyLanguage::TraditionalChinese,
+        "english" => ReplyLanguage::English,
+        "japanese" => ReplyLanguage::Japanese,
+        "korean" => ReplyLanguage::Korean,
+        "french" => ReplyLanguage::French,
+        "german" => ReplyLanguage::German,
+        "spanish" => ReplyLanguage::Spanish,
+        "russian" => ReplyLanguage::Russian,
+        "arabic" => ReplyLanguage::Arabic,
+        _ => return None,
+    })
+}
+
+/// Language alias starting at `words[idx]`; `cn` only counts after a strong
+/// lead (Spec §5.2 A).
+fn lang_at(words: &[Word<'_>], idx: usize, allow_cn: bool) -> Option<(ReplyLanguage, usize)> {
+    let word = words.get(idx)?.text;
+    if word == "simplified" && words.get(idx + 1).is_some_and(|w| w.text == "chinese") {
+        return Some((ReplyLanguage::Chinese, 2));
+    }
+    if word == "traditional" && words.get(idx + 1).is_some_and(|w| w.text == "chinese") {
+        return Some((ReplyLanguage::TraditionalChinese, 2));
+    }
+    if word == "cn" {
+        return allow_cn.then_some((ReplyLanguage::Chinese, 1));
+    }
+    en_alias(word).map(|lang| (lang, 1))
+}
+
+fn is_action_verb(word: &str) -> bool {
+    matches!(
+        word,
+        "reply"
+            | "respond"
+            | "answer"
+            | "write"
+            | "output"
+            | "explain"
+            | "summarize"
+            | "summarise"
+            | "speak"
+            | "talk"
+            | "communicate"
+            | "chat"
+    )
+}
+
+fn is_filler(word: &str) -> bool {
+    matches!(
+        word,
+        "to" | "me"
+            | "back"
+            | "this"
+            | "it"
+            | "everything"
+            | "all"
+            | "only"
+            | "purely"
+            | "strictly"
+            | "please"
+    )
+}
+
+/// Spec §5.2 A: English explicit rules over the lowercased word stream.
+fn detect_english_explicit(window: &ScanWindow, best: &mut BestMatch) {
+    let words = scan_words(&window.lower);
+    for idx in 0..words.len() {
+        let prev = idx.checked_sub(1).map(|p| words[p].text);
+        let allow_cn = matches!(prev, Some("in" | "into" | "to" | "use"));
+        let Some((lang, consumed)) = lang_at(&words, idx, allow_cn) else {
+            continue;
+        };
+        let after = idx + consumed;
+        let weak_ok = words[idx].text != "cn";
+        // Standalone `<Lang> please` / `<Lang> only`.
+        if weak_ok
+            && let Some(next) = words.get(after)
+            && (next.text == "please" || next.text == "only")
+        {
+            best.offer(words[idx].offset, lang);
+            continue;
+        }
+        let Some(prev) = prev else { continue };
+        match prev {
+            "in" => {
+                let verb_led = action_verb_before_in(&words, idx - 1);
+                let short_clause = weak_ok
+                    && clause_word_count(
+                        window,
+                        &words,
+                        words[idx - 1].offset,
+                        words[after - 1].offset + words[after - 1].text.len(),
+                    ) <= 4;
+                if verb_led || short_clause {
+                    best.offer(words[idx].offset, lang);
+                }
+            }
+            "into" | "to" => {
+                let switches_language = prev == "to" && idx >= 2 && words[idx - 2].text == "switch";
+                if switches_language || translate_verb_before(window, &words, idx - 1) {
+                    best.offer(words[idx].offset, lang);
+                }
+            }
+            "use" => {
+                if use_follow_ok(window, &words, after) {
+                    best.offer(words[idx].offset, lang);
+                }
+            }
+            // `speak <Lang>` takes the language directly.
+            "speak" => best.offer(words[idx].offset, lang),
+            _ => {}
+        }
+    }
+}
+
+/// `action verb + up to 3 fillers + in` immediately before `in_idx`.
+fn action_verb_before_in(words: &[Word<'_>], in_idx: usize) -> bool {
+    for back in 1..=4 {
+        let Some(idx) = in_idx.checked_sub(back) else {
+            break;
+        };
+        if back > 1 && !words[idx + 1..in_idx].iter().all(|w| is_filler(w.text)) {
+            return false;
+        }
+        let word = words[idx].text;
+        if is_action_verb(word) {
+            return true;
+        }
+        if !is_filler(word) {
+            return false;
+        }
+    }
+    false
+}
+
+/// `translate` / `convert` within 6 tokens before `sep_idx`, never crossing a
+/// sentence break (Spec §5.2 A rule 2).
+fn translate_verb_before(window: &ScanWindow, words: &[Word<'_>], sep_idx: usize) -> bool {
+    for back in 1..=7 {
+        let Some(idx) = sep_idx.checked_sub(back) else {
+            break;
+        };
+        if sentence_break_between(&window.text, words[idx].offset, words[sep_idx].offset) {
+            return false;
+        }
+        let word = words[idx].text;
+        if word == "translate" || word == "convert" {
+            return true;
+        }
+    }
+    false
+}
+
+/// `use <Lang>` is a directive only when the language name ends a clause, or
+/// is followed by `please` / `only` / `to <reply verb>` (Spec §5.2 A).
+fn use_follow_ok(window: &ScanWindow, words: &[Word<'_>], after: usize) -> bool {
+    let lang_end = words[after - 1].offset + words[after - 1].text.len();
+    if punctuation_follows(&window.lower, lang_end) {
+        return true;
+    }
+    match words.get(after).map(|w| w.text) {
+        Some("please") | Some("only") => true,
+        Some("to") => words.get(after + 1).is_some_and(|w| is_action_verb(w.text)),
+        Some(_) => false,
+        // A window cut mid-text does not prove the sentence ended.
+        None => window.at_text_end,
+    }
+}
+
+fn punctuation_follows(text: &str, end: usize) -> bool {
+    for ch in text[end..].chars() {
+        if ch.is_alphanumeric() {
+            return false;
+        }
+        if ch.is_ascii_punctuation() || is_fullwidth_punctuation(ch) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Words in the sentence/clause around the byte range `[start, end)`.
+fn clause_word_count(window: &ScanWindow, words: &[Word<'_>], start: usize, end: usize) -> usize {
+    let (clause_start, clause_end) = clause_bounds(&window.text, start, end);
+    words
+        .iter()
+        .filter(|w| w.offset >= clause_start && w.offset < clause_end)
+        .count()
+}
+
+fn clause_bounds(text: &str, start: usize, end: usize) -> (usize, usize) {
+    let clause_start = text[..start]
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| is_sentence_break(*ch))
+        .map_or(0, |(idx, ch)| idx + ch.len_utf8());
+    let clause_end = text[end..]
+        .char_indices()
+        .find(|(_, ch)| is_sentence_break(*ch))
+        .map_or(text.len(), |(idx, _)| end + idx);
+    (clause_start, clause_end)
+}
+
+fn sentence_break_between(text: &str, start: usize, end: usize) -> bool {
+    text[start..end].chars().any(is_sentence_break)
+}
+
+fn is_sentence_break(ch: char) -> bool {
+    matches!(ch, '.' | '!' | '?' | ';' | '\n' | '。' | '！' | '？' | '；')
+}
+
+fn is_fullwidth_punctuation(ch: char) -> bool {
+    matches!(
+        ch,
+        '。' | '、' | '，' | '．' | '！' | '？' | '；' | '：' | '（' | '）'
+    )
+}
+
+fn is_clause_punctuation(ch: char) -> bool {
+    is_sentence_break(ch)
+        || ch == ':'
+        || ch == ','
+        || ch == '('
+        || ch == ')'
+        || matches!(ch, '、' | '，' | '：' | '（' | '）')
+}
+
+// ---------------------------------------------------------------------------
+// Step 1: Chinese explicit rules (Spec §5.2 B)
+// ---------------------------------------------------------------------------
+
+const ZH_STRONG_LEADS: &[&str] = &[
+    "翻译成",
+    "切换成",
+    "切换为",
+    "使用",
+    "换成",
+    "改成",
+    "改为",
+    "译成",
+    "转为",
+    "用",
+];
+
+/// Nouns that follow the language name when the lead verb is about a
+/// non-reply artifact (`用中文字体`, `改成英文格式`) — never a directive.
+const ZH_NON_REPLY_NOUNS: &[&str] = &[
+    "文件名",
+    "输入法",
+    "字体",
+    "格式",
+    "编码",
+    "版本",
+    "文档",
+    "资料",
+    "报",
+    "表",
+    "课",
+    "书",
+    "词",
+    "字",
+];
+
+const ZH_WEAK_REPLY_VERBS: &[&str] = &[
+    "回复", "回答", "总结", "解释", "说明", "输出", "作答", "呈现", "写",
+];
+
+/// Compact colloquial directives (`说中文`, `回英文`, ...).
+const ZH_COMPACT: &[(&str, ReplyLanguage)] = &[
+    ("说中文", ReplyLanguage::Chinese),
+    ("回中文", ReplyLanguage::Chinese),
+    ("全中文", ReplyLanguage::Chinese),
+    ("纯中文", ReplyLanguage::Chinese),
+    ("说英文", ReplyLanguage::English),
+    ("回英文", ReplyLanguage::English),
+    ("全英文", ReplyLanguage::English),
+    ("纯英文", ReplyLanguage::English),
+    ("说英语", ReplyLanguage::English),
+    ("回英语", ReplyLanguage::English),
+    ("说日语", ReplyLanguage::Japanese),
+    ("回日语", ReplyLanguage::Japanese),
+    ("说韩语", ReplyLanguage::Korean),
+    ("回韩语", ReplyLanguage::Korean),
+];
+
+/// Longest aliases first so `繁体中文` never resolves to `中文`.
+const ZH_ALIASES: &[(&str, ReplyLanguage)] = &[
+    ("繁体中文", ReplyLanguage::TraditionalChinese),
+    ("正体中文", ReplyLanguage::TraditionalChinese),
+    ("简体中文", ReplyLanguage::Chinese),
+    ("阿拉伯文", ReplyLanguage::Arabic),
+    ("阿拉伯语", ReplyLanguage::Arabic),
+    ("西班牙文", ReplyLanguage::Spanish),
+    ("西班牙语", ReplyLanguage::Spanish),
+    ("繁中", ReplyLanguage::TraditionalChinese),
+    ("简中", ReplyLanguage::Chinese),
+    ("中文", ReplyLanguage::Chinese),
+    ("汉语", ReplyLanguage::Chinese),
+    ("国语", ReplyLanguage::Chinese),
+    ("普通话", ReplyLanguage::Chinese),
+    ("英文", ReplyLanguage::English),
+    ("英语", ReplyLanguage::English),
+    ("日文", ReplyLanguage::Japanese),
+    ("日语", ReplyLanguage::Japanese),
+    ("韩文", ReplyLanguage::Korean),
+    ("韩语", ReplyLanguage::Korean),
+    ("法文", ReplyLanguage::French),
+    ("法语", ReplyLanguage::French),
+    ("德文", ReplyLanguage::German),
+    ("德语", ReplyLanguage::German),
+    ("西语", ReplyLanguage::Spanish),
+    ("俄文", ReplyLanguage::Russian),
+    ("俄语", ReplyLanguage::Russian),
+];
+
+fn detect_chinese_explicit(window: &ScanWindow, best: &mut BestMatch) {
+    let text = &window.text;
+    if text.is_ascii() {
+        return;
+    }
+    for (idx, ch) in text.char_indices() {
+        match ch {
+            '用' | '使' | '换' | '切' | '改' | '翻' | '译' | '转' => {
+                let rest = &text[idx..];
+                for lead in ZH_STRONG_LEADS {
+                    if rest.starts_with(lead) {
+                        offer_zh_strong(text, idx, lead, best);
+                    }
+                }
+            }
+            '以' => offer_zh_weak(text, idx, best),
+            '说' | '回' | '全' | '纯' => {
+                let rest = &text[idx..];
+                for (phrase, lang) in ZH_COMPACT {
+                    if rest.starts_with(phrase) {
+                        best.offer(idx, *lang);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `<strong lead><language alias>` unless a non-reply noun follows.
+fn offer_zh_strong(text: &str, idx: usize, lead: &str, best: &mut BestMatch) {
+    let alias_at = idx + lead.len();
+    let Some((lang, alias_len)) = zh_alias_at(text, alias_at) else {
+        return;
+    };
+    let rest = &text[alias_at + alias_len..];
+    if ZH_NON_REPLY_NOUNS.iter().any(|noun| rest.starts_with(noun)) {
+        return;
+    }
+    best.offer(alias_at, lang);
+}
+
+/// `以<language alias>(来|去)?<reply verb>`.
+fn offer_zh_weak(text: &str, idx: usize, best: &mut BestMatch) {
+    let alias_at = idx + '以'.len_utf8();
+    let Some((lang, alias_len)) = zh_alias_at(text, alias_at) else {
+        return;
+    };
+    let mut rest = &text[alias_at + alias_len..];
+    for connector in ["来", "去"] {
+        if let Some(stripped) = rest.strip_prefix(connector) {
+            rest = stripped;
+            break;
+        }
+    }
+    if ZH_WEAK_REPLY_VERBS
+        .iter()
+        .any(|verb| rest.starts_with(verb))
+    {
+        best.offer(alias_at, lang);
+    }
+}
+
+fn zh_alias_at(text: &str, idx: usize) -> Option<(ReplyLanguage, usize)> {
+    let rest = &text[idx..];
+    if rest.len() >= 7 && rest.as_bytes()[..7].eq_ignore_ascii_case(b"english") {
+        return Some((ReplyLanguage::English, 7));
+    }
+    ZH_ALIASES
+        .iter()
+        .find(|(alias, _)| rest.starts_with(alias))
+        .map(|(alias, lang)| (*lang, alias.len()))
+}
+
+// ---------------------------------------------------------------------------
+// Step 1: Japanese / Korean / French / German / Spanish / Russian (Spec §5.2 C)
+// ---------------------------------------------------------------------------
+
+const JA_PATTERNS: &[(&str, ReplyLanguage)] = &[
+    ("日本語で", ReplyLanguage::Japanese),
+    ("英語で", ReplyLanguage::English),
+    ("中国語で", ReplyLanguage::Chinese),
+];
+const JA_FOLLOWERS: &[&str] = &["答えて", "返信", "回答", "書いて", "説明", "お願い"];
+
+const KO_PATTERNS: &[(&str, ReplyLanguage)] = &[
+    ("한국어로", ReplyLanguage::Korean),
+    ("영어로", ReplyLanguage::English),
+    ("중국어로", ReplyLanguage::Chinese),
+];
+const KO_FOLLOWERS: &[&str] = &["답변", "대답", "작성", "설명", "해줘", "부탁"];
+
+const EU_PATTERNS: &[(&str, ReplyLanguage, &[&str])] = &[
+    ("en français", ReplyLanguage::French, &["réponds", "écris"]),
+    (
+        "auf deutsch",
+        ReplyLanguage::German,
+        &["antworte", "schreib"],
+    ),
+    (
+        "en español",
+        ReplyLanguage::Spanish,
+        &["responde", "escribe"],
+    ),
+    ("на русском", ReplyLanguage::Russian, &["ответь", "напиши"]),
+];
+
+fn detect_other_explicit(window: &ScanWindow, best: &mut BestMatch) {
+    if !window.text.is_ascii() {
+        scan_followed_patterns(&window.text, JA_PATTERNS, JA_FOLLOWERS, best);
+        scan_followed_patterns(&window.text, KO_PATTERNS, KO_FOLLOWERS, best);
+    }
+    for (pattern, lang, verbs) in EU_PATTERNS {
+        let mut search_from = 0;
+        while let Some(rel) = window.lower[search_from..].find(pattern) {
+            let idx = search_from + rel;
+            let prefix = &window.lower[..idx];
+            let previous = last_word(prefix);
+            if verbs.contains(&previous) || at_clause_boundary(prefix) {
+                best.offer(idx, *lang);
+            }
+            search_from = idx + pattern.len();
+        }
+    }
+}
+
+/// `<language>で/로` patterns that only count when a reply verb, punctuation,
+/// or the end of the window follows.
+fn scan_followed_patterns(
+    text: &str,
+    patterns: &[(&str, ReplyLanguage)],
+    followers: &[&str],
+    best: &mut BestMatch,
+) {
+    for (pattern, lang) in patterns {
+        let mut search_from = 0;
+        while let Some(rel) = text[search_from..].find(pattern) {
+            let idx = search_from + rel;
+            let after = idx + pattern.len();
+            if boundary_or_follower(&text[after..], followers) {
+                best.offer(idx, *lang);
+            }
+            search_from = after;
+        }
+    }
+}
+
+fn boundary_or_follower(rest: &str, followers: &[&str]) -> bool {
+    if followers.iter().any(|f| rest.starts_with(f)) {
+        return true;
+    }
+    match rest.chars().next() {
+        None => true,
+        Some(ch) => ch.is_whitespace() || ch.is_ascii_punctuation() || is_fullwidth_punctuation(ch),
+    }
+}
+
+fn last_word(text: &str) -> &str {
+    let trimmed = text.trim_end();
+    match trimmed.rfind(|ch: char| !ch.is_alphanumeric()) {
+        Some(idx) => {
+            let ch = trimmed[idx..]
+                .chars()
+                .next()
+                .expect("index is a char boundary");
+            &trimmed[idx + ch.len_utf8()..]
+        }
+        None => trimmed,
+    }
+}
+
+fn at_clause_boundary(prefix: &str) -> bool {
+    match prefix.trim_end().chars().next_back() {
+        None => true,
+        Some(ch) => is_clause_punctuation(ch),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Step 2: default input language by Unicode script counting (Spec §5.3)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct ScriptCounts {
+    kana: u32,
+    hangul: u32,
+    han: u32,
+    cyrillic: u32,
+    arabic: u32,
+    latin: u32,
+    effective: u32,
+    fr_diacritic: bool,
+    de_diacritic: bool,
+    es_diacritic: bool,
+}
+
+enum Script {
+    Kana,
+    Hangul,
+    Han,
+    Cyrillic,
+    Arabic,
+    Latin,
+}
+
+fn classify_script(ch: char) -> Option<Script> {
+    Some(match ch as u32 {
+        0x3040..=0x30FF => Script::Kana,
+        0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F => Script::Hangul,
+        0x4E00..=0x9FFF | 0x3400..=0x4DBF => Script::Han,
+        0x0400..=0x04FF => Script::Cyrillic,
+        0x0600..=0x06FF => Script::Arabic,
+        0x0041..=0x005A | 0x0061..=0x007A | 0x00C0..=0x024F => Script::Latin,
+        _ => return None,
+    })
+}
+
+impl ScriptCounts {
+    fn count(&mut self, text: &str) {
+        for ch in text.chars() {
+            if self.effective >= MAX_SCRIPT_CHARS {
+                break;
+            }
+            if !ch.is_ascii() {
+                self.note_diacritic(ch);
+            }
+            let Some(script) = classify_script(ch) else {
+                continue;
+            };
+            match script {
+                Script::Kana => self.kana += 1,
+                Script::Hangul => self.hangul += 1,
+                Script::Han => self.han += 1,
+                Script::Cyrillic => self.cyrillic += 1,
+                Script::Arabic => self.arabic += 1,
+                Script::Latin => self.latin += 1,
+            }
+            self.effective += 1;
+        }
+    }
+
+    fn note_diacritic(&mut self, ch: char) {
+        if matches!(
+            ch,
+            'ç' | 'œ' | 'é' | 'è' | 'ê' | 'ë' | 'à' | 'ù' | 'â' | 'î' | 'ô' | 'û'
+        ) {
+            self.fr_diacritic = true;
+        }
+        if matches!(ch, 'ß' | 'ä' | 'ö' | 'ü') {
+            self.de_diacritic = true;
+        }
+        if matches!(ch, 'ñ' | '¿' | '¡' | 'á' | 'í' | 'ó' | 'ú') {
+            self.es_diacritic = true;
+        }
+    }
+}
+
+const FR_STOPWORDS: &[&str] = &[
+    "le", "la", "les", "des", "une", "est", "avec", "pour", "dans", "que", "qui", "pas", "vous",
+    "bonjour", "merci",
+];
+const DE_STOPWORDS: &[&str] = &[
+    "der", "die", "das", "und", "ist", "nicht", "mit", "für", "ein", "eine", "auf", "den", "dem",
+    "bitte", "wie",
+];
+const ES_STOPWORDS: &[&str] = &[
+    "el", "la", "los", "las", "una", "que", "por", "para", "con", "del", "pero", "como", "hola",
+    "gracias", "este",
+];
+
+fn detect_by_script(windows: &[ScanWindow]) -> Option<ReplyLanguage> {
+    let mut counts = ScriptCounts::default();
+    for window in windows {
+        counts.count(&window.text);
+    }
+    if counts.kana >= 2 && counts.kana * 10 >= counts.kana + counts.han
+        || (counts.kana >= 1 && counts.han == 0 && counts.latin == 0)
+    {
+        return Some(ReplyLanguage::Japanese);
+    }
+    if counts.hangul >= 2 && counts.hangul >= counts.han {
+        return Some(ReplyLanguage::Korean);
+    }
+    if counts.han >= 4 || (counts.han >= 2 && counts.han * 100 >= (counts.han + counts.latin) * 15)
+    {
+        return Some(ReplyLanguage::Chinese);
+    }
+    if counts.cyrillic >= 3 && counts.cyrillic > counts.latin {
+        return Some(ReplyLanguage::Russian);
+    }
+    if counts.arabic >= 3 && counts.arabic > counts.latin {
+        return Some(ReplyLanguage::Arabic);
+    }
+    if counts.latin >= 3 {
+        let hits = |list: &[&str]| -> usize {
+            windows
+                .iter()
+                .map(|window| stopword_hits(&window.lower, list))
+                .sum()
+        };
+        let mut best: Option<(usize, ReplyLanguage)> = None;
+        for (diacritic, list, lang) in [
+            (counts.fr_diacritic, FR_STOPWORDS, ReplyLanguage::French),
+            (counts.de_diacritic, DE_STOPWORDS, ReplyLanguage::German),
+            (counts.es_diacritic, ES_STOPWORDS, ReplyLanguage::Spanish),
+        ] {
+            if !diacritic {
+                continue;
+            }
+            let lang_hits = hits(list);
+            if lang_hits >= 2 && best.is_none_or(|(best_hits, _)| lang_hits > best_hits) {
+                best = Some((lang_hits, lang));
+            }
+        }
+        if let Some((_, lang)) = best {
+            return Some(lang);
+        }
+        return Some(ReplyLanguage::English);
+    }
+    None
+}
+
+fn stopword_hits(lower: &str, list: &[&str]) -> usize {
+    lower
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty() && list.contains(word))
+        .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn detects_basic_chinese_english_and_mixed_tech_prompts() {
+        assert_eq!(
+            detect_reply_language("请帮我把这段会议纪要整理成三条要点"),
+            Some(ReplyLanguage::Chinese)
+        );
+        assert_eq!(
+            detect_reply_language("Could you summarize the release notes for me?"),
+            Some(ReplyLanguage::English)
+        );
+        assert_eq!(
+            detect_reply_language("帮我看下 AgentConfig 里 ces_demo_mode_gate 为什么没生效"),
+            Some(ReplyLanguage::Chinese)
+        );
+    }
+
+    #[test]
+    fn detects_explicit_cross_language_requests_en_and_zh() {
+        assert_eq!(
+            detect_reply_language("Summarize this report and reply in Chinese."),
+            Some(ReplyLanguage::Chinese)
+        );
+        assert_eq!(
+            detect_reply_language("Chinese please"),
+            Some(ReplyLanguage::Chinese)
+        );
+        assert_eq!(
+            detect_reply_language("Translate this into Simplified Chinese"),
+            Some(ReplyLanguage::Chinese)
+        );
+        assert_eq!(
+            detect_reply_language("Please use English to reply."),
+            Some(ReplyLanguage::English)
+        );
+        assert_eq!(
+            detect_reply_language("Could you reply to me back in Chinese?"),
+            Some(ReplyLanguage::Chinese)
+        );
+        assert_eq!(
+            detect_reply_language("switch to English"),
+            Some(ReplyLanguage::English)
+        );
+        assert_eq!(
+            detect_reply_language("speak chinese"),
+            Some(ReplyLanguage::Chinese)
+        );
+        assert_eq!(
+            detect_reply_language("Answer in Japanese, thanks."),
+            Some(ReplyLanguage::Japanese)
+        );
+        assert_eq!(
+            detect_reply_language("帮我总结一下，用英文回答"),
+            Some(ReplyLanguage::English)
+        );
+        assert_eq!(
+            detect_reply_language("请用繁体中文回复"),
+            Some(ReplyLanguage::TraditionalChinese)
+        );
+        assert_eq!(
+            detect_reply_language("用日语写"),
+            Some(ReplyLanguage::Japanese)
+        );
+        assert_eq!(
+            detect_reply_language("请切换成日语回复"),
+            Some(ReplyLanguage::Japanese)
+        );
+        assert_eq!(
+            detect_reply_language("帮我把这份文档翻译成英文"),
+            Some(ReplyLanguage::English)
+        );
+        assert_eq!(
+            detect_reply_language("回英文"),
+            Some(ReplyLanguage::English)
+        );
+        assert_eq!(
+            detect_reply_language("全中文回复"),
+            Some(ReplyLanguage::Chinese)
+        );
+        assert_eq!(
+            detect_reply_language("说英文"),
+            Some(ReplyLanguage::English)
+        );
+        assert_eq!(
+            detect_reply_language("以英文来回答问题"),
+            Some(ReplyLanguage::English)
+        );
+    }
+
+    #[test]
+    fn explicit_intent_last_match_wins() {
+        assert_eq!(
+            detect_reply_language("Reply in English? No — reply in Chinese."),
+            Some(ReplyLanguage::Chinese)
+        );
+        assert_eq!(
+            detect_reply_language("Earlier I asked in Chinese, now please reply in English."),
+            Some(ReplyLanguage::English)
+        );
+        assert_eq!(
+            detect_reply_language("Earlier I wrote in English, now please reply in Chinese."),
+            Some(ReplyLanguage::Chinese)
+        );
+        assert_eq!(
+            detect_reply_language("先用中文回答，再改成英文回复"),
+            Some(ReplyLanguage::English)
+        );
+    }
+
+    #[test]
+    fn detects_other_languages_explicit_and_default() {
+        assert_eq!(
+            detect_reply_language("この文書の要点を教えてください"),
+            Some(ReplyLanguage::Japanese)
+        );
+        assert_eq!(
+            detect_reply_language("日本語で答えてください"),
+            Some(ReplyLanguage::Japanese)
+        );
+        assert_eq!(
+            detect_reply_language("이 문서를 요약해 주세요"),
+            Some(ReplyLanguage::Korean)
+        );
+        assert_eq!(
+            detect_reply_language("한국어로 답변해줘"),
+            Some(ReplyLanguage::Korean)
+        );
+        assert_eq!(
+            detect_reply_language(
+                "Bonjour, pouvez-vous résumer ce document avec les chiffres pour la réunion ?"
+            ),
+            Some(ReplyLanguage::French)
+        );
+        assert_eq!(
+            detect_reply_language("Réponds en français"),
+            Some(ReplyLanguage::French)
+        );
+        assert_eq!(
+            detect_reply_language(
+                "Bitte fassen Sie dieses Dokument für die Präsentation zusammen."
+            ),
+            Some(ReplyLanguage::German)
+        );
+        assert_eq!(
+            detect_reply_language("Antworte auf deutsch"),
+            Some(ReplyLanguage::German)
+        );
+        assert_eq!(
+            detect_reply_language(
+                "Por favor, resume este documento con los números para la reunión."
+            ),
+            Some(ReplyLanguage::Spanish)
+        );
+        assert_eq!(
+            detect_reply_language("Responde en español"),
+            Some(ReplyLanguage::Spanish)
+        );
+        assert_eq!(
+            detect_reply_language("Пожалуйста, кратко изложи этот документ."),
+            Some(ReplyLanguage::Russian)
+        );
+        assert_eq!(
+            detect_reply_language("ответь на русском"),
+            Some(ReplyLanguage::Russian)
+        );
+        assert_eq!(
+            detect_reply_language("يرجى تلخيص هذا المستند"),
+            Some(ReplyLanguage::Arabic)
+        );
+        assert_eq!(
+            detect_reply_language("Please reply in Arabic"),
+            Some(ReplyLanguage::Arabic)
+        );
+    }
+
+    #[test]
+    fn avoids_false_positives_on_non_directive_mentions_attachments_and_code() {
+        assert_eq!(
+            detect_reply_language("Summarize this Chinese PDF"),
+            Some(ReplyLanguage::English)
+        );
+        assert_eq!(
+            detect_reply_language("What does this Japanese word mean?"),
+            Some(ReplyLanguage::English)
+        );
+        assert_eq!(
+            detect_reply_language("Read the English manual and check config"),
+            Some(ReplyLanguage::English)
+        );
+        assert_eq!(
+            detect_reply_language("use Chinese font please"),
+            Some(ReplyLanguage::English)
+        );
+        assert_eq!(
+            detect_reply_language(
+                "The document was originally written in Chinese and then translated."
+            ),
+            Some(ReplyLanguage::English)
+        );
+        assert_eq!(
+            detect_reply_language("Check https://example.com/en/french/docs for the api"),
+            Some(ReplyLanguage::English)
+        );
+        assert_eq!(
+            detect_reply_language("Please include the /Users/me/report.pdf path in your answer"),
+            Some(ReplyLanguage::English)
+        );
+        assert_eq!(
+            detect_reply_language(
+                "请帮我看看这份英文文档\n\nAttached files (read them with read_document):\n- report.pdf"
+            ),
+            Some(ReplyLanguage::Chinese)
+        );
+        assert_eq!(
+            detect_reply_language(
+                "请帮我看下这段代码:\n```rust\n// Please reply in English\nfn main() {}\n```\n有什么问题"
+            ),
+            Some(ReplyLanguage::Chinese)
+        );
+    }
+
+    #[test]
+    fn returns_none_for_bilingual_empty_or_ambiguous_short_inputs() {
+        assert_eq!(detect_reply_language("请用中英双语回复"), None);
+        assert_eq!(
+            detect_reply_language("Reply in both English and Chinese"),
+            None
+        );
+        assert_eq!(
+            detect_reply_language("in both chinese and english please"),
+            None
+        );
+        assert_eq!(detect_reply_language("双语回答"), None);
+        assert_eq!(detect_reply_language(""), None);
+        assert_eq!(detect_reply_language("   \n  "), None);
+        assert_eq!(detect_reply_language("12345 67890"), None);
+        assert_eq!(detect_reply_language("ok"), None);
+        assert_eq!(detect_reply_language("hi"), None);
+        assert_eq!(detect_reply_language("好"), None);
+        assert_eq!(detect_reply_language("???"), None);
+    }
+
+    #[test]
+    fn inject_reminder_anchors_to_user_or_tool_tail() {
+        // Tail is the user message: the directive lands at its very end.
+        let mut messages = vec![Message::user("Summarize this report and reply in Chinese.")];
+        assert_eq!(
+            inject_reply_language_reminder(&mut messages),
+            Some(ReplyLanguage::Chinese)
+        );
+        let ContentBlock::Text(text) = &messages[0].content[0] else {
+            panic!("expected a text block");
+        };
+        let expected = format!(
+            "Summarize this report and reply in Chinese.\n\n{}",
+            format_language_directive(ReplyLanguage::Chinese)
+        );
+        assert_eq!(text, &expected);
+
+        // Tail is a tool result carrying a long Chinese document: the English
+        // reminder anchors to the last text block of that tool result.
+        let chinese_doc = "这是一份很长的中文季度财务报告，包含大量中文正文内容。".repeat(20);
+        let mut messages = vec![
+            Message::user("Summarize this attached document."),
+            Message::assistant(vec![ContentBlock::ToolUse {
+                id: "doc-1".into(),
+                name: "read_document".into(),
+                input: serde_json::json!({}),
+            }]),
+            Message::tool_results(vec![ContentBlock::ToolResult {
+                tool_use_id: "doc-1".into(),
+                content: vec![ContentBlock::Text(chinese_doc.clone())],
+                is_error: false,
+            }]),
+        ];
+        assert_eq!(
+            inject_reply_language_reminder(&mut messages),
+            Some(ReplyLanguage::English)
+        );
+        let ContentBlock::ToolResult { content, .. } = &messages[2].content[0] else {
+            panic!("expected a tool result block");
+        };
+        let expected = format!(
+            "{chinese_doc}\n\n{}",
+            format_language_directive(ReplyLanguage::English)
+        );
+        assert_eq!(content, &vec![ContentBlock::Text(expected)]);
+        assert_eq!(
+            messages[0].content,
+            vec![ContentBlock::Text(
+                "Summarize this attached document.".to_string()
+            )],
+            "the user message must stay untouched when the tail is a tool result"
+        );
+
+        // A tool result without text blocks (image-only) receives a new block.
+        let mut messages = vec![
+            Message::user("请用英文回答"),
+            Message::tool_results(vec![ContentBlock::ToolResult {
+                tool_use_id: "shot-1".into(),
+                content: vec![],
+                is_error: false,
+            }]),
+        ];
+        assert_eq!(
+            inject_reply_language_reminder(&mut messages),
+            Some(ReplyLanguage::English)
+        );
+        let ContentBlock::ToolResult { content, .. } = &messages[1].content[0] else {
+            panic!("expected a tool result block");
+        };
+        assert_eq!(
+            content,
+            &vec![ContentBlock::Text(
+                format_language_directive(ReplyLanguage::English).to_string()
+            )]
+        );
+
+        // Defensive: an assistant tail is never modified.
+        let mut messages = vec![
+            Message::user("请用英文回答"),
+            Message::assistant(vec![ContentBlock::Text("ok".into())]),
+        ];
+        assert_eq!(inject_reply_language_reminder(&mut messages), None);
+        assert_eq!(
+            messages[1].content,
+            vec![ContentBlock::Text("ok".to_string())]
+        );
+
+        // Ambiguous input injects nothing.
+        let mut messages = vec![Message::user("ok")];
+        assert_eq!(inject_reply_language_reminder(&mut messages), None);
+        assert_eq!(
+            messages[0].content,
+            vec![ContentBlock::Text("ok".to_string())]
+        );
+    }
+
+    #[test]
+    fn detection_performance_stays_sub_100us_on_50kb_input() {
+        let chunk = "帮我看下 AgentConfig 里的 ces_demo_mode_gate 为什么没生效。\
+                     Please reply in English. \
+                     https://example.com/docs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+                     \n```rust\nfn main() { println!(\"hello\"); }\n```\n";
+        let mut big = String::new();
+        while big.len() < 50 * 1024 {
+            big.push_str(chunk);
+        }
+        assert!(detect_reply_language(&big).is_some());
+
+        const ITERATIONS: u32 = 1000;
+        let start = Instant::now();
+        for _ in 0..ITERATIONS {
+            let _ = detect_reply_language(&big);
+        }
+        let average = start.elapsed() / ITERATIONS;
+        assert!(
+            average < Duration::from_micros(100),
+            "average detection latency {average:?} must stay under 100us"
+        );
+    }
+}

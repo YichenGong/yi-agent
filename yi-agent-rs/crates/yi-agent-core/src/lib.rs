@@ -12,6 +12,7 @@ pub mod message;
 pub mod permission;
 pub mod persistent_mode;
 pub mod provider;
+pub(crate) mod reply_language;
 pub mod run_budget;
 pub mod side_context;
 pub mod stream_guard;
