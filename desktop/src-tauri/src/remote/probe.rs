@@ -278,4 +278,15 @@ YI_PREV_VER=0.1.29
         let probed_prefix = parse_probe(prefix, "0.1.3").unwrap();
         assert!(!probed_prefix.version_installed);
     }
+
+    /// 远端二进制缺失时探针输出空标记 `YI_BIN_VERSION=`，必须判成「没装」。
+    /// 这条守的是缺失二进制的验收判据（spec §5），而不是提取函数的孤立行为。
+    #[test]
+    fn parse_probe_reports_missing_binary_as_not_installed() {
+        let missing = "YI_UNAME=Linux x86_64\nYI_BIN_VERSION=\nYI_TOOLS=zstd\nYI_PREV_VER=\n";
+        let probed = parse_probe(missing, "0.1.31").unwrap();
+        assert!(!probed.version_installed);
+        assert_eq!(probed.reported_version, None);
+        assert!(probed.tools.zstd, "other probe fields still parse");
+    }
 }

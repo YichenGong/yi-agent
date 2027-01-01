@@ -270,7 +270,8 @@ pub struct Sidecar {
     /// 没有可操作性。成功起进程时清空——留着一条旧错误会让界面在已连上时仍
     /// 显示红字。
     last_errors: Mutex<HashMap<ProfileKey, String>>,
-    /// 每个槽位最近一次的错误码（机读）。目前只有一个值：`host_key_untrusted`。
+    /// 每个槽位最近一次的错误码（机读）。现有取值：`host_key_untrusted`、
+    /// `remote_binary_missing`。
     ///
     /// 与 `last_errors` 分开：`last_errors` 是给人看的一句话，这是给前端做分支
     /// 判断的枚举值。混在一起会让前端去匹配自然语言。
@@ -964,8 +965,11 @@ pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
                                         let version = resolve_binary_version(
                                             server.binary_version.as_deref(),
                                         );
-                                        let progress =
-                                            install_progress_reporter(heal_handle, heal_key);
+                                        let progress = install_progress_reporter(
+                                            heal_handle,
+                                            heal_key,
+                                            Some(my_gen),
+                                        );
                                         let outcome = ensure_installed(
                                             server, &home, &version, None, false, &progress,
                                         );
@@ -1699,6 +1703,19 @@ pub async fn remote_connect(
     connect_remote(gate, app, server_id, from_path, force_reinstall).await
 }
 
+/// 安装进度是否还该写槽位状态。
+///
+/// `None` 表示没有代数守卫（`connect_remote` 自己发起的安装）；`Some(gen)` 要求
+/// 这条安装仍属于该槽位**当前**的监督循环。抽成纯函数只为让这条判断能在不带
+/// `AppHandle` 的单测里直接验证（`is_current_generation` 需要 `AppHandle` 取
+/// `Sidecar`，而这里只收 `&Sidecar`）。
+fn progress_guard_is_current(sidecar: &Sidecar, key: &ProfileKey, guard: Option<u64>) -> bool {
+    match guard {
+        None => true,
+        Some(generation) => sidecar.is_current_generation(key, generation),
+    }
+}
+
 /// 把 `ensure_installed` 的进度事件转成槽位状态推送。
 ///
 /// `connect_remote` 与监督循环的二进制自愈跑的是同一套 `ensure_installed`：
@@ -1708,14 +1725,24 @@ pub async fn remote_connect(
 /// 调用方在起手前已经把状态设成 `probing`，节流器也以 `probing` 起手：
 /// `ensure_installed` 开头那句 `Stage("probing")` 因此被抑制，不重复 emit，
 /// 也不把已有进度抹掉。
+///
+/// `guard` 是代数守卫：`connect_remote` 自己发起的安装传 `None`（状态本来就归
+/// 它管）；监督循环的自愈传自己的代数，安装跑在 `spawn_blocking` 里动辄几十秒，
+/// 期间用户点了「重连」或「断开」时代数已递增，旧安装的进度不能再往状态表里写。
 fn install_progress_reporter(
     app: AppHandle,
     key: ProfileKey,
+    guard: Option<u64>,
 ) -> impl Fn(crate::remote::install::InstallEvent) {
     let current_stage = Mutex::new("probing".to_string());
     let throttle = Mutex::new(ProgressThrottle::starting_at("probing"));
     move |event: crate::remote::install::InstallEvent| {
         use crate::remote::install::InstallEvent;
+        // 代数已过期：这条安装属于被取代的旧监督循环，它的进度绝不能再写槽位
+        // 状态表——否则会把新循环已经写好的 `Connected` 覆盖回 `Installing`。
+        if !progress_guard_is_current(&app.state::<Sidecar>(), &key, guard) {
+            return;
+        }
         match event {
             InstallEvent::Stage(stage) => {
                 *current_stage
@@ -1813,7 +1840,7 @@ async fn connect_remote(
     let task_server = server.clone();
     let task_config = config_path.clone();
     let outcome = tauri::async_runtime::spawn_blocking(move || {
-        let progress = install_progress_reporter(handle, task_key);
+        let progress = install_progress_reporter(handle, task_key, None);
         let outcome = ensure_installed(
             &task_server,
             &home,
@@ -5032,6 +5059,37 @@ mod tests {
         assert!(
             state.is_current_generation(&b, gen_b1),
             "bumping slot a must not invalidate slot b"
+        );
+    }
+
+    /// 自愈安装的进度上报只有在自己的代数仍然有效时才允许写槽位状态；无守卫的
+    /// `connect_remote` 路径不受影响。回归：自愈安装期间用户点了「重连」，旧安装
+    /// 的进度会把新循环写好的状态覆盖回 `Installing`。
+    #[test]
+    fn progress_guard_accepts_unguarded_and_current_generation_only() {
+        let state = Sidecar::new();
+        let key = ProfileKey::Remote("box-a".into());
+        let gen1 = state.bump_generation(&key);
+
+        assert!(
+            progress_guard_is_current(&state, &key, None),
+            "connect_remote passes no guard and must always report"
+        );
+        assert!(
+            progress_guard_is_current(&state, &key, Some(gen1)),
+            "the current supervisor's self-heal may report"
+        );
+
+        let gen2 = state.bump_generation(&key);
+        assert_ne!(gen1, gen2);
+        assert!(
+            !progress_guard_is_current(&state, &key, Some(gen1)),
+            "a superseded supervisor's self-heal must stay silent"
+        );
+        assert!(progress_guard_is_current(&state, &key, Some(gen2)));
+        assert!(
+            !progress_guard_is_current(&state, &ProfileKey::Remote("box-b".into()), Some(gen2)),
+            "a guard from another slot must never match"
         );
     }
 
