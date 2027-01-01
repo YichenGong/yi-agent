@@ -26,10 +26,9 @@ const EMPTY_LOOP_BUDGET: Duration = Duration::from_secs(12);
 const STARTUP_BUDGET: Duration = Duration::from_secs(5);
 /// 收满 6 次探测的预算。
 ///
-/// 子进程按 `--interval-secs 1` 探，600ms 的 IPC 预算之外还要做一轮推进，实测
-/// 单跑稳定落在 11.0~11.1s，而旧预算恰好是 12s——只剩 8% 余量，全量并跑时
-/// （2026-12-10 实测 `just ci` 在 12.028s 到期、日志为空）就会偶发红。
-/// 这是等待窗口，不是被测逻辑的断言：仍然要求收满 6 次探测。
+/// 子进程按测试脚手架的 `--interval-ms 100 --probe-timeout-ms 250` 探，6 次探测
+/// 实测 <1s，30s 的窗口是给全量并跑留的余量，不是被测逻辑的断言：仍然要求收满
+/// 6 次探测。
 const PROBE_BURST_BUDGET: Duration = Duration::from_secs(30);
 
 fn instance_home(layout: &TestLayout) -> std::path::PathBuf {

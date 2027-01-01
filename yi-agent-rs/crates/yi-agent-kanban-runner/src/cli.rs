@@ -60,6 +60,9 @@ struct Args {
     /// 显式 `--interval-secs`。`None` 表示未指定，此时每个 tick 从插件设置读取
     /// `interval_secs`；只有显式给了才用这里的值覆盖配置。
     interval: Option<Duration>,
+    /// 显式 `--probe-timeout-ms`：测试专用，压短探活预算。`None` 走生产缺省
+    /// [`crate::client::DEFAULT_PROBE_TIMEOUT`]（2 秒）。
+    probe_timeout: Option<Duration>,
 }
 
 /// 当前 tick 的睡眠周期：显式 CLI > 插件配置 > 默认 10 秒。
@@ -350,6 +353,17 @@ enum KanbanVerb {
         /// 显式覆盖 tick 间隔；缺省时每 tick 从插件设置读取。
         #[arg(long = "interval-secs")]
         interval_secs: Option<u64>,
+        /// 测试专用：毫秒级 tick 间隔，用来压短进程测试的等待窗口。
+        ///
+        /// 隐藏开关，不进 `--help`、不进 `USAGE`，生产路径不传它；生产语义仍是
+        /// `--interval-secs`。与 `--interval-secs` 互斥，避免两套间隔谁生效靠猜。
+        #[arg(long = "interval-ms", hide = true, conflicts_with = "interval_secs")]
+        interval_ms: Option<u64>,
+        /// 测试专用：毫秒级探活预算，缺省是 2 秒的生产值。
+        ///
+        /// 隐藏开关，同上：只有进程测试传它，用来在极短窗口内收满三次失联。
+        #[arg(long = "probe-timeout-ms", hide = true)]
+        probe_timeout_ms: Option<u64>,
     },
     /// 把一对 spec/plan 投进 `inbox`。
     Add {
@@ -535,6 +549,8 @@ where
             state_dir,
             project_root,
             interval_secs,
+            interval_ms,
+            probe_timeout_ms,
         } => Ok(Subcommand::Run(Args {
             runtime_dir,
             state_dir,
@@ -543,7 +559,13 @@ where
                 None => std::env::current_dir()
                     .map_err(|error| format!("could not read the current directory: {error}"))?,
             },
-            interval: interval_secs.map(Duration::from_secs),
+            // clap 的 `conflicts_with` 已挡掉两者同时给出，所以这里的 `or_else`
+            // 只是在两个互斥来源之间取值：`--interval-ms` 是测试专用，缺省仍然
+            // 只有 `--interval-secs` 或「未指定，读配置」两条路。
+            interval: interval_secs
+                .map(Duration::from_secs)
+                .or_else(|| interval_ms.map(Duration::from_millis)),
+            probe_timeout: probe_timeout_ms.map(Duration::from_millis),
         })),
         KanbanVerb::Add {
             spec,
@@ -1862,7 +1884,12 @@ fn run_daemon(args: Args) -> i32 {
     let daemon = match yi_agent_store::ipc::socket_path_for(&args.runtime_dir) {
         Ok(socket) => {
             eprintln!("yi-agent kanban: daemon socket at {}", socket.display());
-            Arc::new(BoardDaemon::new(socket))
+            // 生产一律 `new`（2 秒预算）；只有隐藏的 `--probe-timeout-ms` 才换成
+            // 毫秒预算，让进程测试在极短窗口内收满三次失联。
+            Arc::new(match args.probe_timeout {
+                Some(timeout) => BoardDaemon::with_probe_timeout(socket, timeout),
+                None => BoardDaemon::new(socket),
+            })
         }
         Err(error) => {
             eprintln!(
@@ -2038,6 +2065,100 @@ mod tests {
         ];
         for (label, tokens) in rejected {
             assert!(parse(tokens).is_err(), "{label}: {tokens:?}");
+        }
+    }
+
+    /// 隐藏的毫秒开关只服务进程测试：它们改的是测试的等待窗口，不该动摇
+    /// `--interval-secs` 的整秒语义，也不该出现在 `--help` 里。
+    #[test]
+    fn hidden_ms_test_flags_are_parsed_hidden_and_never_replace_interval_secs() {
+        match parse(&[
+            "run",
+            "--runtime-dir",
+            "/r",
+            "--state-dir",
+            "/s",
+            "--interval-ms",
+            "100",
+            "--probe-timeout-ms",
+            "250",
+        ]) {
+            Ok(Subcommand::Run(args)) => {
+                assert_eq!(args.interval, Some(Duration::from_millis(100)));
+                assert_eq!(args.probe_timeout, Some(Duration::from_millis(250)));
+            }
+            other => panic!("expected a run subcommand, got {other:?}"),
+        }
+
+        // 生产调用不传这两个开关：间隔与预算都留空，走配置与 2 秒缺省。
+        match parse(&["run", "--runtime-dir", "/r", "--state-dir", "/s"]) {
+            Ok(Subcommand::Run(args)) => {
+                assert_eq!(args.interval, None);
+                assert_eq!(args.probe_timeout, None);
+            }
+            other => panic!("expected a run subcommand, got {other:?}"),
+        }
+
+        // `--interval-secs` 仍是整秒语义。
+        match parse(&[
+            "run",
+            "--runtime-dir",
+            "/r",
+            "--state-dir",
+            "/s",
+            "--interval-secs",
+            "3",
+        ]) {
+            Ok(Subcommand::Run(args)) => {
+                assert_eq!(args.interval, Some(Duration::from_secs(3)));
+            }
+            other => panic!("expected a run subcommand, got {other:?}"),
+        }
+
+        // 两套间隔互斥：同时给出必须报错，而不是让其中一个悄悄赢。
+        assert!(
+            parse(&[
+                "run",
+                "--runtime-dir",
+                "/r",
+                "--state-dir",
+                "/s",
+                "--interval-secs",
+                "1",
+                "--interval-ms",
+                "100",
+            ])
+            .is_err(),
+            "--interval-secs and --interval-ms must conflict"
+        );
+
+        // 隐藏开关不进 help：顶层 help 与 `run` 子命令的 help 都必须干净，
+        // 而可见的生产开关仍要在（否则就是隐藏过头了）。
+        use clap::CommandFactory;
+        let top = KanbanCli::command().render_long_help().to_string();
+        let run_help = KanbanCli::command()
+            .find_subcommand_mut("run")
+            .expect("the run verb is a clap subcommand")
+            .render_long_help()
+            .to_string();
+        for (label, help) in [("top-level help", &top), ("run help", &run_help)] {
+            for flag in ["--interval-ms", "--probe-timeout-ms"] {
+                assert!(
+                    !help.contains(flag),
+                    "hidden test flag {flag} leaked into {label}:\n{help}"
+                );
+            }
+        }
+        assert!(
+            run_help.contains("--interval-secs"),
+            "the production flag must stay visible:\n{run_help}"
+        );
+        // 对外契约的 `USAGE` 同样不能带上测试专用的毫秒开关。
+        for flag in ["--interval-ms", "--probe-timeout-ms"] {
+            assert!(
+                !super::USAGE.contains(flag),
+                "USAGE leaked the hidden flag {flag}"
+            );
         }
     }
 
