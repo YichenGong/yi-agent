@@ -1179,8 +1179,17 @@ pub fn mask_key(key: &str) -> String {
 /// 供 CLI 的「尚未配置模型」引导复用。**必须作用在 `resolve_effective` 的结果上**：
 /// 只看 `load_lenient` 的裸配置会把「模型只存在于 `models.json`」的机器误判成
 /// 未配置——那正是设置页配好模型、却没设任何环境变量的常见状态。
+///
+/// 唯一例外是 [`ModelProvider::OpenaiChatgpt`]：ChatGPT 订阅的凭证来自
+/// `<实例目录>/chatgpt-oauth.json`（OAuth 登录），清单里那条条目的 `api_key`
+/// 本来就是空的——所以它只要求模型名非空。模型名对任何 provider 都是硬门槛。
 pub fn is_usable(cfg: &RuntimeConfig) -> bool {
-    !cfg.api_key.trim().is_empty() && !cfg.model.trim().is_empty()
+    let has_credentials = !cfg.api_key.trim().is_empty()
+        || matches!(
+            ModelProvider::parse(&cfg.provider),
+            Some(ModelProvider::OpenaiChatgpt)
+        );
+    has_credentials && !cfg.model.trim().is_empty()
 }
 
 pub fn resolve_effective(
@@ -2500,6 +2509,40 @@ mod resolve_tests {
             is_usable(&resolve_effective(&base, &catalog, None)),
             "a model that exists only in models.json must count as configured"
         );
+    }
+
+    /// ChatGPT 订阅条目不带 API Key（凭证来自 OAuth 存储），但模型名仍是硬门槛。
+    #[test]
+    fn is_usable_accepts_openai_chatgpt_without_an_api_key() {
+        let mut chatgpt = cfg();
+        chatgpt.provider = "openai_chatgpt".into();
+        chatgpt.api_key.clear();
+        chatgpt.model = "gpt-5.3-codex".into();
+        assert!(
+            is_usable(&chatgpt),
+            "an openai_chatgpt entry must be usable with no api_key (credentials come from OAuth)"
+        );
+
+        let mut nameless = chatgpt.clone();
+        nameless.model = "   ".into();
+        assert!(
+            !is_usable(&nameless),
+            "an openai_chatgpt entry still needs a model"
+        );
+    }
+
+    /// 回归：按键计费的 provider 空 key 仍然不可用。
+    #[test]
+    fn is_usable_still_requires_an_api_key_for_keyed_providers() {
+        for provider in ["anthropic", "openai"] {
+            let mut keyed = cfg();
+            keyed.provider = provider.into();
+            keyed.api_key.clear();
+            assert!(
+                !is_usable(&keyed),
+                "{provider} without an api_key must stay unusable"
+            );
+        }
     }
 
     /// 角色路由测试用的最小条目：`name` / `model` 由测试自己覆写。
