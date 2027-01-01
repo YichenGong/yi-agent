@@ -570,6 +570,48 @@ build-target target: web-ui-dist
         cargo build --release --target {{ target }} --features yi-agent/embed-web-ui
     fi
 
+# 为远程 SSH 开发通道本地交叉编译干净 commit 的 yi-agent 并写入 ~/.yi-agent/remote-dev/
+build-remote-dev target="x86_64-unknown-linux-gnu":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+        echo "error: working tree has uncommitted tracked changes; dev remote builds only allow clean commits" >&2
+        exit 1
+    fi
+    sha="$(git rev-parse --short HEAD)"
+    # `crates/yi-agent/Cargo.toml` 的版本是 `version.workspace = true`，必须从工作区根
+    # `Cargo.toml` 的 `[workspace.package]` 读，否则 dir_key 少了版本前缀，与桌面端
+    # 按 `YI_AGENT_WRAPPER_VERSION` 拼出的 `<version>-dev-<sha>` 对不上。
+    cargo_ver="$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)"
+    if [ -z "$cargo_ver" ]; then
+        echo "error: cannot read workspace version from Cargo.toml" >&2
+        exit 1
+    fi
+    dir_key="${cargo_ver}-dev-${sha}"
+    echo "Building remote dev binary: dir_key=${dir_key} target={{ target }}"
+    if echo "{{ target }}" | grep -q "linux" && [ "$(uname -s)" != "Linux" ]; then
+        cargo zigbuild --release --target "{{ target }}" -p yi-agent --bin yi-agent
+    else
+        cargo build --release --target "{{ target }}" -p yi-agent --bin yi-agent
+    fi
+    src="${CARGO_TARGET_DIR:-target}/{{ target }}/release/yi-agent"
+    dest_dir="${YI_AGENT_HOME:-$HOME/.yi-agent}/remote-dev/${dir_key}/{{ target }}"
+    mkdir -p "$dest_dir"
+    tmp="${dest_dir}/.yi-agent.tmp.$$"
+    cp "$src" "$tmp"
+    chmod 0755 "$tmp"
+    mv -f "$tmp" "${dest_dir}/yi-agent"
+    echo "Installed dev artifact: ${dest_dir}/yi-agent"
+    # Prune older dev cache dirs, keeping keep_dir_key + 2 newest others (total 3)
+    cache_root="${YI_AGENT_HOME:-$HOME/.yi-agent}/remote-dev"
+    # `set -o pipefail` 下无旧目录可删时上游 `grep -v` 会返回 1，这里用 `|| true` 收编空结果。
+    old_dirs="$(ls -1t "$cache_root" 2>/dev/null | grep -E '^[0-9]' | grep -vxF "$dir_key" | tail -n +3 || true)"
+    if [ -n "$old_dirs" ]; then
+        printf '%s\n' "$old_dirs" | while IFS= read -r old; do
+            rm -rf "${cache_root:?}/${old}"
+        done
+    fi
+
 # 交叉编译三平台
 build-all-targets:
     #!/usr/bin/env bash
