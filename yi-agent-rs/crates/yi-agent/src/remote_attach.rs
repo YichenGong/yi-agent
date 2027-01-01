@@ -16,7 +16,9 @@ mod imp {
     //! Unix 实现（`#[cfg(unix)]`；非 Unix 走本文件顶部的报错桩）。
 
     use std::ffi::OsString;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
     use std::path::{Path, PathBuf};
+    use std::process::Child;
     use std::time::{Duration, Instant};
 
     use anyhow::{Context as _, Result, anyhow, bail};
@@ -36,8 +38,8 @@ mod imp {
     const TERMINATE_TIMEOUT: Duration = Duration::from_secs(5);
     /// `SIGKILL` 之后等实例锁释放的上限。
     const KILL_TIMEOUT: Duration = Duration::from_secs(2);
-    /// 派生后等 UDS 可连的上限。
-    const READY_TIMEOUT: Duration = Duration::from_secs(10);
+    /// 派生后等实例就绪（socket 可连 + `meta.json` 落地）的上限。
+    pub(super) const READY_TIMEOUT: Duration = Duration::from_secs(10);
     /// 等一个「正在启动」的实例变成可复用（或自己退场）的上限。
     ///
     /// `serve_unix` 的顺序是「拿实例锁 → bind → chmod → 写 `meta.json`」，
@@ -232,6 +234,9 @@ mod imp {
     pub(super) fn ensure_remote_server(plan: &AttachPlan) -> Result<u32> {
         let paths = &plan.paths;
         let start_lock_path = paths.start_lock_path();
+        // **必须**在拿启动锁之前建目录：`lock_blocking` 内部的 `create_dir_all` 会按
+        // umask 建出 `0755`，让随后 `serve_unix` 的 `0700` 收紧变成空操作。
+        ensure_private_instance_home(&paths.instance_home)?;
         let _start_guard = yi_agent_paths::flock::lock_blocking(&start_lock_path)
             .with_context(|| format!("failed to lock {}", start_lock_path.display()))?;
 
@@ -258,17 +263,23 @@ mod imp {
 
         let log_path = paths.log_path();
         rotate_log(&log_path)?;
-        let child_pid = spawn_daemon(plan, &log_path).with_context(|| {
+        let mut child = spawn_daemon(plan, &log_path).with_context(|| {
             format!(
                 "failed to start the remote app-server ({})",
                 plan.command.program.display()
             )
         })?;
-        if let Err(error) = wait_ready(paths, READY_TIMEOUT) {
-            // 派生出来了却不来：别把一只半死的进程留给下一次 attach。
-            signal_pid(child_pid, libc::SIGKILL);
+        let child_pid = child.id();
+        if let Err(error) = wait_ready(paths, &mut child, READY_TIMEOUT) {
+            // 派生出来了却不来：别把一只半死的进程留给下一次 attach。此时 `child`
+            // 仍然归我们所有（僵尸也还占着这个 pid），所以 `Child::kill` 精确地打到
+            // 我们派生的那一只——不存在「pid 已被回收、被无关进程复用」的误杀窗口。
+            let _ = child.kill();
+            let _ = child.wait();
             return Err(error);
         }
+        // 就绪之后才把回收交给后台线程：就绪之前我们要用 `try_wait` 观察它是否已退出。
+        spawn_reaper(child);
         Ok(child_pid)
     }
 
@@ -315,6 +326,8 @@ mod imp {
     /// 停止常驻实例（幂等）。持有启动互斥锁，避免和并发 `attach` 打架。
     pub(super) fn stop_remote_server(paths: &RemotePaths) -> Result<()> {
         let start_lock_path = paths.start_lock_path();
+        // 同 `ensure_remote_server`：目录权限必须在拿锁之前定下来。
+        ensure_private_instance_home(&paths.instance_home)?;
         let _start_guard = yi_agent_paths::flock::lock_blocking(&start_lock_path)
             .with_context(|| format!("failed to lock {}", start_lock_path.display()))?;
         stop_instance(paths)
@@ -372,6 +385,30 @@ mod imp {
 
     // ------------------------------------------------------------- 进程探测
 
+    /// 确保 `instance_home` 存在，并且**仅在本次新建时**收紧到 `0700`。
+    ///
+    /// **调用顺序是契约的一部分**：必须在 `flock::lock_blocking(&start_lock_path)`
+    /// **之前**。`lock_blocking` 内部的 `open_lock_file` 会 `create_dir_all(parent)`
+    /// （按进程 umask，通常 `0755`），先拿锁就会让随后 `serve_unix` 的
+    /// `ensure_private_instance_dir` 看到 `existed == true` 而跳过 `chmod 0700`——
+    /// Task 2 的 spec §2.1 那条不变量会被 `attach`/`stop` 自己抹掉。
+    ///
+    /// 与 Task 2 同一条规则：只收紧**本函数新建**的目录。已存在的目录（`/tmp` 这类
+    /// 共享目录，或用户自己建好的 `~/.yi-agent`）不归这里管，去 chmod 它是破坏而不是加固。
+    fn ensure_private_instance_home(dir: &Path) -> Result<()> {
+        if dir.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let existed = dir.exists();
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("failed to create {}", dir.display()))?;
+        if !existed {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("failed to chmod {}", dir.display()))?;
+        }
+        Ok(())
+    }
+
     /// 实例锁是否被持有（`Ok(false)` 也覆盖「锁文件还不存在」）。
     pub(super) fn instance_lock_held(paths: &RemotePaths) -> Result<bool> {
         let lock_path = paths.lock_path();
@@ -401,14 +438,20 @@ mod imp {
 
     /// 给 `pid` 发一个信号。`ESRCH`（进程已经不在了）不是错误。
     ///
-    /// 三道闸：pid 0（`kill(0, …)` 会发给**整个进程组**）、pid 1、以及本进程自己。
-    /// 这些都是「meta 里的数字不可信」时的最后一道保险。
+    /// 闸门：pid 0（`kill(0, …)` 会发给**整个进程组**）、pid 1、本进程自己，以及
+    /// **超出 `libc::pid_t` 表示范围的 pid**。`meta.json` 是不可信输入：`pid_t` 是
+    /// `i32`，直接 `as` 转换会把 `u32::MAX` 变成 `-1`，而 `kill(-1, SIGKILL)` 会杀掉
+    /// 本用户的**所有**进程，`i32::MAX + 1 ..= u32::MAX` 则变成任意进程组信号。
+    /// 转换失败一律拒绝，宁可什么都不做也不要把垃圾数字变成信号。
     fn signal_pid(pid: u32, signal: libc::c_int) {
-        if pid <= 1 || pid == std::process::id() {
+        let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+            return;
+        };
+        if pid_t <= 1 || pid == std::process::id() {
             return;
         }
         // SAFETY: `kill` 只读两个整数参数，不碰任何指针。
-        let _ = unsafe { libc::kill(pid as libc::pid_t, signal) };
+        let _ = unsafe { libc::kill(pid_t, signal) };
     }
 
     /// 等实例锁被释放（`timeout` 内），返回是否等到。
@@ -426,17 +469,38 @@ mod imp {
         }
     }
 
-    /// 等 socket 可连（上限 `timeout`）。
-    fn wait_ready(paths: &RemotePaths, timeout: Duration) -> Result<()> {
+    /// 等这次派生的常驻进程就绪：`child` 还活着、socket 可连、**且** `meta.json` 已
+    /// 落地并指向它。
+    ///
+    /// 三个条件都要：
+    /// - `try_wait()` 让「daemon 在启动期就崩了」立刻带着退出状态失败，而不是白等满
+    ///   `timeout`（那会把一次秒级可诊断的失败拖成 10s 挂起）；
+    /// - `serve_unix` 的顺序是「bind → chmod 0600 → 写 meta」，只看 socket 可连会在
+    ///   `chmod`/`meta` 之前返回，紧跟其后的 `stop` 就会撞上「锁被持有但 meta 缺失」；
+    /// - 要求 `meta.pid` 就是这次派生的 pid：残留的旧 meta 不算就绪。
+    fn wait_ready(paths: &RemotePaths, child: &mut Child, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
+        let child_pid = child.id();
         loop {
-            if socket_connectable(&paths.socket) {
+            if let Some(status) = child.try_wait().with_context(|| {
+                format!("failed to poll the remote app-server (pid {child_pid})")
+            })? {
+                bail!(
+                    "the remote app-server exited during startup ({status}) before becoming \
+                     ready on {} (see {})",
+                    paths.socket.display(),
+                    paths.log_path().display()
+                );
+            }
+            if socket_connectable(&paths.socket)
+                && read_meta(paths)?.is_some_and(|meta| meta.pid == child_pid)
+            {
                 return Ok(());
             }
             let now = Instant::now();
             if now >= deadline {
                 bail!(
-                    "the remote app-server did not start listening on {} within {}s (see {})",
+                    "the remote app-server did not become ready on {} within {}s (see {})",
                     paths.socket.display(),
                     timeout.as_secs(),
                     paths.log_path().display()
@@ -448,22 +512,42 @@ mod imp {
 
     // -------------------------------------------------------------- 派生进程
 
-    /// 派生常驻进程，返回它的 pid（不等待它退出）。
+    /// 派生常驻进程，返回仍在**本进程名下**的 [`Child`]。
+    ///
+    /// 返回 `Child` 而不是裸 pid 是重要的：就绪之前调用方必须一直攥着它——未回收的
+    /// 僵尸仍然占着这个 pid，于是「等就绪超时 → kill」精确打到我们派生的那一只，不会
+    /// 误杀复用了同一 pid 的无关进程。就绪之后由 [`spawn_reaper`] 接手回收。
     ///
     /// - `setsid`：新会话的首领，SSH 断开时打到本进程会话/进程组的信号碰不到它
     ///   （与 `yi-agent-supervisors` 的 daemon 同一手法，spec §2）；
     /// - `stdin`/`stdout` 接 `/dev/null`、`stderr` 追加到
-    ///   `<instance_home>/logs/remote-app-server.log`（超过 10 MiB 先轮转成 `.1`）。
-    pub(super) fn spawn_daemon(plan: &AttachPlan, log_path: &Path) -> Result<u32> {
+    ///   `<instance_home>/logs/remote-app-server.log`（超过 10 MiB 先轮转成 `.1`）；
+    /// - 日志目录（新建时）`0700`、日志文件（新建时）`0600`：日志里是整条会话的
+    ///   NDJSON 片段，不能落在 world-readable 的 `0755`/`0644` 上。
+    pub(super) fn spawn_daemon(plan: &AttachPlan, log_path: &Path) -> Result<Child> {
         if let Some(parent) = log_path.parent() {
+            let existed = parent.exists();
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
+            if !existed {
+                // 与 `ensure_private_instance_home` 同一条规则：只收紧自己新建的目录。
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                    .with_context(|| format!("failed to chmod {}", parent.display()))?;
+            }
         }
+        let created = !log_path.exists();
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
+            .mode(0o600)
             .open(log_path)
             .with_context(|| format!("failed to open {}", log_path.display()))?;
+        if created {
+            // `.mode()` 建文件时会被 umask 掩掉低位；显式再 chmod 一次，让 0600 是
+            // 确定的而不是「取决于这台机器的 umask」。
+            std::fs::set_permissions(log_path, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("failed to chmod {}", log_path.display()))?;
+        }
 
         let mut command = std::process::Command::new(&plan.command.program);
         command
@@ -490,17 +574,25 @@ mod imp {
             });
         }
 
-        let mut child = command.spawn()?;
-        let pid = child.id();
-        // 不在这里 wait：`attach` 会活整条 SSH 会话，常驻进程先退出时若不回收，
-        // 这个 pid 会变成僵尸一直挂着。交给一个只做 `wait` 的线程收尸。
-        std::thread::Builder::new()
+        Ok(command.spawn()?)
+    }
+
+    /// 就绪之后把回收交给后台线程。
+    ///
+    /// `attach` 会活整条 SSH 会话，常驻进程先退出时若不 `wait`，这个 pid 会变成僵尸
+    /// 一直挂着。线程只做一件事：`child.wait()`。
+    ///
+    /// 线程起不来只记一条 warn：那只是卫生措施，不该让一次「daemon 已经就绪」的
+    /// `attach` 失败（等于把一只活着的 daemon 丢给谁都不管）。
+    pub(super) fn spawn_reaper(mut child: Child) {
+        let spawned = std::thread::Builder::new()
             .name("remote-app-server-reaper".to_string())
             .spawn(move || {
                 let _ = child.wait();
-            })
-            .context("failed to spawn the remote app-server reaper thread")?;
-        Ok(pid)
+            });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "could not start the remote app-server reaper thread");
+        }
     }
 
     /// 日志超过 [`LOG_ROTATE_BYTES`] 就改名成 `*.1`（旧的 `.1` 直接丢弃）。
@@ -614,6 +706,7 @@ pub(crate) fn run_stop(socket: Option<std::path::PathBuf>) -> anyhow::Result<()>
 #[cfg(all(test, unix))]
 mod tests {
     use super::imp::*;
+    use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Barrier};
     use std::time::{Duration, Instant};
@@ -671,16 +764,46 @@ mod tests {
         }
     }
 
-    fn test_plan(dir: &tempfile::TempDir, replace: bool) -> AttachPlan {
+    /// 一只「立刻退出」的假 daemon：重执行本测试二进制跑桩入口，但**不给**
+    /// `STUB_SOCKET_ENV`，于是桩用例第一行就 `return`（退出码 0），既不拿锁也不 bind。
+    /// 用来验「daemon 在启动期就没了」这条路。
+    fn immediately_exiting_command() -> DaemonCommand {
+        DaemonCommand {
+            program: std::env::current_exe().expect("test binary path"),
+            args: vec![
+                std::ffi::OsString::from(STUB_ENTRY),
+                std::ffi::OsString::from("--nocapture"),
+            ],
+            envs: Vec::new(),
+        }
+    }
+
+    /// 与 [`test_plan`] 相同，但**不**预建 `instance_home`：用来验「目录是本进程新建的
+    /// ⇒ 必须收紧到 `0700`」。
+    fn fresh_home_plan(dir: &tempfile::TempDir) -> AttachPlan {
         let instance_home = dir.path().join("home");
-        std::fs::create_dir_all(&instance_home).expect("create instance home");
         let socket = instance_home.join("remote-app-server.sock");
         AttachPlan {
             paths: RemotePaths::resolve(Some(socket.clone())).expect("resolve paths"),
-            replace,
+            replace: false,
             expected_version: env!("CARGO_PKG_VERSION").to_string(),
             command: stub_command(&socket),
         }
+    }
+
+    fn test_plan(dir: &tempfile::TempDir, replace: bool) -> AttachPlan {
+        let plan = fresh_home_plan(dir);
+        std::fs::create_dir_all(&plan.paths.instance_home).expect("create instance home");
+        AttachPlan { replace, ..plan }
+    }
+
+    /// 路径的权限位（`0o777` 掩码）。
+    fn mode_of(path: &Path) -> u32 {
+        std::fs::metadata(path)
+            .unwrap_or_else(|error| panic!("stat {}: {error}", path.display()))
+            .permissions()
+            .mode()
+            & 0o777
     }
 
     /// 进程是否还在（`kill(pid, 0)`）。僵尸也算「还在」——调用方要么等，
@@ -856,8 +979,11 @@ mod tests {
             command: stub_command_with_delay(&plan.paths.socket, 400),
             ..plan.clone()
         };
-        let starting = spawn_daemon(&slow_start, &plan.paths.log_path()).expect("start slow stub");
+        let starting_child =
+            spawn_daemon(&slow_start, &plan.paths.log_path()).expect("start slow stub");
+        let starting = starting_child.id();
         daemons.track(starting);
+        spawn_reaper(starting_child);
         wait_until_instance_locked(&plan.paths);
         assert!(
             !plan.paths.meta_path().exists(),
@@ -976,6 +1102,102 @@ mod tests {
 
         // 幂等：没在跑的时候再 stop 一次仍然 Ok（TP 侧按退出码 0 判成功）。
         stop_remote_server(&plan.paths).expect("second stop must be a no-op");
+    }
+
+    /// daemon 在启动期就退出时，`attach` 必须**立刻**带着它的退出状态失败：既不能白等
+    /// 满 `READY_TIMEOUT`，也不能在超时后对着一个已被回收、可能被别人复用的 pid 发
+    /// `SIGKILL`（就绪前 `Child` 一直握在 `ensure_remote_server` 手里，僵尸占着 pid）。
+    #[test]
+    fn attach_fails_fast_when_the_daemon_exits_during_startup() {
+        let dir = test_tempdir("yi-attach-die");
+        let plan = AttachPlan {
+            command: immediately_exiting_command(),
+            ..test_plan(&dir, false)
+        };
+
+        let started = Instant::now();
+        let error =
+            ensure_remote_server(&plan).expect_err("a daemon that exits at once must fail attach");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "attach must fail fast instead of waiting out the {}s READY_TIMEOUT (took {elapsed:?})",
+            READY_TIMEOUT.as_secs()
+        );
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("exited during startup") && message.contains("exit status"),
+            "the error must carry the daemon's exit status, got: {message}"
+        );
+        // 什么都没留下：没有活着的实例，也没有残留的 socket / meta。
+        assert!(!instance_lock_held(&plan.paths).expect("probe instance lock"));
+        assert!(!plan.paths.socket.exists());
+        assert!(!plan.paths.meta_path().exists());
+    }
+
+    /// 全新 `instance_home`：目录由 `attach` 自己建 ⇒ 必须 `0700`（否则随后
+    /// `serve_unix` 的 `ensure_private_instance_dir` 看到目录已存在而跳过 chmod），
+    /// 日志目录 `0700`、日志文件 `0600`。
+    #[test]
+    fn attach_creates_instance_home_and_log_with_private_permissions() {
+        let dir = test_tempdir("yi-attach-perms");
+        let plan = fresh_home_plan(&dir);
+        let mut daemons = DaemonGuard::new();
+
+        assert!(
+            !plan.paths.instance_home.exists(),
+            "precondition: the instance home must not exist yet"
+        );
+
+        let pid = ensure_remote_server(&plan).expect("attach on a fresh instance home");
+        daemons.track(pid);
+
+        assert_eq!(
+            mode_of(&plan.paths.instance_home),
+            0o700,
+            "attach must create instance_home 0700 *before* taking start.lock \
+             (lock_blocking's create_dir_all would leave it 0755)"
+        );
+        assert_eq!(
+            mode_of(&plan.paths.instance_home.join("logs")),
+            0o700,
+            "the daemon's log directory must be private"
+        );
+        assert_eq!(
+            mode_of(&plan.paths.log_path()),
+            0o600,
+            "the daemon's stderr log must not be world-readable"
+        );
+        // 启动锁文件确实建在这个 0700 目录里（即先建目录、后拿锁的顺序生效）。
+        assert!(plan.paths.start_lock_path().exists());
+    }
+
+    /// 已经存在的共享目录（`/tmp` 那种 `0755`）不归 `attach` 管：**不许** chmod 它。
+    #[test]
+    fn attach_never_chmods_a_pre_existing_shared_instance_home() {
+        let dir = test_tempdir("yi-attach-shared");
+        let home = dir.path().join("shared");
+        std::fs::create_dir_all(&home).expect("create shared home");
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod shared home");
+        let socket = home.join("remote-app-server.sock");
+        let plan = AttachPlan {
+            paths: RemotePaths::resolve(Some(socket.clone())).expect("resolve paths"),
+            replace: false,
+            expected_version: env!("CARGO_PKG_VERSION").to_string(),
+            command: stub_command(&socket),
+        };
+        let mut daemons = DaemonGuard::new();
+
+        let pid = ensure_remote_server(&plan).expect("attach into a pre-existing directory");
+        daemons.track(pid);
+
+        assert_eq!(
+            mode_of(&home),
+            0o755,
+            "a pre-existing directory must keep its own mode"
+        );
     }
 
     #[test]
