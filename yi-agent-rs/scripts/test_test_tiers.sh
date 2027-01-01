@@ -274,14 +274,13 @@ COORD_TMP="$(mktemp -d)"
 # 直接 trap ... EXIT 会把它们泄漏在 /tmp 里。
 trap 'rm -rf "$COORD_TMP" "$fakebin" "$UGIT"' EXIT
 
-SCRIPT_DIR="$HERE"
 MAIN_REPO="$COORD_TMP/main"
 mkdir -p "$MAIN_REPO"
 git -C "$MAIN_REPO" init -q
 git -C "$MAIN_REPO" config user.email "test@example.com"
 git -C "$MAIN_REPO" config user.name "Test"
 # 与上面 UGIT 场景同理：宿主机开了 commit.gpgsign 时这里会失败，
-# 后面的 worktree add 随之炸掉，7 条断言全变成无意义的红。
+# 后面的 worktree add 随之炸掉，本段所有并发协调断言全变成无意义的红。
 git -C "$MAIN_REPO" config commit.gpgsign false
 touch "$MAIN_REPO/README.md"
 git -C "$MAIN_REPO" add README.md
@@ -290,50 +289,89 @@ WT_DIR="$COORD_TMP/wt"
 git -C "$MAIN_REPO" worktree add -q "$WT_DIR" -b feat/wt
 mkdir -p "$MAIN_REPO/.yi-agent/superpowers-kanban"
 
-run_tt() {
-    local cwd="$1"; shift
-    (cd "$cwd" && env -u CI -u YI_TEST_ROLE -u NEXTEST_TEST_THREADS -u YI_VITEST_MAX_WORKERS -u YI_TEST_NPROC "$@" bash "$SCRIPT_DIR/test-tiers.sh" "${TT_CMD}")
+# 在指定 cwd 下跑 `test-tiers.sh <子命令>`：先把所有测试钩子与配额变量清干净，
+# 再叠上用例自己注入的那几个（剩余参数原样作为 VAR=VAL 传给 env）。
+#
+# 为什么必须净化：`scripts/ci-merge.sh` 会在跑 `just ci` 之前 `export YI_TEST_ROLE=merge`，
+# 这个变量沿 ci → run-ci.sh → run-fast-checks.sh → affected-check 一路继承进本脚本。
+# 不净化时用例 4/5 会拿到 merge 的配额（14|6 而不是 3|2 / 6|3），合并门禁被自己
+# 的自测判红。同理：外层残留的 NEXTEST_TEST_THREADS / YI_VITEST_MAX_WORKERS 会直接
+# 覆盖角色推导的结果，而 YI_TEST_* 钩子会让角色判定与用例搭好的真实 git 仓库脱钩
+# （人手动跑过 `YI_TEST_IS_WORKTREE=1 just test` 也会污染下一次自测）。
+# 只有 CI 相关的环境是「用例故意设」的，所以它也在净化名单里，由用例显式传 CI=true。
+tt() {
+    local cwd="$1" cmd="$2"
+    shift 2
+    (cd "$cwd" && env \
+        -u CI -u YI_TEST_ROLE -u NEXTEST_TEST_THREADS -u YI_VITEST_MAX_WORKERS \
+        -u YI_TEST_MAIN_ROOT -u YI_TEST_IS_WORKTREE -u YI_TEST_PID_ALIVE -u YI_TEST_NPROC \
+        ${@+"$@"} bash "$SCRIPT" "$cmd")
 }
 
 # 1. CI=true bypasses local throttling even with live merge.lock.holder
 printf '{"card_id":"c1","pid":%d,"since":"2027-01-01T00:00:00Z"}\n' "$$" > "$MAIN_REPO/.yi-agent/superpowers-kanban/merge.lock.holder"
-r_ci="$(cd "$WT_DIR" && env CI=true YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" role)"
-nt_ci="$(cd "$WT_DIR" && env CI=true YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" nextest-threads)"
-vw_ci="$(cd "$WT_DIR" && env CI=true YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" vitest-workers)"
+r_ci="$(tt "$WT_DIR" role CI=true YI_TEST_NPROC=18)"
+nt_ci="$(tt "$WT_DIR" nextest-threads CI=true YI_TEST_NPROC=18)"
+vw_ci="$(tt "$WT_DIR" vitest-workers CI=true YI_TEST_NPROC=18)"
 assert_eq "ci_bypasses_local_throttling" "ci||" "${r_ci}|${nt_ci}|${vw_ci}"
 
 # 2. Explicit YI_TEST_ROLE=merge on 18 cores -> nextest=14, vitest=6
-nt_m="$(cd "$WT_DIR" && env -u CI YI_TEST_ROLE=merge YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" nextest-threads)"
-vw_m="$(cd "$WT_DIR" && env -u CI YI_TEST_ROLE=merge YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" vitest-workers)"
+nt_m="$(tt "$WT_DIR" nextest-threads YI_TEST_ROLE=merge YI_TEST_NPROC=18)"
+vw_m="$(tt "$WT_DIR" vitest-workers YI_TEST_ROLE=merge YI_TEST_NPROC=18)"
 assert_eq "merge_role_via_env_on_18_cores" "14|6" "${nt_m}|${vw_m}"
 
 # 3. Main repo with live holder auto-detects merge
-r_main="$(cd "$MAIN_REPO" && env -u CI YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" role)"
-nt_main="$(cd "$MAIN_REPO" && env -u CI YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" nextest-threads)"
-vw_main="$(cd "$MAIN_REPO" && env -u CI YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" vitest-workers)"
+r_main="$(tt "$MAIN_REPO" role YI_TEST_NPROC=18)"
+nt_main="$(tt "$MAIN_REPO" nextest-threads YI_TEST_NPROC=18)"
+vw_main="$(tt "$MAIN_REPO" vitest-workers YI_TEST_NPROC=18)"
 assert_eq "merge_role_auto_detected_in_main_repo_with_live_holder" "merge|14|6" "${r_main}|${nt_main}|${vw_main}"
 
 # 4. Worktree with live holder auto-detects dev-yield -> nextest=3, vitest=2
-r_wt="$(cd "$WT_DIR" && env -u CI YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" role)"
-nt_wt="$(cd "$WT_DIR" && env -u CI YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" nextest-threads)"
-vw_wt="$(cd "$WT_DIR" && env -u CI YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" vitest-workers)"
+r_wt="$(tt "$WT_DIR" role YI_TEST_NPROC=18)"
+nt_wt="$(tt "$WT_DIR" nextest-threads YI_TEST_NPROC=18)"
+vw_wt="$(tt "$WT_DIR" vitest-workers YI_TEST_NPROC=18)"
 assert_eq "dev_yield_auto_detected_in_worktree_with_live_holder" "dev-yield|3|2" "${r_wt}|${nt_wt}|${vw_wt}"
 
 # 5. Stale PID in holder does not throttle dev -> dev-idle, nextest=6, vitest=3
 printf '{"card_id":"c1","pid":999999,"since":"2027-01-01T00:00:00Z"}\n' > "$MAIN_REPO/.yi-agent/superpowers-kanban/merge.lock.holder"
-r_stale="$(cd "$WT_DIR" && env -u CI YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" role)"
-nt_stale="$(cd "$WT_DIR" && env -u CI YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" nextest-threads)"
-vw_stale="$(cd "$WT_DIR" && env -u CI YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" vitest-workers)"
+r_stale="$(tt "$WT_DIR" role YI_TEST_NPROC=18)"
+nt_stale="$(tt "$WT_DIR" nextest-threads YI_TEST_NPROC=18)"
+vw_stale="$(tt "$WT_DIR" vitest-workers YI_TEST_NPROC=18)"
 assert_eq "stale_pid_in_holder_does_not_throttle_dev" "dev-idle|6|3" "${r_stale}|${nt_stale}|${vw_stale}"
 
 # 6. Explicit overrides win even during dev-yield
 printf '{"card_id":"c1","pid":%d,"since":"2027-01-01T00:00:00Z"}\n' "$$" > "$MAIN_REPO/.yi-agent/superpowers-kanban/merge.lock.holder"
-nt_ov="$(cd "$WT_DIR" && env -u CI NEXTEST_TEST_THREADS=9 YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" nextest-threads)"
-vw_ov="$(cd "$WT_DIR" && env -u CI YI_VITEST_MAX_WORKERS=5 YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" vitest-workers)"
+nt_ov="$(tt "$WT_DIR" nextest-threads NEXTEST_TEST_THREADS=9 YI_TEST_NPROC=18)"
+vw_ov="$(tt "$WT_DIR" vitest-workers YI_VITEST_MAX_WORKERS=5 YI_TEST_NPROC=18)"
 assert_eq "explicit_env_overrides_win_over_role" "9|5" "${nt_ov}|${vw_ov}"
 
 # 7. Small-core machine clamps safely (never <= 0)
-nt_sm="$(cd "$MAIN_REPO" && env -u CI YI_TEST_ROLE=merge YI_TEST_NPROC=4 bash "$SCRIPT_DIR/test-tiers.sh" nextest-threads)"
+nt_sm="$(tt "$MAIN_REPO" nextest-threads YI_TEST_ROLE=merge YI_TEST_NPROC=4)"
 assert_eq "small_core_machine_clamps_safely" "2" "${nt_sm}"
+
+# 8-10. 三个测试钩子（YI_TEST_MAIN_ROOT / YI_TEST_IS_WORKTREE / YI_TEST_PID_ALIVE）
+# 与 dev-yield 的 vitest 下限。钩子是接口的一部分，写坏了不会有人报错——只会让
+# 角色判定悄悄读错来源，所以每个钩子都要有一条自己的断言。
+# 这里 cwd 用 $COORD_TMP（不是 git 仓库）：不加 YI_TEST_MAIN_ROOT 时
+# resolve_main_repo_root 拿不到 common-dir，角色会落成 dev-idle，
+# 因此下面的 merge / dev-yield 只可能来自这个钩子。
+HOOK_ROOT="$COORD_TMP/hookroot"
+mkdir -p "$HOOK_ROOT/.yi-agent/superpowers-kanban"
+printf '{"card_id":"c9","pid":%d,"since":"2027-01-01T00:00:00Z"}\n' "$$" > "$HOOK_ROOT/.yi-agent/superpowers-kanban/merge.lock.holder"
+r_hook_main="$(tt "$COORD_TMP" role YI_TEST_MAIN_ROOT="$HOOK_ROOT" YI_TEST_IS_WORKTREE=0 YI_TEST_NPROC=18)"
+assert_eq "main_root_hook_with_live_holder_reads_as_merge" "merge" "${r_hook_main}"
+r_hook_wt="$(tt "$COORD_TMP" role YI_TEST_MAIN_ROOT="$HOOK_ROOT" YI_TEST_IS_WORKTREE=1 YI_TEST_NPROC=18)"
+assert_eq "is_worktree_hook_one_yields_to_the_holder" "dev-yield" "${r_hook_wt}"
+
+# holder 里的 pid 就是本进程（真的活着），所以 dev-idle 只可能来自 YI_TEST_PID_ALIVE=0。
+# 钩子只认 "1" 而落到 kill -0 时这里会返回 dev-yield —— 钩子语义不完整会被这条钉住。
+r_hook_dead="$(tt "$COORD_TMP" role YI_TEST_MAIN_ROOT="$HOOK_ROOT" YI_TEST_IS_WORKTREE=1 YI_TEST_PID_ALIVE=0 YI_TEST_NPROC=18)"
+assert_eq "pid_alive_hook_zero_forces_lock_inactive" "dev-idle" "${r_hook_dead}"
+
+# dev-yield 在 <=2 核机器上必须把 vitest 压到 1 个 worker
+# （2 线程的 nextest + 2 个 vitest worker 会把这种机器直接压死）。
+printf '{"card_id":"c1","pid":%d,"since":"2027-01-01T00:00:00Z"}\n' "$$" > "$MAIN_REPO/.yi-agent/superpowers-kanban/merge.lock.holder"
+vw_tiny="$(tt "$WT_DIR" vitest-workers YI_TEST_NPROC=2)"
+assert_eq "dev_yield_vitest_workers_clamp_to_one_on_two_cores" "1" "${vw_tiny}"
 
 printf '\n%d passed\n' "$n"

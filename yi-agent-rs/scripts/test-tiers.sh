@@ -277,8 +277,13 @@ is_merge_lock_active() {
     local pid
     pid="$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$holder" | head -n 1)"
     [ -n "$pid" ] && [ "$pid" -gt 0 ] 2>/dev/null || return 1
+    # 钩子与 is_in_main_repo 的 YI_TEST_IS_WORKTREE 对称：1/0 两个值都要认。
+    # 只认 "1" 而让 "0" 落到 kill -0 上时，注入「pid 已死」会被真实进程表推翻，
+    # 钩子就变成了只能加限流、不能减限流的单向开关。
     if [ "${YI_TEST_PID_ALIVE:-}" = "1" ]; then
         return 0
+    elif [ "${YI_TEST_PID_ALIVE:-}" = "0" ]; then
+        return 1
     fi
     kill -0 "$pid" 2>/dev/null
 }
