@@ -22,12 +22,14 @@ import {
   getSubagentRoleMeta,
   type SubagentRole,
 } from "../lib/models";
+import { readChatgptOAuthFlag } from "../lib/chatgptAuth";
 import { REASONING_EFFORTS, supportedEffortsOf } from "../lib/modelPicker";
 import { onModelCapabilitiesChanged } from "../lib/modelCapabilitiesBus";
 import { getActiveLocale, t as translate, useI18n } from "../lib/i18n";
 import { LOCAL_SLOT, type Slot } from "../lib/slots";
 import type { EnvironmentServer } from "../hooks/useRemoteEnvironments";
 import type { RpcClient } from "../lib/rpc";
+import { ChatgptSubscriptionCard } from "./ChatgptSubscriptionCard";
 import { SettingsModelList } from "./SettingsModelList";
 import { SettingsModelForm, UNSET, type ModelDraft } from "./SettingsModelForm";
 import {
@@ -208,6 +210,34 @@ export function SettingsModelsTab({
     setConnectedClient(null);
     setProbing(new Set());
   }, [targetSlot]);
+
+  /**
+   * `chatgpt_subscription_oauth` 实验开关。
+   *
+   * 只在「目标 = 本机槽位」时问一次 `flags/list`——远端跑的是它自己的二进制，
+   * 它的开关描述的是那台机器，而这张卡片读写的 `$YI_AGENT_HOME/chatgpt-oauth.json`
+   * 只在本机。
+   * `readChatgptOAuthFlag` 对 `-32601`（非 dev 构建 / 老宿主）、缺字段与任何异常
+   * 都回 `false`：开关关着时整块区域静默不渲染，这是这个特性该有的表现。
+   */
+  const [chatgptFlagEnabled, setChatgptFlagEnabled] = useState(false);
+
+  useEffect(() => {
+    if (!call || targetSlot !== LOCAL_SLOT) {
+      setChatgptFlagEnabled(false);
+      return;
+    }
+    let cancelled = false;
+    void readChatgptOAuthFlag(call).then((enabled) => {
+      if (!cancelled) setChatgptFlagEnabled(enabled);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [call, targetSlot]);
+
+  /** 卡片的渲染条件，也是表单里 `openai_chatgpt` 选项的开关。 */
+  const chatgptOAuthEnabled = chatgptFlagEnabled && targetSlot === LOCAL_SLOT && call !== undefined;
 
   const selectedRemote =
     selectorActive && targetSlot !== LOCAL_SLOT
@@ -453,10 +483,15 @@ export function SettingsModelsTab({
     setBusy(true);
     setActionError(null);
     try {
+      // `openai_chatgpt` 走订阅账号凭证，条目自身不带密钥也不带地址：显式送空
+      // `api_key`（宿主侧语义是「清空」）与空 `api_url`（宿主补默认地址），
+      // 绝不沿用旧 key、也不从别的条目 `copy_key_from`——否则编辑/复制改 provider
+      // 会把别家的明文 key 留在订阅条目上。
+      const isChatgpt = draft.provider === "openai_chatgpt";
       const input: ModelUpsertInput = {
         name: draft.name,
         provider: draft.provider,
-        api_url: draft.api_url,
+        api_url: isChatgpt ? "" : draft.api_url,
         model: draft.model,
         // 三态里的「清空」：空串必须显式发 null，省略会被宿主当成「保留原值」。
         context_length: contextLength,
@@ -465,12 +500,14 @@ export function SettingsModelsTab({
       if (draft.original !== null && draft.original !== draft.name) {
         input.original_name = draft.original;
       }
-      if (draft.keyEdited) {
+      if (isChatgpt) {
+        input.api_key = "";
+      } else if (draft.keyEdited) {
         input.api_key = draft.api_key;
       } else if (draft.original === null && draft.copiedFrom !== null) {
         input.copy_key_from = draft.copiedFrom;
       }
-      if (draft.api_style !== UNSET) input.api_style = draft.api_style;
+      if (!isChatgpt && draft.api_style !== UNSET) input.api_style = draft.api_style;
       if (draft.reasoning_effort !== UNSET) input.reasoning_effort = draft.reasoning_effort;
       await upsertModel(rpc, input);
       setDraft(null);
@@ -488,17 +525,21 @@ export function SettingsModelsTab({
     setTestResult(null);
     setActionError(null);
     try {
+      const isChatgpt = draft.provider === "openai_chatgpt";
       const result = await testModel(rpc, {
         provider: draft.provider,
         model: draft.model,
-        api_url: draft.api_url,
-        ...(draft.keyEdited
-          ? { api_key: draft.api_key }
-          : draft.original !== null
-            ? { name: draft.original }
-            : draft.copiedFrom !== null
-              ? { name: draft.copiedFrom }
-              : { api_key: draft.api_key }),
+        api_url: isChatgpt ? "" : draft.api_url,
+        ...(isChatgpt
+          ? // 订阅 provider 不认条目级密钥：带空串即可，别把复制源的 `name` 送出去。
+            { api_key: "" }
+          : draft.keyEdited
+            ? { api_key: draft.api_key }
+            : draft.original !== null
+              ? { name: draft.original }
+              : draft.copiedFrom !== null
+                ? { name: draft.copiedFrom }
+                : { api_key: draft.api_key }),
       });
       setTestResult(result);
     } catch (error) {
@@ -637,6 +678,7 @@ export function SettingsModelsTab({
         actionError={actionError}
         testResult={testResult}
         isMobile={isMobile}
+        chatgptOAuthEnabled={chatgptOAuthEnabled}
         onPatch={patch}
         onToggleAdvanced={() => setAdvancedOpen((v) => !v)}
         onTest={() => void runTest()}
@@ -958,6 +1000,11 @@ export function SettingsModelsTab({
               />
             )}
           </div>
+
+          {/* 区块 3：ChatGPT 订阅（实验）。开关关着 / 目标是远端时整块不存在。 */}
+          {call !== undefined && chatgptOAuthEnabled && (
+            <ChatgptSubscriptionCard call={call} onModelAdded={() => void reload()} />
+          )}
         </>
       )}
     </SettingsPageContainer>

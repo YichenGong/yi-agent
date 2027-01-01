@@ -4,9 +4,14 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { SettingsModelsTab } from "./SettingsModelsTab";
 import type { ModelEntryView, ModelList } from "../lib/models";
 import type { RpcClient } from "../lib/rpc";
-import { I18nProvider } from "../lib/i18n";
+import { I18nProvider, setActiveLocale } from "../lib/i18n";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  // 上一个用例若用 `<I18nProvider language="en">` 渲染，会把模块级 locale 留在 en；
+  // 不带 Provider 的后续用例默认应回到 zh-CN。
+  setActiveLocale("zh-CN");
+});
 
 const ENTRY: ModelEntryView = {
   name: "A",
@@ -1308,5 +1313,277 @@ describe("SettingsModelsTab (en)", () => {
       screen.getByRole("button", { name: "Add model" }),
     ).toBeTruthy();
     expect(screen.getByText("Default assignments")).toBeTruthy();
+  });
+});
+
+describe("SettingsModelsTab ChatGPT subscription flag", () => {
+  const GPU = { id: "gpu-1", label: "构建机", host: "dev@build-box" };
+
+  const FLAG_ON = {
+    flags: [
+      {
+        name: "chatgpt_subscription_oauth",
+        summary: "ChatGPT 订阅",
+        enabled: true,
+        expires_on: null,
+        source: "file",
+      },
+    ],
+  };
+  const LOGGED_OUT_STATUS = {
+    logged_in: false,
+    email: null,
+    account_id_masked: null,
+    plan_type: null,
+    token_state: "logged_out",
+    reauth_reason: null,
+    login_pending: false,
+  };
+  const CARD_NAME = "ChatGPT 订阅（实验）";
+
+  it("renders the card when flags/list reports the flag enabled on the local slot", async () => {
+    const call = vi.fn(async (method: string) => {
+      if (method === "model/list") return payload();
+      if (method === "flags/list") return FLAG_ON;
+      if (method === "chatgptAuth/status") return LOGGED_OUT_STATUS;
+      return {};
+    });
+    render(<SettingsModelsTab call={call} />);
+
+    expect(await screen.findByRole("region", { name: CARD_NAME })).toBeTruthy();
+    // 只问一次开关；卡片自己再去读一次登录态。
+    expect(callsTo(call, "flags/list")).toHaveLength(1);
+    await waitFor(() => expect(call).toHaveBeenCalledWith("chatgptAuth/status", {}));
+  });
+
+  it("renders no card (and asks nothing further) when the flag is off", async () => {
+    const call = vi.fn(async (method: string) => (method === "model/list" ? payload() : {}));
+    render(<SettingsModelsTab call={call} />);
+    await screen.findByText("m");
+
+    await waitFor(() => expect(callsTo(call, "flags/list")).toHaveLength(1));
+    expect(screen.queryByRole("region", { name: CARD_NAME })).toBeNull();
+    expect(callsTo(call, "chatgptAuth/status")).toHaveLength(0);
+  });
+
+  it("stays silent when flags/list answers -32601, as on non-dev builds", async () => {
+    const call = vi.fn(async (method: string) => {
+      if (method === "model/list") return payload();
+      if (method === "flags/list") {
+        throw Object.assign(new Error("method_not_found: flags/list"), { code: -32601 });
+      }
+      return {};
+    });
+    render(<SettingsModelsTab call={call} />);
+    await screen.findByText("m");
+
+    await waitFor(() => expect(callsTo(call, "flags/list")).toHaveLength(1));
+    expect(screen.queryByRole("region", { name: CARD_NAME })).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("renders the card only for the local slot and re-reads the flag after switching back", async () => {
+    const localCall = vi.fn(async (method: string) => {
+      if (method === "model/list") return payload();
+      if (method === "flags/list") return FLAG_ON;
+      if (method === "chatgptAuth/status") return LOGGED_OUT_STATUS;
+      return {};
+    });
+    const remoteCall = vi.fn(async (method: string, _params: unknown) =>
+      method === "model/list" ? payload() : { ok: true },
+    );
+    const clients: Record<string, RpcClient> = {
+      "gpu-1": { request: remoteCall } as unknown as RpcClient,
+    };
+    render(
+      <SettingsModelsTab
+        call={localCall}
+        remoteEnabled
+        remoteServers={[GPU]}
+        initialTargetSlot="gpu-1"
+        getClientForSlot={(slot) => clients[slot] ?? null}
+      />,
+    );
+    await waitFor(() => expect(remoteCall).toHaveBeenCalledWith("model/list", {}));
+
+    // 远端目标：卡片不出现，也不去问本机的 flags/list。
+    expect(screen.queryByRole("region", { name: CARD_NAME })).toBeNull();
+    expect(callsTo(localCall, "flags/list")).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "本机" }));
+    expect(await screen.findByRole("region", { name: CARD_NAME })).toBeTruthy();
+  });
+
+  it("offers the openai_chatgpt provider in the add form only when the flag is on", async () => {
+    const flagOn = vi.fn(async (method: string) => {
+      if (method === "model/list") return payload();
+      if (method === "flags/list") return FLAG_ON;
+      if (method === "chatgptAuth/status") return LOGGED_OUT_STATUS;
+      return {};
+    });
+    render(<SettingsModelsTab call={flagOn} />);
+    await screen.findByRole("region", { name: CARD_NAME });
+    fireEvent.click(screen.getByRole("button", { name: "添加模型" }));
+    expect(
+      Array.from((screen.getByLabelText("API 格式") as HTMLSelectElement).options).map(
+        (o) => o.value,
+      ),
+    ).toContain("openai_chatgpt");
+    cleanup();
+
+    const flagOff = vi.fn(async (method: string) => (method === "model/list" ? payload() : {}));
+    render(<SettingsModelsTab call={flagOff} />);
+    await screen.findByText("m");
+    fireEvent.click(screen.getByRole("button", { name: "添加模型" }));
+    expect(
+      Array.from((screen.getByLabelText("API 格式") as HTMLSelectElement).options).map(
+        (o) => o.value,
+      ),
+    ).toEqual(["anthropic", "openai"]);
+  });
+
+  it("saves an openai_chatgpt entry without an api_key", async () => {
+    const call = vi.fn(async (method: string) => {
+      if (method === "model/list") return payload();
+      if (method === "flags/list") return FLAG_ON;
+      if (method === "chatgptAuth/status") return LOGGED_OUT_STATUS;
+      return {};
+    });
+    render(<SettingsModelsTab call={call} />);
+    await screen.findByRole("region", { name: CARD_NAME });
+
+    fireEvent.click(screen.getByRole("button", { name: "添加模型" }));
+    fireEvent.change(screen.getByLabelText("名称"), { target: { value: "chatgpt/gpt-5" } });
+    fireEvent.change(screen.getByLabelText("模型标识"), { target: { value: "gpt-5" } });
+    fireEvent.change(screen.getByLabelText("API 格式"), {
+      target: { value: "openai_chatgpt" },
+    });
+    // 选中订阅 provider 后连接字段整块消失。
+    expect(screen.queryByLabelText("API 密钥")).toBeNull();
+    expect(screen.queryByLabelText("API 地址")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith(
+        "model/upsert",
+        expect.objectContaining({
+          name: "chatgpt/gpt-5",
+          provider: "openai_chatgpt",
+          model: "gpt-5",
+          api_url: "",
+        }),
+      ),
+    );
+    // 显式空串：宿主侧语义是「清空」，订阅条目绝不带密钥。
+    expect(callsTo(call, "model/upsert")[0][1]).toHaveProperty("api_key", "");
+    expect(callsTo(call, "model/upsert")[0][1]).not.toHaveProperty("api_style");
+    expect(callsTo(call, "model/upsert")[0][1]).not.toHaveProperty("copy_key_from");
+  });
+
+  it("clears the old key and url when switching an existing entry to openai_chatgpt", async () => {
+    const keyed: ModelEntryView = {
+      name: "Primary",
+      provider: "openai",
+      api_url: "https://api.openai.com/v1",
+      model: "gpt-5",
+      has_key: true,
+      api_key_masked: "••••9999",
+    };
+    const call = vi.fn(async (method: string) => {
+      if (method === "model/list") return payload({ models: [keyed], default_model: "Primary" });
+      if (method === "flags/list") return FLAG_ON;
+      if (method === "chatgptAuth/status") return LOGGED_OUT_STATUS;
+      return {};
+    });
+    render(<SettingsModelsTab call={call} />);
+    await screen.findByRole("region", { name: CARD_NAME });
+
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    fireEvent.change(screen.getByLabelText("API 格式"), { target: { value: "openai_chatgpt" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith(
+        "model/upsert",
+        expect.objectContaining({
+          name: "Primary",
+          provider: "openai_chatgpt",
+          model: "gpt-5",
+          api_url: "",
+          api_key: "",
+        }),
+      ),
+    );
+    const sent = callsTo(call, "model/upsert")[0][1] as Record<string, unknown>;
+    // 旧 key 必须被显式清掉，不能靠「省略即保留」留在订阅条目上。
+    expect(sent).not.toHaveProperty("copy_key_from");
+    expect(sent).not.toHaveProperty("api_style");
+  });
+
+  it("drops the copy source when a copied draft is switched to openai_chatgpt", async () => {
+    const rich: ModelEntryView = {
+      name: "Primary",
+      provider: "openai",
+      api_url: "https://gw.example/v1",
+      model: "gpt-5",
+      api_style: "responses",
+      has_key: true,
+      api_key_masked: "••••9999",
+    };
+    const call = vi.fn(async (method: string) => {
+      if (method === "model/list") return payload({ models: [rich], default_model: "Primary" });
+      if (method === "flags/list") return FLAG_ON;
+      if (method === "chatgptAuth/status") return LOGGED_OUT_STATUS;
+      if (method === "model/test") return { ok: true, reason: null };
+      return {};
+    });
+    render(<SettingsModelsTab call={call} />);
+    await screen.findByRole("region", { name: CARD_NAME });
+
+    fireEvent.click(screen.getByRole("button", { name: "添加模型" }));
+    fireEvent.change(screen.getByLabelText("从已有模型复制配置"), {
+      target: { value: "Primary" },
+    });
+    fireEvent.change(screen.getByLabelText("API 格式"), { target: { value: "openai_chatgpt" } });
+    fireEvent.click(screen.getByRole("button", { name: "测试" }));
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith(
+        "model/test",
+        expect.objectContaining({ provider: "openai_chatgpt", api_url: "", api_key: "" }),
+      ),
+    );
+    expect(callsTo(call, "model/test")[0][1]).not.toHaveProperty("name");
+
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() =>
+      expect(call).toHaveBeenCalledWith(
+        "model/upsert",
+        expect.objectContaining({
+          provider: "openai_chatgpt",
+          api_url: "",
+          api_key: "",
+        }),
+      ),
+    );
+    const sent = callsTo(call, "model/upsert")[0][1] as Record<string, unknown>;
+    expect(sent).not.toHaveProperty("copy_key_from");
+    expect(sent).not.toHaveProperty("api_style");
+  });
+
+  it("stops showing the card when a live host drops the flag after a target switch", async () => {
+    const flagOn = vi.fn(async (method: string) => {
+      if (method === "model/list") return payload();
+      if (method === "flags/list") return FLAG_ON;
+      if (method === "chatgptAuth/status") return LOGGED_OUT_STATUS;
+      return {};
+    });
+    const { rerender } = render(<SettingsModelsTab call={flagOn} />);
+    await screen.findByRole("region", { name: CARD_NAME });
+
+    const flagOff = vi.fn(async (method: string) => (method === "model/list" ? payload() : {}));
+    rerender(<SettingsModelsTab call={flagOff} />);
+    await waitFor(() =>
+      expect(screen.queryByRole("region", { name: CARD_NAME })).toBeNull(),
+    );
   });
 });

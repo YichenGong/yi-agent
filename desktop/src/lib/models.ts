@@ -7,6 +7,7 @@
  * 其余代码按字段直用，不做二次映射。
  */
 import type { ModelListResult } from "./generated/ModelListResult";
+import type { ModelProvider } from "./generated/ModelProvider";
 import type { SubagentRole } from "./generated/SubagentRole";
 import type { RpcCall } from "./rpcCall";
 import { RPC } from "./routes";
@@ -20,6 +21,7 @@ export type { ChannelCapability } from "./generated/ChannelCapability";
 export type { EffectiveModel } from "./generated/EffectiveModel";
 export type { ModelEntryView } from "./generated/ModelEntryView";
 export type { ModelLimits } from "./generated/ModelLimits";
+export type { ModelProvider } from "./generated/ModelProvider";
 export type { ReasoningCapabilities } from "./generated/ReasoningCapabilities";
 export type { SubagentRole } from "./generated/SubagentRole";
 
@@ -112,7 +114,8 @@ export type ModelUpsertInput = {
   original_name?: string;
   /** 新增条目时从已有条目继承明文 key（与 `original_name` 互斥）。 */
   copy_key_from?: string;
-  provider: "anthropic" | "openai";
+  /** 与 `ModelEntryView.provider` 同源（`./generated/ModelProvider`），含 `openai_chatgpt`。 */
+  provider: ModelProvider;
   api_url: string;
   model: string;
   api_key?: string;
@@ -293,6 +296,7 @@ export function isModelNotFound(error: unknown): boolean {
  * `https://api.openai.com/v1`），报警告只会制造噪音。
  */
 export function looksMissingV1(provider: string, apiUrl: string): boolean {
+  // `openai_chatgpt` 走订阅账号的固定地址（宿主补默认值），没有 /v1 约定。
   if (provider !== "openai") return false;
   const trimmed = apiUrl.trim();
   if (trimmed === "") return false;
