@@ -188,11 +188,14 @@ pub enum Command {
     /// Run the JSON-RPC app-server. Used by the desktop GUI sidecar and, over
     /// `ws://`, by network clients.
     AppServer {
-        /// Listen transport: `stdio://` (default), `ws://host:port`, or
-        /// `relay://wss://host/connect?session=<id>`.
+        /// Listen transport: `stdio://` (default), `ws://host:port`,
+        /// `relay://wss://host/connect?session=<id>`, or `unix://<path>` (a
+        /// persistent Unix domain socket; Unix platforms only).
         ///
         /// The ws transport authenticates every client with a paired device
-        /// token (unauthenticated clients are closed with ws code 4401).
+        /// token (unauthenticated clients are closed with ws code 4401). The unix
+        /// transport relies on the socket file's `0600` permission instead: only
+        /// the same user can connect, and every connection is Admin.
         #[arg(long, default_value = "stdio://")]
         listen: String,
         /// Compose stdio with a reverse WSS relay: one session, both clients.
@@ -205,6 +208,12 @@ pub enum Command {
         /// form, with no stdio client, use `--listen relay://<same url>` instead.
         #[arg(long)]
         relay: Option<String>,
+        /// Management subcommand for the persistent Unix-socket app-server.
+        ///
+        /// Absent = the historical behaviour: serve whatever `--listen`/`--relay`
+        /// say on this process's own stdio.
+        #[command(subcommand)]
+        action: Option<AppServerAction>,
     },
     /// Generate a shell completion script on stdout (bash, zsh, fish, powershell).
     Completions {
@@ -313,6 +322,30 @@ pub enum ScheduleAction {
         /// Persist the validated preview through the local daemon.
         #[arg(long)]
         confirm: bool,
+    },
+}
+
+#[derive(clap::Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum AppServerAction {
+    /// Attach stdin/stdout to the persistent Unix-socket app-server, starting it if needed.
+    Attach {
+        /// Socket path of the persistent instance (default:
+        /// `<instance_home>/remote-app-server.sock`).
+        ///
+        /// The instance root (lock, meta, logs) is the socket's parent directory,
+        /// matching where the app-server itself puts them.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Replace a healthy running instance instead of reusing it.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Gracefully stop the persistent Unix-socket app-server if running.
+    Stop {
+        /// Socket path of the persistent instance (default:
+        /// `<instance_home>/remote-app-server.sock`).
+        #[arg(long)]
+        socket: Option<PathBuf>,
     },
 }
 
@@ -853,9 +886,14 @@ mod tests {
         case("app-server defaults to stdio", || {
             let cli = Cli::parse_from(["yi-agent", "app-server"]);
             match cli.command {
-                Some(Command::AppServer { listen, relay }) => {
+                Some(Command::AppServer {
+                    listen,
+                    relay,
+                    action,
+                }) => {
                     assert_eq!(listen, "stdio://");
                     assert!(relay.is_none(), "no relay unless asked for");
+                    assert!(action.is_none(), "no subcommand by default");
                 }
                 other => panic!("expected AppServer command, got {other:?}"),
             }
@@ -1041,6 +1079,103 @@ mod tests {
                     if task_id == "task-123" && confirmation == "preview-token"
             ));
         });
+    }
+
+    // ---- `app-server` 的 `--listen unix://` 与 `attach` / `stop` 子命令 ----
+    //
+    // 这些用例各自是一个 `#[test]`（不塞进上面的 `cli_flag_matrix`）：名字都以
+    // `app_server_` 开头，`-E 'test(app_server_)'` 这类过滤器才选得中。
+
+    /// `--listen unix://<path>` 原样落进 `listen`（路径由 CLI 层解析，见 `parse_listen`）。
+    #[test]
+    fn app_server_listen_keeps_a_unix_socket_url_verbatim() {
+        let cli = Cli::parse_from([
+            "yi-agent",
+            "app-server",
+            "--listen",
+            "unix:///tmp/test.sock",
+        ]);
+        match cli.command {
+            Some(Command::AppServer {
+                listen,
+                relay,
+                action,
+            }) => {
+                assert_eq!(listen, "unix:///tmp/test.sock");
+                assert!(relay.is_none(), "no relay unless asked for");
+                assert!(action.is_none(), "no subcommand = the listen/stdio form");
+            }
+            other => panic!("expected AppServer command, got {other:?}"),
+        }
+    }
+
+    /// 无参数的 `attach`：默认 socket、不替换、且 `--listen` 仍是它的默认值。
+    #[test]
+    fn app_server_attach_defaults_to_no_socket_and_no_replace() {
+        let cli = Cli::parse_from(["yi-agent", "app-server", "attach"]);
+        match cli.command {
+            Some(Command::AppServer {
+                listen,
+                relay,
+                action,
+            }) => {
+                assert_eq!(listen, "stdio://");
+                assert!(relay.is_none());
+                match action {
+                    Some(AppServerAction::Attach { socket, replace }) => {
+                        assert!(socket.is_none(), "default socket unless asked for");
+                        assert!(!replace, "replace is opt-in");
+                    }
+                    other => panic!("expected Attach action, got {other:?}"),
+                }
+            }
+            other => panic!("expected AppServer command, got {other:?}"),
+        }
+    }
+
+    /// `attach --replace --socket <path>`：两个可选参数都落到 Attach 上。
+    #[test]
+    fn app_server_attach_accepts_replace_and_socket() {
+        let cli = Cli::parse_from([
+            "yi-agent",
+            "app-server",
+            "attach",
+            "--replace",
+            "--socket",
+            "/tmp/a.sock",
+        ]);
+        match cli.command {
+            Some(Command::AppServer {
+                action: Some(AppServerAction::Attach { socket, replace }),
+                ..
+            }) => {
+                assert!(replace, "`--replace` must be honoured");
+                assert_eq!(socket, Some(PathBuf::from("/tmp/a.sock")));
+            }
+            other => panic!("expected AppServer Attach command, got {other:?}"),
+        }
+    }
+
+    /// `stop`：无参数默认；给了 `--socket` 就原样带上。
+    #[test]
+    fn app_server_stop_defaults_to_no_socket() {
+        let cli = Cli::parse_from(["yi-agent", "app-server", "stop"]);
+        match cli.command {
+            Some(Command::AppServer {
+                action: Some(AppServerAction::Stop { socket }),
+                ..
+            }) => assert!(socket.is_none(), "default socket unless asked for"),
+            other => panic!("expected AppServer Stop command, got {other:?}"),
+        }
+
+        let cli = Cli::parse_from(["yi-agent", "app-server", "stop", "--socket", "/tmp/a.sock"]);
+        match cli.command {
+            Some(Command::AppServer {
+                action: Some(AppServerAction::Stop { socket }),
+                ..
+            }) => assert_eq!(socket, Some(PathBuf::from("/tmp/a.sock"))),
+            other => panic!("expected AppServer Stop command, got {other:?}"),
+        }
     }
 }
 

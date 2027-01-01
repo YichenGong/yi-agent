@@ -6,6 +6,7 @@ mod control_commands;
 mod flags_cmd;
 mod kanban_host;
 mod onboarding_prompt;
+mod remote_attach;
 mod resume;
 mod schedule_intent;
 mod session_store;
@@ -18,6 +19,7 @@ mod web;
 #[cfg(test)]
 mod control_commands_tests;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -30,7 +32,8 @@ use yi_agent_core::Provider;
 use yi_agent_runtime::bootstrap::ToolSetup as HeadlessSetup;
 
 use crate::config::{
-    AgentAction, Cli, Command, DaemonAction, FlagsAction, PairAction, ScheduleAction,
+    AgentAction, AppServerAction, Cli, Command, DaemonAction, FlagsAction, PairAction,
+    ScheduleAction,
 };
 
 fn main() -> Result<()> {
@@ -170,13 +173,20 @@ fn main() -> Result<()> {
     }
 }
 
-/// 解析 `--listen`。支持 stdio、ws,以及 `relay://` 长写法的中继出站模式。
+/// 解析 `--listen`。支持 stdio、ws、`unix://<path>`,以及 `relay://` 长写法的
+/// 中继出站模式。
 #[derive(Debug)]
 enum Listen {
     Stdio,
     Ws(std::net::SocketAddr),
     /// 中继出站模式:值是中继的电脑侧端点(裸 `wss://…/connect?session=…`)。
     Relay(String),
+    /// 常驻 Unix Domain Socket（`--listen unix://<path>`）。
+    ///
+    /// 解析不设平台门:非 Unix 平台也照样把它解析出来,由 [`AppServerMode`] 的
+    /// 分派处报「不支持」——错误信息因此是「这条传输在 Windows 上不可用」,而不是
+    /// 一句含糊的「unsupported transport」。
+    Unix(PathBuf),
 }
 
 fn parse_listen(listen: &str) -> Result<Listen> {
@@ -188,6 +198,12 @@ fn parse_listen(listen: &str) -> Result<Listen> {
             .parse()
             .map_err(|e| anyhow::anyhow!("invalid ws address `{rest}`: {e}"))?;
         return Ok(Listen::Ws(addr));
+    }
+    if let Some(rest) = listen.strip_prefix("unix://") {
+        if rest.is_empty() {
+            anyhow::bail!("`unix://` needs a socket path after it");
+        }
+        return Ok(Listen::Unix(PathBuf::from(rest)));
     }
     if let Some(rest) = listen.strip_prefix("relay://") {
         if rest.is_empty() {
@@ -201,7 +217,7 @@ fn parse_listen(listen: &str) -> Result<Listen> {
     }
     anyhow::bail!(
         "unsupported app-server transport `{listen}`: expected `stdio://`, \
-         `ws://host:port`, or `relay://wss://host/connect?session=<id>`"
+         `ws://host:port`, `unix://<path>`, or `relay://wss://host/connect?session=<id>`"
     )
 }
 
@@ -219,6 +235,9 @@ enum AppServerMode {
     /// stdio 与中继**合一**:同一 `serve()` 同时服务桌面 stdio 与经中继接入的手机。
     /// 来自 `--relay <url>`(spec §6 的行为变更)。
     StdioWithRelay(String),
+    /// 常驻 UDS:本进程就是远端的常驻 `app-server`,绑定 `unix://<path>`
+    /// (0600,同用户即可连 = Admin,无需配对 token)。
+    Unix(PathBuf),
 }
 
 /// 把 `--listen` / `--relay` 映射到 [`AppServerMode`]。纯函数,无副作用。
@@ -231,9 +250,10 @@ enum AppServerMode {
 /// - `--relay <url>` 与 `--listen ws://…` 同时给出:该组合在改动前即「`--relay`
 ///   优先、走纯中继」,故**保留**原行为,不发明新语义。
 /// - `--listen ws://host:port`(无 `--relay`)→ `Ws`。
+/// - `--listen unix://<path>`(无 `--relay`)→ `Unix`。
 /// - `--listen stdio://`(无 `--relay`)→ `Stdio`。
 fn app_server_mode(cli: &Cli) -> Result<AppServerMode> {
-    let Some(Command::AppServer { listen, relay }) = cli.command.as_ref() else {
+    let Some(Command::AppServer { listen, relay, .. }) = cli.command.as_ref() else {
         anyhow::bail!("internal: app_server_mode is only defined for `app-server`");
     };
     match relay.as_deref() {
@@ -245,15 +265,19 @@ fn app_server_mode(cli: &Cli) -> Result<AppServerMode> {
             match parse_listen(listen)? {
                 // stdio(缺省或显式 `stdio://`):两路合一。
                 Listen::Stdio => Ok(AppServerMode::StdioWithRelay(url)),
-                // `--relay` 优先,与改动前一致:`--listen` 是 ws 还是 relay:// 都
-                // 落回纯中继。relay:// 分支不额外用 listen 里的 url——`--relay` 赢。
-                Listen::Ws(_) | Listen::Relay(_) => Ok(AppServerMode::PureRelay(url)),
+                // `--relay` 优先,与改动前一致:`--listen` 是 ws、relay:// 还是
+                // unix:// 都落回纯中继。relay:// 分支不额外用 listen 里的 url——
+                // `--relay` 赢。
+                Listen::Ws(_) | Listen::Relay(_) | Listen::Unix(_) => {
+                    Ok(AppServerMode::PureRelay(url))
+                }
             }
         }
         None => match parse_listen(listen)? {
             Listen::Stdio => Ok(AppServerMode::Stdio),
             Listen::Ws(addr) => Ok(AppServerMode::Ws(addr)),
             Listen::Relay(url) => Ok(AppServerMode::PureRelay(url)),
+            Listen::Unix(path) => Ok(AppServerMode::Unix(path)),
         },
     }
 }
@@ -265,7 +289,7 @@ fn app_server_mode(cli: &Cli) -> Result<AppServerMode> {
 fn relay_endpoint(url: &str) -> Result<String> {
     match parse_listen(&format!("relay://{url}"))? {
         Listen::Relay(endpoint) => Ok(endpoint),
-        Listen::Stdio | Listen::Ws(_) => {
+        Listen::Stdio | Listen::Ws(_) | Listen::Unix(_) => {
             unreachable!("a `relay://` prefix can only parse to Listen::Relay")
         }
     }
@@ -402,6 +426,21 @@ fn shutdown_app_server_runtime(rt: tokio::runtime::Runtime, timeout: std::time::
 /// For stdio, stdout is the protocol channel and must stay free of log lines;
 /// tracing writes to a file (and to stderr only when `YI_LOG` is set).
 fn run_app_server(cli: Cli) -> Result<()> {
+    // 管理子命令先走：`attach` / `stop` 自己决定派生或终止哪个常驻进程，既不读
+    // provider 配置也不建 server 运行时。放在 `app_server_mode` 之前还顺带避免了
+    // 「`--listen` 在 attach 下算什么」这种无意义的问题——它们就是被忽略的。
+    if let Some(Command::AppServer {
+        action: Some(action),
+        ..
+    }) = cli.command.as_ref()
+    {
+        return match action {
+            AppServerAction::Attach { socket, replace } => {
+                remote_attach::run_attach(socket.clone(), *replace)
+            }
+            AppServerAction::Stop { socket } => remote_attach::run_stop(socket.clone()),
+        };
+    }
     let mode = app_server_mode(&cli)?;
     // Resolve the binding here, before any cwd drift: the settings path must be a
     // stable absolute path, and every session this process creates shares this
@@ -449,6 +488,9 @@ fn run_app_server(cli: Cli) -> Result<()> {
             .await
         }),
         AppServerMode::PureRelay(url) => rt.block_on(run_relay_mode(config, url, settings_binding)),
+        // 常驻 UDS：本进程就是远端的常驻 `app-server`（由 `app-server attach`
+        // 以 `setsid` 派生，SSH 断连不影响它）。
+        AppServerMode::Unix(path) => rt.block_on(serve_unix_mode(path, config, settings_binding)),
         // stdio 与中继共用一个 serve():桌面 stdout/stdin 照旧,手机经中继接入。
         AppServerMode::StdioWithRelay(url) => {
             rt.block_on(yi_agent_app_server::serve_stdio_with_relay(
@@ -462,6 +504,44 @@ fn run_app_server(cli: Cli) -> Result<()> {
     };
     shutdown_app_server_runtime(rt, APP_SERVER_RUNTIME_SHUTDOWN_TIMEOUT);
     res
+}
+
+/// 常驻 UDS 模式：把本进程变成远端那台常驻 `app-server`。
+///
+/// 装配约定与 `ws://` 分支一致：`workspaces` 走默认索引，`binding` 一并交给 agent
+/// 工厂（保存的运行参数因此对**已存在**的会话生效）。占用的实例锁、写下的
+/// `meta.json`、socket 的 `0600` 权限与退出时的清理全在 `serve_unix` 里。
+#[cfg(unix)]
+async fn serve_unix_mode(
+    socket_path: PathBuf,
+    config: yi_agent_runtime::config::RuntimeConfig,
+    binding: yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding,
+) -> Result<()> {
+    let workspaces = Arc::new(yi_agent_app_server::workspace_index::WorkspaceIndex::new(
+        yi_agent_app_server::workspace_index::default_path(),
+    ));
+    yi_agent_app_server::serve_unix(
+        socket_path,
+        config,
+        workspaces,
+        yi_agent_app_server::unix::UnixServerConfig {
+            binding: Some(binding),
+        },
+    )
+    .await
+}
+
+/// 非 Unix 平台：`unix://` 传输没有实现，明确报错而不是静默降级到 stdio。
+#[cfg(not(unix))]
+async fn serve_unix_mode(
+    socket_path: PathBuf,
+    _config: yi_agent_runtime::config::RuntimeConfig,
+    _binding: yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding,
+) -> Result<()> {
+    anyhow::bail!(
+        "`--listen unix://{}` is only supported on Unix platforms",
+        socket_path.display()
+    )
 }
 
 /// 中继出站模式:本地起一个只监听环回的 ws app-server,再把它与中继桥起来。
@@ -5755,6 +5835,22 @@ mod tests {
     fn parse_listen_rejects_other_transports() {
         assert!(parse_listen("tcp://127.0.0.1:9000").is_err());
         assert!(parse_listen("ws://not-an-address").is_err());
+    }
+
+    /// `--listen unix://<path>`：路径原样保留（`--socket` 与 `attach` 派生出来的
+    /// 那个 `--listen unix://<sock>` 必须解析成同一个路径）。空路径直接拒。
+    #[test]
+    fn parse_listen_accepts_a_unix_socket_path() {
+        match parse_listen("unix:///tmp/yi/remote-app-server.sock").unwrap() {
+            Listen::Unix(path) => {
+                assert_eq!(path, PathBuf::from("/tmp/yi/remote-app-server.sock"));
+            }
+            other => panic!("unix:// must parse to a Unix listener, got {other:?}"),
+        }
+        assert!(
+            parse_listen("unix://").is_err(),
+            "`unix://` with no path must be rejected"
+        );
     }
 
     /// `--listen relay://<ws-url>` 是 `--relay` 的等价长写法:剥掉 `relay://`
