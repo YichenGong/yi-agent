@@ -252,6 +252,10 @@ fn build_worker_factory(
     // Same reasoning for the direct-child limit: skipping this silently yields
     // the trait default and makes YI_AGENT_MAX_DIRECT_CHILDREN inert.
     .with_max_direct_children(usize::from(effective.max_direct_children))
+    // The configured subagent wall-clock / wind-down budget must reach the
+    // coordinator; without this every attempt falls back to the built-in
+    // default policy and `subagent_max_wall_time_*` settings are inert.
+    .with_subagent_timeout_policy(effective.subagent_timeout_policy.clone())
     // The worker writes the model it actually resolved back onto its task row,
     // so the task list and child cards show it. The factory is built before the
     // database exists; the recorder resolves it lazily at first write.

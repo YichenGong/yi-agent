@@ -220,10 +220,21 @@ impl RuntimeRepository {
                 definition.objective
             ],
         )?;
-        insert_attempt(&transaction, attempt, task, 1, "queued")?;
+        // Scheduled fires are root tasks, not subagents: the baseline limits are
+        // inserted here and the schedule's own runtime policy overwrites the two
+        // fields it owns immediately below.
+        insert_attempt(
+            &transaction,
+            attempt,
+            task,
+            1,
+            "queued",
+            &WatchdogLimits::default(),
+        )?;
         let limits = WatchdogLimits {
             max_turns: Some(definition.policy.runtime.max_turns),
             max_wall_time_secs: Some(definition.policy.runtime.max_wall_time_secs),
+            wind_down_secs: Some(300),
             ..WatchdogLimits::default()
         };
         transaction.execute(

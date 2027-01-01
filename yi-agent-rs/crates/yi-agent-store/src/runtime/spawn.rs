@@ -368,6 +368,10 @@ impl RuntimeCoordinator {
                 // write rolls back whole instead of leaving a queued task nobody
                 // owns.
                 subagent_role,
+                // The attempt's watchdog limits are resolved from the coordinator's
+                // subagent timeout policy and the task's mode/role right here, and
+                // persisted with the row.
+                &self.subagent_timeout_policy,
             );
         if let Err(error) = created {
             // The child was built in the supervisor but no row describes it.

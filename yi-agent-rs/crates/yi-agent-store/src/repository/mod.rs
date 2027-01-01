@@ -13,11 +13,12 @@ pub(crate) use yi_agent_core::subagent::worker::{
     WorkerRecoveryAttestation, WorkerRecoveryContext,
 };
 pub(crate) use yi_agent_core::{
-    AttemptId, ChildWriteMode, InheritedSandbox, RootSessionId, TaskId,
+    AttemptId, ChildWriteMode, InheritedSandbox, RootSessionId, SubagentTimeoutPolicy, TaskId,
 };
 
 pub(crate) use crate::schedule::{
     ScheduleDefinition, WatchdogLimits, WatchdogObservation, WatchdogTokenDelta, WatchdogUsage,
+    resolve_watchdog_limits,
 };
 pub(crate) use crate::terminal::text_completion_report;
 
@@ -1093,6 +1094,7 @@ mod tests {
                 2,
                 "running",
                 RuntimeEvent::TaskStarted,
+                &SubagentTimeoutPolicy::default(),
             )
             .unwrap();
         repository

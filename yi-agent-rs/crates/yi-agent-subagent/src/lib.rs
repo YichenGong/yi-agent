@@ -240,6 +240,9 @@ pub struct DaemonAgentWorkerFactory {
     /// Direct-child limit passed to each supervisor this daemon creates.
     /// Defaults to [`yi_agent_runtime::config::DIRECT_CHILDREN_DEFAULT`].
     max_direct_children: usize,
+    /// Subagent wall-clock / wind-down budget handed to the coordinator when it
+    /// opens. Defaults to [`yi_agent_core::SubagentTimeoutPolicy::default`].
+    subagent_timeout_policy: yi_agent_core::SubagentTimeoutPolicy,
     /// 装了它才按指纹重建派生件；未装则完全沿用 `new()` 传入的静态字段
     /// （全部测试构造点因此行为不变）。
     refresh: Option<WorkerRefresh>,
@@ -333,6 +336,7 @@ impl DaemonAgentWorkerFactory {
             catalog: None,
             max_resident_subagents: yi_agent_runtime::config::RESIDENT_SUBAGENTS_DEFAULT,
             max_direct_children: usize::from(yi_agent_runtime::config::DIRECT_CHILDREN_DEFAULT),
+            subagent_timeout_policy: yi_agent_core::SubagentTimeoutPolicy::default(),
             refresh: None,
             live_settings: None,
             live_static: None,
@@ -482,6 +486,16 @@ impl DaemonAgentWorkerFactory {
     /// default.
     pub fn with_max_direct_children(mut self, max_direct_children: usize) -> Self {
         self.max_direct_children = max_direct_children;
+        self
+    }
+
+    /// Wire the resolved subagent timeout policy into the coordinator, which
+    /// resolves each spawned attempt's watchdog limits from it.
+    pub fn with_subagent_timeout_policy(
+        mut self,
+        subagent_timeout_policy: yi_agent_core::SubagentTimeoutPolicy,
+    ) -> Self {
+        self.subagent_timeout_policy = subagent_timeout_policy;
         self
     }
 
@@ -1017,6 +1031,10 @@ impl AgentWorkerFactory for DaemonAgentWorkerFactory {
 
     fn max_direct_children(&self) -> usize {
         self.max_direct_children
+    }
+
+    fn subagent_timeout_policy(&self) -> yi_agent_core::SubagentTimeoutPolicy {
+        self.subagent_timeout_policy.clone()
     }
 
     fn live_admission_limits(

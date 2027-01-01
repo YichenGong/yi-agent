@@ -527,6 +527,7 @@ impl RuntimeRepository {
         attempt_number: u32,
         state: &str,
         event: RuntimeEvent,
+        timeout_policy: &SubagentTimeoutPolicy,
     ) -> Result<i64, RepositoryError> {
         let transaction = self
             .connection
@@ -552,7 +553,26 @@ impl RuntimeRepository {
                 task: task.to_string(),
             });
         }
-        insert_attempt(&transaction, attempt, task, attempt_number, state)?;
+        // Resolve the successor's watchdog limits from the task's persisted mode
+        // and role: a subagent keeps honoring the configured timeout policy across
+        // retries, while a root task (depth 0) is not a subagent and keeps the
+        // built-in baseline limits.
+        let (workspace_mode, subagent_role, depth): (String, Option<String>, i64) = transaction
+            .query_row(
+                "SELECT workspace_mode, subagent_role, depth FROM tasks WHERE id = ?1",
+                params![task.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+        let limits = if depth > 0 {
+            resolve_watchdog_limits(
+                timeout_policy,
+                ChildWriteMode::parse(&workspace_mode).unwrap_or(ChildWriteMode::Coding),
+                subagent_role.as_deref().and_then(SubagentRole::parse),
+            )
+        } else {
+            WatchdogLimits::default()
+        };
+        insert_attempt(&transaction, attempt, task, attempt_number, state, &limits)?;
         if let Some((checkpoint_json, tool_state_json)) = recovery_context {
             transaction.execute(
                 "UPDATE attempts SET checkpoint_json = ?1, usage_json = ?2 WHERE id = ?3",
@@ -657,7 +677,17 @@ impl RuntimeRepository {
                     "UPDATE tasks SET active_attempt_id = ?1 WHERE id = ?2",
                     params![attempt.to_string(), task_id],
                 )?;
-                insert_attempt(&transaction, &attempt, &task, number, "running")?;
+                // Recovery runs before any coordinator exists, so there is no
+                // configured policy to resolve here: the compat attempt keeps the
+                // built-in baseline limits (2700s wall clock, 300s wind-down).
+                insert_attempt(
+                    &transaction,
+                    &attempt,
+                    &task,
+                    number,
+                    "running",
+                    &WatchdogLimits::default(),
+                )?;
             }
         }
         let recovered_attempts: i64 = transaction.query_row(

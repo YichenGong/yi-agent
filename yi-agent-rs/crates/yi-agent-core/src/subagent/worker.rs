@@ -946,6 +946,16 @@ pub trait AgentWorkerFactory: Send + Sync {
         None
     }
 
+    /// Configured subagent wall-clock / wind-down budget.
+    ///
+    /// The coordinator reads this when it is opened and stamps the resolved
+    /// per-attempt limits at spawn time, so a subagent's timeout does not
+    /// depend on a per-tick re-read. Factories that do not override it keep
+    /// the built-in default policy (2700s wall clock, 300s wind-down).
+    fn subagent_timeout_policy(&self) -> crate::live_settings::SubagentTimeoutPolicy {
+        crate::live_settings::SubagentTimeoutPolicy::default()
+    }
+
     /// The application's workspace service, when it has one. It both places
     /// work and resolves a parent-chosen workdir to its workspace.
     fn default_workspace_service(&self) -> Option<Arc<dyn WorkerWorkspaceService>> {

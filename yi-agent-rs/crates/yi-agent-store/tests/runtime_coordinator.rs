@@ -1294,6 +1294,7 @@ fn recovered_successor_remains_gated_after_restart() {
             2,
             "recovery_gated",
             RuntimeEvent::TaskQueued,
+            &yi_agent_core::SubagentTimeoutPolicy::default(),
         )
         .unwrap();
     drop(repository);
@@ -1676,6 +1677,7 @@ async fn recovered_child_resumes_after_runtime_restart() {
             None,
             None,
             None,
+            &yi_agent_core::SubagentTimeoutPolicy::default(),
         )
         .unwrap();
     repository.recover_inflight_tasks().unwrap();
@@ -2981,6 +2983,7 @@ fn attempt_watchdog_snapshot_survives_a_repository_reopen() {
         max_tokens: Some(1_000),
         max_cost_micros: Some(2_000),
         max_wall_time_secs: Some(900),
+        wind_down_secs: Some(300),
         max_idle_time_secs: Some(300),
         max_resource_wait_secs: Some(60),
         max_provider_retries: Some(3),
@@ -2998,6 +3001,7 @@ fn attempt_watchdog_snapshot_survives_a_repository_reopen() {
         output_tokens: 0,
         cache_read_tokens: 0,
         last_provider_error: None,
+        wind_down_sent_at: None,
     };
     let mut repository = RuntimeRepository::open(&database).unwrap();
     repository
@@ -3069,6 +3073,7 @@ async fn coordinator_evaluates_a_persisted_watchdog_budget_once() {
                 max_tokens: None,
                 max_cost_micros: None,
                 max_wall_time_secs: None,
+                wind_down_secs: Some(300),
                 max_idle_time_secs: None,
                 max_resource_wait_secs: None,
                 max_provider_retries: None,
@@ -3499,6 +3504,7 @@ async fn mode_only_changes_write_access_not_the_directory() {
             None,
             None,
             None,
+            &yi_agent_core::SubagentTimeoutPolicy::default(),
         )
         .unwrap();
     let legacy = TaskId::new();
@@ -4077,6 +4083,7 @@ async fn inherited_sandbox_is_persisted_and_threaded_to_the_worker() {
             None,
             Some(InheritedSandbox::DangerFullAccess),
             None,
+            &yi_agent_core::SubagentTimeoutPolicy::default(),
         )
         .unwrap();
     let legacy = TaskId::new();
@@ -4524,6 +4531,7 @@ async fn recovery_hydration_restores_linked_roots_for_roots_and_children() {
             None,
             None,
             None,
+            &yi_agent_core::SubagentTimeoutPolicy::default(),
         )
         .unwrap();
     repository.set_task_extra_roots(&child, &roots).unwrap();
@@ -4805,6 +4813,7 @@ async fn an_unhydrated_session_does_not_fail_the_whole_watchdog_sweep() {
     let limits = WatchdogLimits {
         max_turns: None,
         max_wall_time_secs: None,
+        wind_down_secs: Some(300),
         max_idle_time_secs: Some(1), // started 远在过去 → 必然 Stalled
         ..WatchdogLimits::default()
     };
@@ -4883,6 +4892,7 @@ async fn a_hydrated_attempt_is_terminated_even_beside_an_unhydrated_one() {
     let limits = WatchdogLimits {
         max_turns: None,
         max_wall_time_secs: None,
+        wind_down_secs: Some(300),
         max_idle_time_secs: Some(1),
         ..WatchdogLimits::default()
     };

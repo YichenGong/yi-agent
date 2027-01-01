@@ -139,6 +139,7 @@ fn watchdog_uses_persisted_progress_and_resource_queue_time() {
         max_tokens: Some(1_000),
         max_cost_micros: None,
         max_wall_time_secs: Some(900),
+        wind_down_secs: Some(300),
         max_idle_time_secs: Some(300),
         max_resource_wait_secs: Some(60),
         max_provider_retries: Some(3),
@@ -160,6 +161,7 @@ fn watchdog_uses_persisted_progress_and_resource_queue_time() {
             output_tokens: 0,
             cache_read_tokens: 0,
             last_provider_error: None,
+            wind_down_sent_at: None,
         },
         task_state: TaskState::Running,
     };
@@ -178,6 +180,7 @@ fn watchdog_classifies_turn_and_token_budgets_without_waiting_for_wall_clock() {
         max_tokens: Some(1_000),
         max_cost_micros: None,
         max_wall_time_secs: Some(900),
+        wind_down_secs: Some(300),
         max_idle_time_secs: Some(300),
         max_resource_wait_secs: None,
         max_provider_retries: Some(3),
@@ -199,6 +202,7 @@ fn watchdog_classifies_turn_and_token_budgets_without_waiting_for_wall_clock() {
             output_tokens: 0,
             cache_read_tokens: 0,
             last_provider_error: None,
+            wind_down_sent_at: None,
         },
         task_state: TaskState::Running,
     };
