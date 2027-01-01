@@ -408,6 +408,143 @@ describe("ThreadSidebar remote workspaces", () => {
     fireEvent.click(screen.getByText("删除"));
     expect(onDelete).toHaveBeenCalledWith("r1", "gpu-1");
   });
+
+  it("mix-sorts local and connected remote workspaces by most recent input time and keeps disconnected remotes at the bottom", () => {
+    const server2: EnvironmentServer = {
+      id: "gpu-2",
+      label: "训练机",
+      host: "dev@train-box",
+      workspaces: ["/srv/offline", "/srv/fresh"],
+    };
+    const { container } = renderSidebar({
+      remoteEnabled: true,
+      groups: [
+        {
+          workspace: "/local/old",
+          exists: true,
+          threads: [
+            {
+              thread_id: "l-old",
+              cwd: "/local/old",
+              model: "m",
+              created_at: 100,
+              updated_at: 100,
+              last_input_at: 100,
+              title: "local-old",
+            },
+          ],
+        },
+        {
+          workspace: "/local/empty",
+          exists: true,
+          threads: [],
+        },
+        {
+          workspace: "/local/mid",
+          exists: true,
+          threads: [
+            {
+              thread_id: "l-mid",
+              cwd: "/local/mid",
+              model: "m",
+              created_at: 300,
+              updated_at: 300,
+              last_input_at: 300,
+              title: "local-mid",
+            },
+          ],
+        },
+      ],
+      workspaces: [
+        { path: "/local/old", exists: true },
+        { path: "/local/empty", exists: true },
+        { path: "/local/mid", exists: true },
+      ],
+      unifiedWorkspaces: [
+        remoteWorkspace({
+          key: "remote:gpu-1:/srv/remote",
+          slot: "gpu-1",
+          serverId: "gpu-1",
+          path: "/srv/remote",
+          connectionState: "connected",
+        }),
+        remoteWorkspace({
+          key: "remote:gpu-2:/srv/offline",
+          slot: "gpu-2",
+          serverId: "gpu-2",
+          serverLabel: "训练机",
+          serverHost: "dev@train-box",
+          path: "/srv/offline",
+          connectionState: "disconnected",
+        }),
+        remoteWorkspace({
+          key: "remote:gpu-2:/srv/fresh",
+          slot: "gpu-2",
+          serverId: "gpu-2",
+          serverLabel: "训练机",
+          serverHost: "dev@train-box",
+          path: "/srv/fresh",
+          connectionState: "connected",
+        }),
+      ],
+      groupsBySlot: {
+        "gpu-1": [
+          {
+            workspace: "/srv/remote",
+            exists: true,
+            threads: [
+              {
+                thread_id: "r-mid-high",
+                cwd: "/srv/remote",
+                model: "m",
+                created_at: 200,
+                updated_at: 200,
+                last_input_at: 200,
+                title: "remote-200",
+              },
+            ],
+          },
+        ],
+        "gpu-2": [
+          {
+            workspace: "/srv/fresh",
+            exists: true,
+            threads: [
+              {
+                thread_id: "r-top",
+                cwd: "/srv/fresh",
+                model: "m",
+                created_at: 500,
+                updated_at: 500,
+                last_input_at: 500,
+                title: "remote-500",
+              },
+            ],
+          },
+        ],
+      },
+      environmentServers: [SERVER, server2],
+      environmentStatuses: {
+        "gpu-1": { status: "connected" },
+        "gpu-2": { status: "connected" },
+      },
+    });
+
+    const headers = Array.from(
+      container.querySelectorAll<HTMLElement>("[data-ws-header], [data-remote-workspace]"),
+    ).map(
+      (el) => el.getAttribute("data-ws-header") ?? el.getAttribute("data-remote-workspace"),
+    );
+
+    expect(headers).toEqual([
+      "remote:gpu-2:/srv/fresh",
+      "/local/mid",
+      "remote:gpu-1:/srv/remote",
+      "/local/old",
+      "/local/empty",
+      "remote:gpu-2:/srv/offline",
+    ]);
+  });
 });
 
 describe("ThreadSidebar remote kanban", () => {
