@@ -2199,7 +2199,7 @@ mod tests {
         // block, a Markdown quote line and a long quoted span outside the code
         // fence — so `strip_quoted_material` is actually exercised.
         let chunk = "帮我看下 AgentConfig 里的 ces_demo_mode_gate 为什么没生效。\
-                     Please reply in English. \
+                     Please reply in English.\n\
                      > 这是引用的一行日志，不应参与语言判定。\n\
                      \"这一段是被引号包裹的很长很长的引用文本，用来触发长引用段的去噪分支\
                      并验证五十千字节输入下的耗时上限。\" \
