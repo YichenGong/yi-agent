@@ -7203,6 +7203,10 @@ async fn turn_interrupt_rpc_result(
     let side_gate: crate::feature_gates::FeatureGate = Arc::new(|| true);
     let lead_gate: crate::feature_gates::FeatureGate = crate::feature_gates::constant(false);
     let kanban_gate: crate::feature_gates::FeatureGate = Arc::new(|| false);
+    // 本用例只走 `turn/interrupt`：ChatGPT 订阅恒关，管理器指向隔离目录。
+    let chatgpt_subscription_oauth_gate: crate::feature_gates::FeatureGate =
+        crate::feature_gates::constant(false);
+    let chatgpt_token_manager = yi_agent_runtime::chatgpt_oauth::shared_token_manager(dir);
     let kanban_wakes = crate::kanban_wake::KanbanWakeRegistry::new();
     let mut lead_exchange_guard = crate::server::driver::lead::LeadExchangeGuard::default();
     let mut peer_exchange_guard = crate::peer_messaging::PeerExchangeGuard::default();
@@ -7271,6 +7275,8 @@ async fn turn_interrupt_rpc_result(
             active_ledger: &active_ledger,
             side_gate: &side_gate,
             kanban_gate: &kanban_gate,
+            chatgpt_subscription_oauth_gate: &chatgpt_subscription_oauth_gate,
+            chatgpt_token_manager: &chatgpt_token_manager,
             side_bridge: &side_bridge,
             side_tasks: &mut side_tasks,
             live_settings: None,
@@ -7694,6 +7700,11 @@ impl PersistApprovalFixture {
             lead_gate: crate::feature_gates::constant(false),
             side_gate: crate::feature_gates::constant(false),
             kanban_gate: crate::feature_gates::constant(false),
+            // 本用例不跑 ChatGPT 订阅：开关恒关，管理器只指向隔离目录。
+            chatgpt_subscription_oauth_gate: crate::feature_gates::constant(false),
+            chatgpt_token_manager: yi_agent_runtime::chatgpt_oauth::shared_token_manager(
+                index_dir.path(),
+            ),
             onboarding_preferences_path: index_dir.path().join("preferences.json"),
             resident_dir: resident_dir.path().to_path_buf(),
             skills_home: index_dir.path().to_path_buf(),

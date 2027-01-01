@@ -193,6 +193,10 @@ where
         side_gate,
         // 看板开关。同形状、同理由：用户拨完之后不该要求重启 sidecar。
         kanban_gate,
+        // ChatGPT 订阅 OAuth 的实验开关与令牌管理器。开关同样是每请求现读的闭包；
+        // 管理器就是推理侧用的那一份（同一实例目录 ⇒ 同一把刷新锁）。
+        chatgpt_subscription_oauth_gate,
+        chatgpt_token_manager,
         // 普通会话跨项目互聊的信箱与开关。开关每请求现读（同 `side_gate`），
         // 信箱的接收端在本函数取出、由 `peer_rx` 分支消费。
         peer_inbox,
@@ -902,6 +906,8 @@ where
                             active_ledger: &active_ledger,
                             side_gate: &side_gate,
                             kanban_gate: &kanban_gate,
+                            chatgpt_subscription_oauth_gate: &chatgpt_subscription_oauth_gate,
+                            chatgpt_token_manager: &chatgpt_token_manager,
                             live_side_parents: Some(&live_parents),
                             live_sessions: Some(&live_sessions),
                             side_bridge: &side_bridge,
@@ -937,6 +943,9 @@ where
                     crate::rpc::Domain::Agent => dispatch_domain!(crate::rpc::agent::handle),
                     crate::rpc::Domain::Skill => dispatch_domain!(crate::rpc::skill::handle),
                     crate::rpc::Domain::Flags => dispatch_domain!(crate::rpc::flags::handle),
+                    crate::rpc::Domain::ChatgptAuth => {
+                        dispatch_domain!(crate::rpc::chatgpt_auth::handle)
+                    }
                     crate::rpc::Domain::Fs => dispatch_domain!(crate::rpc::fs::handle),
                     crate::rpc::Domain::Mcp => dispatch_domain!(crate::rpc::mcp::handle),
                     crate::rpc::Domain::Kanban => dispatch_domain!(crate::rpc::kanban::handle),

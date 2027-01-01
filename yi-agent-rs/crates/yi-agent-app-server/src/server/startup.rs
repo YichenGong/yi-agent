@@ -78,6 +78,16 @@ pub(crate) fn production_attachments(
         auto_resume_gate: crate::auto_resume_gate::from_process_environment(),
         side_gate: crate::feature_gates::always_on(),
         kanban_gate: crate::feature_gates::always_on(),
+        // ChatGPT 订阅 OAuth 仍是实验开关：每次调用重读 flags.json + 构建硬闸
+        // （默认关）。开着的用户每请求现读，关掉即生效。
+        chatgpt_subscription_oauth_gate: crate::feature_gates::flag_gate(
+            crate::feature_gates::CHATGPT_SUBSCRIPTION_OAUTH_FLAG,
+        ),
+        // 凭证落在 `<instance_home>/chatgpt-oauth.json`；进程内按实例目录共享
+        // 同一份管理器，因此与推理侧共用同一把刷新锁。
+        chatgpt_token_manager: yi_agent_runtime::chatgpt_oauth::shared_token_manager(
+            &crate::server::instance_home_dir(),
+        ),
         // 引导读写的全局文件。生产 = 真实的 `~/.yi-agent`;测试由 harness
         // 注入隔离 tempdir。HOME 缺失回退空路径,与 `resident_dir` 同一策略。
         onboarding_preferences_path: crate::server::instance_home_dir().join("preferences.json"),

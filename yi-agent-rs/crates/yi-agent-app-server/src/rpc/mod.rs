@@ -14,6 +14,7 @@
 
 // 域子模块:每个模块承载一个域,臂体逐字搬移自 `serve()` 的 dispatch。
 pub(crate) mod agent;
+pub(crate) mod chatgpt_auth;
 pub(crate) mod flags;
 pub(crate) mod fs;
 pub(crate) mod image;
@@ -219,6 +220,8 @@ pub(crate) enum Domain {
     WebSearch,
     /// `flags/*` 与 `build/*`（功能开关面板 + 构建类型查询）。
     Flags,
+    /// `chatgptAuth/*`（ChatGPT 订阅 OAuth：登录/状态/模型目录；实验开关门控）。
+    ChatgptAuth,
     /// `thread/*`(会话生命周期:列表、建/恢复、改名、模型档、置顶、删除、订阅)。
     Thread,
     /// `side/*`(旁支会话:开/列/读/发问/停止/关闭,spec §8.1)。
@@ -259,6 +262,7 @@ pub(crate) fn domain_for(method: &str) -> Domain {
         Some("kanban") => Domain::Kanban,
         Some("websearch") => Domain::WebSearch,
         Some("flags") | Some("build") => Domain::Flags,
+        Some("chatgptAuth") => Domain::ChatgptAuth,
         Some("thread") => Domain::Thread,
         Some("side") => Domain::Side,
         Some("agent") => Domain::Agent,
@@ -280,7 +284,7 @@ pub(crate) fn domain_for(method: &str) -> Domain {
 /// 主循环的可变局部量(按域分批搬入,见 `batch 3` 一节)与 `batch 4` 新增的
 /// 宿主路径 / 组长信箱一组。三层里已全部有主:域 handler 需要的量都已在结构里
 /// 就位。唯一的构造点是 `serve()` 里的 `app_state!()` 宏,它按**字段名**逐项写出
-/// 43 个字段(见 [`AppState`] 各字段的注释),故加一个字段只需改该宏一处;同类型
+/// 50 个字段(见 [`AppState`] 各字段的注释),故加一个字段只需改该宏一处;同类型
 /// 的相邻字段因逐名写出而不会错位 —— 四个相邻的 `&Path`(`models_path` 到
 /// `onboarding_preferences_path`)尤其需要这条保证。
 ///
@@ -456,6 +460,18 @@ pub(crate) struct AppState<'a> {
     /// 免得几处各自展开后给出互相矛盾的答案（生产恒为开；测试注入 `false`
     /// 走显式关闭的防御分支）。
     pub(crate) kanban_gate: &'a crate::feature_gates::FeatureGate,
+    /// ChatGPT 订阅 OAuth 的实验开关（每请求现读）。
+    ///
+    /// 与其余闸门同形：闭包而非装配快照，用户拨开关后不必重启 sidecar。六个
+    /// `chatgptAuth/*` 方法与 `model/upsert(openai_chatgpt)` 都靠它门控；关闭时
+    /// 方法回 `-32601`（「不存在」），前端据此把整块能力藏掉。
+    pub(crate) chatgpt_subscription_oauth_gate: &'a crate::feature_gates::FeatureGate,
+    /// ChatGPT 订阅的令牌管理器（进程内按实例目录共享一份）。
+    ///
+    /// `chatgptAuth/*` 的全部读写都经它——令牌与 PKCE 只活在 runtime 里，
+    /// app-server 拿到的永远是脱敏视图。`Arc` 是因为 `spawn` 出去的监听任务
+    /// 也要握住同一份状态（同一把刷新锁、同一个待完成登录槽）。
+    pub(crate) chatgpt_token_manager: &'a Arc<yi_agent_runtime::chatgpt_oauth::ChatgptTokenManager>,
 
     // ---- 旁支会话(spec §8) ----
     /// 本进程正在驱动的父会话表（旁问来源）。`thread/start` 与 `thread/resume`

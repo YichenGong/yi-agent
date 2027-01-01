@@ -24,6 +24,11 @@ pub(crate) async fn handle(
     req: &RequestEnvelope,
     id: RequestId,
 ) -> anyhow::Result<Flow> {
+    // ChatGPT 订阅的实验开关：本域只有 `openai_chatgpt` 的写入受它门控。
+    // 每请求现读（与其余闸门同理由：用户拨开关后不该要求重启 sidecar）。
+    let chatgpt = ops::ChatgptAccess {
+        gate_enabled: crate::feature_gates::is_enabled(Some(state.chatgpt_subscription_oauth_gate)),
+    };
     match req.method.as_str() {
         // 机器级模型清单（`~/.yi-agent/models.json`），不带 project：
         // 与 `ui/settings/*` 同类。`model/list` 只需 `Observe`（回掩码，
@@ -34,6 +39,7 @@ pub(crate) async fn handle(
                 req.method.as_str(),
                 &req.params,
                 state.cfg,
+                chatgpt,
             );
             state.respond(id, result).await?;
         }
@@ -56,6 +62,7 @@ pub(crate) async fn handle(
                 req.method.as_str(),
                 &req.params,
                 state.cfg,
+                chatgpt,
             ) {
                 Ok(value) => {
                     state.ok(id, value).await?;
@@ -126,6 +133,16 @@ pub(crate) async fn handle(
         // （触及密钥，需 Control），且因探测是 async 而单独开分支。
         "model/test" => {
             if !state.require_scope(&id, Scope::Control).await? {
+                return Ok(Flow::Continue);
+            }
+            // `openai_chatgpt` 走 OAuth 令牌，没有 API Key 可验：凭证是否可用由
+            // 管理器判定（拉一次 `/models`）。绝不能落进下面那条 API Key 探测
+            // 路径——`test_connection` 只认 openai / anthropic，会把订阅条目当成
+            // anthropic 发一次注定失败的请求。判定必须在 `resolve_test_settings`
+            // **之前**：那条函数对无 key 的目标是拒绝的。
+            if ops::test_targets_chatgpt(state.models_path, &req.params) {
+                let outcome = state.chatgpt_token_manager.list_models().await;
+                state.ok(id, ops::chatgpt_test_value(&outcome)).await?;
                 return Ok(Flow::Continue);
             }
             let settings = match ops::resolve_test_settings(state.models_path, &req.params) {

@@ -8,4 +8,4 @@ import type { ReasoningCapabilities } from "./ReasoningCapabilities";
  * 与旧 `rpc/model/ops.rs::entry_view` 的 `json!` 输出逐键一致：所有键常发，
  * 可空字段 `None` 即 `null`。TS 侧除必填字段外均可选可空（旧服务端可缺省）。
  */
-export type ModelEntryView = { name: string, provider: "anthropic" | "openai", api_url: string, model: string, context_length?: number | null, api_style?: string | null, reasoning_effort?: string | null, reasoning_capabilities?: ReasoningCapabilities | null, limits?: ModelLimits | null, has_key: boolean, api_key_masked: string, };
+export type ModelEntryView = { name: string, provider: "anthropic" | "openai" | "openai_chatgpt", api_url: string, model: string, context_length?: number | null, api_style?: string | null, reasoning_effort?: string | null, reasoning_capabilities?: ReasoningCapabilities | null, limits?: ModelLimits | null, has_key: boolean, api_key_masked: string, };

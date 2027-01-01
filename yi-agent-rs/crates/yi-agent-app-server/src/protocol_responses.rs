@@ -640,8 +640,9 @@ pub enum KanbanBoardResult {
 
 /// 模型提供方（`model/list` 的 `provider` 字段）。
 ///
-/// 镜像 `yi_agent_runtime::models::ModelProvider`（serde lowercase）；TS 侧内联成
-/// `"anthropic" | "openai"`。
+/// 镜像 `yi_agent_runtime::models::ModelProvider`（serde lowercase，ChatGPT 订阅
+/// 的 `openai_chatgpt` 带下划线、由变体级 `rename` 给出）；TS 侧内联成
+/// `"anthropic" | "openai" | "openai_chatgpt"`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
 #[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
 #[ts(rename = "ModelProvider")]
@@ -649,6 +650,12 @@ pub enum KanbanBoardResult {
 pub enum ModelProviderWire {
     Anthropic,
     Openai,
+    /// ChatGPT 订阅（OAuth 登录，不走 API Key）。
+    ///
+    /// 容器上的 `rename_all = "lowercase"` 会把它拼成 `openaichatgpt`，与 runtime
+    /// 的 `ModelProvider` / `models.json` 对不上，故在此显式覆盖成 `openai_chatgpt`。
+    #[serde(rename = "openai_chatgpt")]
+    OpenaiChatgpt,
 }
 
 impl From<yi_agent_runtime::models::ModelProvider> for ModelProviderWire {
@@ -656,10 +663,7 @@ impl From<yi_agent_runtime::models::ModelProvider> for ModelProviderWire {
         match provider {
             yi_agent_runtime::models::ModelProvider::Anthropic => Self::Anthropic,
             yi_agent_runtime::models::ModelProvider::Openai => Self::Openai,
-            // 线上枚举暂无 `openai_chatgpt`（`ModelEntryView.provider` 已是字符串，
-            // 不走这个枚举）。临时折叠到 `Openai` 只为保持穷尽匹配；真正的 wire
-            // 枚举扩展与 TS 绑定刷新由 ChatGPT 订阅的 app-server 任务负责。
-            yi_agent_runtime::models::ModelProvider::OpenaiChatgpt => Self::Openai,
+            yi_agent_runtime::models::ModelProvider::OpenaiChatgpt => Self::OpenaiChatgpt,
         }
     }
 }
@@ -777,7 +781,7 @@ impl From<&yi_agent_runtime::models::ReasoningCapabilities> for ReasoningCapabil
 #[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
 pub struct ModelEntryView {
     pub name: String,
-    #[ts(type = "\"anthropic\" | \"openai\"")]
+    #[ts(type = "\"anthropic\" | \"openai\" | \"openai_chatgpt\"")]
     pub provider: String,
     pub api_url: String,
     pub model: String,
@@ -1274,6 +1278,144 @@ pub struct ThreadFsStatEntry {
 #[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
 pub struct ThreadFsStatBatchResult {
     pub entries: Vec<ThreadFsStatEntry>,
+}
+
+// ---------------------------------------------------------------------------
+// `chatgptAuth/*`（ChatGPT 订阅 OAuth，spec §4.5）
+// ---------------------------------------------------------------------------
+//
+// 六个方法的响应类型。**按构造就不含任何令牌**：凭证只在 runtime 的
+// `ChatgptTokenManager` 里，这里只搬运它给出的脱敏/派生字段（邮箱、脱敏账号
+// id、`plan_type`、状态串、登录会话 id 与 authorize URL）。任何 access_token /
+// refresh_token / id_token / code_verifier 都不在这份结构里有一席之地——不是
+// 「记得别填」，而是根本没有字段可填。
+
+/// `chatgptAuth/status`（也是 `chatgptAuth/loginSubmitCallback` 的响应）。
+///
+/// `email` / `account_id_masked`（`…` + 末 4 位）/ `plan_type` / `reauth_reason`
+/// 未登录时是 `null`。`token_state` 是 `"valid" | "expiring" | "expired" |
+/// "reauth_required" | "logged_out"` 五个字面量之一（Rust 侧是 `String`，取值由
+/// runtime 的 `ChatgptTokenState::as_str()` 决定）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ChatgptAuthStatusResult {
+    pub logged_in: bool,
+    #[ts(optional = nullable)]
+    #[ts(type = "string | null")]
+    pub email: Option<String>,
+    #[ts(optional = nullable)]
+    #[ts(type = "string | null")]
+    pub account_id_masked: Option<String>,
+    #[ts(optional = nullable)]
+    #[ts(type = "string | null")]
+    pub plan_type: Option<String>,
+    #[ts(type = "\"valid\" | \"expiring\" | \"expired\" | \"reauth_required\" | \"logged_out\"")]
+    pub token_state: String,
+    #[ts(optional = nullable)]
+    #[ts(type = "string | null")]
+    pub reauth_reason: Option<String>,
+    pub login_pending: bool,
+}
+
+impl From<yi_agent_runtime::chatgpt_oauth::ChatgptAuthStatus> for ChatgptAuthStatusResult {
+    fn from(status: yi_agent_runtime::chatgpt_oauth::ChatgptAuthStatus) -> Self {
+        Self {
+            logged_in: status.logged_in,
+            email: status.email,
+            account_id_masked: status.account_id_masked,
+            plan_type: status.plan_type,
+            token_state: status.token_state.as_str().to_string(),
+            reauth_reason: status.reauth_reason,
+            login_pending: status.login_pending,
+        }
+    }
+}
+
+/// `chatgptAuth/loginStart` 的响应。
+///
+/// `auth_url` 让客户端开浏览器；`callback_listening == false` 表示本地回调端口
+/// 没绑上（例如 1455 被占），用户只能走 `loginSubmitCallback` 手动粘贴回调链接。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ChatgptLoginStartResult {
+    pub session_id: String,
+    pub auth_url: String,
+    pub callback_listening: bool,
+}
+
+impl From<yi_agent_runtime::chatgpt_oauth::LoginStartOutcome> for ChatgptLoginStartResult {
+    fn from(outcome: yi_agent_runtime::chatgpt_oauth::LoginStartOutcome) -> Self {
+        Self {
+            session_id: outcome.session_id,
+            auth_url: outcome.auth_url,
+            callback_listening: outcome.callback_listening,
+        }
+    }
+}
+
+/// `chatgptAuth/loginCancel` 的响应：是否真的取消了一个进行中的登录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ChatgptLoginCancelResult {
+    pub cancelled: bool,
+}
+
+/// `chatgptAuth/logout` 的响应：是否真的删掉了凭证文件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ChatgptLogoutResult {
+    pub logged_out: bool,
+}
+
+/// 模型目录里的一条（`chatgptAuth/models` 的 `models` 元素）。
+///
+/// 镜像 `yi_agent_llm::chatgpt::oauth_http::ChatgptModelDescriptor`；描述性字段
+/// 上游可能不给，故 `description` / `context_window` 可空。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ChatgptModelInfo {
+    pub slug: String,
+    pub display_name: String,
+    #[ts(optional = nullable)]
+    #[ts(type = "string | null")]
+    pub description: Option<String>,
+    #[ts(optional = nullable)]
+    #[ts(type = "number | null")]
+    pub context_window: Option<u32>,
+    #[ts(type = "number")]
+    pub priority: i32,
+}
+
+/// `chatgptAuth/models` 的响应。
+///
+/// `is_fallback == true` 表示这不是上游目录，而是内置回退清单（未登录 / 拉取
+/// 失败 / 空目录）——用户仍可从中挑模型添加。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[ts(export, export_to = "../../../../desktop/src/lib/generated/")]
+pub struct ChatgptModelsResult {
+    pub models: Vec<ChatgptModelInfo>,
+    pub is_fallback: bool,
+}
+
+impl From<yi_agent_runtime::chatgpt_oauth::ChatgptModelsOutcome> for ChatgptModelsResult {
+    fn from(outcome: yi_agent_runtime::chatgpt_oauth::ChatgptModelsOutcome) -> Self {
+        Self {
+            // 逐字段搬运：`ChatgptModelDescriptor` 属于 `yi-agent-llm`，本 crate
+            // 不直接依赖它，也不需要——字段名与类型在这条映射里就是全部契约。
+            models: outcome
+                .models
+                .iter()
+                .map(|m| ChatgptModelInfo {
+                    slug: m.slug.clone(),
+                    display_name: m.display_name.clone(),
+                    description: m.description.clone(),
+                    context_window: m.context_window,
+                    priority: m.priority,
+                })
+                .collect(),
+            is_fallback: outcome.is_fallback,
+        }
+    }
 }
 
 #[cfg(test)]
