@@ -160,7 +160,7 @@ function ToolImage({
   const { url, error } = useImageData(path, { threadId, call });
   if (error) {
     return (
-      <div className="rounded border border-red-500/40 bg-red-500/10 px-2 py-1 text-xs text-red-300">
+      <div className="rounded border border-red-500/40 bg-red-500/10 px-2 py-1 text-xs break-words [overflow-wrap:anywhere] text-red-300">
         {t("tool.image.readFailed", { error })}
       </div>
     );
@@ -240,13 +240,13 @@ export function ToolCallCard({
   };
 
   return (
-    <div className="my-1.5 rounded-lg border border-line/80 bg-panel/45 transition-colors hover:border-line-strong/80">
+    <div className="my-1.5 min-w-0 max-w-full overflow-hidden rounded-lg border border-line/80 bg-panel/45 transition-colors hover:border-line-strong/80">
       <button
         type="button"
         onClick={toggle}
         aria-expanded={open}
         aria-controls={regionId}
-        className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-xs hover:bg-raised/40"
+        className="flex w-full min-w-0 items-center gap-2 px-2.5 py-1.5 text-left text-xs hover:bg-raised/40"
       >
         <svg
           viewBox="0 0 12 12"
@@ -291,9 +291,9 @@ export function ToolCallCard({
           )}
         <StatusIndicator status={item.status} />
       </button>
-      <div id={regionId} hidden={!open} className="space-y-2 border-t border-line px-3 py-2">
+      <div id={regionId} hidden={!open} className="min-w-0 space-y-2 border-t border-line px-3 py-2">
         {truncated && (
-          <div className="text-xs text-fg-subtle">
+          <div className="min-w-0 break-words [overflow-wrap:anywhere] text-xs text-fg-subtle">
             {loadingFull && <span>{t("tool.loadingFull")}</span>}
             {!loadingFull && loadError !== null && (
               <span className="text-red-300">
@@ -321,27 +321,27 @@ export function ToolCallCard({
             )}
           </div>
         )}
-        <div>
+        <div className="min-w-0">
           <div className="mb-1 text-xs uppercase tracking-wide text-fg-subtle">
             {t("tool.inputLabel")}
           </div>
-          <pre className="overflow-x-auto rounded bg-surface p-2 font-mono text-xs whitespace-pre-wrap text-fg-muted">
+          <pre className="max-h-64 max-w-full overflow-x-auto overflow-y-auto break-words [overflow-wrap:anywhere] rounded bg-surface p-2 font-mono text-xs whitespace-pre-wrap text-fg-muted">
             {JSON.stringify(item.input, null, 2)}
           </pre>
         </div>
         {item.images && item.images.length > 0 && call && (
-          <div className="space-y-2">
+          <div className="min-w-0 space-y-2">
             {item.images.map((img) => (
               <ToolImage key={img.path} path={img.path} threadId={threadId} call={call} />
             ))}
           </div>
         )}
         {item.result !== undefined && (
-          <div>
+          <div className="min-w-0">
             <div className="mb-1 text-xs uppercase tracking-wide text-fg-subtle">
               {t("tool.resultLabel")}
             </div>
-            <pre className="max-h-64 overflow-x-auto overflow-y-auto break-words rounded bg-surface p-2 font-mono text-xs whitespace-pre-wrap text-fg-muted">
+            <pre className="max-h-64 max-w-full overflow-x-auto overflow-y-auto break-words [overflow-wrap:anywhere] rounded bg-surface p-2 font-mono text-xs whitespace-pre-wrap text-fg-muted">
               {item.result}
             </pre>
           </div>

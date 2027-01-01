@@ -205,6 +205,35 @@ describe("ToolCallCard", () => {
     expect(resultPre!.className).toContain("overflow-x-auto");
     expect(resultPre!.className).toContain("break-words");
   });
+
+  it("constrains card shell and both input and result pre blocks against horizontal and vertical overflow", () => {
+    const longToken = "https://example.com/" + "a".repeat(400);
+    const { container } = render(
+      <ToolCallCard
+        item={bash(
+          { command: longToken, content: "line\n".repeat(200) },
+          { result: "r".repeat(400) },
+        )}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button"));
+
+    const cardRoot = container.firstElementChild as HTMLElement;
+    expect(cardRoot.className).toContain("min-w-0");
+    expect(cardRoot.className).toContain("max-w-full");
+    expect(cardRoot.className).toContain("overflow-hidden");
+
+    const pres = [...container.querySelectorAll("pre")];
+    expect(pres).toHaveLength(2);
+    for (const pre of pres) {
+      expect(pre.className).toContain("max-h-64");
+      expect(pre.className).toContain("max-w-full");
+      expect(pre.className).toContain("overflow-x-auto");
+      expect(pre.className).toContain("overflow-y-auto");
+      expect(pre.className).toContain("break-words");
+      expect(pre.className).toContain("[overflow-wrap:anywhere]");
+    }
+  });
 });
 
 /**
