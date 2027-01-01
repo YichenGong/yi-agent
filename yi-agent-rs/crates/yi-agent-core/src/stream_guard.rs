@@ -17,6 +17,10 @@ pub struct StreamResilienceConfig {
     pub enabled: bool,
     /// Soft cap on events observed in a single turn.
     pub max_events_per_turn: u64,
+    /// Soft cap on reasoning-only (`ReasoningDelta`) events in a single turn.
+    /// Kept lower than `max_events_per_turn` so runaway thinking loops abort
+    /// early without penalizing legitimate large-file `ToolUseDelta` writes.
+    pub max_reasoning_events_per_turn: u64,
     /// Bytes kept per channel sliding window (tail preserved).
     pub repeat_window_bytes: usize,
     /// New bytes a channel must accumulate before a periodic repeat scan.
@@ -41,6 +45,7 @@ impl StreamResilienceConfig {
         Self {
             enabled: false,
             max_events_per_turn: 16_000,
+            max_reasoning_events_per_turn: 6_000,
             repeat_window_bytes: 4_096,
             repeat_check_interval_bytes: 256,
             repeat_min_period_bytes: 24,
@@ -145,6 +150,12 @@ pub enum StreamGuardTrip {
         events: u64,
         limit: u64,
     },
+    /// Reasoning-only events in one turn exceeded
+    /// [`StreamResilienceConfig::max_reasoning_events_per_turn`].
+    MaxReasoningEventsExceeded {
+        reasoning_events: u64,
+        limit: u64,
+    },
     RepetitionLoop {
         channel: StreamGuardChannel,
         period_bytes: usize,
@@ -210,6 +221,7 @@ fn detect_tail_repetition(buf: &[u8], cfg: &StreamResilienceConfig) -> Option<(u
 pub struct StreamGuard {
     config: StreamResilienceConfig,
     events: u64,
+    reasoning_events: u64,
     reasoning: ChannelWindow,
     text: ChannelWindow,
     tool_delta: ChannelWindow,
@@ -221,6 +233,7 @@ impl StreamGuard {
         Self {
             config: config.clone(),
             events: 0,
+            reasoning_events: 0,
             reasoning: ChannelWindow::default(),
             text: ChannelWindow::default(),
             tool_delta: ChannelWindow::default(),
@@ -238,6 +251,15 @@ impl StreamGuard {
                 events: self.events,
                 limit: self.config.max_events_per_turn,
             });
+        }
+        if matches!(event, ProviderEvent::ReasoningDelta { .. }) {
+            self.reasoning_events += 1;
+            if self.reasoning_events > self.config.max_reasoning_events_per_turn {
+                return Some(StreamGuardTrip::MaxReasoningEventsExceeded {
+                    reasoning_events: self.reasoning_events,
+                    limit: self.config.max_reasoning_events_per_turn,
+                });
+            }
         }
         let (channel, window, bytes) = match event {
             ProviderEvent::ReasoningDelta { text, .. } => (
@@ -472,6 +494,59 @@ mod tests {
     }
 
     #[test]
+    fn ces_demo_default_caps_reasoning_events_at_6000_while_keeping_total_16000() {
+        let cfg = StreamResilienceConfig::ces_demo_default();
+        assert_eq!(cfg.max_reasoning_events_per_turn, 6_000);
+        assert_eq!(cfg.max_events_per_turn, 16_000);
+    }
+
+    #[test]
+    fn max_reasoning_events_trips_without_affecting_tool_deltas() {
+        let mut cfg = StreamResilienceConfig::ces_demo_default();
+        cfg.max_reasoning_events_per_turn = 5;
+        cfg.max_events_per_turn = 20;
+        let mut guard = StreamGuard::new(&cfg);
+
+        // Distinct payloads keep the byte-level repeat detector out of the way.
+        for index in 0..10 {
+            assert_eq!(
+                guard.observe(&tool_delta(&format!("{{\"chunk\":{index}}}"))),
+                None,
+                "tool delta {index} must not trip the reasoning cap"
+            );
+        }
+        for index in 1..=5 {
+            assert_eq!(
+                guard.observe(&reasoning(&format!("thought {index}"))),
+                None,
+                "reasoning event {index} is within the cap"
+            );
+        }
+        assert_eq!(
+            guard.observe(&reasoning("thought 6")),
+            Some(StreamGuardTrip::MaxReasoningEventsExceeded {
+                reasoning_events: 6,
+                limit: 5,
+            })
+        );
+    }
+
+    #[test]
+    fn disabled_guard_never_trips_on_reasoning_events() {
+        let mut cfg = StreamResilienceConfig::disabled();
+        cfg.max_reasoning_events_per_turn = 3;
+        let mut guard = StreamGuard::new(&cfg);
+
+        for index in 0..50 {
+            assert_eq!(
+                guard.observe(&reasoning(&format!("thought {index}"))),
+                None,
+                "a disabled guard never trips on reasoning events"
+            );
+        }
+    }
+
+    #[test]
     fn config_defaults_match_the_documented_thresholds() {
         let disabled = StreamResilienceConfig::disabled();
         let demo = StreamResilienceConfig::ces_demo_default();
@@ -485,6 +560,7 @@ mod tests {
             demo
         );
         assert_eq!(demo.max_events_per_turn, 16_000);
+        assert_eq!(demo.max_reasoning_events_per_turn, 6_000);
         assert_eq!(demo.repeat_window_bytes, 4_096);
         assert_eq!(demo.repeat_check_interval_bytes, 256);
         assert_eq!(demo.repeat_min_period_bytes, 24);

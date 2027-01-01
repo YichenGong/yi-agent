@@ -2,6 +2,8 @@
 
 pub mod agent;
 pub mod autonomy;
+pub(crate) mod ces_demo_budget;
+pub(crate) mod ces_demo_loadshed;
 pub mod compact;
 pub mod context_status;
 pub(crate) mod dangling_promise;

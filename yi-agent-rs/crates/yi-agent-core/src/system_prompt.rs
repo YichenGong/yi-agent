@@ -71,7 +71,7 @@ macro_rules! ces_demo_convergence_section {
 Visual verification & iteration:
 - For any task involving user-facing visual output (UI, web pages, games, 3D scenes, charts, animations, layouts, or rendered graphics), you MUST capture a real screenshot of the rendered result, inspect it with view_image, evaluate the actual visual quality (layout, framing, readability, lighting, aesthetics, defects), and iterate on your design/implementation to fix visual issues before delivering. Do not rely on code review or text checks alone.
 - After modifying files, never critique or judge the visual output from an earlier screenshot; always re-run the build/check and call view_image on a freshly captured screenshot first.
-- Once automated checks pass and a fresh screenshot confirms the core requirements and visual quality, do at most 1-2 targeted polish passes (each followed by fresh screenshot verification), then stop and deliver. Do not enter open-ended tuning loops.
+- Visual verification budget: limit `view_image` inspection rounds to at most 4 rounds total for the entire task. Once automated checks pass and a fresh screenshot confirms core functionality with no glaring visual defects (blank screen, clipping, broken layout, unreadable text), stop visual tuning and deliver immediately. Do not write ad-hoc multi-state screenshot scripts or enter open-ended tuning loops.
 
 Turn completion (no dangling promises):
 - A response with no tool calls immediately ends your turn. If your response announces, implies, or narrates any next step — such as future plans ("Now I'll...", "Next, I will...", "Let me...", "I'm going to...", "接下来我将..."), in-progress narration ("Updating...", "Running...", "正在..."), a mid-task diagnostic/status update, or a list of remaining fixes/enhancements — you MUST invoke the corresponding tool call(s) in the same response.
@@ -131,7 +131,9 @@ mod tests {
             "MUST capture a real screenshot of the rendered result, inspect it with view_image",
             "iterate on your design/implementation to fix visual issues before delivering",
             "never critique or judge the visual output from an earlier screenshot",
-            "at most 1-2 targeted polish passes",
+            "at most 4",
+            "no glaring visual defects",
+            "ad-hoc multi-state screenshot",
             "Turn completion (no dangling promises):",
             "A response with no tool calls immediately ends your turn",
             "MUST invoke the corresponding tool call(s) in the same response",
@@ -139,6 +141,16 @@ mod tests {
             assert!(
                 CES_DEMO_SYSTEM_PROMPT.contains(needle),
                 "CES_DEMO_SYSTEM_PROMPT must contain {needle:?}"
+            );
+        }
+        for needle in [
+            "at most 4",
+            "no glaring visual defects",
+            "ad-hoc multi-state screenshot",
+        ] {
+            assert!(
+                !DEFAULT_SYSTEM_PROMPT.contains(needle),
+                "DEFAULT_SYSTEM_PROMPT must NOT contain {needle:?}"
             );
         }
         for needle in [
