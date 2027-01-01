@@ -125,6 +125,8 @@ export function ChatgptSubscriptionCard({
   /** 统一收口一次 RPC 失败：`-32601` 让整块消失，其余把宿主原话落到 error 横幅。 */
   const fail = (err: unknown, fallback: string): void => {
     if (isChatgptMethodNotFound(err)) {
+      // 特性不存在：连进行中的登录会话一起清掉，轮询 effect 立刻收尾，别再多等一个周期。
+      updateLogin(null);
       setAbsent(true);
       return;
     }
