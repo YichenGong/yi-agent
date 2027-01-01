@@ -822,7 +822,7 @@ fn a_childs_exit_is_recorded_once_not_once_per_tick() {
     let layout = layout_for(workdir);
     std::fs::create_dir_all(layout.manifests_dir()).unwrap();
     // 长退避：整个观察窗口都落在退避里，于是每次 reconcile 都观察到「已退出」。
-    // 60s 远大于下面 20 拍的墙钟耗时——CI 上被负载拖慢时 20 x 50ms 可能已经
+    // 60s 远大于下面 20 拍的墙钟耗时——CI 上被负载拖慢时 20 x 5ms 也可能已经
     // 跑了几秒，2s 的窗口会让子进程合法重启，把这条断言变成时序竞态。
     std::fs::write(
         layout.manifests_dir().join("demo.json"),
@@ -854,11 +854,11 @@ fn a_childs_exit_is_recorded_once_not_once_per_tick() {
     );
 
     // 退出已被记录；再拍 20 次，验证它不会被重复写进日志。
-    // 这一段保留固定拍数是刻意的：退避是 60s，远大于 20 x 50ms 的墙钟，
+    // 这一段保留固定拍数是刻意的：退避是 60s，远大于 20 x 5ms 的墙钟，
     // 所以这里测的是「拍多少次都不会重复记录」，与调度快慢无关。
     for _ in 0..20 {
         supervisor.reconcile();
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(5));
     }
 
     let text = std::fs::read_to_string(&log).unwrap_or_default();
