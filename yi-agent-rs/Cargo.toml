@@ -165,9 +165,13 @@ opt-level = 2
 [profile.dev.package.zune-jpeg]
 opt-level = 2
 
-# 远端 SSH 安装与 CLI 分发体积优化：thin LTO + 单 CGU + 剥离符号表，
-# 在不显著拖慢发布编译的前提下缩小 release 二进制体积。
+# 远端 SSH 安装与 CLI 分发体积优化：fat LTO + 体积优先优化（opt-level = "s"）
+# + 单 CGU + 剥离符号表，在不显著影响 IO/网络密集型 Agent 性能的前提下进一步
+# 压缩机器码段（__text）。
+# 注意：严禁开启 `panic = "abort"`——生产代码依赖 `catch_unwind` 隔离工具调用、
+# 第三方文档解析器（read_document）、supervisor 对账循环与 subagent panic。
 [profile.release]
-lto = "thin"
+opt-level = "s"
+lto = true
 codegen-units = 1
 strip = "symbols"
