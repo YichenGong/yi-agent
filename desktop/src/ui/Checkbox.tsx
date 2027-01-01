@@ -57,11 +57,13 @@ export function Checkbox({
           if (disabled) return;
           onChange(event.target.checked);
         }}
-        className="peer sr-only"
+        className={`peer absolute inset-0 z-10 m-0 size-full appearance-none opacity-0 ${
+          disabled ? "cursor-not-allowed" : "cursor-pointer"
+        }`}
       />
       <span
         aria-hidden="true"
-        className={`ui-checkbox-box inline-flex size-4 items-center justify-center rounded-[4px] border-[1.5px] peer-focus-visible:ring-2 peer-focus-visible:ring-fg-subtle/50 peer-focus-visible:ring-offset-1 peer-focus-visible:ring-offset-surface ${
+        className={`ui-checkbox-box pointer-events-none inline-flex size-4 items-center justify-center rounded-[4px] border-[1.5px] peer-focus-visible:ring-2 peer-focus-visible:ring-fg-subtle/50 peer-focus-visible:ring-offset-1 peer-focus-visible:ring-offset-surface ${
           disabled ? "" : "group-active/cb:scale-[0.92]"
         } ${
           checked
