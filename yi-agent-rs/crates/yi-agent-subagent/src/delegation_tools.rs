@@ -622,9 +622,10 @@ fn subagent_role_names() -> String {
 /// `DaemonSpawnAgentTool` 的两个 `DelegationDialect` 分支共用这一份，避免文案漂移。
 pub(crate) fn spawn_agent_description() -> &'static str {
     "Create an asynchronously scheduled direct child agent. A 'coding' child needs its own \
-     dedicated git worktree with at least one commit (never share one workdir across concurrent \
-     coding children); when the spawn is refused with 'coding_requires_git', ask the user whether \
-     to create one there, and do not retry a coding spawn in this session once they decline. The \
+     dedicated, clean git worktree with at least one commit (never share one workdir across \
+     concurrent coding children); when the spawn is refused with 'coding_requires_git', ask the \
+     user whether to create one there, and do not retry a coding spawn in this session once they \
+     decline. The \
      task tree is only two levels deep (root -> child -> leaf): an agent that is already a leaf \
      cannot spawn, so do that work yourself instead. Pass an optional `role` ('explore', 'plan', \
      'coding', 'review', 'chore') to run the child on that role's configured model; omit it for a \

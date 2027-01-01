@@ -1238,8 +1238,8 @@ mod stop_confirmation_tests {
         assert_eq!(error.to_string(), "delivery error: msg");
     }
 
-    /// The kind travels on the wire inside retry evidence, so its spelling is
-    /// part of the contract: a rename would silently stop old rows from matching.
+    /// The kind serializes as snake_case; that spelling is pinned for wire
+    /// stability, so a rename cannot silently break already-serialized rows.
     #[test]
     fn delivery_failure_kind_serializes_as_snake_case() {
         let rendered = serde_json::to_string(&[
