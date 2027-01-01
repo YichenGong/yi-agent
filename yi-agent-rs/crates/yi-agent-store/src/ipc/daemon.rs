@@ -302,6 +302,16 @@ impl Daemon {
                         "daemon worker reconciliation failed; retrying next tick"
                     );
                 }
+                // A stop that landed while reconciliation ran must not be
+                // followed by a queue wake -- that could admit a worker the
+                // daemon is about to tear down -- nor by the minute maintenance:
+                // schedule evaluation and watchdog termination can take far
+                // longer than the caller's stop budget (Windows' console close
+                // grace is ~5s). Exit now so teardown closes the listener and
+                // releases the instance lock promptly.
+                if thread_stop.load(Ordering::Acquire) {
+                    break;
+                }
                 // A worker that just went terminal released its resident slot in
                 // the reconcile above, which can only raise a flag (it runs on
                 // lock-holding paths). Drain it here -- no lock held, no settings
@@ -314,12 +324,8 @@ impl Daemon {
                         "admitted queued resident children after a worker released its slot"
                     );
                 }
-                // A stop that landed while reconciliation ran must not be
-                // followed by the minute maintenance: schedule evaluation and
-                // watchdog termination can take far longer than the caller's
-                // stop budget (Windows' console close grace is ~5s). Exit now
-                // so teardown closes the listener and releases the instance
-                // lock promptly.
+                // Admission blocks on the supervisor locks, so a stop requested
+                // while the wake pass ran still beats the minute maintenance.
                 if thread_stop.load(Ordering::Acquire) {
                     break;
                 }
@@ -477,16 +483,9 @@ impl Daemon {
                 "watchdog evaluation failed; over-budget attempts survive until the next tick"
             ),
         }
-        // Watchdog terminations release resident slots, and the release only
-        // raises a flag. Drain it on the same tick so a queued resident does not
-        // wait a whole minute for the slot a watchdog just freed.
-        let admitted = runtime.block_on(coordinator.maybe_wake_queued_residents());
-        if admitted > 0 {
-            tracing::info!(
-                admitted,
-                "admitted queued resident children after the watchdog released a slot"
-            );
-        }
+        // No separate queue wake here: `evaluate_watchdogs` drains the resident
+        // wake flag itself after it terminates over-budget attempts, so a queued
+        // resident already took the slot a watchdog just freed on this tick.
         // Trace retention is cleanup, not work: a failure here must never wedge
         // the accept loop, but a wedged database must be visible rather than silent.
         match coordinator.prune_terminal_traces(Utc::now()) {

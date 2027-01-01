@@ -1,11 +1,55 @@
 use super::*;
 
+/// What one worker-admission call did.
+///
+/// `start_worker` collapses this to a plain `Result`, but the queue wake pass
+/// needs the distinction: a permit the fair scheduler retained for a *different*
+/// waiting child has to be followed by starting that child.
+pub(super) enum WorkerStartOutcome {
+    /// The requested task was started, or its start was settled another way
+    /// (a recovery conflict blocks it and releases the permit).
+    Started,
+    /// The scheduler granted the resident permit to a different waiting child,
+    /// so nothing was started for the requested task. The grantee has already
+    /// left `resident_waiting` and holds the lease.
+    GrantedElsewhere(TaskId),
+}
+
 impl RuntimeCoordinator {
     pub async fn start_worker(
         &self,
         session: &RootSessionId,
         task: &TaskId,
     ) -> Result<(), RuntimeCoordinatorError> {
+        match self.admit_worker(session, task).await? {
+            WorkerStartOutcome::Started => Ok(()),
+            WorkerStartOutcome::GrantedElsewhere(grantee) => {
+                // The permit was retained for another waiting child, so the
+                // requested task was not admitted. Start the child that was --
+                // a lease behind a queued task is a slot nothing can free -- and
+                // still report this task's refusal, which is what every caller
+                // already handles as "parked for capacity".
+                self.start_granted_resident(&grantee).await;
+                Err(RuntimeCoordinatorError::ResidentCapacityExhausted)
+            }
+        }
+    }
+
+    /// The single admission path, also reporting which resident child the fair
+    /// scheduler granted the permit to.
+    ///
+    /// Every admission decision stays here: the only difference from
+    /// `start_worker` is that a grant retained for another waiting child is
+    /// reported instead of being collapsed into a capacity refusal, so the
+    /// queue wake pass can start that child. `has_worker` and the
+    /// `resident_leases` contain-check keep this safe to call again for a child
+    /// that was just granted: it skips the admission block entirely and so can
+    /// never grant a second time (no recursion, no double start).
+    pub(super) async fn admit_worker(
+        &self,
+        session: &RootSessionId,
+        task: &TaskId,
+    ) -> Result<WorkerStartOutcome, RuntimeCoordinatorError> {
         self.ensure_admitting()?;
         let supervisor_handle = self.supervisor(session)?;
         let mut supervisor = supervisor_handle.lock().await;
@@ -117,6 +161,19 @@ impl RuntimeCoordinator {
                 let limits = self.current_admission_limits()?;
                 coordinator.set_capacity("resident:global", limits.resident_subagents);
                 let Some(lease) = coordinator.grant_next("resident:global") else {
+                    // Parked for capacity. The state machine never writes this
+                    // wait state -- the task is already durably `queued`, and the
+                    // only transition this path makes is the one to `running`,
+                    // which a refusal does not reach -- so the queue deadline has
+                    // to be armed here. `queued` exempts the attempt from the idle
+                    // and wall clocks, which leaves `max_resource_wait_secs` as the
+                    // only clock bounding it, and that clock needs a start time.
+                    drop(coordinator);
+                    lock_unpoisoned(&self.repository).arm_resource_wait_clock(
+                        &attempt,
+                        "resident:global",
+                        Utc::now(),
+                    )?;
                     return Err(RuntimeCoordinatorError::ResidentCapacityExhausted);
                 };
                 let admitted_task = lease.task_id.clone();
@@ -130,7 +187,11 @@ impl RuntimeCoordinator {
                     return Err(error);
                 }
                 if admitted_task != *task {
-                    return Err(RuntimeCoordinatorError::ResidentCapacityExhausted);
+                    // The scheduler retained the permit for a different waiting
+                    // child (root/parent fairness). It holds a live lease, so the
+                    // caller has to start it; `start_worker` reports it as a plain
+                    // capacity refusal.
+                    return Ok(WorkerStartOutcome::GrantedElsewhere(admitted_task));
                 }
             }
         }
@@ -183,7 +244,7 @@ impl RuntimeCoordinator {
                     if is_subagent {
                         self.release_resident_lease(task);
                     }
-                    return Ok(());
+                    return Ok(WorkerStartOutcome::Started);
                 }
             }
         }
@@ -297,7 +358,7 @@ impl RuntimeCoordinator {
             }
             return Err(RuntimeCoordinatorError::Supervisor(message));
         }
-        Ok(())
+        Ok(WorkerStartOutcome::Started)
     }
 
     pub async fn retry_task(

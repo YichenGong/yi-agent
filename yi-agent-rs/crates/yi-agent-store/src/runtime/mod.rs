@@ -55,6 +55,8 @@ mod spawn;
 mod tests;
 mod worker;
 
+use worker::WorkerStartOutcome;
+
 /// How many confirmed stop records a coordinator keeps before pruning the
 /// oldest. Bounded so a daemon opening thousands of sessions does not grow.
 const MAX_REMEMBERED_STOPS: usize = 1024;
@@ -600,6 +602,28 @@ impl RuntimeCoordinator {
         lock_unpoisoned(&self.resource_coordinator).admission_cursor("resident:global")
     }
 
+    /// Tasks that currently hold a resident slot, in a deterministic order.
+    ///
+    /// A lease holder must own a worker: `resident_leases`/`resident_tasks` are
+    /// the in-process admission record, and a task listed here with no worker
+    /// keeps the slot out of every later grant while nothing will ever release
+    /// it. Durable state cannot show that leak -- the `resource_leases` row is
+    /// written only when the attempt actually starts -- so the runtime's tests
+    /// assert the invariant through this accessor.
+    pub fn resident_lease_tasks(&self) -> Vec<TaskId> {
+        let mut tasks: Vec<TaskId> = lock_unpoisoned(&self.resident_leases)
+            .keys()
+            .cloned()
+            .collect();
+        for task in lock_unpoisoned(&self.resident_tasks).iter() {
+            if !tasks.contains(task) {
+                tasks.push(task.clone());
+            }
+        }
+        tasks.sort_by_key(|task| task.as_uuid());
+        tasks
+    }
+
     /// Hydrates the coordinator from a database and a worker factory.
     ///
     /// Recovered children whose root did not come back are tolerated only when the
@@ -954,7 +978,17 @@ impl RuntimeCoordinator {
     ///
     /// Failures are counted, not propagated: one task whose workspace cannot be
     /// provisioned must not strand the rest of the queue.
+    ///
+    /// A candidate asking for the slot is not necessarily the one that gets it:
+    /// the scheduler grants by root/parent fairness and retains the permit for
+    /// the child it selects. That child has left `resident_waiting` and holds a
+    /// live lease, so the pass starts it here -- a lease held by a task that
+    /// stays `queued` (exempt from the idle and wall clocks) would be a resident
+    /// slot nothing can ever free again.
     pub async fn wake_queued_residents(&self) -> usize {
+        if self.draining.load(Ordering::Acquire) {
+            return 0;
+        }
         let waiting: HashSet<TaskId> = lock_unpoisoned(&self.resident_waiting)
             .iter()
             .cloned()
@@ -1005,30 +1039,91 @@ impl RuntimeCoordinator {
             if !still_waiting {
                 continue;
             }
-            match self.start_worker(&session, &task).await {
-                Ok(()) => admitted += 1,
+            match self.admit_worker(&session, &task).await {
+                Ok(WorkerStartOutcome::Started) => admitted += 1,
+                Ok(WorkerStartOutcome::GrantedElsewhere(grantee)) => {
+                    // The scheduler selected another waiting child and kept the
+                    // permit for it. Start that child now: the grant is already
+                    // recorded, so the same admission call finds the lease held
+                    // and goes straight to the transition.
+                    admitted += self.start_granted_resident(&grantee).await;
+                    // Keep walking the queue instead of breaking: a pass can run
+                    // with more than one slot free, and the grantee may have been
+                    // a later candidate that is now skipped as no longer waiting.
+                }
                 Err(RuntimeCoordinatorError::ResidentCapacityExhausted) => {
-                    // Still full: leave the rest queued. One refusal for capacity
-                    // speaks for every candidate, so stop instead of retrying the
-                    // same refusal down the queue.
-                    //
-                    // The scheduler selects the grantee by root/parent fairness,
-                    // so a permit can be retained for a *different* waiting child
-                    // (see `fair_resident_grant_is_retained_for_the_selected_queued_child`);
-                    // that child has already left `resident_waiting` and is started
-                    // by whoever calls `start_worker` for it. Chasing it from here
-                    // would be a second admission policy, not this pass's job.
+                    // Still full, and no permit was retained: leave the rest
+                    // queued. One refusal for capacity speaks for every
+                    // candidate, so stop instead of retrying the same refusal
+                    // down the queue.
                     break;
                 }
                 Err(error) => {
                     tracing::warn!(
                         error = %error,
-                        "could not admit a queued resident child after a capacity change"
+                        "could not admit a queued resident child"
                     );
                 }
             }
         }
         admitted
+    }
+
+    /// Starts the resident child the scheduler has just granted a permit to.
+    ///
+    /// The grant lives only in `resident_leases`/`resident_tasks`; nothing else
+    /// will ever start this task, so the owning session is resolved here and the
+    /// same admission path runs for it. `admit_worker`'s `resident_leases` check
+    /// makes that call grant-free, so this cannot recurse, and its `has_worker`
+    /// check refuses a task that already has a worker.
+    async fn start_granted_resident(&self, grantee: &TaskId) -> usize {
+        let Some(session) = self.session_of_task(grantee).await else {
+            tracing::warn!(
+                task = %grantee,
+                "the resident child the scheduler selected has no supervisor to start"
+            );
+            return 0;
+        };
+        match self.admit_worker(&session, grantee).await {
+            Ok(WorkerStartOutcome::Started) => 1,
+            // Unreachable in practice: the grantee already holds its lease, so
+            // admission skips the grant block entirely. Reported rather than
+            // counted, so a pass can never claim a worker it did not start.
+            Ok(WorkerStartOutcome::GrantedElsewhere(_)) => {
+                tracing::warn!(
+                    task = %grantee,
+                    "the granted resident child was not started; another child was granted instead"
+                );
+                0
+            }
+            Err(error) => {
+                tracing::warn!(
+                    task = %grantee,
+                    error = %error,
+                    "could not admit the resident child the scheduler selected"
+                );
+                0
+            }
+        }
+    }
+
+    /// The session whose supervisor owns `task`, if this runtime has one.
+    ///
+    /// Each supervisor is locked on its own and released before the next, so a
+    /// concurrent start in another session is never blocked by this lookup.
+    async fn session_of_task(&self, task: &TaskId) -> Option<RootSessionId> {
+        let supervisors: Vec<(RootSessionId, Arc<AsyncMutex<AgentSupervisor>>)> =
+            lock_unpoisoned(&self.supervisors)
+                .iter()
+                .map(|(session, handle)| (session.clone(), Arc::clone(handle)))
+                .collect();
+        for (session, handle) in supervisors {
+            let owns = handle.lock().await.task(task).is_some();
+            if owns {
+                return Some(session);
+            }
+        }
+        None
     }
 
     /// Drains the resident wake-up flag and admits whatever the queue now allows.

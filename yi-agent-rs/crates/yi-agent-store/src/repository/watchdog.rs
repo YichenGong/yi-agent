@@ -55,6 +55,28 @@ impl RuntimeRepository {
         Ok(())
     }
 
+    /// Arms the queue deadline of an attempt that has just been parked on a
+    /// resource queue, without ever restarting a deadline that already runs.
+    ///
+    /// `COALESCE` keeps the timestamp of the *original* join: being refused the
+    /// same resource again must not push the deadline out. An attempt without a
+    /// watchdog row stays without one -- the scan only reads rows that exist.
+    pub fn arm_resource_wait_clock(
+        &mut self,
+        attempt: &AttemptId,
+        resource_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), RepositoryError> {
+        self.connection.execute(
+            "UPDATE attempt_watchdogs
+                SET resource_wait_key = COALESCE(resource_wait_key, ?1),
+                    resource_wait_started_at = COALESCE(resource_wait_started_at, ?2)
+              WHERE attempt_id = ?3",
+            params![resource_key, now.to_rfc3339(), attempt.to_string()],
+        )?;
+        Ok(())
+    }
+
     pub fn attempt_watchdog_snapshot(
         &self,
         attempt: &AttemptId,

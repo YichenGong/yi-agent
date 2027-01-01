@@ -437,6 +437,17 @@ mod tests {
     fn dequeuing_rebases_the_attempt_and_watchdog_clocks() {
         let (_directory, mut repository) = open();
         let (task, attempt) = seed(&mut repository, "queued", Some(&waiter(RESIDENT_GLOBAL)));
+        // Backdate the attempt start explicitly. The seed leaves `attempts.started_at`
+        // at `CURRENT_TIMESTAMP`, which is second-precision and therefore already
+        // older than a `Utc::now()` taken right after it -- the rebase assertion
+        // below would hold even if the clock were never reset.
+        repository
+            .connection_for_test()
+            .execute(
+                "UPDATE attempts SET started_at = ?1 WHERE id = ?2",
+                params![ancient().to_rfc3339(), attempt.to_string()],
+            )
+            .unwrap();
         let before = Utc::now();
 
         repository
@@ -470,6 +481,49 @@ mod tests {
             "the attempt is no longer waiting for a resource"
         );
         assert_eq!(snapshot.current_wait, None);
+    }
+
+    /// Re-entering `running` from `running` is not a dequeue: both clocks keep the
+    /// values the running attempt already had. A reset here would silently erase
+    /// how long the attempt has actually been running.
+    #[test]
+    fn re_entering_running_from_running_keeps_the_clocks() {
+        let (_directory, mut repository) = open();
+        let (task, attempt) = seed(&mut repository, "running", None);
+        repository
+            .connection_for_test()
+            .execute(
+                "UPDATE attempts SET started_at = ?1 WHERE id = ?2",
+                params![ancient().to_rfc3339(), attempt.to_string()],
+            )
+            .unwrap();
+
+        repository
+            .transition_task_and_attempt_with_recovery_context_and_resident_lease(
+                &task,
+                &attempt,
+                "running",
+                RuntimeEvent::TaskStarted,
+                &context(),
+                Some(RESIDENT_GLOBAL),
+            )
+            .unwrap();
+
+        let snapshot = repository
+            .attempt_watchdog_snapshot(&attempt)
+            .unwrap()
+            .expect("the attempt keeps its watchdog row");
+        assert_eq!(
+            snapshot.observation.attempt_started_at,
+            ancient(),
+            "running -> running must not restart the wall clock"
+        );
+        assert_eq!(
+            snapshot.observation.last_meaningful_at,
+            ancient(),
+            "running -> running must not re-base the idle clock"
+        );
+        assert_eq!(snapshot.observation.resource_wait_started_at, None);
     }
 
     /// Parking an attempt that holds no resident slot on the global queue starts

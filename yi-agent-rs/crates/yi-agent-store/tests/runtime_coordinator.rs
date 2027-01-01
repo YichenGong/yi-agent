@@ -1853,7 +1853,7 @@ async fn releasing_a_resident_lease_admits_a_queued_child() {
     }
     // Admitting each child as it spawns keeps the store's separate queued-task
     // gate out of the way, so this test only exercises the resident capacity.
-    let (_queued_session, queued_child) = {
+    let (queued_session, queued_child) = {
         let session = coordinator.create_session().unwrap();
         let root = coordinator.root_task_id(&session).unwrap();
         let child = coordinator.spawn_child(&session, &root).await.unwrap();
@@ -1861,7 +1861,7 @@ async fn releasing_a_resident_lease_admits_a_queued_child() {
     };
     assert!(
         coordinator
-            .start_worker(&_queued_session, &queued_child)
+            .start_worker(&queued_session, &queued_child)
             .await
             .is_err()
     );
@@ -1897,7 +1897,7 @@ async fn fair_resident_grant_is_retained_for_the_selected_queued_child() {
     }
     // Admitting each child as it spawns keeps the store's separate queued-task
     // gate out of the way, so this test only exercises the resident capacity.
-    let (_waiting_session, waiting_child) = {
+    let (waiting_session, waiting_child) = {
         let session = coordinator.create_session().unwrap();
         let root = coordinator.root_task_id(&session).unwrap();
         let child = coordinator.spawn_child(&session, &root).await.unwrap();
@@ -1905,7 +1905,7 @@ async fn fair_resident_grant_is_retained_for_the_selected_queued_child() {
     };
     assert!(
         coordinator
-            .start_worker(&_waiting_session, &waiting_child)
+            .start_worker(&waiting_session, &waiting_child)
             .await
             .is_err()
     );
@@ -1973,7 +1973,7 @@ async fn single_slot_with_two_queued(
     coordinator.start_worker(&session, &running).await.unwrap();
 
     // Both later children are refused the single slot and stay durable as
-    // `queued` -- the state Task 1 exempted from the idle/wall watchdog clocks.
+    // `queued` -- the state the watchdog exempts from the idle and wall clocks.
     let older = coordinator.spawn_child(&session, &root).await.unwrap();
     assert!(
         coordinator.start_worker(&session, &older).await.is_err(),
@@ -1987,9 +1987,15 @@ async fn single_slot_with_two_queued(
     (session, running, older, younger)
 }
 
-/// Reads the durable `attempts.started_at` of a task's active attempt through
-/// the watchdog snapshot the store publishes.
-fn durable_attempt_started_at(database: &Path, task: &TaskId) -> DateTime<Utc> {
+/// The durable watchdog snapshot of a task's active attempt.
+///
+/// The attempt id is resolved through the task row, so a test can assert on a
+/// child it never started (a capacity-refused one has a watchdog row from the
+/// moment its attempt was created).
+fn persisted_watchdog_snapshot(
+    database: &Path,
+    task: &TaskId,
+) -> yi_agent_store::repository::PersistedAttemptWatchdog {
     let attempt: AttemptId = Connection::open(database)
         .unwrap()
         .query_row(
@@ -2005,6 +2011,12 @@ fn durable_attempt_started_at(database: &Path, task: &TaskId) -> DateTime<Utc> {
         .attempt_watchdog_snapshot(&attempt)
         .unwrap()
         .expect("a spawned attempt has a watchdog snapshot")
+}
+
+/// Reads the durable `attempts.started_at` of a task's active attempt through
+/// the watchdog snapshot the store publishes.
+fn durable_attempt_started_at(database: &Path, task: &TaskId) -> DateTime<Utc> {
+    persisted_watchdog_snapshot(database, task)
         .observation
         .attempt_started_at
 }
@@ -2054,13 +2066,176 @@ async fn queued_resident_wakes_immediately_in_fifo_order_without_live_admission(
     );
 
     // The winner's clock starts when it is dequeued, not when it was spawned:
-    // Task 1 re-bases `attempts.started_at` on the queued -> running transition,
-    // so the wall clock charges the work rather than the wait.
+    // The store re-bases `attempts.started_at` on the queued -> running
+    // transition, so the wall clock charges the work rather than the wait.
     let started_at = durable_attempt_started_at(&database, &older);
     assert!(
         started_at >= released_at,
         "the dequeued attempt must start at or after the slot was released \
          (started_at = {started_at}, released_at = {released_at})"
+    );
+}
+
+/// A fair grant that lands on a *different* session's waiting child must still
+/// start that child.
+///
+/// The wake pass walks candidates in global FIFO order and asks admission for
+/// each one, but the scheduler picks the grantee by root/parent fairness and
+/// retains the freed permit for it. A grantee that only holds a lease would stay
+/// `queued` with no worker -- the state is exempt from the idle and wall
+/// watchdogs, so nothing would ever start it and the single slot would be leaked
+/// for the life of the daemon.
+#[tokio::test]
+async fn a_fair_grant_to_another_sessions_child_is_started_by_the_wake_pass() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let coordinator =
+        RuntimeCoordinator::open(&database, Arc::new(SingleResidentSlotFactory)).unwrap();
+
+    // Session A owns the only slot and asks for it again first, so its waiter is
+    // the oldest candidate the wake pass visits.
+    let session_a = coordinator.create_session().unwrap();
+    let root_a = coordinator.root_task_id(&session_a).unwrap();
+    let holding = coordinator.spawn_child(&session_a, &root_a).await.unwrap();
+    coordinator
+        .start_worker(&session_a, &holding)
+        .await
+        .unwrap();
+    let older_waiter = coordinator.spawn_child(&session_a, &root_a).await.unwrap();
+    assert!(
+        coordinator
+            .start_worker(&session_a, &older_waiter)
+            .await
+            .is_err(),
+        "the only resident slot is already held"
+    );
+
+    // Session B asks later. Round-robin fairness rotates away from the root that
+    // took the released permit, so the grant goes here even though the wake pass
+    // asks for session A's older waiter first.
+    let session_b = coordinator.create_session().unwrap();
+    let root_b = coordinator.root_task_id(&session_b).unwrap();
+    let younger_waiter = coordinator.spawn_child(&session_b, &root_b).await.unwrap();
+    assert!(
+        coordinator
+            .start_worker(&session_b, &younger_waiter)
+            .await
+            .is_err(),
+        "the only resident slot is already held"
+    );
+
+    coordinator
+        .cancel_task(&session_a, &holding, false)
+        .await
+        .unwrap();
+
+    let running: Vec<&TaskId> = [&older_waiter, &younger_waiter]
+        .into_iter()
+        .filter(|child| coordinator.task_state(child).unwrap() == "running")
+        .collect();
+    assert_eq!(
+        running.len(),
+        1,
+        "the freed slot must admit exactly one queued resident (older_waiter = {}, \
+         younger_waiter = {})",
+        coordinator.task_state(&older_waiter).unwrap(),
+        coordinator.task_state(&younger_waiter).unwrap()
+    );
+    // The grantee owns a worker, not merely a lease: `running` is written by the
+    // same transition that starts the worker, so asking again must be refused as
+    // "already owns a worker" instead of starting it a second time.
+    let grantee_session = if running[0] == &older_waiter {
+        &session_a
+    } else {
+        &session_b
+    };
+    assert!(
+        coordinator
+            .start_worker(grantee_session, running[0])
+            .await
+            .is_err(),
+        "the grantee must already own a worker"
+    );
+    // Nothing may hold a resident lease without a running worker: a lease behind
+    // a queued task is a slot no later admission can ever get back.
+    for task in coordinator.resident_lease_tasks() {
+        assert_eq!(
+            coordinator.task_state(&task).unwrap(),
+            "running",
+            "a resident lease holder must own a running worker"
+        );
+    }
+}
+
+/// A child refused a resident slot is parked on the global queue, and its queue
+/// deadline starts at that refusal.
+///
+/// `queued` exempts the attempt from the idle and wall clocks, so
+/// `max_resource_wait_secs` is the only clock still bounding it -- and it needs a
+/// start time to fire at all. The state machine never writes one for this park
+/// (`start_worker` refuses before any transition), so the refusal itself has to.
+#[tokio::test]
+async fn a_capacity_refused_child_arms_the_global_wait_clock_until_it_is_dequeued() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let coordinator =
+        RuntimeCoordinator::open(&database, Arc::new(SingleResidentSlotFactory)).unwrap();
+    let before = Utc::now();
+    let (session, running, older, _younger) = single_slot_with_two_queued(&coordinator).await;
+
+    let parked = persisted_watchdog_snapshot(&database, &older);
+    let wait_started = parked
+        .observation
+        .resource_wait_started_at
+        .expect("a capacity refusal must arm the queue deadline");
+    assert!(
+        wait_started >= before,
+        "the queue deadline starts at the refusal (wait_started = {wait_started}, \
+         before = {before})"
+    );
+    assert_eq!(
+        parked.current_wait.map(|wait| wait.resource_key),
+        Some("resident:global".to_string()),
+        "the wait is on the global resident queue"
+    );
+
+    // Asking again while the slot is still held must not push the deadline out:
+    // the wait began when the attempt first joined the queue.
+    assert!(
+        coordinator.start_worker(&session, &older).await.is_err(),
+        "the only resident slot is still held"
+    );
+    assert_eq!(
+        persisted_watchdog_snapshot(&database, &older)
+            .observation
+            .resource_wait_started_at,
+        Some(wait_started),
+        "a repeated refusal must keep the original queue deadline"
+    );
+
+    // Freeing the slot dequeues the waiter: the wait is over, so both wait
+    // fields clear and the attempt's own clocks start now.
+    let released_at = Utc::now();
+    coordinator
+        .cancel_task(&session, &running, false)
+        .await
+        .unwrap();
+    assert_eq!(coordinator.task_state(&older).unwrap(), "running");
+    let dequeued = persisted_watchdog_snapshot(&database, &older);
+    assert_eq!(
+        dequeued.observation.resource_wait_started_at, None,
+        "a dequeued attempt is no longer waiting for a resource"
+    );
+    assert_eq!(dequeued.current_wait, None);
+    assert!(
+        dequeued.observation.attempt_started_at >= released_at,
+        "dequeue must restart the wall clock (started_at = {}, released_at = {released_at})",
+        dequeued.observation.attempt_started_at
+    );
+    assert!(
+        dequeued.observation.last_meaningful_at >= released_at,
+        "dequeue must re-base the idle clock (last_meaningful_at = {})",
+        dequeued.observation.last_meaningful_at
     );
 }
 
