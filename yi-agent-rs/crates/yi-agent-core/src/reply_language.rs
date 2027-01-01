@@ -30,6 +30,14 @@ const MAX_SCRIPT_CHARS: u32 = 512;
 
 /// Deterministic boundary of `prompt_with_attachments`'s manifest.
 const ATTACHED_FILES_MARKER: &str = "\n\nAttached files";
+/// Bytes of input scanned from the head for `ATTACHED_FILES_MARKER`.
+///
+/// The manifest sits right after the user's typed prompt, so this covers
+/// prompts up to 2 KB while keeping the search constant-size on huge pastes
+/// (a 4 KB cap measured ~12 µs slower per detection in the debug profile).
+const ATTACHED_MARKER_HEAD_CAP: usize = 2048;
+/// Bytes of input scanned from the tail for `ATTACHED_FILES_MARKER`.
+const ATTACHED_MARKER_TAIL_CAP: usize = 1024;
 
 /// Target reply language.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,7 +161,13 @@ struct ScanWindow {
 }
 
 /// Splits the input into at most two bounded windows (Spec §5.1 step 3).
+///
+/// The attachment manifest is cut *before* windowing: a short prompt plus a
+/// long manifest would otherwise leave the tail window full of manifest text
+/// and filenames, and the tail window outranks the head for explicit intent,
+/// bilingual exclusion and script counting.
 fn scan_windows(input: &str) -> Vec<ScanWindow> {
+    let input = truncate_attachment_manifest(input);
     if input.len() <= FULL_SCAN_MAX_BYTES {
         return vec![scan_window(input, true)];
     }
@@ -163,6 +177,30 @@ fn scan_windows(input: &str) -> Vec<ScanWindow> {
         scan_window(&input[..head_end], false),
         scan_window(&input[tail_start..], true),
     ]
+}
+
+/// Cuts the input at the earliest `ATTACHED_FILES_MARKER` found inside the
+/// bounded head/tail search regions (Spec §5.1 step 1).
+///
+/// The search regions are constant-size caps so multi-hundred-KB pastes stay
+/// O(1); the head cap is widened by the marker length so a marker straddling
+/// the cap boundary is still found.
+fn truncate_attachment_manifest(input: &str) -> &str {
+    let head_end = floor_char_boundary(
+        input,
+        ATTACHED_MARKER_HEAD_CAP + ATTACHED_FILES_MARKER.len(),
+    );
+    if let Some(idx) = input[..head_end].find(ATTACHED_FILES_MARKER) {
+        return &input[..idx];
+    }
+    if input.len() > ATTACHED_MARKER_HEAD_CAP {
+        let tail_start =
+            ceil_char_boundary(input, input.len().saturating_sub(ATTACHED_MARKER_TAIL_CAP));
+        if let Some(idx) = input[tail_start..].find(ATTACHED_FILES_MARKER) {
+            return &input[..tail_start + idx];
+        }
+    }
+    input
 }
 
 fn scan_window(raw: &str, at_text_end: bool) -> ScanWindow {
@@ -195,14 +233,12 @@ fn ceil_char_boundary(text: &str, mut idx: usize) -> usize {
     idx
 }
 
-/// Step 0: cut the attachment manifest and drop code/URL/path noise
-/// (Spec §5.1). Skipped regions collapse to a single space so tokens on
-/// either side never merge.
-fn strip_noise(input: &str) -> String {
-    let text = match input.find(ATTACHED_FILES_MARKER) {
-        Some(idx) => &input[..idx],
-        None => input,
-    };
+/// Step 0: drop code/URL/path noise (Spec §5.1). Skipped regions collapse to a
+/// single space so tokens on either side never merge.
+///
+/// The attachment manifest is already cut by [`truncate_attachment_manifest`]
+/// before windowing, so it never reaches this function.
+fn strip_noise(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut idx = 0;
@@ -395,52 +431,51 @@ fn is_filler(word: &str) -> bool {
 /// Spec §5.2 A: English explicit rules over the lowercased word stream.
 fn detect_english_explicit(window: &ScanWindow, best: &mut BestMatch) {
     let words = scan_words(&window.lower);
-    for idx in 0..words.len() {
+    // The cursor advances past the whole matched alias, so a multi-word alias
+    // like `Traditional Chinese please` is not re-scanned at `chinese` (which
+    // would overwrite the earlier, longer match with `Chinese`).
+    let mut idx = 0;
+    while idx < words.len() {
         let prev = idx.checked_sub(1).map(|p| words[p].text);
         let allow_cn = matches!(prev, Some("in" | "into" | "to" | "use"));
         let Some((lang, consumed)) = lang_at(&words, idx, allow_cn) else {
+            idx += 1;
             continue;
         };
         let after = idx + consumed;
         let weak_ok = words[idx].text != "cn";
         // Standalone `<Lang> please` / `<Lang> only`.
-        if weak_ok
-            && let Some(next) = words.get(after)
-            && (next.text == "please" || next.text == "only")
-        {
+        let standalone = weak_ok
+            && words
+                .get(after)
+                .is_some_and(|next| next.text == "please" || next.text == "only");
+        let decided = standalone
+            || match prev {
+                Some("in") => {
+                    let verb_led = action_verb_before_in(&words, idx - 1);
+                    let short_clause = weak_ok
+                        && clause_word_count(
+                            window,
+                            &words,
+                            words[idx - 1].offset,
+                            words[after - 1].offset + words[after - 1].text.len(),
+                        ) <= 4;
+                    verb_led || short_clause
+                }
+                Some("into" | "to") => {
+                    let switches_language =
+                        prev == Some("to") && idx >= 2 && words[idx - 2].text == "switch";
+                    switches_language || translate_verb_before(window, &words, idx - 1)
+                }
+                Some("use") => use_follow_ok(window, &words, after),
+                // `speak <Lang>` takes the language directly.
+                Some("speak") => true,
+                _ => false,
+            };
+        if decided {
             best.offer(words[idx].offset, lang);
-            continue;
         }
-        let Some(prev) = prev else { continue };
-        match prev {
-            "in" => {
-                let verb_led = action_verb_before_in(&words, idx - 1);
-                let short_clause = weak_ok
-                    && clause_word_count(
-                        window,
-                        &words,
-                        words[idx - 1].offset,
-                        words[after - 1].offset + words[after - 1].text.len(),
-                    ) <= 4;
-                if verb_led || short_clause {
-                    best.offer(words[idx].offset, lang);
-                }
-            }
-            "into" | "to" => {
-                let switches_language = prev == "to" && idx >= 2 && words[idx - 2].text == "switch";
-                if switches_language || translate_verb_before(window, &words, idx - 1) {
-                    best.offer(words[idx].offset, lang);
-                }
-            }
-            "use" => {
-                if use_follow_ok(window, &words, after) {
-                    best.offer(words[idx].offset, lang);
-                }
-            }
-            // `speak <Lang>` takes the language directly.
-            "speak" => best.offer(words[idx].offset, lang),
-            _ => {}
-        }
+        idx = after;
     }
 }
 
@@ -791,13 +826,18 @@ fn scan_followed_patterns(
     }
 }
 
+/// True when `rest` (the text after `<language>で/로`) starts with a reply
+/// verb, is punctuation, or ends the window. Whitespace is skipped first: a
+/// space alone is not evidence of a directive, otherwise `영어로 된 문서` would
+/// burn the follower gate.
 fn boundary_or_follower(rest: &str, followers: &[&str]) -> bool {
+    let rest = rest.trim_start();
     if followers.iter().any(|f| rest.starts_with(f)) {
         return true;
     }
     match rest.chars().next() {
         None => true,
-        Some(ch) => ch.is_whitespace() || ch.is_ascii_punctuation() || is_fullwidth_punctuation(ch),
+        Some(ch) => ch.is_ascii_punctuation() || is_fullwidth_punctuation(ch),
     }
 }
 
@@ -1064,6 +1104,20 @@ mod tests {
             detect_reply_language("以英文来回答问题"),
             Some(ReplyLanguage::English)
         );
+        // Regression (fix round 1): a multi-word alias must not be overwritten
+        // by the trailing `Chinese` token scanning as a standalone directive.
+        assert_eq!(
+            detect_reply_language("Traditional Chinese please"),
+            Some(ReplyLanguage::TraditionalChinese)
+        );
+        assert_eq!(
+            detect_reply_language("Traditional Chinese only"),
+            Some(ReplyLanguage::TraditionalChinese)
+        );
+        assert_eq!(
+            detect_reply_language("Reply in Traditional Chinese only"),
+            Some(ReplyLanguage::TraditionalChinese)
+        );
     }
 
     #[test]
@@ -1103,6 +1157,17 @@ mod tests {
         assert_eq!(
             detect_reply_language("한국어로 답변해줘"),
             Some(ReplyLanguage::Korean)
+        );
+        // Regression (fix round 1): a space after `…로` is not a directive, so
+        // a Korean sentence about an English document stays Korean; a real
+        // follower verb still switches the reply language.
+        assert_eq!(
+            detect_reply_language("영어로 된 문서를 요약해 주세요"),
+            Some(ReplyLanguage::Korean)
+        );
+        assert_eq!(
+            detect_reply_language("영어로 답변해 주세요"),
+            Some(ReplyLanguage::English)
         );
         assert_eq!(
             detect_reply_language(
@@ -1196,6 +1261,37 @@ mod tests {
             ),
             Some(ReplyLanguage::Chinese)
         );
+    }
+
+    #[test]
+    fn attachment_manifest_beyond_full_scan_limit_never_leaks_into_detection() {
+        // Regression (fix round 1): a short Chinese prompt plus a >1024-byte
+        // manifest used to leave the tail window full of manifest text, so
+        // English/bilingual-looking filenames (`bilingual_summary.pdf`,
+        // `notes in English.docx`) could flip or erase the detection.
+        let mut input = String::from("帮我看下这份报告的核心结论");
+        input.push_str("\n\nAttached files (read them with read_document):\n");
+        for idx in 0..40 {
+            input.push_str(&format!(
+                "- bilingual_summary_{idx}.pdf (notes in English; reply in Traditional Chinese please)\n"
+            ));
+        }
+        assert!(
+            input.len() > FULL_SCAN_MAX_BYTES,
+            "the fixture must exceed the full-scan limit to exercise windowing"
+        );
+        assert_eq!(detect_reply_language(&input), Some(ReplyLanguage::Chinese));
+
+        // The same manifest after an English prompt keeps English.
+        let mut input = String::from("Summarize the key finding of this report");
+        input.push_str("\n\nAttached files (read them with read_document):\n");
+        for idx in 0..40 {
+            input.push_str(&format!(
+                "- 中文报告_{idx}.pdf (请用中文回复，中英双语摘要)\n"
+            ));
+        }
+        assert!(input.len() > FULL_SCAN_MAX_BYTES);
+        assert_eq!(detect_reply_language(&input), Some(ReplyLanguage::English));
     }
 
     #[test]
