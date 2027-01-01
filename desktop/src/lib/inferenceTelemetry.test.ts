@@ -655,6 +655,93 @@ describe("InferenceTelemetryStore live rate 1s throttle", () => {
     store.onDelta("t1", "decode", "b".repeat(40)); // +10 => 20 tokens / 0.5s = 40 tok/s
     expect(store.snapshot("t1").liveTokPerSec).toBeCloseTo(40, 6);
   });
+
+  it("excludes multi-frame fragmented bursts (<=128 tok/frame) exceeding 256 tokens within 100ms from liveTokPerSec", () => {
+    const clock = { now: 0 };
+    const { store } = makeStore(clock);
+
+    store.onTurnStarted("t1");
+    store.onCallStarted("t1", { model: "claude-x" });
+    // 10 frames of 125 est tokens (= 500 ASCII chars each, under single-frame 128 limit)
+    // flushed in 90ms (every 10ms).
+    for (let i = 0; i < 10; i += 1) {
+      clock.now = 100 + i * 10;
+      store.onDelta("t1", "decode", "x".repeat(500));
+    }
+    clock.now = 600; // 500ms after first frame
+    const snap = store.snapshot("t1");
+    // Without multi-frame guard this would be 1250 / 0.5 = 2500 tok/s;
+    // with the 256-token / 100ms guard, at most 250 tokens enter arrivals (<= 500 tok/s).
+    expect(snap.liveTokPerSec ?? 0).toBeLessThanOrEqual(500);
+  });
+
+  it("does not leak an unsettled live rate into lastDecodeTokPerSec when the call is aborted", () => {
+    const clock = { now: 0 };
+    const { store } = makeStore(clock);
+
+    // First call settles normally at 100 tok/s.
+    store.onTurnStarted("t1");
+    store.onCallStarted("t1", { model: "m" });
+    clock.now = 100;
+    store.onDelta("t1", "text", "a".repeat(320)); // 80 est tokens
+    clock.now = 1100;
+    store.onCallCompleted("t1", {
+      outputTokens: 100,
+      decodeMs: 1000,
+      ttftMs: 100,
+      totalMs: 1100,
+      aborted: false,
+    });
+    expect(store.snapshot("t1").decodeTokPerSec).toBeCloseTo(100, 6);
+
+    // Open a fresh turn and record a tool timing so `applyPendingTurnReset` zeroes
+    // this turn's accumulators: without that, `turnAvgTokPerSec` (100, carried from
+    // the settled call) would mask the leaked live rate in the assertion below and
+    // the fixture could not observe the leak at all.
+    store.onTurnStarted("t1");
+    store.onToolTiming("t1", { durationMs: 500 });
+    expect(store.snapshot("t1").turnAvgTokPerSec).toBeNull();
+
+    // Second call streams at 400 tok/s live, then is aborted before settlement.
+    clock.now = 2000;
+    store.onCallStarted("t1", { model: "m" });
+    clock.now = 2100;
+    store.onDelta("t1", "text", "a".repeat(400)); // 100 est tokens
+    clock.now = 2600;
+    store.onDelta("t1", "text", "a".repeat(400)); // +100 => 200 / 0.5s = 400 tok/s
+    expect(store.snapshot("t1").liveTokPerSec).toBeCloseTo(400, 6);
+
+    clock.now = 2700;
+    store.onCallCompleted("t1", {
+      outputTokens: null,
+      decodeMs: 600,
+      ttftMs: 100,
+      totalMs: 700,
+      aborted: true,
+    });
+
+    // Must revert to the last authoritative settled rate (100), not the aborted live rate (400).
+    expect(store.snapshot("t1").decodeTokPerSec).toBeCloseTo(100, 6);
+  });
+
+  it("retains callLastLiveTokPerSec during a mid-call >5s pause without flashing blank", () => {
+    const clock = { now: 0 };
+    const { store } = makeStore(clock);
+
+    store.onTurnStarted("t1");
+    store.onCallStarted("t1", { model: "m" });
+    clock.now = 100;
+    store.onDelta("t1", "text", "a".repeat(80)); // 20 tokens
+    clock.now = 600;
+    store.onDelta("t1", "text", "a".repeat(80)); // +20 => 40 / 0.5s = 80 tok/s
+    expect(store.snapshot("t1").liveTokPerSec).toBeCloseTo(80, 6);
+
+    // Pause > 5s mid-call: liveTokPerSec expires to null, decodeTokPerSec stays 80.
+    clock.now = 6000;
+    const paused = store.snapshot("t1");
+    expect(paused.liveTokPerSec).toBeNull();
+    expect(paused.decodeTokPerSec).toBeCloseTo(80, 6);
+  });
 });
 
 describe("InferenceTelemetryStore prefill/decode speeds and per-thread retention", () => {
