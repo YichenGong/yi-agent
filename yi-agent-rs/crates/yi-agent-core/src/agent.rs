@@ -242,8 +242,9 @@ pub struct AgentConfig {
     /// replaces `stream_resilience.enabled` with the gate's current value.
     pub stream_resilience_gate: Option<crate::stream_guard::StreamResilienceGate>,
     /// CES Demo-only runtime behaviors: stale tool screenshot eviction before
-    /// projection and the bounded ephemeral dangling-promise retry. Evaluated
-    /// live; `None` keeps both off.
+    /// projection, the per-turn ephemeral reply language reminder appended to
+    /// the request-copy tail, and the bounded ephemeral dangling-promise retry.
+    /// Evaluated live; `None` keeps all three off.
     pub ces_demo_mode_gate: Option<CesDemoModeGate>,
     /// 请求体超过它就执行同 path 去重（无损）。默认 2 MiB。
     ///
@@ -429,8 +430,9 @@ impl AgentConfig {
         cfg
     }
 
-    /// Whether CES Demo-only runtime behaviors (stale tool screenshot eviction
-    /// and the bounded dangling-promise retry) are active right now.
+    /// Whether CES Demo-only runtime behaviors (stale tool screenshot eviction,
+    /// the per-turn reply language reminder, and the bounded dangling-promise
+    /// retry) are active right now.
     pub(crate) fn is_ces_demo_mode_active(&self) -> bool {
         self.ces_demo_mode_gate
             .as_ref()
@@ -2500,6 +2502,15 @@ async fn prepare_think_request(
                 stale_evicted,
                 turn,
                 "evicted stale tool screenshots after file mutation"
+            );
+        }
+        if let Some(reply_lang) =
+            crate::reply_language::inject_reply_language_reminder(&mut request_messages)
+        {
+            tracing::debug!(
+                ?reply_lang,
+                turn,
+                "injected CES Demo reply language reminder"
             );
         }
     }
@@ -13701,6 +13712,191 @@ mod tests {
         assert!(
             has_tool_image(agent.session().messages()),
             "the persisted session history must keep the original image"
+        );
+    }
+
+    /// CES Demo gate appends a tail-anchored ephemeral language reminder to the
+    /// cloned request copy on every hop (first-hop `Role::User` and post-tool
+    /// `Role::Tool`), picking the language from the most recent user message;
+    /// with the gate off nothing is injected and the session history never
+    /// carries the reminder.
+    #[tokio::test]
+    async fn ces_demo_gate_injects_reply_language_reminder_only_when_enabled() {
+        fn last_message_text(messages: &[Message]) -> String {
+            let Some(last) = messages.last() else {
+                return String::new();
+            };
+            match last.role {
+                Role::User => last
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::Text(t) => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                Role::Tool => last
+                    .content
+                    .iter()
+                    .rev()
+                    .find_map(|b| match b {
+                        ContentBlock::ToolResult { content, .. } => Some(
+                            content
+                                .iter()
+                                .filter_map(|inner| match inner {
+                                    ContentBlock::Text(t) => Some(t.as_str()),
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        ),
+                        _ => None,
+                    })
+                    .unwrap_or_default(),
+                _ => String::new(),
+            }
+        }
+
+        let en_directive = crate::reply_language::format_language_directive(
+            crate::reply_language::ReplyLanguage::English,
+        );
+
+        // 1. Gate off: no reminder injected.
+        let provider = Arc::new(ScriptedProvider::new(vec![clean_end_turn(
+            "Summary ready.",
+        )]));
+        let mut agent = Agent::new(
+            provider.clone(),
+            Arc::new(ToolRegistry::new()),
+            fast_stall_config(),
+        );
+        let _ = collect_events_async(
+            agent
+                .run("Summarize this Chinese PDF report.".into())
+                .await
+                .unwrap(),
+        )
+        .await;
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(!last_message_text(&requests[0].messages).contains("[Language rule:"));
+
+        // 2. Gate on, direct Role::User turn: injected at tail of user request copy, session untouched.
+        let provider = Arc::new(ScriptedProvider::new(vec![clean_end_turn(
+            "Summary ready.",
+        )]));
+        let config = AgentConfig {
+            ces_demo_mode_gate: Some(CesDemoModeGate::new(|| true)),
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(provider.clone(), Arc::new(ToolRegistry::new()), config);
+        let _ = collect_events_async(
+            agent
+                .run("Summarize this Chinese PDF report.".into())
+                .await
+                .unwrap(),
+        )
+        .await;
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(last_message_text(&requests[0].messages).contains(en_directive));
+        assert!(
+            !agent
+                .session()
+                .messages()
+                .iter()
+                .any(|m| m.content.iter().any(|b| match b {
+                    ContentBlock::Text(t) => t.contains("[Language rule:"),
+                    _ => false,
+                })),
+            "persisted session history must not contain ephemeral language reminder"
+        );
+
+        // 3. Gate on, 2-step turn: tool returns large Chinese text, hop 2 must
+        //    anchor the English reminder at the tail of Role::Tool, while
+        //    leaving session history untouched.
+        struct ChineseDocTool;
+        #[async_trait]
+        impl Tool for ChineseDocTool {
+            fn name(&self) -> &str {
+                "read_document"
+            }
+            fn schema(&self) -> serde_json::Value {
+                serde_json::json!({ "type": "object", "properties": {} })
+            }
+            fn description(&self) -> &str {
+                "returns Chinese text"
+            }
+            async fn call(&self, _args: serde_json::Value) -> ToolResult {
+                ToolResult::text(
+                    "这是一份很长的中文季度财务报告，包含大量中文正文内容。".repeat(20),
+                )
+            }
+            fn metadata(&self) -> ToolMetadata {
+                ToolMetadata {
+                    read_only: true,
+                    ..Default::default()
+                }
+            }
+        }
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(ChineseDocTool));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                ProviderEvent::ToolUseStart {
+                    id: "doc-1".into(),
+                    name: "read_document".into(),
+                },
+                ProviderEvent::ToolUseDelta {
+                    id: "doc-1".into(),
+                    partial_json: "{}".into(),
+                },
+                ProviderEvent::ToolUseEnd { id: "doc-1".into() },
+                ProviderEvent::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ],
+            clean_end_turn("English summary."),
+        ]));
+        let config = AgentConfig {
+            ces_demo_mode_gate: Some(CesDemoModeGate::new(|| true)),
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(provider.clone(), Arc::new(registry), config);
+        let _ = collect_events_async(
+            agent
+                .run("Summarize this attached document.".into())
+                .await
+                .unwrap(),
+        )
+        .await;
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].messages.last().map(|m| m.role),
+            Some(Role::User)
+        );
+        assert!(last_message_text(&requests[0].messages).contains(en_directive));
+        assert_eq!(
+            requests[1].messages.last().map(|m| m.role),
+            Some(Role::Tool)
+        );
+        assert!(last_message_text(&requests[1].messages).contains(en_directive));
+        assert!(
+            !agent.session().messages().iter().any(|m| {
+                m.content.iter().any(|b| {
+                    match b {
+                    ContentBlock::Text(t) => t.contains("[Language rule:"),
+                    ContentBlock::ToolResult { content, .. } => content.iter().any(|inner| {
+                        matches!(inner, ContentBlock::Text(t) if t.contains("[Language rule:"))
+                    }),
+                    _ => false,
+                }
+                })
+            }),
+            "persisted session history must not contain ephemeral language reminder"
         );
     }
 
