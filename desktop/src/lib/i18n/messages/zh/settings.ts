@@ -206,6 +206,14 @@ export const zhSettings = {
   "settings.remoteServer.badge.resumed": "已续传",
   "settings.remoteServer.badge.delta": "增量",
   "settings.remoteServer.version": " · 版本 {version}",
+  "settings.remoteServer.runningVersion": " · 运行中 {version}",
+  "settings.remoteServer.reinstall": "重新安装",
+  "settings.remoteServer.versionPendingHint":
+    "当前运行 {running}，重连后将切换到目标版本 {target}。",
+  "settings.remoteServer.reconnectToSwitch": "重连并切换",
+  "settings.remoteServer.binaryMissingHint":
+    "远端 yi-agent 组件缺失，自动重装未能恢复。你可以手动重新安装并连接。",
+  "settings.remoteServer.reinstallAndConnect": "重新安装并连接",
   "settings.remoteServer.trustHint":
     "这台主机的主机密钥尚未被信任。信任后会把它的指纹写入 known_hosts，之后的连接不再询问。",
   "settings.remoteServer.trustAndRetry": "信任主机并重试",
@@ -224,6 +232,7 @@ export const zhSettings = {
   "settings.remoteServer.action.disconnect": "断开",
   "settings.remoteServer.action.removeWorkspace": "移除工作区",
   "settings.remoteServer.action.trust": "信任主机",
+  "settings.remoteServer.action.reinstall": "重新安装",
   "settings.remoteServer.actionFailed": "{action}失败：{message}",
   "settings.remoteServer.form.label": "显示名",
   "settings.remoteServer.form.host": "ssh 目标（`user@host`，可用 ~/.ssh/config 里的别名）",

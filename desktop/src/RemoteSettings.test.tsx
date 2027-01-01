@@ -564,6 +564,101 @@ describe("RemoteSettings", () => {
   });
 
   /**
+   * 远端组件被外部清理/版本不符时，「连接」只会再撞一次旧版本。重新安装必须
+   * 走强制路径（`forceReinstall`），否则 `ensure_installed` 的「已安装即短路」
+   * 会让用户以为按钮没生效。
+   */
+  it("reinstalls through remote_connect with forceReinstall", async () => {
+    const { invoke, calls } = fakeInvoke({
+      remote_enabled: true,
+      remote_list: {
+        enabled: true,
+        defaultBinaryVersion: "0.1.31",
+        servers: [FOO],
+      },
+      remote_status: { slots: { "build-box": { status: "disconnected" } } },
+    });
+    render(<RemoteSettings invoke={invoke} />);
+    fireEvent.click(await screen.findByRole("button", { name: "重新安装" }));
+    await waitFor(() =>
+      expect(calls.some((call) => call.command === "remote_connect")).toBe(true),
+    );
+    expect(calls.find((call) => call.command === "remote_connect")?.args).toEqual({
+      serverId: "build-box",
+      fromPath: null,
+      forceReinstall: true,
+    });
+  });
+
+  /**
+   * 实际运行版本（`runningVersion`）与目标版本不一致时——比如已经改过配置但还
+   * 没重连——界面必须说清「现在跑的是哪个版本」，并给一次重连切换的入口。
+   */
+  it("warns that a reconnect is pending when the running version is not the target", async () => {
+    const { invoke, calls } = fakeInvoke({
+      remote_enabled: true,
+      remote_list: {
+        enabled: true,
+        defaultBinaryVersion: "0.1.31",
+        servers: [{ ...FOO, binary_version: null }],
+      },
+      remote_status: {
+        slots: { "build-box": { status: "connected", runningVersion: "0.1.30" } },
+      },
+    });
+    render(<RemoteSettings invoke={invoke} />);
+    // 副标题显示的是实际运行的版本，不是配置里的目标版本。
+    expect(await screen.findByText(/运行中 0\.1\.30/)).toBeTruthy();
+    expect(
+      screen.getByText(/当前运行 0\.1\.30，重连后将切换到目标版本 0\.1\.31。/),
+    ).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "重连并切换" }));
+    await waitFor(() =>
+      expect(calls.some((call) => call.command === "remote_connect")).toBe(true),
+    );
+    expect(calls.find((call) => call.command === "remote_connect")?.args).toEqual({
+      serverId: "build-box",
+      fromPath: null,
+    });
+  });
+
+  /**
+   * 自愈（最多一次自动重装）也失败时宿主会给 `remote_binary_missing`。此刻
+   * 普通「连接」仍然装不回来，必须给一次强制重装的补救入口。
+   */
+  it("offers reinstall-and-connect when the remote binary is missing", async () => {
+    const { invoke, calls } = fakeInvoke({
+      remote_enabled: true,
+      remote_list: {
+        enabled: true,
+        defaultBinaryVersion: "0.1.31",
+        servers: [FOO],
+      },
+      remote_status: {
+        slots: {
+          "build-box": {
+            status: "disconnected",
+            errorCode: "remote_binary_missing",
+            lastError: "remote yi-agent binary is missing",
+          },
+        },
+      },
+    });
+    render(<RemoteSettings invoke={invoke} />);
+    expect(await screen.findByText(/远端 yi-agent 组件缺失/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "重新安装并连接" }));
+    await waitFor(() =>
+      expect(calls.some((call) => call.command === "remote_connect")).toBe(true),
+    );
+    expect(calls.find((call) => call.command === "remote_connect")?.args).toEqual({
+      serverId: "build-box",
+      fromPath: null,
+      forceReinstall: true,
+    });
+  });
+
+  /**
    * 状态色一律走语义 token（`trace-success`/`trace-warning`/`trace-danger`），
    * 不许出现 Tailwind 字面色阶：亮/暗主题共用同一套语义变量，字面色阶在暗色下
    * 对比度会失控。
