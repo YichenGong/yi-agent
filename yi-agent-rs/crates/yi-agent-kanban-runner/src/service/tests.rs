@@ -8776,3 +8776,363 @@ fn cancel_card_keeps_merge_gate_until_the_session_is_idle() {
         "the next merge must be able to take the gate once released"
     );
 }
+
+// ---- Task 4: `done` 之后异步回收 `<card.workdir>/yi-agent-rs/target` ----
+
+/// 造一张只供 [`super::merge_queue::resolve_safe_card_target_dir`] 校验的卡。
+///
+/// 该函数是纯函数（不落盘、不删任何东西），所以卡片可以直接构造，不必走
+/// 一整条状态迁移。
+fn cleanup_card(
+    workdir: Option<PathBuf>,
+    state: CardState,
+    kind: CardKind,
+) -> yi_agent_kanban_core::card::Card {
+    yi_agent_kanban_core::card::Card {
+        id: CardId::new("card-1"),
+        spec_path: PathBuf::from("a.spec.md"),
+        plan_path: PathBuf::from("a.plan.md"),
+        state,
+        enqueued_at: at(),
+        order: 0,
+        workdir,
+        task_id: None,
+        thread_id: None,
+        origin_thread_id: None,
+        kind,
+        source_ref: None,
+        base_ref: None,
+        origin_card: None,
+        archived: false,
+        terminal_at: None,
+        detail: None,
+        title: None,
+        merge_queued_at: None,
+        merge_priority: None,
+        depends_on: Vec::new(),
+        auto_merge_opt_out: false,
+    }
+}
+
+/// 建一条真实存在的 kanban worktree 目录骨架：`<project>/.worktrees/kanban/<slug>`，
+/// 内含真实的 `yi-agent-rs/target`（带一个编译产物占位文件）。
+fn kanban_worktree_with_target(dir: &std::path::Path, slug: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let project = dir.to_path_buf();
+    let workdir = project.join(".worktrees").join("kanban").join(slug);
+    let target = workdir.join("yi-agent-rs").join("target");
+    std::fs::create_dir_all(target.join("debug")).unwrap();
+    std::fs::write(target.join("debug").join("artifact"), "built\n").unwrap();
+    (project, workdir, target)
+}
+
+#[test]
+fn resolve_safe_card_target_dir_accepts_done_implementation_card_in_kanban_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    let (project, workdir, target) = kanban_worktree_with_target(dir.path(), "card-1");
+    // 主仓库的 target 也真实存在：解析结果绝不能落到它上面。
+    let main_target = project.join("yi-agent-rs").join("target");
+    std::fs::create_dir_all(&main_target).unwrap();
+
+    let card = cleanup_card(
+        Some(workdir.clone()),
+        CardState::Done,
+        CardKind::Implementation,
+    );
+    let resolved = super::merge_queue::resolve_safe_card_target_dir(&project, &card)
+        .expect("a done implementation card in a kanban worktree resolves its target dir");
+    assert_eq!(
+        resolved,
+        std::fs::canonicalize(&target).unwrap(),
+        "the resolved dir must be the card worktree's own canonical target"
+    );
+    assert_ne!(
+        resolved,
+        std::fs::canonicalize(&main_target).unwrap(),
+        "the main checkout's target is never the cleanup target"
+    );
+    assert!(
+        target.join("debug").join("artifact").is_file(),
+        "validation is pure: nothing may be deleted while resolving"
+    );
+
+    // 没有 target 的 worktree（从没编译过）⇒ 无事可做。
+    std::fs::remove_dir_all(&target).unwrap();
+    assert_eq!(
+        super::merge_queue::resolve_safe_card_target_dir(&project, &card),
+        None,
+        "a worktree without yi-agent-rs/target resolves to nothing"
+    );
+}
+
+#[test]
+fn resolve_safe_card_target_dir_rejects_non_done_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let (project, workdir, target) = kanban_worktree_with_target(dir.path(), "card-1");
+
+    for state in [
+        CardState::PreQueued,
+        CardState::Queued,
+        CardState::Running,
+        CardState::NeedsYou,
+        CardState::AwaitingMerge,
+        CardState::MergeQueued,
+        CardState::Failed,
+        CardState::Cancelled,
+    ] {
+        let card = cleanup_card(Some(workdir.clone()), state, CardKind::Implementation);
+        assert_eq!(
+            super::merge_queue::resolve_safe_card_target_dir(&project, &card),
+            None,
+            "a {state:?} card must never have its build tree cleaned"
+        );
+    }
+
+    // 已 `done` 但没绑 worktree 的卡：无从谈起。
+    let unbound = cleanup_card(None, CardState::Done, CardKind::Implementation);
+    assert_eq!(
+        super::merge_queue::resolve_safe_card_target_dir(&project, &unbound),
+        None,
+        "a done card without a workdir must be rejected"
+    );
+    assert!(
+        target.join("debug").join("artifact").is_file(),
+        "a rejected card must leave its build tree untouched"
+    );
+}
+
+#[test]
+fn resolve_safe_card_target_dir_rejects_main_repo_and_merge_kind_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let (project, workdir, _target) = kanban_worktree_with_target(dir.path(), "card-1");
+    let main_target = project.join("yi-agent-rs").join("target");
+    std::fs::create_dir_all(main_target.join("debug")).unwrap();
+    std::fs::write(main_target.join("debug").join("precious"), "keep\n").unwrap();
+
+    // 实现卡但 workdir 指向主仓库：主检出不是任何一张卡的开发树。
+    let main_card = cleanup_card(
+        Some(project.clone()),
+        CardState::Done,
+        CardKind::Implementation,
+    );
+    assert_eq!(
+        super::merge_queue::resolve_safe_card_target_dir(&project, &main_card),
+        None,
+        "a card whose workdir is the main checkout must be rejected"
+    );
+
+    // 合并卡即使落在 kanban worktree 里也不清：它从不拥有编译产物。
+    let merge_card = cleanup_card(Some(workdir.clone()), CardState::Done, CardKind::Merge);
+    assert_eq!(
+        super::merge_queue::resolve_safe_card_target_dir(&project, &merge_card),
+        None,
+        "a merge card must never trigger target cleanup"
+    );
+
+    assert!(
+        main_target.join("debug").join("precious").is_file(),
+        "the main checkout's target must survive"
+    );
+    assert!(
+        workdir.join("yi-agent-rs").join("target").is_dir(),
+        "a rejected merge card must leave its tree untouched"
+    );
+}
+
+#[test]
+fn resolve_safe_card_target_dir_rejects_outside_kanban_worktrees() {
+    let dir = tempfile::tempdir().unwrap();
+    let (project, _workdir, _target) = kanban_worktree_with_target(dir.path(), "card-1");
+
+    // 1) kanban 根自己（不是某张卡的 worktree）。
+    let kanban_root = project.join(".worktrees").join("kanban");
+    std::fs::create_dir_all(kanban_root.join("yi-agent-rs").join("target")).unwrap();
+    let root_card = cleanup_card(
+        Some(kanban_root.clone()),
+        CardState::Done,
+        CardKind::Implementation,
+    );
+    assert_eq!(
+        super::merge_queue::resolve_safe_card_target_dir(&project, &root_card),
+        None,
+        "the kanban root itself is not a card worktree"
+    );
+
+    // 2) 同项目另一层 worktree（`.worktrees/wt-1`，不在 kanban 下）。
+    let sibling = project.join(".worktrees").join("wt-1");
+    std::fs::create_dir_all(sibling.join("yi-agent-rs").join("target")).unwrap();
+    let sibling_card = cleanup_card(Some(sibling), CardState::Done, CardKind::Implementation);
+    assert_eq!(
+        super::merge_queue::resolve_safe_card_target_dir(&project, &sibling_card),
+        None,
+        "worktrees outside .worktrees/kanban are not card worktrees"
+    );
+
+    // 3) 项目之外的目录（哪怕它长得像一棵 worktree）。
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(outside.path().join("yi-agent-rs").join("target")).unwrap();
+    let outside_card = cleanup_card(
+        Some(outside.path().to_path_buf()),
+        CardState::Done,
+        CardKind::Implementation,
+    );
+    assert_eq!(
+        super::merge_queue::resolve_safe_card_target_dir(&project, &outside_card),
+        None,
+        "a directory outside the project must be rejected"
+    );
+
+    // 4) workdir 根本不存在。
+    let missing_card = cleanup_card(
+        Some(kanban_root.join("does-not-exist")),
+        CardState::Done,
+        CardKind::Implementation,
+    );
+    assert_eq!(
+        super::merge_queue::resolve_safe_card_target_dir(&project, &missing_card),
+        None,
+        "a missing workdir must be rejected"
+    );
+
+    assert!(
+        outside.path().join("yi-agent-rs").join("target").is_dir(),
+        "a rejected directory must stay intact"
+    );
+}
+
+#[test]
+fn resolve_safe_card_target_dir_rejects_symlink_target_or_symlink_escape() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().to_path_buf();
+    let main_target = project.join("yi-agent-rs").join("target");
+    std::fs::create_dir_all(main_target.join("debug")).unwrap();
+    std::fs::write(main_target.join("debug").join("precious"), "keep\n").unwrap();
+
+    // (a) `yi-agent-rs/target` 自己是指向主仓库 target 的符号链接：跟着它删就是
+    //     把主检出的编译缓存清空。
+    let workdir = project.join(".worktrees").join("kanban").join("card-1");
+    std::fs::create_dir_all(workdir.join("yi-agent-rs")).unwrap();
+    symlink(&main_target, workdir.join("yi-agent-rs").join("target")).unwrap();
+    let card = cleanup_card(
+        Some(workdir.clone()),
+        CardState::Done,
+        CardKind::Implementation,
+    );
+    assert_eq!(
+        super::merge_queue::resolve_safe_card_target_dir(&project, &card),
+        None,
+        "a symlinked target must be rejected"
+    );
+
+    // (b) 中间目录 `yi-agent-rs` 是指向 worktree 之外的符号链接：终点 `target` 本身
+    //     是个真目录，但规范路径已经逃出 worktree。
+    let escaped = tempfile::tempdir().unwrap();
+    let escape_root = escaped.path().join("shared");
+    std::fs::create_dir_all(escape_root.join("target").join("debug")).unwrap();
+    std::fs::write(
+        escape_root.join("target").join("debug").join("keep"),
+        "keep\n",
+    )
+    .unwrap();
+    let workdir_b = project.join(".worktrees").join("kanban").join("card-2");
+    std::fs::create_dir_all(&workdir_b).unwrap();
+    symlink(&escape_root, workdir_b.join("yi-agent-rs")).unwrap();
+    let card_b = cleanup_card(
+        Some(workdir_b.clone()),
+        CardState::Done,
+        CardKind::Implementation,
+    );
+    assert_eq!(
+        super::merge_queue::resolve_safe_card_target_dir(&project, &card_b),
+        None,
+        "an intermediate symlink escaping the worktree must be rejected"
+    );
+
+    assert!(
+        main_target.join("debug").join("precious").is_file(),
+        "the symlink's real destination must survive"
+    );
+    assert!(
+        escape_root
+            .join("target")
+            .join("debug")
+            .join("keep")
+            .is_file(),
+        "the escaped destination must survive"
+    );
+}
+
+#[test]
+fn release_settled_merge_gate_triggers_async_target_cleanup_on_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_with_worktree(dir.path());
+    let (service, _source) = service_with_merge_bound_card(&project);
+    let workdir = stored_card(&service, "card-1")
+        .workdir
+        .expect("the merge-bound card is bound to a real worktree");
+
+    // 卡片开发树的编译产物，以及两样**绝不能**被带走的东西：源码与线程库。
+    let target = workdir.join("yi-agent-rs").join("target");
+    std::fs::create_dir_all(target.join("debug")).unwrap();
+    std::fs::write(target.join("debug").join("artifact"), "built\n").unwrap();
+    let readme = workdir.join("README.md");
+    let threads_db = workdir.join(".yi-agent").join("threads").join("threads.db");
+    std::fs::create_dir_all(threads_db.parent().unwrap()).unwrap();
+    std::fs::write(&threads_db, "sqlite\n").unwrap();
+    assert!(readme.is_file(), "the worktree fixture ships a README.md");
+    // 主检出的 target 一并放好：清理绝不能碰到它。
+    let main_target = project.join("yi-agent-rs").join("target");
+    std::fs::create_dir_all(main_target.join("debug")).unwrap();
+    std::fs::write(main_target.join("debug").join("precious"), "keep\n").unwrap();
+
+    let resume_caps = caps(&["resume_append"]);
+    service.merge_request("card-1").unwrap();
+    service
+        .driver_step(&[], &[], None, &resume_caps)
+        .unwrap()
+        .expect("a merge turn");
+    let action_id = crate::merge_attempt::read(&service.state_dir)
+        .unwrap()
+        .expect("the attempt on record")
+        .action_id;
+    service
+        .driver_step(
+            &[facts("thread-1", false, true)],
+            &[DriverResult {
+                action_id,
+                ok: true,
+                thread_id: Some("thread-1".to_string()),
+                error: None,
+                error_code: None,
+            }],
+            Some(1),
+            &resume_caps,
+        )
+        .unwrap();
+    // 模型判定合并成功并落 `done`。
+    service.set_state("card-1", CardState::Done, None).unwrap();
+    // 清理只放门之后才跑：这一拍之前 target 必须还在（工具在跑，不该提前删）。
+    assert!(
+        target.is_dir(),
+        "the build tree must still exist until the merge gate is released"
+    );
+
+    // 匹配会话明确 idle → 放门 → 异步清理在后台线程里发生。
+    service
+        .driver_step(&[facts("thread-1", true, true)], &[], None, &resume_caps)
+        .unwrap();
+    assert!(
+        wait_until(|| !target.exists()),
+        "the card's yi-agent-rs/target must be deleted asynchronously after the done gate release"
+    );
+    assert!(readme.is_file(), "source files must survive the cleanup");
+    assert!(
+        threads_db.is_file(),
+        "the thread database must survive the cleanup"
+    );
+    assert!(
+        main_target.join("debug").join("precious").is_file(),
+        "the main checkout's target must survive the cleanup"
+    );
+}

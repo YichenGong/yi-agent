@@ -104,6 +104,74 @@ fn merge_queue_ahead(board: &Board, target: &Card) -> usize {
         .count()
 }
 
+/// 从一张卡解析出**可以安全异步删除**的 `yi-agent-rs/target`（spec §3.4）。
+///
+/// 纯函数：不落盘、不删任何东西，任何一条不满足就回 `None`。判据缺一不可：
+/// 1. 只有 `done` 的**实现卡**才回收（合并卡从不拥有编译产物；其余状态说明
+///    会话可能还在写这棵树）；
+/// 2. `workdir` 的规范路径必须**严格**落在 `<project>/.worktrees/kanban` 之下
+///    （kanban 根自己与主仓库根都不算某张卡的开发树）；
+/// 3. `yi-agent-rs/target` 必须是真实目录（`symlink_metadata` 检查，符号链接一律
+///    拒绝——跟着符号链接删就等于删它指向的那棵树），规范路径仍须落在 worktree
+///    之内（挡住中间目录 `yi-agent-rs` 被换成逃逸符号链接），且不等于主检出的
+///    `yi-agent-rs/target`。
+pub(super) fn resolve_safe_card_target_dir(project_root: &Path, card: &Card) -> Option<PathBuf> {
+    if card.state != CardState::Done || card.kind != CardKind::Implementation {
+        return None;
+    }
+    let workdir = card.workdir.as_ref()?;
+    let kanban_root = std::fs::canonicalize(project_root.join(".worktrees").join("kanban")).ok()?;
+    let project_canon = std::fs::canonicalize(project_root).ok()?;
+    let workdir_canon = std::fs::canonicalize(workdir).ok()?;
+
+    if workdir_canon == kanban_root
+        || workdir_canon == project_canon
+        || !workdir_canon.starts_with(&kanban_root)
+    {
+        return None;
+    }
+
+    let target = workdir_canon.join("yi-agent-rs").join("target");
+    let meta = std::fs::symlink_metadata(&target).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+
+    let target_canon = std::fs::canonicalize(&target).ok()?;
+    if !target_canon.starts_with(&workdir_canon) {
+        return None;
+    }
+    if let Ok(main_target_canon) =
+        std::fs::canonicalize(project_root.join("yi-agent-rs").join("target"))
+        && target_canon == main_target_canon
+    {
+        return None;
+    }
+
+    Some(target_canon)
+}
+
+/// 在一条**独立的后台线程**里删掉已经校验过的卡片 `target`。
+///
+/// 永不阻塞这一拍，也不把错误抛给调用方：spawn 失败直接忽略（最坏就是没清），
+/// 删除失败只记一行日志。`NotFound` 是并发清理下的正常结局，不算失败。
+/// 目标目录已由 [`resolve_safe_card_target_dir`] 钉死为 worktree 内的
+/// `yi-agent-rs/target`，因此不会碰到源码或 `.yi-agent/threads/threads.db`。
+pub(super) fn spawn_card_target_cleanup(target_dir: PathBuf) {
+    let _ = std::thread::Builder::new()
+        .name("kanban-target-cleanup".to_string())
+        .spawn(move || {
+            if let Err(err) = std::fs::remove_dir_all(&target_dir)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!(
+                    "kanban: async cleanup failed for {}: {err}",
+                    target_dir.display()
+                );
+            }
+        });
+}
+
 /// 一张排队合并卡这一拍该怎么处置（`promote_merge_queue` 的分派结果）。
 #[derive(Debug, Clone)]
 enum MergeBinding {
@@ -1626,6 +1694,10 @@ impl BoardService {
         journal.clear_holder_if_card_matches(card_id);
         drop(gate);
         drop(leases);
+        // 锁全部放掉之后才回收编译产物：一张 `done` 卡的合并树这时才算真正收尾。
+        if final_state == Some(CardState::Done) {
+            self.cleanup_done_card_target(card_id);
+        }
         Ok(MergeRecoverOutcome {
             card_id: card_id.to_string(),
             action_id: action_id.to_string(),
@@ -1833,9 +1905,33 @@ impl BoardService {
                 }) {
                     eprintln!("yi-agent kanban: {error}");
                 }
+                // 门已经放掉（`release_if_matches` 在锁外 drop 了 gate/lease）：
+                // 这才轮到回收这张卡的编译产物，绝不能在放门之前动手。
+                self.cleanup_done_card_target(&record.card_id);
             }
             Ok(false) => {}
             Err(error) => eprintln!("yi-agent kanban: {error}"),
+        }
+    }
+
+    /// 放门之后，回收一张 `done` 卡开发树里的 `yi-agent-rs/target`（spec §3.4）。
+    ///
+    /// 只负责「读卡 → 校验 → 起后台线程」：安全判据全在
+    /// [`resolve_safe_card_target_dir`] 里，读盘或校验失败一律只是不清——
+    /// 回收是尽力而为的卫生工作，绝不能反过来让放门/恢复失败。
+    fn cleanup_done_card_target(&self, card_id: &str) {
+        let board = match persist::load_board_strict(&self.state_dir.join("board.json")) {
+            Ok(board) => board,
+            Err(error) => {
+                eprintln!("yi-agent kanban: {error}");
+                return;
+            }
+        };
+        let Some(card) = board.get(&CardId::new(card_id)) else {
+            return;
+        };
+        if let Some(target) = resolve_safe_card_target_dir(&self.project_root, card) {
+            spawn_card_target_cleanup(target);
         }
     }
 
