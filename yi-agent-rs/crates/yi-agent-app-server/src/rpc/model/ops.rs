@@ -259,8 +259,6 @@ fn entry_view(entry: &ModelEntry) -> Value {
     serde_json::to_value(ModelEntryView::from(entry)).unwrap_or(Value::Null)
 }
 
-/// `model/upsert`：全量校验 → 改内存 → 落盘。校验失败直接 `Err`，
-/// 一个字节都不写（调用方在 `save_catalog_to` 之前就返回）。
 /// `openai_chatgpt` 在 `chatgpt_subscription_oauth` 开关关闭（或 release 构建）时
 /// 的统一错误：点名开关名——用户要能看懂是「哪个开关没开」。
 ///
@@ -271,6 +269,8 @@ pub fn chatgpt_disabled_error() -> RpcError {
     )
 }
 
+/// `model/upsert`：全量校验 → 改内存 → 落盘。校验失败直接 `Err`，
+/// 一个字节都不写（调用方在 `save_catalog_to` 之前就返回）。
 fn upsert(path: &Path, params: &Value, chatgpt: ChatgptAccess) -> Result<Value, RpcError> {
     let name = string_field(params, "name").unwrap_or_default();
     if name.trim().is_empty() {

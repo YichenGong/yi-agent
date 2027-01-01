@@ -24,7 +24,8 @@ pub(crate) async fn handle(
     req: &RequestEnvelope,
     id: RequestId,
 ) -> anyhow::Result<Flow> {
-    // ChatGPT 订阅的实验开关：本域只有 `openai_chatgpt` 的写入受它门控。
+    // ChatGPT 订阅的实验开关：本域里 `openai_chatgpt` 的写入（`model/upsert`）与
+    // `model/test` 的订阅分支受它门控。
     // 每请求现读（与其余闸门同理由：用户拨开关后不该要求重启 sidecar）。
     let chatgpt = ops::ChatgptAccess {
         gate_enabled: crate::feature_gates::is_enabled(Some(state.chatgpt_subscription_oauth_gate)),
