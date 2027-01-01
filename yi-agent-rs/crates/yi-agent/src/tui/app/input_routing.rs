@@ -12,6 +12,7 @@
 //! state. The `TuiApp` methods of the same name forward to them.
 
 use super::*;
+use yi_agent_tools::shell::bash::{DEFAULT_TIMEOUT, MAX_TIMEOUT, MIN_TIMEOUT};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum KeyOutcome {
@@ -1069,11 +1070,18 @@ pub(super) fn route_event(
             statusbar.on_tool_call_phase();
             if name == "bash" {
                 let cmd = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
-                let exp = input
-                    .get("expected_timeout_sec")
+                // `timeout` is bash's foreground wait budget in seconds: when
+                // it elapses the command moves to the background (unless the
+                // call asked for `kill_on_timeout`). Resolve and clamp it
+                // exactly like `BashTool` does so the popup shows the budget
+                // the tool actually applied. Legacy `expected_timeout_sec`
+                // arguments are ignored, same as on the tool side.
+                let wait = input
+                    .get("timeout")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(120) as u32;
-                registry.on_tool_call(id, name, cmd, exp);
+                    .unwrap_or(DEFAULT_TIMEOUT)
+                    .clamp(MIN_TIMEOUT, MAX_TIMEOUT);
+                registry.on_tool_call(id, name, cmd, wait);
             }
         }
         AgentEvent::ToolOutputDelta { id, stream, text } => {

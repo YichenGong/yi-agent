@@ -324,11 +324,11 @@ fn test_route_event_full_flow() {
         &AgentEvent::ToolCall {
             id: "t1".into(),
             name: "bash".into(),
-            input: serde_json::json!({"command":"echo hi","expected_timeout_sec":30}),
+            input: serde_json::json!({"command":"echo hi","timeout":30}),
         },
     );
     assert_eq!(registry.running_count(), 1);
-    assert_eq!(registry.get("t1").unwrap().expected_timeout_sec, 30);
+    assert_eq!(registry.get("t1").unwrap().timeout_sec, 30);
 
     // OutputDelta appends to the registry.
     route_event(
@@ -378,6 +378,56 @@ fn test_route_event_full_flow() {
     );
     sb.tick();
     assert!(sb.display_input_tokens() > 0);
+}
+
+/// The bash wait budget is read from the `timeout` input key and clamped to
+/// the same range `BashTool` enforces, so the popup shows the budget the tool
+/// actually applied. Legacy `expected_timeout_sec` arguments (ignored by
+/// serde on the tool side) fall back to the default budget.
+#[test]
+fn test_route_event_bash_wait_budget_comes_from_the_timeout_key() {
+    use yi_agent_tools::shell::bash::{DEFAULT_TIMEOUT, MAX_TIMEOUT, MIN_TIMEOUT};
+
+    let mut registry = RunningTaskRegistry::new();
+    let mut sb = StatusBarState::default();
+    let mut cost = CostTracker::default();
+    let cases = [
+        (
+            serde_json::json!({"command": "echo hi", "timeout": 30}),
+            30u64,
+        ),
+        (
+            serde_json::json!({"command": "echo hi", "expected_timeout_sec": 30}),
+            DEFAULT_TIMEOUT,
+        ),
+        (serde_json::json!({"command": "echo hi"}), DEFAULT_TIMEOUT),
+        (
+            serde_json::json!({"command": "echo hi", "timeout": 0}),
+            MIN_TIMEOUT,
+        ),
+        (
+            serde_json::json!({"command": "echo hi", "timeout": MAX_TIMEOUT + 1}),
+            MAX_TIMEOUT,
+        ),
+    ];
+    for (i, (input, expected)) in cases.into_iter().enumerate() {
+        let id = format!("t{i}");
+        route_event(
+            &mut registry,
+            &mut sb,
+            &mut cost,
+            &AgentEvent::ToolCall {
+                id: id.clone(),
+                name: "bash".into(),
+                input,
+            },
+        );
+        assert_eq!(
+            registry.get(&id).unwrap().timeout_sec,
+            expected,
+            "case {i} should resolve to {expected}s"
+        );
+    }
 }
 
 #[test]
@@ -953,7 +1003,7 @@ fn test_route_event_tracks_only_bash_tool_calls() {
         &AgentEvent::ToolCall {
             id: "bash".into(),
             name: "bash".into(),
-            input: serde_json::json!({"command": "echo hi", "expected_timeout_sec": 30}),
+            input: serde_json::json!({"command": "echo hi", "timeout": 30}),
         },
     );
     assert_eq!(registry.list().len(), 1);
@@ -971,7 +1021,7 @@ fn test_route_event_tool_timeout() {
         &AgentEvent::ToolCall {
             id: "t".into(),
             name: "bash".into(),
-            input: serde_json::json!({"command":"sleep 10","expected_timeout_sec":1}),
+            input: serde_json::json!({"command":"sleep 10","timeout":1}),
         },
     );
     route_event(
@@ -1030,7 +1080,7 @@ fn test_route_event_done_aborts_running_tasks() {
         &AgentEvent::ToolCall {
             id: "t1".into(),
             name: "bash".into(),
-            input: serde_json::json!({"command":"echo hi","expected_timeout_sec":30}),
+            input: serde_json::json!({"command":"echo hi","timeout":30}),
         },
     );
     // Simulate elapsed time so we can verify the timer freezes.
@@ -1078,7 +1128,7 @@ fn test_route_event_cancelled_aborts_running_tasks() {
         &AgentEvent::ToolCall {
             id: "t1".into(),
             name: "bash".into(),
-            input: serde_json::json!({"command":"sleep 10","expected_timeout_sec":30}),
+            input: serde_json::json!({"command":"sleep 10","timeout":30}),
         },
     );
     route_event(
@@ -1109,7 +1159,7 @@ fn test_route_event_error_aborts_running_tasks() {
         &AgentEvent::ToolCall {
             id: "t1".into(),
             name: "bash".into(),
-            input: serde_json::json!({"command":"sleep 10","expected_timeout_sec":30}),
+            input: serde_json::json!({"command":"sleep 10","timeout":30}),
         },
     );
     route_event(
@@ -1138,7 +1188,7 @@ fn test_route_event_done_does_not_modify_finalized_tasks() {
         &AgentEvent::ToolCall {
             id: "done_task".into(),
             name: "bash".into(),
-            input: serde_json::json!({"command":"echo hi","expected_timeout_sec":30}),
+            input: serde_json::json!({"command":"echo hi","timeout":30}),
         },
     );
     route_event(
@@ -1159,7 +1209,7 @@ fn test_route_event_done_does_not_modify_finalized_tasks() {
         &AgentEvent::ToolCall {
             id: "stuck_task".into(),
             name: "bash".into(),
-            input: serde_json::json!({"command":"sleep 99","expected_timeout_sec":30}),
+            input: serde_json::json!({"command":"sleep 99","timeout":30}),
         },
     );
     route_event(
@@ -1304,7 +1354,7 @@ fn test_decode_display_resets_when_bash_starts_not_when_it_times_out() {
         &AgentEvent::ToolCall {
             id: "t1".into(),
             name: "bash".into(),
-            input: serde_json::json!({"command":"sleep 999","expected_timeout_sec":5}),
+            input: serde_json::json!({"command":"sleep 999","timeout":5}),
         },
     );
 
@@ -4825,7 +4875,7 @@ fn paste_is_ignored_while_runtime_popup_is_active() {
 #[test]
 fn bash_panel_kill_sends_the_tool_call_id_to_the_driver() {
     let mut registry = RunningTaskRegistry::new();
-    registry.on_tool_call("call_1", "bash", "sleep 300", 120);
+    registry.on_tool_call("call_1", "bash", "sleep 300", 60);
     let mut popup = RuntimePopup::Bash(BashPopup::Detail(DetailPopup::new("call_1".into())));
     let (kill_tx, mut kill_rx) = tokio::sync::mpsc::channel::<String>(8);
 
@@ -4864,7 +4914,7 @@ fn bash_popup_detail_up_from_follow_moves_one_line_above_bottom() {
     const VIEWPORT: u16 = 10;
     const WIDTH: u16 = 60;
     let mut registry = RunningTaskRegistry::new();
-    registry.on_tool_call("call_1", "bash", "echo hi", 120);
+    registry.on_tool_call("call_1", "bash", "echo hi", 60);
     let stdout: String = (0..40).map(|i| format!("stdout-line-{i:02}\n")).collect();
     registry.on_output_delta("call_1", OutputStream::Stdout, &stdout);
     let total = crate::tui::bash_popup::detail_line_count(registry.get("call_1").unwrap(), WIDTH);
@@ -4902,7 +4952,7 @@ fn bash_popup_detail_down_is_bounded_by_max_scroll_and_relocks_at_bottom() {
     const VIEWPORT: u16 = 10;
     const WIDTH: u16 = 60;
     let mut registry = RunningTaskRegistry::new();
-    registry.on_tool_call("call_1", "bash", "echo hi", 120);
+    registry.on_tool_call("call_1", "bash", "echo hi", 60);
     let stdout: String = (0..40).map(|i| format!("stdout-line-{i:02}\n")).collect();
     registry.on_output_delta("call_1", OutputStream::Stdout, &stdout);
     let total = crate::tui::bash_popup::detail_line_count(registry.get("call_1").unwrap(), WIDTH);
@@ -4951,7 +5001,7 @@ fn bash_popup_detail_down_is_bounded_by_max_scroll_and_relocks_at_bottom() {
 #[test]
 fn bash_panel_kill_cancel_does_not_send_a_request() {
     let mut registry = RunningTaskRegistry::new();
-    registry.on_tool_call("call_1", "bash", "sleep 300", 120);
+    registry.on_tool_call("call_1", "bash", "sleep 300", 60);
     let (kill_tx, mut kill_rx) = tokio::sync::mpsc::channel::<String>(8);
     let mut bash_popup = BashPopup::ConfirmKill(ConfirmKill {
         task_id: "call_1".into(),

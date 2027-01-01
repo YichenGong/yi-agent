@@ -6,7 +6,7 @@
 use crate::tui::state::{RunningTaskRegistry, TaskState, TaskStatus};
 use crate::tui::theme::TuiTheme;
 use ratatui::layout::{Alignment, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Paragraph};
 
@@ -258,18 +258,13 @@ fn detail_lines_with(task: &TaskState, width: u16, theme: TuiTheme) -> Vec<Line<
         TaskStatus::Timeout => "timeout",
         TaskStatus::Aborted => "aborted",
     };
+    // `timeout_sec` is the foreground wait budget: on expiry the command is
+    // moved to the background, so there is no "exceeds expected" warning.
     let header = format!(
-        " bash {} {} {:.1}s (expected {}s)",
-        sym, status_word, secs, task.expected_timeout_sec
+        " bash {} {} {:.1}s (wait {}s)",
+        sym, status_word, secs, task.timeout_sec
     );
     lines.push(Line::styled(header, Style::new().fg(color)));
-
-    if task.exceeds_expected() {
-        lines.push(Line::styled(
-            " ! exceeds expected timeout",
-            Style::new().fg(theme.danger).add_modifier(Modifier::BOLD),
-        ));
-    }
 
     lines.extend(wrap_text(&task.command, width, " $ ", "   "));
     lines.push(Line::raw(""));
@@ -389,7 +384,7 @@ mod tests {
     #[test]
     fn test_render_list_popup_shows_status_symbol() {
         let mut tasks = RunningTaskRegistry::new();
-        tasks.on_tool_call("t1", "bash", "ls -la", 120);
+        tasks.on_tool_call("t1", "bash", "ls -la", 60);
         std::thread::sleep(Duration::from_millis(50));
         tasks.on_exit("t1", Some(0));
         let p = ListPopup::new(vec!["t1".into()]);
@@ -410,7 +405,7 @@ mod tests {
     #[test]
     fn detail_popup_paints_the_theme_raised_surface() {
         let mut tasks = RunningTaskRegistry::new();
-        tasks.on_tool_call("t1", "bash", "echo hello", 120);
+        tasks.on_tool_call("t1", "bash", "echo hello", 60);
         tasks.on_exit("t1", Some(0));
         let task = tasks.get("t1").unwrap();
         let popup = DetailPopup::new("t1".into());
@@ -427,7 +422,7 @@ mod tests {
     #[test]
     fn list_popup_selected_row_uses_the_theme_selection() {
         let mut tasks = RunningTaskRegistry::new();
-        tasks.on_tool_call("t1", "bash", "echo hello", 120);
+        tasks.on_tool_call("t1", "bash", "echo hello", 60);
         let p = ListPopup::new(vec!["t1".into(), "t2".into()]);
         let area = Rect::new(0, 0, 60, 6);
         let mut buf = Buffer::empty(area);
@@ -446,7 +441,7 @@ mod tests {
     #[test]
     fn test_render_detail_popup_smoke() {
         let mut tasks = RunningTaskRegistry::new();
-        tasks.on_tool_call("t1", "bash", "echo hello", 120);
+        tasks.on_tool_call("t1", "bash", "echo hello", 60);
         tasks.on_output_delta("t1", yi_agent_core::OutputStream::Stdout, "hello\n");
         tasks.on_exit("t1", Some(0));
         let d = DetailPopup::new("t1".into());
@@ -461,7 +456,7 @@ mod tests {
             "t1",
             "bash",
             "printf 'command content must remain fully visible 一二三四五六七'",
-            120,
+            60,
         );
         tasks.on_output_delta(
             "t1",
@@ -512,7 +507,7 @@ mod tests {
 
     fn task_with_stdout(lines: usize) -> RunningTaskRegistry {
         let mut tasks = RunningTaskRegistry::new();
-        tasks.on_tool_call("t1", "bash", "echo hi", 120);
+        tasks.on_tool_call("t1", "bash", "echo hi", 60);
         let stdout: String = (0..lines)
             .map(|i| format!("stdout-line-{i:02}\n"))
             .collect();
@@ -573,7 +568,7 @@ mod tests {
         let mut tasks = RunningTaskRegistry::new();
         let ids: Vec<String> = (1..=10).map(|i| format!("t{i}")).collect();
         for (i, id) in ids.iter().enumerate() {
-            tasks.on_tool_call(id, "bash", &format!("cmd-{:02}", i + 1), 120);
+            tasks.on_tool_call(id, "bash", &format!("cmd-{:02}", i + 1), 60);
         }
         let mut popup = ListPopup::new(ids);
         popup.selected = 9;
@@ -600,7 +595,7 @@ mod tests {
     #[test]
     fn bash_popup_list_title_and_detail_footer_hint_tab() {
         let mut tasks = RunningTaskRegistry::new();
-        tasks.on_tool_call("t1", "bash", "echo hi", 120);
+        tasks.on_tool_call("t1", "bash", "echo hi", 60);
         tasks.on_exit("t1", Some(0));
 
         let list_area = Rect::new(0, 0, 60, 6);
@@ -634,6 +629,32 @@ mod tests {
         assert!(
             detail_text.contains("Tab"),
             "bash detail footer must hint Tab: {detail_text:?}"
+        );
+    }
+
+    /// The detail header shows the wait budget the bash call was given. The
+    /// old "exceeds expected timeout" warning is gone: exhausting the budget
+    /// moves the command to the background, it does not mean the task is stuck.
+    #[test]
+    fn detail_header_shows_the_bash_wait_budget() {
+        let mut tasks = RunningTaskRegistry::new();
+        tasks.on_tool_call("t1", "bash", "echo hi", 60);
+        let task = tasks.get("t1").unwrap();
+        let area = Rect::new(0, 0, 80, 12);
+        let mut buf = Buffer::empty(area);
+        Widget::render(
+            render_detail_popup_with(&DetailPopup::new("t1".into()), task, area, TuiTheme::DARK),
+            area,
+            &mut buf,
+        );
+        let text = buffer_text(&buf, area);
+        assert!(
+            text.contains("bash ● running") && text.contains("(wait 60s)"),
+            "header must show the wait budget: {text:?}"
+        );
+        assert!(
+            !text.contains("exceeds"),
+            "the removed expected-timeout warning must not render: {text:?}"
         );
     }
 }

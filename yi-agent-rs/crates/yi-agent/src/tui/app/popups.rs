@@ -912,7 +912,7 @@ pub(crate) fn handle_runtime_popup_key_for_test(
     // here would let a regression in the guard pass the tab-switch tests.
     let mut registry = RunningTaskRegistry::new();
     for id in bash_ids {
-        registry.on_tool_call(id, "bash", "true", 120);
+        registry.on_tool_call(id, "bash", "true", 60);
     }
     let outputs = std::collections::HashMap::new();
     let (kill_tx, _kill_rx) = tokio::sync::mpsc::channel::<String>(8);
