@@ -29,21 +29,28 @@ pub struct RemoteTools {
 pub struct RemoteProbe {
     pub target: &'static str,
     pub version_installed: bool,
+    /// 远端 `--version` 第一行里报出的版本号；远端没有可执行文件或输出不可解析时为 `None`。
+    pub reported_version: Option<String>,
     pub tools: RemoteTools,
     pub prev_version: Option<String>,
 }
 
 /// 一次 SSH 往返同时探测远端平台、目标版本是否已安装、可用压缩/同步工具与最近旧版本。
+///
+/// **版本判断不再在远端 shell 里做**：原先的 `grep -Fq <version>` 会把 `0.1.3`
+/// 误判成命中 `0.1.31`、把 `0.1.31-dev` 误判成命中 `0.1.31`。远端只负责吐出
+/// `--version` 的第一行，精确比较交给 [`version_matches`]。
 pub fn probe_command(version: &str) -> String {
     let bin = remote_binary_expr(version);
     let quoted_ver = sh_quote(version);
     format!(
         "echo YI_UNAME=$(uname -sm); \
-         if [ -x \"{bin}\" ] && \"{bin}\" --version 2>/dev/null | grep -Fq {quoted_ver}; then \
-           echo YI_VERSION_OK=1; \
+         if [ -x \"{bin}\" ]; then \
+           V=$(\"{bin}\" --version 2>/dev/null | head -n 1); \
          else \
-           echo YI_VERSION_OK=0; \
+           V=''; \
          fi; \
+         echo \"YI_BIN_VERSION=$V\"; \
          T=''; \
          for c in zstd xz rsync sha256sum shasum; do \
            command -v \"$c\" >/dev/null 2>&1 && T=\"${{T:+$T,}}$c\"; \
@@ -61,9 +68,42 @@ pub fn probe_command(version: &str) -> String {
     )
 }
 
-pub fn parse_probe(output: &str) -> Result<RemoteProbe, String> {
+/// 从 `--version` 第一行里取出裸版本号。
+///
+/// `yi-agent --version` 走 clap 输出 `yi-agent <version>`（如 `yi-agent 0.1.31`
+/// 或 `yi-agent 0.1.31-dev`）；也容忍裸版本（`0.1.31`）与 `v` 前缀（`v0.1.31`，
+/// 仅当 `v` 后面是数字时才剥，免得把 `version` 这类词剥成 `ersion`）。
+pub fn extract_reported_version(line: &str) -> Option<&str> {
+    let mut parts = line.split_whitespace();
+    let first = parts.next()?;
+    let raw = if first == "yi-agent" {
+        parts.next()?
+    } else {
+        first
+    };
+    let trimmed = raw
+        .strip_prefix('v')
+        .filter(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .unwrap_or(raw);
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+/// 精确全等比较：`0.1.3` 不匹配 `0.1.31`，`0.1.31-dev` 也不匹配 `0.1.31`。
+pub fn version_matches(reported_line: &str, expected: &str) -> bool {
+    extract_reported_version(reported_line) == Some(expected)
+}
+
+pub fn parse_probe(output: &str, expected_version: &str) -> Result<RemoteProbe, String> {
     let target = parse_arch(output)?;
-    let version_installed = tagged(output, "YI_VERSION_OK=") == Some("1");
+    // 优先读新标记 `YI_BIN_VERSION=`；旧标记 `YI_VERSION_OK=` 只是过渡兼容
+    // （老版本命令输出或既有单测），此时拿不到 reported_version。
+    let (version_installed, reported_version) = match tagged(output, "YI_BIN_VERSION=") {
+        Some(raw) => (
+            version_matches(raw, expected_version),
+            extract_reported_version(raw).map(str::to_string),
+        ),
+        None => (tagged(output, "YI_VERSION_OK=") == Some("1"), None),
+    };
     let tools_raw = tagged(output, "YI_TOOLS=").unwrap_or("");
     let mut tools = RemoteTools::default();
     for item in tools_raw
@@ -86,6 +126,7 @@ pub fn parse_probe(output: &str) -> Result<RemoteProbe, String> {
     Ok(RemoteProbe {
         target,
         version_installed,
+        reported_version,
         tools,
         prev_version,
     })
@@ -168,7 +209,7 @@ YI_VERSION_OK=0
 YI_TOOLS=zstd,rsync,sha256sum
 YI_PREV_VER=0.1.29
 ";
-        let probed = parse_probe(out).unwrap();
+        let probed = parse_probe(out, "0.1.30").unwrap();
         assert_eq!(probed.target, "x86_64-unknown-linux-gnu");
         assert!(!probed.version_installed);
         assert!(probed.tools.zstd);
@@ -181,7 +222,7 @@ YI_PREV_VER=0.1.29
     #[test]
     fn parse_probe_handles_installed_version_and_empty_optional_fields() {
         let out = "YI_UNAME=Darwin arm64\nYI_VERSION_OK=1\nYI_TOOLS=shasum\nYI_PREV_VER=\n";
-        let probed = parse_probe(out).unwrap();
+        let probed = parse_probe(out, "0.1.30").unwrap();
         assert_eq!(probed.target, "aarch64-apple-darwin");
         assert!(probed.version_installed);
         assert_eq!(probed.tools.sha256, Some(Sha256Tool::Shasum));
@@ -193,9 +234,48 @@ YI_PREV_VER=0.1.29
         let cmd = probe_command("0.1.30");
         assert!(!cmd.contains('\n'), "{cmd}");
         assert!(cmd.contains("YI_UNAME="), "{cmd}");
-        assert!(cmd.contains("YI_VERSION_OK="), "{cmd}");
+        assert!(cmd.contains("YI_BIN_VERSION="), "{cmd}");
         assert!(cmd.contains("YI_TOOLS="), "{cmd}");
         assert!(cmd.contains("YI_PREV_VER="), "{cmd}");
         assert!(cmd.contains("0.1.30"), "{cmd}");
+    }
+
+    #[test]
+    fn extract_reported_version_handles_clap_and_bare_formats() {
+        assert_eq!(extract_reported_version("yi-agent 0.1.31"), Some("0.1.31"));
+        assert_eq!(
+            extract_reported_version("yi-agent 0.1.31-dev"),
+            Some("0.1.31-dev")
+        );
+        assert_eq!(extract_reported_version("v0.1.31"), Some("0.1.31"));
+        assert_eq!(extract_reported_version("0.1.31"), Some("0.1.31"));
+        assert_eq!(extract_reported_version("   "), None);
+    }
+
+    #[test]
+    fn version_matches_rejects_prefix_and_prerelease_skew() {
+        assert!(version_matches("yi-agent 0.1.31", "0.1.31"));
+        assert!(!version_matches("yi-agent 0.1.31", "0.1.3"));
+        assert!(!version_matches("yi-agent 0.1.31-dev", "0.1.31"));
+        assert!(!version_matches("", "0.1.31"));
+    }
+
+    #[test]
+    fn parse_probe_checks_exact_reported_version() {
+        let exact =
+            "YI_UNAME=Linux x86_64\nYI_BIN_VERSION=yi-agent 0.1.31\nYI_TOOLS=zstd\nYI_PREV_VER=\n";
+        let probed = parse_probe(exact, "0.1.31").unwrap();
+        assert!(probed.version_installed);
+        assert_eq!(probed.reported_version.as_deref(), Some("0.1.31"));
+
+        let dev = "YI_UNAME=Linux x86_64\nYI_BIN_VERSION=yi-agent 0.1.31-dev\nYI_TOOLS=zstd\nYI_PREV_VER=\n";
+        let probed_dev = parse_probe(dev, "0.1.31").unwrap();
+        assert!(!probed_dev.version_installed);
+        assert_eq!(probed_dev.reported_version.as_deref(), Some("0.1.31-dev"));
+
+        let prefix =
+            "YI_UNAME=Linux x86_64\nYI_BIN_VERSION=yi-agent 0.1.31\nYI_TOOLS=\nYI_PREV_VER=\n";
+        let probed_prefix = parse_probe(prefix, "0.1.3").unwrap();
+        assert!(!probed_prefix.version_installed);
     }
 }

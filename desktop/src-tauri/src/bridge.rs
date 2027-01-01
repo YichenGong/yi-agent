@@ -1799,7 +1799,7 @@ fn ensure_installed(
         (output, Ok(None))
     };
 
-    let probe = parse_probe(&output)?;
+    let probe = parse_probe(&output, version)?;
     let target = probe.target;
 
     if let Some(configured) = &server.remote_arch {
