@@ -9,6 +9,37 @@ use crate::config::RuntimeConfig;
 
 /// 根据配置构造 LLM provider。
 pub fn build_provider(cfg: &RuntimeConfig) -> Result<Arc<dyn yi_agent_core::Provider>> {
+    build_provider_with_flag(
+        cfg,
+        yi_agent_flags::is_enabled(yi_agent_flags::registry::CHATGPT_SUBSCRIPTION_OAUTH_FLAG),
+    )
+}
+
+/// 同 [`build_provider`]，但实验开关由调用方给定。
+///
+/// 开关读取收在这一层，装配逻辑本身因此可以在两条分支上被确定性测试，
+/// 不必读写真实的功能开关文件。
+fn build_provider_with_flag(
+    cfg: &RuntimeConfig,
+    chatgpt_oauth_enabled: bool,
+) -> Result<Arc<dyn yi_agent_core::Provider>> {
+    // 实例目录只在真正需要它的分支里解析（`resolve_instance_home` 以闭包形式
+    // 传入，不在这里先求值）：开关关闭时用户该看到的是「去开开关」，
+    // 而不是「配 YI_AGENT_HOME」。
+    build_provider_with_flag_and_home(cfg, chatgpt_oauth_enabled, || {
+        crate::chatgpt_oauth::resolve_instance_home()
+    })
+}
+
+/// 装配主体：开关与「实例目录解析」都可注入。
+///
+/// 测试注入自己的解析器（临时目录 / 故意失败），因此既不依赖 `YI_AGENT_HOME`，
+/// 也不需要在并行测试里改进程环境变量。
+fn build_provider_with_flag_and_home(
+    cfg: &RuntimeConfig,
+    chatgpt_oauth_enabled: bool,
+    resolve_home: impl FnOnce() -> Result<PathBuf>,
+) -> Result<Arc<dyn yi_agent_core::Provider>> {
     // 模型名是唯一没有客观默认值的字段。放空串过去只会在第一次请求时变成
     // 一个难懂的 404/400，而且子 agent 会继承同一个空串——不如在这里就
     // 说清楚"还没配置"，让调用方把用户导向设置/引导。
@@ -38,8 +69,31 @@ pub fn build_provider(cfg: &RuntimeConfig) -> Result<Arc<dyn yi_agent_core::Prov
                 ..Default::default()
             },
         )?)),
+        // ChatGPT 订阅（OAuth）：凭证来自 `<实例目录>/chatgpt-oauth.json`，
+        // `cfg.api_key` 不参与，因此这里不读它。
+        "openai_chatgpt" => {
+            if !chatgpt_oauth_enabled {
+                anyhow::bail!(
+                    "ChatGPT 订阅实验功能未开启：请在实验功能设置中开启 chatgpt_subscription_oauth"
+                );
+            }
+            let home = resolve_home()?;
+            // 进程内共享的 token manager：同一实例目录下的所有 provider 共用一个
+            // 刷新闸门，避免并发刷新把彼此的新令牌作废（详见 chatgpt_oauth 模块）。
+            // 构造本身不读盘、不联网；凭证在第一次请求时读取。
+            let token_provider = crate::chatgpt_oauth::shared_token_manager(&home);
+            Ok(Arc::new(yi_agent_llm::ChatgptProvider::new(
+                yi_agent_llm::ChatgptProviderOpts {
+                    // 空 `api_url` = 用 provider 默认地址（`None`）。
+                    base_url: (!cfg.api_url.is_empty()).then(|| cfg.api_url.clone()),
+                    token_provider,
+                    reasoning_effort: cfg.reasoning_effort.clone(),
+                    ..Default::default()
+                },
+            )?))
+        }
         other => anyhow::bail!(
-            "unknown provider '{}': expected 'anthropic' or 'openai'",
+            "unknown provider '{}': expected 'anthropic', 'openai' or 'openai_chatgpt'",
             other
         ),
     }
@@ -1544,6 +1598,83 @@ mod tests {
             cfg.provider = name.into();
             assert!(build_provider(&cfg).is_ok(), "provider {name} should build");
         }
+    }
+
+    /// 实验功能关闭时 `openai_chatgpt` 必须被挡在装配期，错误文案要能指向那个开关
+    /// ——否则用户只看到「provider 不支持」，不知道去哪打开。
+    #[test]
+    fn build_provider_rejects_openai_chatgpt_when_flag_disabled() {
+        let mut cfg = sample_config();
+        cfg.provider = "openai_chatgpt".into();
+        cfg.model = "gpt-5.3-codex".into();
+        // `Arc<dyn Provider>` 不是 Debug，不能用 unwrap_err()（同 unknown_name 那条）。
+        let err = match build_provider_with_flag(&cfg, false) {
+            Ok(_) => panic!("openai_chatgpt must not build while the flag is off"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("chatgpt_subscription_oauth"), "got {err}");
+    }
+
+    /// 开关关闭时先报「开关未开启」：实例目录解析器**一次都不该被调用**（否则
+    /// 用户会在「去开开关」和「配 YI_AGENT_HOME」之间拿到错误的提示）。
+    #[test]
+    fn build_provider_reports_the_flag_before_the_instance_home() {
+        let mut cfg = sample_config();
+        cfg.provider = "openai_chatgpt".into();
+        cfg.model = "gpt-5.3-codex".into();
+        let err = match build_provider_with_flag_and_home(&cfg, false, || {
+            panic!("the instance home must not be resolved while the flag is off")
+        }) {
+            Ok(_) => panic!("openai_chatgpt must not build while the flag is off"),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            err.contains("chatgpt_subscription_oauth"),
+            "the flag gate must come first, got {err}"
+        );
+    }
+
+    /// 开关开启时 `openai_chatgpt` 真正装配出 provider。
+    ///
+    /// 实例目录解析走可注入参数，测试既不依赖 `YI_AGENT_HOME`，也不在并行测试里
+    /// 改进程环境变量。构造 provider 不做任何网络 IO，也不写凭证文件（那要等用户
+    /// 登录）。
+    #[test]
+    fn build_provider_builds_openai_chatgpt_when_flag_enabled() {
+        let home = tempfile::TempDir::new().unwrap();
+        let mut cfg = sample_config();
+        cfg.provider = "openai_chatgpt".into();
+        cfg.model = "gpt-5.3-codex".into();
+        // ChatGPT 订阅不使用 API Key；空 api_url = 用 provider 默认地址。
+        cfg.api_key = String::new();
+        cfg.api_url = String::new();
+        let provider =
+            build_provider_with_flag_and_home(&cfg, true, || Ok(home.path().to_path_buf()))
+                .expect("openai_chatgpt must build while the flag is on");
+        assert!(
+            !home.path().join("chatgpt-oauth.json").exists(),
+            "constructing the provider must not create (or touch) the credentials file"
+        );
+        // 返回的确实是可用的 `Arc<dyn Provider>`：句柄至少被本变量持有。
+        assert!(Arc::strong_count(&provider) >= 1);
+    }
+
+    /// 开关开着但定位不到实例目录：凭证无处可读，装配期就把解析器的错误原样报出。
+    #[test]
+    fn build_provider_propagates_an_unresolved_instance_home() {
+        let mut cfg = sample_config();
+        cfg.provider = "openai_chatgpt".into();
+        cfg.model = "gpt-5.3-codex".into();
+        let err = match build_provider_with_flag_and_home(&cfg, true, || {
+            anyhow::bail!("无法定位 yi-agent 实例目录：请设置 YI_AGENT_HOME 或 HOME 环境变量")
+        }) {
+            Ok(_) => panic!("without an instance home the credentials path is unknown"),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            err.contains("YI_AGENT_HOME"),
+            "the error must say how to fix the home location, got {err}"
+        );
     }
 
     #[test]
