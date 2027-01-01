@@ -11,12 +11,46 @@ use yi_agent_core::{OutputStream, Tool, ToolEvent, ToolMetadata, ToolResult, Too
 
 use crate::context::ToolsContext;
 use crate::error::ToolsError;
+use crate::process::manager::{
+    DEFAULT_STREAM_CAP_BYTES, OnExitPolicy, ProcessAdoptRequest, local_group_drained,
+};
 use crate::process_group::WinJobHandle;
 use crate::sandbox::{SandboxMode, SandboxPolicy};
 use crate::shell::blocklist::is_blocked;
 
-const DEFAULT_TIMEOUT: u64 = 120;
+/// Default foreground wait budget, in seconds.
+///
+/// When the budget expires a still-running command is moved to background
+/// management (`ProcessManager`) instead of being killed, unless the caller
+/// set `kill_on_timeout`.
+pub const DEFAULT_TIMEOUT: u64 = 60;
+/// Smallest accepted foreground wait budget (seconds).
+pub const MIN_TIMEOUT: u64 = 1;
+/// Largest accepted foreground wait budget (seconds).
+pub const MAX_TIMEOUT: u64 = 600;
+/// Upper bound on waiting for the stdout/stderr reader tasks to reach EOF
+/// after the child is gone (an orphaned grandchild may hold the pipe open).
+const READER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Grace period between a group-wide `SIGTERM` and the `SIGKILL` escalation.
+#[cfg(not(windows))]
+const KILL_GRACE: Duration = Duration::from_secs(3);
+/// Upper bound on waiting for the process group to disappear after `SIGKILL`.
+const KILL_REAP_WAIT: Duration = Duration::from_secs(2);
 const MAX_OUTPUT_BYTES: usize = 100 * 1024; // 100KB
+
+/// Environment variables injected so a command never blocks on an interactive
+/// prompt (pager, git credential prompt, apt/debconf, pip, cargo progress).
+///
+/// Only injected when neither the host environment nor the session env already
+/// sets the variable, so an explicit session/tooling choice always wins.
+const DEFAULT_NON_INTERACTIVE_ENV: &[(&str, &str)] = &[
+    ("PAGER", "cat"),
+    ("GIT_PAGER", "cat"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("DEBIAN_FRONTEND", "noninteractive"),
+    ("PIP_NO_INPUT", "1"),
+    ("CARGO_TERM_PROGRESS_WHEN", "never"),
+];
 
 /// Streaming UTF-8 decoder that retains up to three trailing bytes of an
 /// incomplete multi-byte character across chunks.
@@ -166,6 +200,14 @@ impl ProcessGroupGuard {
     fn disarm(&mut self) {
         self.armed = false;
     }
+
+    /// Move the Windows Job Object out of the guard, so it can be handed to
+    /// `ProcessManager::adopt` with the child it owns. Always `None` on Unix
+    /// (which has no job objects; only the handoff path calls this).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn take_job(&mut self) -> Option<WinJobHandle> {
+        self.job.take()
+    }
 }
 
 impl Drop for ProcessGroupGuard {
@@ -188,40 +230,90 @@ impl Drop for ProcessGroupGuard {
 /// 正常路径上 `reader_wait` 先等它们收尾（读到 EOF 自然退出）；只有被孤儿子孙
 /// 攥住写端、`reader_wait` 超时，或整个 future 被取消时，Drop 里的 `abort`
 /// 才是唯一的回收手段。
-struct ReaderAbortGuard(tokio::task::AbortHandle, tokio::task::AbortHandle);
+///
+/// 进程连同 reader 一起移交给 `ProcessManager`（自动转后台）时 `disarm()`：
+/// 此时 reader 的生命周期归 manager 管，abort 它们会切断后台输出。
+struct ReaderAbortGuard {
+    stdout: tokio::task::AbortHandle,
+    stderr: tokio::task::AbortHandle,
+    armed: bool,
+}
+
+impl ReaderAbortGuard {
+    fn new(stdout: tokio::task::AbortHandle, stderr: tokio::task::AbortHandle) -> Self {
+        Self {
+            stdout,
+            stderr,
+            armed: true,
+        }
+    }
+
+    /// 已把两个 reader 任务交给 `ProcessManager`，Drop 不再 abort。
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
 
 impl Drop for ReaderAbortGuard {
     fn drop(&mut self) {
-        self.0.abort();
-        self.1.abort();
+        if !self.armed {
+            return;
+        }
+        self.stdout.abort();
+        self.stderr.abort();
     }
 }
 
 pub struct BashTool {
     ctx: Arc<ToolsContext>,
     sandbox: SandboxPolicy,
+    /// When present, a command that outlives its foreground wait budget is
+    /// adopted by this manager instead of being killed.
+    process_manager: Option<Arc<crate::ProcessManager>>,
 }
 
 impl BashTool {
     pub fn new(ctx: Arc<ToolsContext>) -> Self {
         let sandbox = SandboxPolicy::new(SandboxMode::DangerFullAccess, ctx.root(), Vec::new());
-        Self { ctx, sandbox }
+        Self {
+            ctx,
+            sandbox,
+            process_manager: None,
+        }
     }
 
     pub fn with_sandbox(ctx: Arc<ToolsContext>, sandbox: SandboxPolicy) -> Self {
-        Self { ctx, sandbox }
+        Self {
+            ctx,
+            sandbox,
+            process_manager: None,
+        }
+    }
+
+    /// Let a command that exceeds its foreground wait budget be handed to
+    /// `manager` as a background managed process instead of being killed.
+    pub fn with_process_manager(mut self, manager: Arc<crate::ProcessManager>) -> Self {
+        self.process_manager = Some(manager);
+        self
     }
 }
 
+/// No `deny_unknown_fields`: legacy callers still send `expected_timeout_sec`,
+/// which serde ignores so their calls keep working.
 #[derive(Deserialize)]
 struct BashArgs {
     command: String,
     #[serde(default)]
     timeout: Option<u64>,
-    /// LLM-declared expected runtime. Default 120s. If no output for
-    /// expected_timeout_sec * 1.5, process is killed as stuck.
     #[serde(default)]
-    expected_timeout_sec: Option<u32>,
+    kill_on_timeout: Option<bool>,
+}
+
+/// Clamp a caller-supplied foreground wait budget into the documented range.
+fn wait_budget_secs(timeout: Option<u64>) -> u64 {
+    timeout
+        .unwrap_or(DEFAULT_TIMEOUT)
+        .clamp(MIN_TIMEOUT, MAX_TIMEOUT)
 }
 
 #[async_trait]
@@ -232,9 +324,9 @@ impl Tool for BashTool {
 
     fn description(&self) -> &str {
         if cfg!(windows) {
-            "Execute a PowerShell command via powershell.exe or pwsh.exe. Subject to blocklist + timeout. cwd persists across calls. Use PowerShell syntax and `$env:VAR` for environment variables. On timeout or cancellation the command's entire process tree is killed via Job Object, including background processes it started; for long-lived services use the managed process tools instead. Prefer combining dependent steps into a single call (e.g. `New-Item -ItemType Directory -Force foo; New-Item foo\\bar.txt; Get-ChildItem foo`) rather than splitting across turns."
+            "Execute a PowerShell command via powershell.exe or pwsh.exe. Subject to blocklist. cwd persists across calls. Use PowerShell syntax and `$env:VAR` for environment variables. `timeout` is a foreground wait budget in seconds (default 60, range 1-600): when it expires the still-running command is moved to background management and the result carries `process_id` + `next_cursor` for process_read/process_kill, unless `kill_on_timeout` is true, in which case the command's entire process tree is terminated via Job Object. On cancellation the command's entire process tree is killed via Job Object, including background processes it started; for long-lived services use the managed process tools instead. Prefer combining dependent steps into a single call (e.g. `New-Item -ItemType Directory -Force foo; New-Item foo\\bar.txt; Get-ChildItem foo`) rather than splitting across turns."
         } else {
-            "Execute a shell command via sh -c. Subject to blocklist + timeout. cwd persists across calls. On timeout or cancellation the command's entire process group is killed, including background processes it started; for long-lived services use the managed process tools instead. Prefer combining dependent steps with && into a single call (e.g. `mkdir -p foo && touch foo/bar.txt && ls foo`) rather than splitting across turns."
+            "Execute a shell command via sh -c. Subject to blocklist. cwd persists across calls. `timeout` is a foreground wait budget in seconds (default 60, range 1-600): when it expires the still-running command is moved to background management and the result carries `process_id` + `next_cursor` for process_read/process_kill, unless `kill_on_timeout` is true, in which case the command's entire process group is terminated (SIGTERM then SIGKILL). On cancellation the command's entire process group is killed, including background processes it started; for long-lived services use the managed process tools instead. Prefer combining dependent steps with && into a single call (e.g. `mkdir -p foo && touch foo/bar.txt && ls foo`) rather than splitting across turns."
         }
     }
 
@@ -247,11 +339,17 @@ impl Tool for BashTool {
             "type": "object",
             "properties": {
                 "command": { "type": "string", "description": "The command to execute. Runs in the session working directory, which persists across calls (a successful standalone `cd` changes it for later calls). Every result starts with a `cwd:` line showing the directory after this command." },
-                "timeout": { "type": "integer", "description": "Optional timeout in seconds (legacy hard timeout)", "default": 120 },
-                "expected_timeout_sec": {
+                "timeout": {
                     "type": "integer",
-                    "description": "Expected runtime in seconds. If no stdout/stderr output for expected_timeout_sec * 1.5, the process is killed as stuck. Default 120.",
-                    "default": 120
+                    "description": "Foreground wait budget in seconds (default 60, range 1-600, clamped). When it expires the still-running command is moved to background management and the result carries `process_id` + `next_cursor` (use process_read/process_kill) instead of being killed, unless `kill_on_timeout` is true.",
+                    "default": DEFAULT_TIMEOUT,
+                    "minimum": MIN_TIMEOUT,
+                    "maximum": MAX_TIMEOUT
+                },
+                "kill_on_timeout": {
+                    "type": "boolean",
+                    "description": "Default false. When true, terminate the command's process group (SIGTERM then SIGKILL on Unix; Job Object termination on Windows) when `timeout` expires instead of moving it to background.",
+                    "default": false
                 }
             },
             "required": ["command"]
@@ -292,11 +390,14 @@ impl Tool for BashTool {
             }
         };
 
+        let wait_secs = wait_budget_secs(args.timeout);
+        let kill_on_timeout = args.kill_on_timeout.unwrap_or(false);
+
         tracing::info!(
             tool = "bash",
             command = %args.command,
-            timeout = args.timeout,
-            expected_timeout_sec = args.expected_timeout_sec,
+            timeout_secs = wait_secs,
+            kill_on_timeout,
             "executing"
         );
 
@@ -305,10 +406,6 @@ impl Tool for BashTool {
             let _ = tx.send(ToolEvent::Exit { code: Some(-1) }).await;
             return ToolsError::CommandBlocked(reason.to_string()).into();
         }
-
-        let hard_timeout = Duration::from_secs(args.timeout.unwrap_or(DEFAULT_TIMEOUT));
-        let expected = args.expected_timeout_sec.unwrap_or(DEFAULT_TIMEOUT as u32);
-        let idle_limit = Duration::from_secs((expected as u64) * 3 / 2); // expected * 1.5
 
         let cwd = self.ctx.cwd();
 
@@ -320,6 +417,7 @@ impl Tool for BashTool {
             }
         };
 
+        let session_env = self.ctx.session_env();
         let mut cmd = Command::new(program);
         cmd.args(command_args)
             .current_dir(&cwd)
@@ -327,12 +425,21 @@ impl Tool for BashTool {
             // daemon so user/agent commands (such as `cargo test`) never target
             // the host project's live daemon by accident.
             .env_remove("YI_AGENT_RUNTIME_DIR")
-            .envs(self.ctx.session_env().iter().cloned())
+            .envs(session_env.iter().cloned())
             // Dropping the agent's tool future must not leave the shell running.
             .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // Non-interactive defaults: a command that would otherwise wait on a
+        // pager / prompt would burn its whole wait budget and then get moved to
+        // background doing nothing. Only fill in variables neither the host nor
+        // the session env already sets.
+        for (key, value) in DEFAULT_NON_INTERACTIVE_ENV {
+            if std::env::var_os(*key).is_none() && !session_env.iter().any(|(k, _)| k == *key) {
+                cmd.env(*key, *value);
+            }
+        }
         // 自成进程组（pgid == 子进程 pid），与 yi-agent 隔离；Linux 上再登记
         // PR_SET_PDEATHSIG，父进程被强杀时内核直接收掉子进程。仅 Unix：Windows
         // 上 tokio 无此方法，进程树回收走 Job Object（设计 §3.5）。
@@ -355,9 +462,12 @@ impl Tool for BashTool {
 
         // 必须在任何 wait() 之前抓取：Child::id() 一旦子进程被 poll 完成
         // 即返回 None（tokio 1.53.0 process/mod.rs:1216-1227）。
-        // 隔离后该值同时是子进程的进程组 id。
-        #[cfg(not(windows))]
-        let child_pgid = child.id();
+        // 隔离后该值同时是子进程的进程组 id，也是转后台时交给 manager 的 pid。
+        let child_pid = child.id();
+        // `elapsed_sec` of an adopted process counts from the real spawn, not
+        // from the handoff.
+        let start_time = std::time::Instant::now();
+
         #[cfg(windows)]
         let mut pgid_guard = {
             // Adopt the still-suspended child into its Job Object, then resume it.
@@ -375,7 +485,7 @@ impl Tool for BashTool {
             ProcessGroupGuard::with_windows_job(job)
         };
         #[cfg(not(windows))]
-        let mut pgid_guard = ProcessGroupGuard::new(child_pgid);
+        let mut pgid_guard = ProcessGroupGuard::new(child_pid);
 
         // Take stdout/stderr pipes.
         let stdout = child.stdout.take().expect("stdout piped");
@@ -416,31 +526,51 @@ impl Tool for BashTool {
         });
         // 两个 reader 任务由本守卫兜底 abort：下面无论是正常返回、超时还是
         // future 被取消，它们都不会带着管道 FD 泄露出去。
-        let _reader_guard =
-            ReaderAbortGuard(stdout_reader.abort_handle(), stderr_reader.abort_handle());
+        let mut reader_guard =
+            ReaderAbortGuard::new(stdout_reader.abort_handle(), stderr_reader.abort_handle());
+        // Both reader handles are `Option` because the handoff path moves them
+        // into `ProcessAdoptRequest`; after that the manager owns them.
+        let mut stdout_reader = Some(stdout_reader);
+        let mut stderr_reader = Some(stderr_reader);
 
         // State for the main select loop.
         let mut stdout_buf: Vec<u8> = Vec::new();
+        // Filtered stdout bytes already shown to the user, seeded into the
+        // manager on handoff (raw `stdout_buf` may still hold a Windows cwd
+        // sentinel, which must not leak into the background record).
+        let mut filtered_stdout_buf: Vec<u8> = Vec::new();
         let mut stderr_buf: Vec<u8> = Vec::new();
         let mut stdout_truncated = false;
         let mut stderr_truncated = false;
         let mut stdout_skipped: usize = 0;
         let mut stderr_skipped: usize = 0;
-        let mut exit_code: Option<i32> = None;
         let mut timed_out = false;
         let mut stdout_decoder = Utf8StreamDecoder::new();
         let mut stderr_decoder = Utf8StreamDecoder::new();
 
-        let now = tokio::time::Instant::now();
-        let hard_deadline = now + hard_timeout;
-        let mut next_idle_deadline = now + idle_limit;
+        let deadline = tokio::time::Instant::now()
+            .checked_add(Duration::from_secs(wait_secs))
+            .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(MAX_TIMEOUT));
 
-        // Track whether each reader channel is still open.
+        // Track whether each reader channel is still open (and, for the
+        // filter, whether it still belongs to this call). The handoff path
+        // takes the filter, both receivers and both reader handles; a refused
+        // handoff leaves them `None` (they were dropped inside the manager)
+        // and the post-loop code naturally skips every step that needs them.
         let mut stdout_rx = Some(stdout_rx);
         let mut stderr_rx = Some(stderr_rx);
-        let mut stdout_stream_filter = StdoutStreamFilter::new();
+        let mut stdout_stream_filter = Some(StdoutStreamFilter::new());
 
-        loop {
+        // The loop only decides *why* the foreground wait ended. `child` is
+        // mutably borrowed by the `child.wait()` branch, so it cannot be moved
+        // into a `ProcessAdoptRequest` (nor passed to `stop_local`) until the
+        // select's borrow has ended.
+        enum ForegroundEnd {
+            Exited(Option<i32>),
+            BudgetExpired,
+        }
+
+        let loop_end = loop {
             // Build the select branches conditionally using Option<Receiver>.
             let stdout_recv = async {
                 if let Some(rx) = stdout_rx.as_mut() {
@@ -460,10 +590,19 @@ impl Tool for BashTool {
             tokio::select! {
                 biased;
 
+                // The deadline is polled FIRST: with `biased` a command that
+                // prints continuously keeps `stdout_recv` ready on every
+                // iteration, so any branch after it could starve the budget
+                // forever.
+                _ = tokio::time::sleep_until(deadline) => {
+                    break ForegroundEnd::BudgetExpired;
+                }
+
                 chunk = stdout_recv => {
                     match chunk {
                         Some(data) => {
-                            let streamed = stdout_stream_filter.push(&data);
+                            let streamed = push_stdout_filter(&mut stdout_stream_filter, &data);
+                            append_filtered_capped(&mut filtered_stdout_buf, &streamed);
                             let text = stdout_decoder.push(&streamed);
                             if !text.is_empty() {
                                 let _ = tx.send(ToolEvent::OutputDelta {
@@ -485,8 +624,6 @@ impl Tool for BashTool {
                                     skipped_bytes: stdout_skipped,
                                 }).await;
                             }
-
-                            next_idle_deadline = tokio::time::Instant::now() + idle_limit;
                         }
                         None => {
                             stdout_rx = None;
@@ -518,8 +655,6 @@ impl Tool for BashTool {
                                     skipped_bytes: stderr_skipped,
                                 }).await;
                             }
-
-                            next_idle_deadline = tokio::time::Instant::now() + idle_limit;
                         }
                         None => {
                             stderr_rx = None;
@@ -527,39 +662,119 @@ impl Tool for BashTool {
                     }
                 }
 
-                _ = tokio::time::sleep_until(next_idle_deadline) => {
-                    // Idle watchdog: no output for idle_limit. Reap the whole
-                    // group, not just the direct child: background grandchildren
-                    // (`sh -c 'while :; do :; done' &`) would otherwise be
-                    // orphaned and keep burning CPU forever.
-                    stop_local(&mut child, pgid_guard.job.as_ref()).await;
-                    let _ = tx.send(ToolEvent::Timeout).await;
-                    timed_out = true;
-                    pgid_guard.disarm();
-                    break;
-                }
-
-                _ = tokio::time::sleep_until(hard_deadline) => {
-                    // Hard timeout: same whole-group reclamation as the idle
-                    // watchdog above.
-                    stop_local(&mut child, pgid_guard.job.as_ref()).await;
-                    let _ = tx.send(ToolEvent::Timeout).await;
-                    timed_out = true;
-                    pgid_guard.disarm();
-                    break;
-                }
-
                 status = child.wait() => {
-                    exit_code = status.ok().and_then(|status| status.code());
-                    break;
+                    break ForegroundEnd::Exited(status.ok().and_then(|status| status.code()));
                 }
             }
-        }
+        };
 
-        // 调用结束即收掉整个进程组（超时分支已在上面就地收过并 disarm，Drop 是
+        // Reason the handoff was refused (if one was attempted), reported in
+        // the timeout error so the caller can tell "no manager" from "manager
+        // said no".
+        let mut adopt_err: Option<String> = None;
+
+        let exit_code = match loop_end {
+            ForegroundEnd::Exited(code) => code,
+            ForegroundEnd::BudgetExpired => {
+                // Prefer handing the still-running command to the manager over
+                // killing it: it is often just slow (a big build, a test suite)
+                // and moving it to background loses nothing.
+                if !kill_on_timeout && let Some(manager) = &self.process_manager {
+                    let request = ProcessAdoptRequest {
+                        command: args.command.clone(),
+                        cwd: cwd.clone(),
+                        pid: child_pid,
+                        child,
+                        #[cfg(windows)]
+                        job: pgid_guard.take_job(),
+                        start_time,
+                        initial_stdout: std::mem::take(&mut filtered_stdout_buf),
+                        initial_stderr: stderr_buf.clone(),
+                        stdout_rx: stdout_rx.take(),
+                        stderr_rx: stderr_rx.take(),
+                        stdout_filter: stdout_stream_filter
+                            .take()
+                            .expect("stdout filter is Some until the handoff"),
+                        stdout_reader: stdout_reader
+                            .take()
+                            .expect("stdout reader is Some until the handoff"),
+                        stderr_reader: stderr_reader
+                            .take()
+                            .expect("stderr reader is Some until the handoff"),
+                        on_exit: OnExitPolicy::Kill,
+                        prevent_idle_sleep: false,
+                    };
+                    match manager.adopt(request) {
+                        Ok(adopted) => {
+                            // The manager owns the child, its group, the
+                            // readers and the filter now: none of our guards
+                            // may touch them.
+                            pgid_guard.disarm();
+                            reader_guard.disarm();
+                            // Flush decoder tails so the foreground prefix
+                            // shown here matches what was streamed.
+                            for (stream, tail) in [
+                                (OutputStream::Stdout, stdout_decoder.finish()),
+                                (OutputStream::Stderr, stderr_decoder.finish()),
+                            ] {
+                                if !tail.is_empty() {
+                                    let _ = tx
+                                        .send(ToolEvent::OutputDelta { stream, text: tail })
+                                        .await;
+                                }
+                            }
+                            // No `ToolEvent::Timeout` / `ToolEvent::Exit` on
+                            // this path: consumers treat an `is_error == false`
+                            // result with no prior timeout/exit as completed.
+                            let (stdout_text, _) =
+                                platform_output_text(&stdout_buf, stdout_truncated, stdout_skipped);
+                            let stderr_text =
+                                format_truncated(&stderr_buf, stderr_truncated, stderr_skipped);
+                            return ToolResult::text(format!(
+                                "cwd: {}\nstatus: running (moved to background after {}s)\nprocess_id: {}\nnext_cursor: {}\nhint: Command is still running in the background. Use process_read(process_id=\"{}\", cursor={}, wait_sec=30) to wait for more output or completion, or process_kill(process_id=\"{}\") to stop it.\nstdout:\n{}\nstderr:\n{}",
+                                cwd.display(),
+                                wait_secs,
+                                adopted.process_id,
+                                adopted.next_cursor,
+                                adopted.process_id,
+                                adopted.next_cursor,
+                                adopted.process_id,
+                                stdout_text,
+                                stderr_text,
+                            ));
+                        }
+                        Err(err) => {
+                            // The manager gave every handle back: reclaim them
+                            // and fall through to terminating the group. The
+                            // receivers and the stream filter went with the
+                            // request, so those locals stay `None` (type-level:
+                            // nothing below can use them on this path).
+                            child = err.child;
+                            #[cfg(windows)]
+                            {
+                                pgid_guard.job = err.job;
+                            }
+                            stdout_reader = Some(err.stdout_reader);
+                            stderr_reader = Some(err.stderr_reader);
+                            adopt_err = Some(err.reason);
+                        }
+                    }
+                }
+                // `kill_on_timeout`, no manager, or a refused handoff: stop the
+                // whole group. Background grandchildren (`sh -c 'while :; do
+                // :; done' &`) would otherwise be orphaned and keep burning CPU.
+                stop_local(&mut child, pgid_guard.job.as_ref(), child_pid).await;
+                let _ = tx.send(ToolEvent::Timeout).await;
+                timed_out = true;
+                pgid_guard.disarm();
+                None
+            }
+        };
+
+        // 调用结束即收掉整个进程组（终止分支已在上面就地收过并 disarm，Drop 是
         // 无操作；正常退出与取消都靠这里的 Drop 收组）。**必须在 `reader_wait`
         // 之前显式 drop**：后台子孙若继承着 stdout/stderr 管道写端，只有先杀掉
-        // 它们，reader 才会看到 EOF 干净收尾，而不是等到 idle_limit 超时。
+        // 它们，reader 才会看到 EOF 干净收尾，而不是等到 READER_DRAIN_TIMEOUT。
         //
         // 需要跨调用长期存活的后台服务请用 `process_start`（受管进程由它自己的
         // 生命周期管理），普通 `bash` 调用不再保留 `nohup ... &` 这类逃逸进程。
@@ -576,18 +791,22 @@ impl Tool for BashTool {
         // would block forever, hanging call_stream → join_all → Done event
         // → TUI shows frozen decode + ticking bash timer forever.
         //
-        // Fix: bound the wait by idle_limit. If the readers don't finish by
-        // then, an orphan is holding the pipe — give up and drain what we
-        // have via try_recv below.
-        let reader_wait = tokio::time::timeout(idle_limit, async {
-            let _ = stdout_reader.await;
-            let _ = stderr_reader.await;
+        // Fix: bound the wait by READER_DRAIN_TIMEOUT. If the readers don't
+        // finish by then, an orphan is holding the pipe — give up and drain
+        // what we have via try_recv below.
+        let reader_wait = tokio::time::timeout(READER_DRAIN_TIMEOUT, async {
+            if let Some(reader) = stdout_reader.take() {
+                let _ = reader.await;
+            }
+            if let Some(reader) = stderr_reader.take() {
+                let _ = reader.await;
+            }
         })
         .await;
         if reader_wait.is_err() {
             tracing::warn!(
-                idle_limit_secs = idle_limit.as_secs(),
-                "bash: reader tasks did not finish within idle_limit after child exited — \
+                reader_drain_secs = READER_DRAIN_TIMEOUT.as_secs(),
+                "bash: reader tasks did not finish within the drain timeout after child exited — \
                  orphaned subprocess is holding the pipe; draining available output"
             );
         }
@@ -601,7 +820,8 @@ impl Tool for BashTool {
         // buffer. That is not a timing nicety: it dropped real output.
         if let Some(rx) = stdout_rx.as_mut() {
             while let Ok(data) = rx.try_recv() {
-                let streamed = stdout_stream_filter.push(&data);
+                let streamed = push_stdout_filter(&mut stdout_stream_filter, &data);
+                append_filtered_capped(&mut filtered_stdout_buf, &streamed);
                 let text = stdout_decoder.push(&streamed);
                 if !text.is_empty() {
                     let _ = tx
@@ -659,15 +879,19 @@ impl Tool for BashTool {
 
         // Flush any withheld non-sentinel stdout remainder before Exit, then
         // flush decoder tails (incomplete UTF-8 at EOF becomes U+FFFD).
-        let flushed = stdout_stream_filter.finish();
-        let flushed_text = stdout_decoder.push(&flushed);
-        if !flushed_text.is_empty() {
-            let _ = tx
-                .send(ToolEvent::OutputDelta {
-                    stream: OutputStream::Stdout,
-                    text: flushed_text,
-                })
-                .await;
+        // `None` only after a refused handoff, where the filter went with the
+        // request and is gone.
+        if let Some(filter) = stdout_stream_filter.as_mut() {
+            let flushed = filter.finish();
+            let flushed_text = stdout_decoder.push(&flushed);
+            if !flushed_text.is_empty() {
+                let _ = tx
+                    .send(ToolEvent::OutputDelta {
+                        stream: OutputStream::Stdout,
+                        text: flushed_text,
+                    })
+                    .await;
+            }
         }
         for (stream, tail) in [
             (OutputStream::Stdout, stdout_decoder.finish()),
@@ -692,12 +916,16 @@ impl Tool for BashTool {
         let stderr_text = format_truncated(&stderr_buf, stderr_truncated, stderr_skipped);
 
         if timed_out {
-            ToolResult::error(format!(
-                "cwd: {}\ncommand timeout after {}s\nstdout:\n{}\nstderr:\n{}",
+            let mut header = format!(
+                "cwd: {}\ncommand timeout after {}s",
                 cwd.display(),
-                args.timeout.unwrap_or(DEFAULT_TIMEOUT),
-                stdout_text,
-                stderr_text,
+                wait_secs
+            );
+            if let Some(reason) = &adopt_err {
+                header.push_str(&format!("\ncould not move to background: {reason}"));
+            }
+            ToolResult::error(format!(
+                "{header}\nstdout:\n{stdout_text}\nstderr:\n{stderr_text}"
             ))
         } else {
             let exit = exit_code.unwrap_or(-1);
@@ -751,29 +979,90 @@ impl Tool for BashTool {
 /// The group signal reaches grandchildren; the wait reaps the leader. A signal to
 /// the leader alone would leave a backgrounded `sh -c 'while :; do :; done' &`
 /// orphaned and burning CPU.
-async fn stop_local(child: &mut tokio::process::Child, job: Option<&WinJobHandle>) {
-    if let Some(job) = job {
-        let _ = job.terminate(1);
-    }
+///
+/// Unix escalates gently, mirroring `ManagedProcess::terminate`: `SIGTERM` to
+/// the group, wait up to [`KILL_GRACE`] for the leader to be reaped and the
+/// group to drain, then `SIGKILL` the group (plus the leader directly) and
+/// wait up to [`KILL_REAP_WAIT`]. A command that traps `SIGTERM` gets to run
+/// its handler. Windows terminates the Job Object (or `taskkill /T` when no
+/// job could be created) and then the direct child.
+async fn stop_local(
+    child: &mut tokio::process::Child,
+    job: Option<&WinJobHandle>,
+    pid: Option<u32>,
+) {
     #[cfg(windows)]
-    if job.is_none() {
-        // No Job Object could own the tree; `taskkill /T` is the fallback that
-        // still reaps grandchildren before we kill the direct child. Await it
-        // instead of running `.status()` synchronously: a blocking `taskkill`
-        // would stall a Tokio worker thread for the duration of the kill.
-        if let Some(pid) = child.id() {
-            crate::process_group::terminate_process_tree_fallback_async(pid).await;
+    {
+        match job {
+            Some(job) => {
+                let _ = job.terminate(1);
+            }
+            None => {
+                // No Job Object could own the tree; `taskkill /T` is the
+                // fallback that still reaps grandchildren before we kill the
+                // direct child. Await it instead of running `.status()`
+                // synchronously: a blocking `taskkill` would stall a Tokio
+                // worker thread for the duration of the kill.
+                if let Some(pid) = pid {
+                    crate::process_group::terminate_process_tree_fallback_async(pid).await;
+                }
+            }
+        }
+        // Job Object creation/assignment can fail (e.g. inside a restricted
+        // host job); `signal_process_group` is a no-op on Windows, so kill the
+        // direct child explicitly or the timeout branch hangs forever.
+        let _ = child.start_kill();
+        if let Some(pid) = pid {
+            local_group_drained(child, pid, job, KILL_REAP_WAIT).await;
+        } else {
+            let _ = child.wait().await;
         }
     }
-    if let Some(pgid) = child.id() {
-        crate::process_group::signal_process_group(pgid, crate::process_group::SIGKILL);
+    #[cfg(not(windows))]
+    {
+        let _ = job;
+        match pid {
+            Some(pid) => {
+                crate::process_group::signal_process_group(pid, libc::SIGTERM);
+                if local_group_drained(child, pid, None, KILL_GRACE).await {
+                    return;
+                }
+                // Grace expired: take the whole group, including grandchildren
+                // that ignore SIGTERM. The extra `start_kill()` covers a
+                // leader whose group signal landed nowhere.
+                crate::process_group::signal_process_group(pid, crate::process_group::SIGKILL);
+                let _ = child.start_kill();
+                local_group_drained(child, pid, None, KILL_REAP_WAIT).await;
+            }
+            None => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+            }
+        }
     }
-    // Job Object creation/assignment can fail (e.g. inside a restricted host
-    // job); on Windows `signal_process_group` is a no-op, so kill the direct
-    // child explicitly or the timeout branch hangs forever in `wait()`.
-    #[cfg(windows)]
-    let _ = child.start_kill();
-    let _ = child.wait().await;
+}
+
+/// Push a raw stdout chunk through the cwd-sentinel filter while it still
+/// belongs to this call. `None` only happens after a refused handoff (the
+/// filter went with the request), where the bytes pass through untouched.
+fn push_stdout_filter(filter: &mut Option<StdoutStreamFilter>, data: &[u8]) -> Vec<u8> {
+    match filter.as_mut() {
+        Some(filter) => filter.push(data),
+        None => data.to_vec(),
+    }
+}
+
+/// Append filtered stdout to the handoff seed buffer, capped at
+/// [`DEFAULT_STREAM_CAP_BYTES`] (the ring buffer cap of a managed process).
+/// Once at the cap further bytes are dropped: the seed only carries what the
+/// foreground already showed.
+fn append_filtered_capped(buf: &mut Vec<u8>, data: &[u8]) {
+    if buf.len() >= DEFAULT_STREAM_CAP_BYTES {
+        return;
+    }
+    let room = DEFAULT_STREAM_CAP_BYTES - buf.len();
+    let take = data.len().min(room);
+    buf.extend_from_slice(&data[..take]);
 }
 
 /// Render stdout for the result and, on Windows, strip the trailing cwd
@@ -889,6 +1178,11 @@ mod tests {
             yi_agent_core::ContentBlock::Text(text) => text,
             _ => panic!("expected a text result"),
         }
+    }
+
+    /// Value of the first line that starts with `key` (e.g. `"process_id: "`).
+    fn field_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+        text.lines().find_map(|line| line.strip_prefix(key))
     }
 
     /// Compare two filesystem paths for equality across platforms.
@@ -1324,8 +1618,7 @@ mod tests {
             tool.call_stream(
                 serde_json::json!({
                     "command": "sleep 30 & exit 0",
-                    "timeout": 5,
-                    "expected_timeout_sec": 3
+                    "timeout": 5
                 }),
                 tokio::sync::mpsc::channel::<ToolEvent>(8).0,
             ),
@@ -1420,8 +1713,7 @@ mod tests {
         let result = tool
             .call(serde_json::json!({
                 "command": cmd,
-                "timeout": 1,
-                "expected_timeout_sec": 1
+                "timeout": 1
             }))
             .await;
         assert!(result.is_error, "should report timeout");
@@ -1450,10 +1742,10 @@ mod tests {
             .call_stream(
                 serde_json::json!({
                     "command": "sleep 30 </dev/null >/dev/null 2>&1 & echo $!",
-                    // 回归时孤儿子孙攥着管道写端，reader_wait 会等满
-                    // idle_limit；把上限压到 2s 只影响失败分支跑的时长，
-                    // 正常路径读到 EOF 立刻返回。
-                    "expected_timeout_sec": 2
+                    // 正常路径整组先被收掉、写端立刻关闭，reader 读到 EOF
+                    // 即返回；只有回归时孤儿子孙攥着写端，reader_wait 才会
+                    // 等满固定的 READER_DRAIN_TIMEOUT（2s）。
+                    "timeout": 5
                 }),
                 tx,
             )
@@ -1522,12 +1814,11 @@ mod tests {
             pid_file.display()
         );
         let result = tool
-            // 显式给出 expected_timeout_sec：整组先被收掉后子进程持有管道的写端
-            // 立即释放，reader 应很快看到 EOF；上限设小只为让回归更快失败。
+            // 整组先被收掉后子进程持有管道的写端立即释放，reader 应很快
+            // 看到 EOF；timeout 只约束前台等待预算，正常退出远早于此。
             .call(serde_json::json!({
                 "command": cmd,
-                "timeout": 5,
-                "expected_timeout_sec": 3
+                "timeout": 5
             }))
             .await;
         assert!(
@@ -1619,8 +1910,7 @@ mod tests {
             std::time::Duration::from_secs(8),
             tool.call(serde_json::json!({
                 "command": "PGID=$(ps -o pgid= -p $$ | tr -d ' '); kill -TERM -$PGID; echo survived",
-                "timeout": 5,
-                "expected_timeout_sec": 2
+                "timeout": 5
             })),
         )
         .await;
@@ -2023,5 +2313,299 @@ mod tests {
             !streamed.contains('\u{FFFD}'),
             "split multi-byte UTF-8 must not produce replacement characters"
         );
+    }
+
+    /// Foreground wait budget expires with a manager attached: the still-running
+    /// command is handed to `ProcessManager` instead of killed, the result is
+    /// NOT an error, and no Timeout/Exit event is emitted (consumers mark a
+    /// call completed from `is_error == false` with no prior timeout/exit).
+    #[tokio::test]
+    async fn bash_auto_backgrounds_on_timeout_and_hands_off_to_process_manager() {
+        let tmp = TempDir::new().unwrap();
+        let manager = crate::ProcessManager::new(tmp.path().to_path_buf());
+        let tool = make_tool(&tmp).with_process_manager(manager.clone());
+
+        let command = if cfg!(windows) {
+            "[Console]::Out.Write('part1`n'); Start-Sleep -Seconds 2; [Console]::Out.Write('part2`n')"
+        } else {
+            "printf 'part1\\n'; sleep 2; printf 'part2\\n'"
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<ToolEvent>(64);
+        let result = tool
+            .call_stream(serde_json::json!({ "command": command, "timeout": 1 }), tx)
+            .await;
+
+        assert!(
+            !result.is_error,
+            "a handoff is not an error: {:?}",
+            result.content
+        );
+        let text = text_result(&result);
+        assert!(
+            text.contains("status: running (moved to background after 1s)"),
+            "got: {text}"
+        );
+        assert!(text.contains("part1"), "got: {text}");
+        let process_id = field_value(text, "process_id: ")
+            .unwrap_or_else(|| panic!("missing process_id line: {text}"))
+            .trim()
+            .to_string();
+        let next_cursor: u64 = field_value(text, "next_cursor: ")
+            .unwrap_or_else(|| panic!("missing next_cursor line: {text}"))
+            .trim()
+            .parse()
+            .expect("next_cursor is numeric");
+
+        while let Ok(event) = rx.try_recv() {
+            assert!(
+                !matches!(event, ToolEvent::Timeout | ToolEvent::Exit { .. }),
+                "handoff must not emit Timeout/Exit, got {event:?}"
+            );
+        }
+
+        let mut cursor = next_cursor;
+        let mut received = String::new();
+        let mut status = crate::ProcessStatus::Running;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while !matches!(status, crate::ProcessStatus::Exited { .. }) || !received.contains("part2")
+        {
+            let page = manager
+                .read_wait(
+                    crate::ProcessSelector::Id(process_id.clone()),
+                    Some(cursor),
+                    4096,
+                    Duration::from_secs(5),
+                )
+                .await
+                .expect("read_wait on the adopted process");
+            received.push_str(&page.stdout);
+            cursor = page.next_cursor;
+            status = page.status;
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "adopted process never produced part2/exit: received={received:?} status={status:?}"
+            );
+        }
+        assert!(
+            received.contains("part2\n"),
+            "post-handoff output must arrive: {received:?}"
+        );
+        assert!(
+            !received.contains("part1"),
+            "the foreground prefix must not replay after next_cursor: {received:?}"
+        );
+        assert_eq!(status, crate::ProcessStatus::Exited { code: Some(0) });
+        manager.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_kill_on_timeout_terminates_gracefully_and_emits_timeout_event() {
+        let tmp = TempDir::new().unwrap();
+        let tool = make_tool(&tmp);
+        let marker = tmp.path().join("term-marker");
+
+        // The shell traps SIGTERM, writes the marker and exits 0. Only a
+        // graceful (SIGTERM-first) stop gives the handler a chance to run; a
+        // straight SIGKILL would never produce the marker.
+        let command = format!(
+            "trap 'echo got > {}; exit 0' TERM; sleep 10",
+            marker.display()
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<ToolEvent>(64);
+        let result = tool
+            .call_stream(
+                serde_json::json!({
+                    "command": command,
+                    "timeout": 1,
+                    "kill_on_timeout": true
+                }),
+                tx,
+            )
+            .await;
+
+        assert!(result.is_error, "{:?}", result.content);
+        let text = text_result(&result);
+        assert!(text.contains("command timeout after 1s"), "got: {text}");
+        let mut saw_timeout = false;
+        while let Ok(event) = rx.try_recv() {
+            if matches!(event, ToolEvent::Timeout) {
+                saw_timeout = true;
+            }
+        }
+        assert!(saw_timeout, "expected a ToolEvent::Timeout");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            marker.exists(),
+            "the SIGTERM trap must have run (graceful stop); result: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bash_timeout_does_not_starve_under_continuous_output() {
+        let tmp = TempDir::new().unwrap();
+        let tool = make_tool(&tmp);
+        let command = if cfg!(windows) {
+            "while ($true) { Write-Output 'spam' }"
+        } else {
+            "while true; do echo spam; done"
+        };
+        let start = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(6),
+            tool.call(serde_json::json!({
+                "command": command,
+                "timeout": 1,
+                "kill_on_timeout": true
+            })),
+        )
+        .await
+        .expect("a command that prints continuously must not starve the foreground wait budget");
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_secs(6), "took {elapsed:?}");
+        assert!(result.is_error, "{:?}", result.content);
+        let text = text_result(&result);
+        assert!(text.contains("command timeout after 1s"), "got: {text}");
+    }
+
+    #[tokio::test]
+    async fn bash_falls_back_to_kill_when_adopt_fails() {
+        let tmp = TempDir::new().unwrap();
+        let manager = crate::ProcessManager::new(tmp.path().to_path_buf());
+        manager.shutdown().await.unwrap();
+        let tool = make_tool(&tmp).with_process_manager(manager);
+
+        let command = if cfg!(windows) {
+            "Start-Sleep -Seconds 10"
+        } else {
+            "sleep 10"
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<ToolEvent>(64);
+        let result = tool
+            .call_stream(serde_json::json!({ "command": command, "timeout": 1 }), tx)
+            .await;
+
+        assert!(
+            result.is_error,
+            "a refused handoff must terminate and report an error: {:?}",
+            result.content
+        );
+        let text = text_result(&result);
+        assert!(text.contains("command timeout after 1s"), "got: {text}");
+        assert!(
+            text.contains("could not move to background: "),
+            "got: {text}"
+        );
+        let mut saw_timeout = false;
+        let mut saw_exit = false;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                ToolEvent::Timeout => saw_timeout = true,
+                ToolEvent::Exit { .. } => saw_exit = true,
+                _ => {}
+            }
+        }
+        assert!(saw_timeout, "expected a ToolEvent::Timeout");
+        assert!(saw_exit, "expected a ToolEvent::Exit");
+    }
+
+    #[tokio::test]
+    async fn bash_accepts_legacy_expected_timeout_sec_and_clamps_timeout() {
+        let tmp = TempDir::new().unwrap();
+        let tool = make_tool(&tmp);
+        let command = if cfg!(windows) {
+            "Write-Output ok"
+        } else {
+            "echo ok"
+        };
+
+        // The budget is clamped into the documented range.
+        assert_eq!(wait_budget_secs(None), DEFAULT_TIMEOUT);
+        assert_eq!(wait_budget_secs(Some(0)), MIN_TIMEOUT);
+        assert_eq!(wait_budget_secs(Some(999_999_999_999)), MAX_TIMEOUT);
+
+        // Legacy callers still send `expected_timeout_sec`; serde ignores the
+        // unknown field and `timeout: 0` clamps up to MIN_TIMEOUT.
+        let result = tool
+            .call(serde_json::json!({
+                "command": command,
+                "expected_timeout_sec": 300,
+                "timeout": 0
+            }))
+            .await;
+        assert!(!result.is_error, "{:?}", result.content);
+        assert!(text_result(&result).contains("ok"));
+
+        // An absurd timeout clamps down to MAX_TIMEOUT instead of overflowing
+        // the deadline arithmetic (`Instant + duration`).
+        let result = tool
+            .call(serde_json::json!({
+                "command": command,
+                "timeout": 999_999_999_999u64
+            }))
+            .await;
+        assert!(!result.is_error, "{:?}", result.content);
+        assert!(text_result(&result).contains("exit: 0"));
+    }
+
+    #[tokio::test]
+    async fn bash_injects_default_non_interactive_env_without_overriding_session_env() {
+        let tmp = TempDir::new().unwrap();
+        let tool = make_tool(&tmp);
+
+        let names: Vec<&str> = DEFAULT_NON_INTERACTIVE_ENV
+            .iter()
+            .map(|(k, _)| *k)
+            .collect();
+        let command = if cfg!(windows) {
+            names
+                .iter()
+                .map(|name| format!("Write-Output \"{name}=$env:{name}\""))
+                .collect::<Vec<_>>()
+                .join("; ")
+        } else {
+            names
+                .iter()
+                .map(|name| format!("echo \"{name}=${name}\""))
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        let result = tool.call(serde_json::json!({ "command": command })).await;
+        assert!(!result.is_error, "{:?}", result.content);
+        let text = text_result(&result);
+        // The host environment may already export a variable (PAGER on a dev
+        // machine); only assert the injected default for the ones it does not.
+        for (name, default_value) in DEFAULT_NON_INTERACTIVE_ENV {
+            if std::env::var_os(name).is_none() {
+                assert!(
+                    text.contains(&format!("{name}={default_value}")),
+                    "host sets no {name}, so the child must see the non-interactive default {default_value:?}: {text}"
+                );
+            }
+        }
+
+        // An explicit session_env entry always wins over the injected default.
+        let ctx = Arc::new(ToolsContext::with_roots_and_env(
+            vec![tmp.path().to_path_buf()],
+            vec![("PAGER".to_string(), "less".to_string())],
+        ));
+        let tool = BashTool::new(ctx);
+        let command = if cfg!(windows) {
+            "Write-Output \"PAGER=$env:PAGER\""
+        } else {
+            "echo \"PAGER=$PAGER\""
+        };
+        let result = tool.call(serde_json::json!({ "command": command })).await;
+        assert!(!result.is_error, "{:?}", result.content);
+        let text = text_result(&result);
+        assert!(
+            text.contains("PAGER=less"),
+            "an explicit session env must beat the injected default: {text}"
+        );
+        assert!(!text.contains("PAGER=cat"), "{text}");
     }
 }

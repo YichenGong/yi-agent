@@ -469,7 +469,7 @@ fn job_reports_drained(count: Result<u32, std::io::Error>) -> bool {
 ///
 /// Both conditions are needed: reaping the leader says nothing about its
 /// descendants, which is exactly the case this wait exists for.
-async fn local_group_drained(
+pub(crate) async fn local_group_drained(
     child: &mut tokio::process::Child,
     pid: u32,
     job: Option<&WinJobHandle>,
