@@ -5,7 +5,7 @@ use std::fmt;
 use chrono::{DateTime, Local, Utc};
 use croner::parser::{CronParser, Seconds};
 use serde::{Deserialize, Serialize};
-use yi_agent_core::subagent::task::{BudgetKind, TimeoutKind};
+use yi_agent_core::subagent::task::{BudgetKind, TaskState, TimeoutKind};
 
 /// A validated user-facing schedule. The expression always uses standard
 /// five-field cron; the parser is explicitly configured to reject seconds.
@@ -211,6 +211,27 @@ pub struct WatchdogObservation {
     pub last_meaningful_at: DateTime<Utc>,
     pub resource_wait_started_at: Option<DateTime<Utc>>,
     pub usage: WatchdogUsage,
+    /// The durable task state at the moment of the scan.
+    ///
+    /// A queued or resource-waiting attempt is not idle and is not "running long":
+    /// it is parked waiting for admission, and nothing it could report would move
+    /// either clock. Judging it by wall/idle time kills healthy work that never got
+    /// a chance to run; its only meaningful bound is `max_resource_wait_secs`.
+    pub task_state: TaskState,
+}
+
+impl WatchdogObservation {
+    /// Whether wall-clock and idle deadlines describe this attempt at all.
+    ///
+    /// Queue states are exempt: they are waiting for a slot, so time passing is not
+    /// evidence of a stuck agent. Usage budgets and the queue deadline remain armed
+    /// for them — those measure work already done and time already spent queued.
+    fn is_actively_running(&self) -> bool {
+        !matches!(
+            self.task_state,
+            TaskState::Queued | TaskState::WaitingForResource(_)
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -262,22 +283,29 @@ pub fn evaluate_watchdog(
     }
 
     let elapsed = |from: DateTime<Utc>| now.signed_duration_since(from).num_seconds().max(0) as u64;
-    if reached(
-        elapsed(observation.attempt_started_at),
-        limits.max_wall_time_secs,
-    ) {
+    let running = observation.is_actively_running();
+    if running
+        && reached(
+            elapsed(observation.attempt_started_at),
+            limits.max_wall_time_secs,
+        )
+    {
         return Some(WatchdogOutcome::TimedOut(TimeoutKind::WallClock));
     }
+    // The queue deadline is what bounds a wait, so it is *not* gated on `running`:
+    // it is the only clock a queued attempt is still measured against.
     if observation
         .resource_wait_started_at
         .is_some_and(|queued_at| reached(elapsed(queued_at), limits.max_resource_wait_secs))
     {
         return Some(WatchdogOutcome::TimedOut(TimeoutKind::Deadline));
     }
-    if reached(
-        elapsed(observation.last_meaningful_at),
-        limits.max_idle_time_secs,
-    ) {
+    if running
+        && reached(
+            elapsed(observation.last_meaningful_at),
+            limits.max_idle_time_secs,
+        )
+    {
         return Some(WatchdogOutcome::Stalled);
     }
     None
@@ -342,5 +370,157 @@ impl Default for SchedulePolicy {
             overlap_policy: OverlapPolicy::Skip,
             missed_run_policy: MissedRunPolicy::Skip,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+
+    fn limits() -> WatchdogLimits {
+        WatchdogLimits {
+            max_turns: Some(30),
+            max_tokens: None,
+            max_cost_micros: None,
+            max_wall_time_secs: Some(900),
+            max_idle_time_secs: Some(300),
+            max_resource_wait_secs: Some(60),
+            max_provider_retries: Some(3),
+            max_tool_retries: Some(2),
+            max_rework_cycles: Some(2),
+        }
+    }
+
+    fn waiting_for_resource() -> TaskState {
+        TaskState::WaitingForResource(yi_agent_core::subagent::task::ResourceWait(
+            "resident:global".into(),
+        ))
+    }
+
+    /// A task that has been alive for a while and has not reported progress for a
+    /// while: over both the wall and the idle ceiling.
+    fn over_both_clocks(state: TaskState, now: DateTime<Utc>) -> WatchdogObservation {
+        WatchdogObservation {
+            attempt_started_at: now - Duration::seconds(1_000),
+            last_meaningful_at: now - Duration::seconds(400),
+            resource_wait_started_at: None,
+            usage: WatchdogUsage::default(),
+            task_state: state,
+        }
+    }
+
+    /// The exemption is only meaningful if the same observation kills a running
+    /// task: without this, the queued assertions would also pass on thresholds that
+    /// were never crossed.
+    #[test]
+    fn queued_and_resource_waiting_tasks_are_exempt_from_wall_and_idle_clocks() {
+        let now = Utc::now();
+        let limits = limits();
+        assert_eq!(
+            evaluate_watchdog(&limits, &over_both_clocks(TaskState::Running, now), now),
+            Some(WatchdogOutcome::TimedOut(TimeoutKind::WallClock)),
+        );
+
+        for state in [TaskState::Queued, waiting_for_resource()] {
+            assert_eq!(
+                evaluate_watchdog(&limits, &over_both_clocks(state.clone(), now), now),
+                None,
+                "{state:?} is waiting for admission, not running: neither the wall \
+                 clock nor the idle clock may kill it",
+            );
+        }
+    }
+
+    /// A queued task that idles past the idle ceiling alone is still exempt, so the
+    /// exemption cannot be an accident of the wall-clock ordering.
+    #[test]
+    fn a_queued_task_that_only_exceeds_the_idle_ceiling_is_not_stalled() {
+        let now = Utc::now();
+        let limits = limits();
+        for state in [TaskState::Queued, waiting_for_resource()] {
+            let observation = WatchdogObservation {
+                attempt_started_at: now - Duration::seconds(10),
+                last_meaningful_at: now - Duration::seconds(400),
+                resource_wait_started_at: None,
+                usage: WatchdogUsage::default(),
+                task_state: state.clone(),
+            };
+            assert_eq!(
+                evaluate_watchdog(&limits, &observation, now),
+                None,
+                "{state:?} must not be reported as Stalled while it waits in the queue",
+            );
+        }
+    }
+
+    /// The queue deadline is the check that is supposed to end a queued task's
+    /// wait, so it must stay armed for exactly the states that lost the other clocks.
+    #[test]
+    fn queued_and_resource_waiting_tasks_still_lose_their_queue_deadline() {
+        let now = Utc::now();
+        let limits = limits();
+        for state in [TaskState::Queued, waiting_for_resource()] {
+            let mut observation = over_both_clocks(state.clone(), now);
+            observation.resource_wait_started_at = Some(now - Duration::seconds(61));
+            assert_eq!(
+                evaluate_watchdog(&limits, &observation, now),
+                Some(WatchdogOutcome::TimedOut(TimeoutKind::Deadline)),
+                "{state:?} must still be bounded by max_resource_wait_secs",
+            );
+
+            observation.resource_wait_started_at = Some(now - Duration::seconds(60));
+            assert_eq!(
+                evaluate_watchdog(&limits, &observation, now),
+                Some(WatchdogOutcome::TimedOut(TimeoutKind::Deadline)),
+            );
+
+            observation.resource_wait_started_at = Some(now - Duration::seconds(59));
+            assert_eq!(
+                evaluate_watchdog(&limits, &observation, now),
+                None,
+                "an in-budget queue wait must not be killed early",
+            );
+        }
+    }
+
+    /// Budget counters measure work the attempt actually did, so they stay armed
+    /// regardless of state: a queued task that burned its turn budget is over budget.
+    #[test]
+    fn queued_tasks_are_still_bounded_by_usage_budgets() {
+        let now = Utc::now();
+        let limits = limits();
+        let mut observation = over_both_clocks(TaskState::Queued, now);
+        observation.usage.turns = 30;
+        assert_eq!(
+            evaluate_watchdog(&limits, &observation, now),
+            Some(WatchdogOutcome::BudgetExhausted(BudgetKind::Turns)),
+        );
+    }
+
+    #[test]
+    fn a_running_task_is_stalled_by_idleness_and_killed_by_the_wall_clock() {
+        let now = Utc::now();
+        let limits = limits();
+        let mut observation = over_both_clocks(TaskState::Running, now);
+        observation.attempt_started_at = now - Duration::seconds(30);
+        assert_eq!(
+            evaluate_watchdog(&limits, &observation, now),
+            Some(WatchdogOutcome::Stalled),
+        );
+
+        observation.last_meaningful_at = now - Duration::seconds(1);
+        observation.attempt_started_at = now - Duration::seconds(900);
+        assert_eq!(
+            evaluate_watchdog(&limits, &observation, now),
+            Some(WatchdogOutcome::TimedOut(TimeoutKind::WallClock)),
+        );
+
+        observation.attempt_started_at = now - Duration::seconds(899);
+        assert_eq!(
+            evaluate_watchdog(&limits, &observation, now),
+            None,
+            "an in-budget running task must survive the scan",
+        );
     }
 }

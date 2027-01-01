@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 pub(crate) use yi_agent_core::subagent::task::{
     BudgetKind, DeliveryReport, MessageId, PermissionDecision, PermissionRequestId, SubagentRole,
-    TaskRole, TimeoutKind,
+    TaskRole, TaskState, TimeoutKind,
 };
 pub(crate) use yi_agent_core::subagent::worker::{
     WorkerRecoveryAttestation, WorkerRecoveryContext,
@@ -362,6 +362,13 @@ pub struct PersistedWatchdogTask {
     pub session_id: RootSessionId,
     pub task_id: TaskId,
     pub attempt_id: AttemptId,
+    /// The durable task state that made this attempt a watchdog candidate.
+    ///
+    /// Carried beside the snapshot so the scan's eligibility filter and the
+    /// verdict are decided from one read: the candidate SQL only admits five
+    /// states, and two of them (`queued`, `waiting_for_resource`) are exempt from
+    /// the wall/idle clocks.
+    pub task_state: TaskState,
     pub snapshot: PersistedAttemptWatchdog,
 }
 

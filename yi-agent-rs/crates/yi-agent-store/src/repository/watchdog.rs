@@ -66,8 +66,11 @@ impl RuntimeRepository {
                         attempt_watchdogs.usage_json, attempt_watchdogs.last_meaningful_event_id,
                         attempt_watchdogs.last_meaningful_at,
                         attempt_watchdogs.resource_wait_key,
-                        attempt_watchdogs.resource_wait_started_at
-                 FROM attempt_watchdogs JOIN attempts ON attempts.id = attempt_watchdogs.attempt_id
+                        attempt_watchdogs.resource_wait_started_at,
+                        tasks.state_json
+                 FROM attempt_watchdogs
+                 JOIN attempts ON attempts.id = attempt_watchdogs.attempt_id
+                 JOIN tasks ON tasks.id = attempt_watchdogs.task_id
                  WHERE attempt_watchdogs.attempt_id = ?1",
                 params![attempt.to_string()],
                 |row| {
@@ -79,6 +82,7 @@ impl RuntimeRepository {
                         row.get::<_, String>(4)?,
                         row.get::<_, Option<String>>(5)?,
                         row.get::<_, Option<String>>(6)?,
+                        row.get::<_, String>(7)?,
                     ))
                 },
             )
@@ -92,6 +96,7 @@ impl RuntimeRepository {
                 last_meaningful_at,
                 wait_key,
                 wait_started_at,
+                state_label,
             )| {
                 let parse_time = |value: &str| {
                     DateTime::parse_from_rfc3339(value)
@@ -123,6 +128,15 @@ impl RuntimeRepository {
                             RepositoryError::InvalidWatchdogSnapshot {
                                 attempt: attempt.to_string(),
                                 reason: format!("invalid usage JSON: {error}"),
+                            }
+                        })?,
+                        // `tasks.state_json` is the supervisor's state *label*
+                        // (`queued`, `running`, ...), not a serialized `TaskState`:
+                        // payload-bearing variants are persisted by label only.
+                        task_state: TaskState::from_state_label(&state_label).ok_or_else(|| {
+                            RepositoryError::InvalidWatchdogSnapshot {
+                                attempt: attempt.to_string(),
+                                reason: format!("unknown task state label {state_label:?}"),
                             }
                         })?,
                     },
@@ -283,7 +297,8 @@ impl RuntimeRepository {
                 // embedded session be settled after 300 seconds of quiet. `pending`
                 // roots still appear when their role is `execution`, because their
                 // verdict is "refuse the terminal", not "might be a container".
-                "SELECT tasks.root_session_id, tasks.id, attempt_watchdogs.attempt_id
+                "SELECT tasks.root_session_id, tasks.id, attempt_watchdogs.attempt_id,
+                        tasks.state_json
                  FROM attempt_watchdogs
                  JOIN tasks ON tasks.id = attempt_watchdogs.task_id
                  WHERE tasks.active_attempt_id = attempt_watchdogs.attempt_id
@@ -299,20 +314,29 @@ impl RuntimeRepository {
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?
         };
 
         rows.into_iter()
-            .map(|(session_id, task_id, attempt_id)| {
-                let attempt_id =
-                    attempt_id
-                        .parse()
-                        .map_err(|_| RepositoryError::InvalidWatchdogSnapshot {
-                            attempt: attempt_id.clone(),
-                            reason: "invalid attempt ID".into(),
-                        })?;
+            .map(|(session_id, task_id, attempt_id, state_label)| {
+                let attempt_id = attempt_id.parse::<AttemptId>().map_err(|_| {
+                    RepositoryError::InvalidWatchdogSnapshot {
+                        attempt: attempt_id.clone(),
+                        reason: "invalid attempt ID".into(),
+                    }
+                })?;
+                // The candidate query admits five labels and every one of them is in
+                // `TaskState::from_state_label`, so a miss here means the row and the
+                // filter disagree — refuse it rather than guess a verdict.
+                let task_state = TaskState::from_state_label(&state_label).ok_or_else(|| {
+                    RepositoryError::InvalidWatchdogSnapshot {
+                        attempt: attempt_id.to_string(),
+                        reason: format!("unknown task state label {state_label:?}"),
+                    }
+                })?;
                 let snapshot = self
                     .attempt_watchdog_snapshot(&attempt_id)?
                     .ok_or_else(|| RepositoryError::InvalidWatchdogSnapshot {
@@ -333,6 +357,7 @@ impl RuntimeRepository {
                         }
                     })?,
                     attempt_id,
+                    task_state,
                     snapshot,
                 })
             })

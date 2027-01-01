@@ -1,6 +1,6 @@
 use chrono::{Duration, Local, Utc};
 use tempfile::TempDir;
-use yi_agent_core::subagent::task::{BudgetKind, TimeoutKind};
+use yi_agent_core::subagent::task::{BudgetKind, TaskState, TimeoutKind};
 use yi_agent_store::repository::RuntimeRepository;
 use yi_agent_store::schedule::{
     MissedRunPolicy, OverlapPolicy, RetryDecision, RetryFailure, ScheduleDefinition,
@@ -160,6 +160,7 @@ fn watchdog_uses_persisted_progress_and_resource_queue_time() {
             output_tokens: 0,
             cache_read_tokens: 0,
         },
+        task_state: TaskState::Running,
     };
 
     assert_eq!(
@@ -197,6 +198,7 @@ fn watchdog_classifies_turn_and_token_budgets_without_waiting_for_wall_clock() {
             output_tokens: 0,
             cache_read_tokens: 0,
         },
+        task_state: TaskState::Running,
     };
 
     assert_eq!(

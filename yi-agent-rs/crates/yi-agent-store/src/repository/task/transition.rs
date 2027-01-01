@@ -101,9 +101,21 @@ impl RuntimeRepository {
         resident_resource_key: Option<&str>,
     ) -> Result<i64, RepositoryError> {
         validate_recovery_context(context)?;
+        // One timestamp for every clock this transition writes, so the attempt's
+        // start and the watchdog's baseline cannot disagree by a few milliseconds.
+        let now = Utc::now().to_rfc3339();
         let transaction = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Read the state being left before writing: whether this transition is a
+        // dequeue is a property of the pair (previous, next).
+        let previous_state: Option<String> = transaction
+            .query_row(
+                "SELECT state_json FROM tasks WHERE id = ?1",
+                params![task.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
         let changed = transaction.execute(
             "UPDATE tasks SET state_json = ?1, workspace_lease_id = ?2, updated_at = CURRENT_TIMESTAMP
              WHERE id = ?3 AND active_attempt_id = ?4",
@@ -170,9 +182,80 @@ impl RuntimeRepository {
                 ],
             )?;
         }
+        Self::apply_watchdog_queue_clocks(
+            &transaction,
+            attempt,
+            state,
+            previous_state.as_deref(),
+            &now,
+        )?;
         let event_id = append_event(&transaction, task, event)?;
         transaction.commit()?;
         Ok(event_id)
+    }
+
+    /// Keeps the watchdog's two clocks honest across a queue round trip.
+    ///
+    /// A task parked in `queued`/`waiting_for_resource` is not idle — nothing it
+    /// could report would advance `last_meaningful_at` or `attempt_started_at` —
+    /// so the clocks are re-based at the only two moments that mean something:
+    /// when it joins a queue (start the queue deadline) and when it is dequeued
+    /// (start the attempt).
+    fn apply_watchdog_queue_clocks(
+        transaction: &Transaction<'_>,
+        attempt: &AttemptId,
+        next_state: &str,
+        previous_state: Option<&str>,
+        now: &str,
+    ) -> Result<(), RepositoryError> {
+        let next = TaskState::from_state_label(next_state);
+        let previous = previous_state.and_then(TaskState::from_state_label);
+
+        if matches!(
+            next,
+            Some(TaskState::Queued | TaskState::WaitingForResource(_))
+        ) {
+            // A granted resident slot is an admission, not a wait: only an attempt
+            // that holds no resident lease is parked on the global queue.
+            let holds_resident_lease: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM resource_leases WHERE id = ?1 AND state = 'active')",
+                params![format!("worker-resident-{attempt}")],
+                |row| row.get(0),
+            )?;
+            if !holds_resident_lease {
+                // COALESCE keeps the timestamp of the *original* join: rewriting the
+                // state of a task that is already waiting must not restart its queue
+                // deadline. A missing watchdog row stays missing — the scan only
+                // reads rows that exist.
+                transaction.execute(
+                    "UPDATE attempt_watchdogs
+                        SET resource_wait_key = COALESCE(resource_wait_key, 'resident:global'),
+                            resource_wait_started_at = COALESCE(resource_wait_started_at, ?1)
+                      WHERE attempt_id = ?2",
+                    params![now, attempt.to_string()],
+                )?;
+            }
+        }
+
+        if !matches!(previous, Some(TaskState::Running)) && matches!(next, Some(TaskState::Running))
+        {
+            // Dequeue: the attempt starts now. Without this reset a task that waited
+            // in the queue longer than `max_idle_time_secs` (300s by default) is
+            // killed by the next watchdog scan before its worker finishes booting,
+            // and the wall clock charges the wait to the work.
+            transaction.execute(
+                "UPDATE attempts SET started_at = ?1 WHERE id = ?2",
+                params![now, attempt.to_string()],
+            )?;
+            transaction.execute(
+                "UPDATE attempt_watchdogs
+                    SET last_meaningful_at = ?1, resource_wait_key = NULL,
+                        resource_wait_started_at = NULL
+                  WHERE attempt_id = ?2",
+                params![now, attempt.to_string()],
+            )?;
+        }
+        Ok(())
     }
 
     pub fn transition_task_and_attempt_with_terminal(
@@ -283,5 +366,257 @@ impl RuntimeRepository {
             });
         }
         Ok(event_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RESIDENT_GLOBAL: &str = "resident:global";
+
+    fn context() -> WorkerRecoveryContext {
+        WorkerRecoveryContext {
+            workspace_lease_id: Some("workspace:test".into()),
+            worktree_lease: Some("worktree:test".into()),
+            checkpoint_json: r#"{"git_head":"test","git_status":""}"#.into(),
+            tool_state_json: r#"{"state":"available","registered_tools":[]}"#.into(),
+        }
+    }
+
+    /// Long enough ago to exceed every default ceiling (300s idle, 2700s wall).
+    fn ancient() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-08-09T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    fn seed(
+        repository: &mut RuntimeRepository,
+        state: &str,
+        current_wait: Option<&WatchdogResourceWait>,
+    ) -> (TaskId, AttemptId) {
+        let session = RootSessionId::new();
+        let task = TaskId::new();
+        let attempt = AttemptId::new();
+        repository
+            .create_task_with_attempt(&task, &session, &attempt, 1, state)
+            .unwrap();
+        repository
+            .save_attempt_watchdog_snapshot(
+                &task,
+                &attempt,
+                &WatchdogLimits::default(),
+                &WatchdogUsage::default(),
+                None,
+                ancient(),
+                current_wait,
+            )
+            .unwrap();
+        (task, attempt)
+    }
+
+    fn open() -> (tempfile::TempDir, RuntimeRepository) {
+        let directory = tempfile::tempdir().unwrap();
+        let repository = RuntimeRepository::open(directory.path().join("runtime.sqlite")).unwrap();
+        (directory, repository)
+    }
+
+    fn waiter(key: &str) -> WatchdogResourceWait {
+        WatchdogResourceWait {
+            resource_key: key.into(),
+            queued_at: ancient(),
+        }
+    }
+
+    /// Dequeueing is the moment work actually starts. Both the wall clock
+    /// (`attempts.started_at`) and the idle clock (`last_meaningful_at`) must be
+    /// re-based to it, otherwise a task that sat in the queue longer than 300s is
+    /// killed by the very next watchdog scan.
+    #[test]
+    fn dequeuing_rebases_the_attempt_and_watchdog_clocks() {
+        let (_directory, mut repository) = open();
+        let (task, attempt) = seed(&mut repository, "queued", Some(&waiter(RESIDENT_GLOBAL)));
+        let before = Utc::now();
+
+        repository
+            .transition_task_and_attempt_with_recovery_context_and_resident_lease(
+                &task,
+                &attempt,
+                "running",
+                RuntimeEvent::TaskStarted,
+                &context(),
+                Some(RESIDENT_GLOBAL),
+            )
+            .unwrap();
+
+        let snapshot = repository
+            .attempt_watchdog_snapshot(&attempt)
+            .unwrap()
+            .expect("the attempt keeps its watchdog row");
+        assert_eq!(snapshot.observation.task_state, TaskState::Running);
+        assert!(
+            snapshot.observation.attempt_started_at >= before,
+            "dequeue must restart the wall clock, got {:?}",
+            snapshot.observation.attempt_started_at
+        );
+        assert!(
+            snapshot.observation.last_meaningful_at >= before,
+            "dequeue must re-base the idle clock, got {:?}",
+            snapshot.observation.last_meaningful_at
+        );
+        assert_eq!(
+            snapshot.observation.resource_wait_started_at, None,
+            "the attempt is no longer waiting for a resource"
+        );
+        assert_eq!(snapshot.current_wait, None);
+    }
+
+    /// Parking an attempt that holds no resident slot on the global queue starts
+    /// its queue deadline — the one clock a queued attempt is still judged by.
+    #[test]
+    fn queueing_without_a_resident_lease_starts_the_global_wait_clock() {
+        let (_directory, mut repository) = open();
+        let (task, attempt) = seed(&mut repository, "running", None);
+        let before = Utc::now();
+
+        repository
+            .transition_task_and_attempt_with_recovery_context_and_resident_lease(
+                &task,
+                &attempt,
+                "waiting_for_resource",
+                RuntimeEvent::TaskQueued,
+                &context(),
+                None,
+            )
+            .unwrap();
+
+        let snapshot = repository
+            .attempt_watchdog_snapshot(&attempt)
+            .unwrap()
+            .expect("the attempt keeps its watchdog row");
+        assert!(matches!(
+            snapshot.observation.task_state,
+            TaskState::WaitingForResource(_)
+        ));
+        let wait_started = snapshot
+            .observation
+            .resource_wait_started_at
+            .expect("a queue wait must carry the moment it started");
+        assert!(
+            wait_started >= before,
+            "the queue deadline starts at this transition, got {wait_started:?}"
+        );
+        assert_eq!(
+            snapshot.current_wait.map(|wait| wait.resource_key),
+            Some(RESIDENT_GLOBAL.to_string()),
+            "the wait is on the global resident queue"
+        );
+    }
+
+    /// A transition that grants a resident slot is an admission, not a wait: there
+    /// is no queue to time out of, so no wait clock may be started.
+    #[test]
+    fn a_granted_resident_lease_does_not_start_the_wait_clock() {
+        let (_directory, mut repository) = open();
+        let (task, attempt) = seed(&mut repository, "running", None);
+
+        repository
+            .transition_task_and_attempt_with_recovery_context_and_resident_lease(
+                &task,
+                &attempt,
+                "queued",
+                RuntimeEvent::TaskQueued,
+                &context(),
+                Some(RESIDENT_GLOBAL),
+            )
+            .unwrap();
+
+        let snapshot = repository
+            .attempt_watchdog_snapshot(&attempt)
+            .unwrap()
+            .expect("the attempt keeps its watchdog row");
+        assert_eq!(
+            snapshot.observation.resource_wait_started_at, None,
+            "an attempt holding a resident lease is not waiting for admission"
+        );
+        assert_eq!(snapshot.current_wait, None);
+    }
+
+    /// Re-writing the state of an already waiting task must not restart its queue
+    /// deadline: the wait began when the attempt first joined the queue.
+    #[test]
+    fn re_queueing_keeps_the_original_wait_deadline() {
+        let (_directory, mut repository) = open();
+        let (task, attempt) = seed(&mut repository, "queued", Some(&waiter(RESIDENT_GLOBAL)));
+
+        repository
+            .transition_task_and_attempt_with_recovery_context_and_resident_lease(
+                &task,
+                &attempt,
+                "waiting_for_resource",
+                RuntimeEvent::TaskQueued,
+                &context(),
+                None,
+            )
+            .unwrap();
+
+        let snapshot = repository
+            .attempt_watchdog_snapshot(&attempt)
+            .unwrap()
+            .expect("the attempt keeps its watchdog row");
+        assert_eq!(
+            snapshot.observation.resource_wait_started_at,
+            Some(ancient()),
+            "the queue deadline must keep the original join time"
+        );
+        assert_eq!(snapshot.current_wait, Some(waiter(RESIDENT_GLOBAL)));
+    }
+
+    /// The clock bookkeeping is best-effort on a row that may not exist: an attempt
+    /// without a watchdog row still transitions, and no row is conjured for it.
+    #[test]
+    fn a_transition_without_a_watchdog_row_still_commits() {
+        let (_directory, mut repository) = open();
+        let (task, attempt) = seed(&mut repository, "running", None);
+        repository
+            .connection_for_test()
+            .execute(
+                "DELETE FROM attempt_watchdogs WHERE attempt_id = ?1",
+                params![attempt.to_string()],
+            )
+            .unwrap();
+
+        // Both clock branches: joining the queue, then being dequeued.
+        repository
+            .transition_task_and_attempt_with_recovery_context_and_resident_lease(
+                &task,
+                &attempt,
+                "queued",
+                RuntimeEvent::TaskQueued,
+                &context(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(repository.task_state(&task).unwrap(), "queued");
+
+        repository
+            .transition_task_and_attempt_with_recovery_context_and_resident_lease(
+                &task,
+                &attempt,
+                "running",
+                RuntimeEvent::TaskStarted,
+                &context(),
+                Some(RESIDENT_GLOBAL),
+            )
+            .unwrap();
+        assert_eq!(repository.task_state(&task).unwrap(), "running");
+        assert!(
+            repository
+                .attempt_watchdog_snapshot(&attempt)
+                .unwrap()
+                .is_none(),
+            "no watchdog row may be created by the clock bookkeeping"
+        );
     }
 }

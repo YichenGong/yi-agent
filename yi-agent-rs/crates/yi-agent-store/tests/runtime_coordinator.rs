@@ -4459,7 +4459,11 @@ async fn a_hydrated_attempt_is_terminated_even_beside_an_unhydrated_one() {
     let hydrated = coordinator.create_session().unwrap();
     let hydrated_root = coordinator.root_task_id(&hydrated).unwrap();
 
-    // 会话 B：手工造一条未 hydrate 的 queued 越限快照。
+    // 会话 B：手工造一条未 hydrate 的 `running` 越限快照。
+    //
+    // 必须是 `running` 而不是 `queued`：`queued`/`waiting_for_resource` 已被豁免于
+    // idle/墙钟（等在队列里不算「卡住」），那样这条坏记录根本走不到 commit，
+    // 「逐条隔离」也就无从验证。
     let started = DateTime::parse_from_rfc3339("2026-08-09T00:00:00Z")
         .unwrap()
         .with_timezone(&Utc);
@@ -4475,7 +4479,7 @@ async fn a_hydrated_attempt_is_terminated_even_beside_an_unhydrated_one() {
         let task = yi_agent_core::TaskId::new();
         let attempt = yi_agent_core::AttemptId::new();
         repository
-            .create_task_with_attempt(&task, &session, &attempt, 1, "queued")
+            .create_task_with_attempt(&task, &session, &attempt, 1, "running")
             .unwrap();
         repository
             .save_attempt_watchdog_snapshot(
@@ -4488,7 +4492,11 @@ async fn a_hydrated_attempt_is_terminated_even_beside_an_unhydrated_one() {
                 None,
             )
             .unwrap();
-        // 让已 hydrate 的那个也越限。
+        // 让已 hydrate 的那个也越限：同样先推进到 `running`，否则它也躲在
+        // `queued` 的豁免里。
+        repository
+            .transition_task(&hydrated_root, "running", RuntimeEvent::TaskStarted)
+            .unwrap();
         let hydrated_attempt: yi_agent_core::AttemptId = Connection::open(&database)
             .unwrap()
             .query_row(

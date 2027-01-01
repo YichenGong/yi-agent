@@ -88,11 +88,13 @@ impl RuntimeCoordinator {
         let mut terminal_count = 0;
 
         for watchdog in watchdogs {
-            let Some(outcome) = evaluate_watchdog(
-                &watchdog.snapshot.limits,
-                &watchdog.snapshot.observation,
-                now,
-            ) else {
+            // The verdict must be decided from the same state read that made this
+            // attempt a candidate: the scan query and the exemption for queue states
+            // are two halves of one policy.
+            let mut observation = watchdog.snapshot.observation.clone();
+            observation.task_state = watchdog.task_state.clone();
+            let Some(outcome) = evaluate_watchdog(&watchdog.snapshot.limits, &observation, now)
+            else {
                 continue;
             };
             let terminal = match outcome {
