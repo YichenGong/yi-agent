@@ -199,6 +199,21 @@ impl RuntimeCoordinator {
                     occupying_task,
                 });
             }
+            // A dirty workdir is refused last, deliberately: while a coding
+            // sibling is live the uncommitted edits in this directory are the
+            // sibling's own work, so `CodingWorkdirInUse` must name the occupant
+            // rather than blaming the parent for dirt it did not leave.
+            //
+            // Refused before `observe_workdir` and before the row INSERT: a
+            // worktree the parent forgot to clean must fail here, while the
+            // parent can still act on it, not after a whole run has burned
+            // tokens and failed at delivery.
+            if let Some(dirty_summary) = coding_workdir_dirty_summary(&canonical_target) {
+                return Err(RuntimeCoordinatorError::CodingWorkdirDirty {
+                    workdir: canonical_target,
+                    dirty_summary,
+                });
+            }
         }
         // Validate a parent-prepared workdir BEFORE anything is mutated.
         //

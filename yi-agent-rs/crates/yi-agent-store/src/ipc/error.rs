@@ -238,6 +238,11 @@ pub(crate) fn ipc_error_message(error: &IpcError) -> Option<String> {
         IpcError::Runtime(error @ RuntimeCoordinatorError::CodingWorkdirInUse { .. }) => {
             Some(error.to_string())
         }
+        // The dirty summary has to travel with the refusal: the parent cannot
+        // clean (or avoid) paths it was never told about.
+        IpcError::Runtime(error @ RuntimeCoordinatorError::CodingWorkdirDirty { .. }) => {
+            Some(error.to_string())
+        }
         // A draining generation refuses *everything*, and the refusal is only
         // actionable if the client is told so. Observed in the field as a bare
         // `invalid_state` with no message, which the app-server could only wrap in
@@ -283,6 +288,7 @@ pub(crate) fn ipc_error_code(error: &IpcError) -> IpcErrorCode {
         // daemon fault: surface it as validation so the client can react.
         IpcError::Runtime(RuntimeCoordinatorError::CodingRequiresGit { .. })
         | IpcError::Runtime(RuntimeCoordinatorError::CodingWorkdirInUse { .. })
+        | IpcError::Runtime(RuntimeCoordinatorError::CodingWorkdirDirty { .. })
         | IpcError::Runtime(RuntimeCoordinatorError::ForkTooLarge { .. })
         | IpcError::Runtime(RuntimeCoordinatorError::ForkUpload(_)) => IpcErrorCode::Validation,
         IpcError::Io(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
@@ -451,6 +457,27 @@ mod tests {
         assert!(message.contains(&task.to_string()), "{message}");
         assert!(message.contains("/tmp/shared-wt"), "{message}");
         assert!(message.contains("git worktree add"), "{message}");
+    }
+
+    /// The refusal is the caller's to act on, and only if it arrives intact:
+    /// the dirty paths are the whole remedy, so the wire message must carry
+    /// them, not a stripped placeholder.
+    #[test]
+    fn coding_workdir_dirty_maps_to_validation_with_the_dirty_summary() {
+        let error = IpcError::Runtime(RuntimeCoordinatorError::CodingWorkdirDirty {
+            workdir: PathBuf::from("/tmp/shared-wt"),
+            dirty_summary: "?? a.txt\n?? b.txt".into(),
+        });
+        assert_eq!(ipc_error_code(&error), IpcErrorCode::Validation);
+        let message = ipc_error_message(&error)
+            .expect("CodingWorkdirDirty must include a message on the wire");
+        assert!(message.contains("/tmp/shared-wt"), "{message}");
+        assert!(message.contains("?? a.txt"), "{message}");
+        assert!(message.contains("?? b.txt"), "{message}");
+        assert!(
+            message.contains("Commit, stash, or clean the worktree"),
+            "{message}"
+        );
     }
 
     /// The stripping rule still holds for everything else: a schema refusal carries

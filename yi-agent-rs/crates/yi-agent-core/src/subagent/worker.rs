@@ -760,8 +760,62 @@ impl WorkerHandle {
 pub enum WorkerError {
     #[error("worker startup failed: {0}")]
     Startup(String),
-    #[error("worker delivery failed: {0}")]
-    Delivery(String),
+    #[error("delivery error: {message}")]
+    Delivery {
+        kind: DeliveryFailureKind,
+        message: String,
+    },
+}
+
+/// Why a delivery was rejected, as a value rather than as English prose.
+///
+/// Two delivery failures are recoverable by the worker itself -- it can commit
+/// what it left uncommitted, or report the text it produced when there is
+/// nothing new to deliver -- so the caller has to tell them apart. Matching on
+/// message substrings made that decision depend on the exact wording of a
+/// `WorktreeError`'s `Display`, which meant a reworded error silently disabled
+/// the retry. The kind is the contract; the message stays for humans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryFailureKind {
+    /// The child left uncommitted or untracked files in its worktree.
+    DirtyWorktree,
+    /// The child produced no commit beyond its recorded base.
+    NoCommitsBeyondBase,
+    /// Any other delivery failure, which the worker cannot repair itself.
+    Other,
+}
+
+impl WorkerError {
+    /// Builds a delivery failure of a known kind.
+    pub fn delivery(kind: DeliveryFailureKind, message: impl Into<String>) -> Self {
+        WorkerError::Delivery {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    /// Whether the delivery failed because the worktree still had changes.
+    pub fn is_dirty_delivery(&self) -> bool {
+        matches!(
+            self,
+            WorkerError::Delivery {
+                kind: DeliveryFailureKind::DirtyWorktree,
+                ..
+            }
+        )
+    }
+
+    /// Whether the delivery failed because there was nothing to deliver.
+    pub fn is_empty_delivery(&self) -> bool {
+        matches!(
+            self,
+            WorkerError::Delivery {
+                kind: DeliveryFailureKind::NoCommitsBeyondBase,
+                ..
+            }
+        )
+    }
 }
 
 /// Everything the daemon needs to place a task's work and read its result.
@@ -831,8 +885,9 @@ pub trait WorkerWorkspaceService: Send + Sync {
         &self,
         _workspace: &WorkerWorkspace,
     ) -> Result<DeliveryReport, WorkerError> {
-        Err(WorkerError::Delivery(
-            "workspace service cannot inspect deliveries".into(),
+        Err(WorkerError::delivery(
+            DeliveryFailureKind::Other,
+            "workspace service cannot inspect deliveries",
         ))
     }
 }
@@ -1157,5 +1212,45 @@ mod stop_confirmation_tests {
         assert!(!confirmation.is_stopped());
         let handle = WorkerHandle::new(CancellationToken::new()).with_confirmation(confirmation);
         assert!(!handle.execution_stopped());
+    }
+
+    #[test]
+    fn delivery_failure_kind_dirty_worktree_answers_only_the_dirty_matcher() {
+        let error = WorkerError::delivery(DeliveryFailureKind::DirtyWorktree, "msg");
+        assert!(error.is_dirty_delivery());
+        assert!(!error.is_empty_delivery());
+        assert_eq!(error.to_string(), "delivery error: msg");
+    }
+
+    #[test]
+    fn delivery_failure_kind_no_commits_beyond_base_answers_only_the_empty_matcher() {
+        let error = WorkerError::delivery(DeliveryFailureKind::NoCommitsBeyondBase, "msg");
+        assert!(error.is_empty_delivery());
+        assert!(!error.is_dirty_delivery());
+        assert_eq!(error.to_string(), "delivery error: msg");
+    }
+
+    #[test]
+    fn delivery_failure_kind_other_answers_neither_matcher() {
+        let error = WorkerError::delivery(DeliveryFailureKind::Other, "msg");
+        assert!(!error.is_dirty_delivery());
+        assert!(!error.is_empty_delivery());
+        assert_eq!(error.to_string(), "delivery error: msg");
+    }
+
+    /// The kind serializes as snake_case; that spelling is pinned for wire
+    /// stability, so a rename cannot silently break already-serialized rows.
+    #[test]
+    fn delivery_failure_kind_serializes_as_snake_case() {
+        let rendered = serde_json::to_string(&[
+            DeliveryFailureKind::DirtyWorktree,
+            DeliveryFailureKind::NoCommitsBeyondBase,
+            DeliveryFailureKind::Other,
+        ])
+        .expect("plain enum serializes");
+        assert_eq!(
+            rendered,
+            r#"["dirty_worktree","no_commits_beyond_base","other"]"#
+        );
     }
 }

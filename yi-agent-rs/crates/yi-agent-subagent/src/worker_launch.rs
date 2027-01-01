@@ -21,8 +21,7 @@ use yi_agent_store::schedule::{RetryDecision, evaluate_retry};
 use crate::{
     CallerContext, DEFAULT_PROVIDER_RETRY_LIMIT, DaemonAgentWorkerFactory, DaemonCancelAgentTool,
     DaemonInspectAgentTool, DaemonSendMessageTool, DaemonSpawnAgentTool, DaemonWaitAgentTool,
-    DaemonWorkspaceService, UNKNOWN_TOOL_NAME, WorkerWorkspaceService as _,
-    is_dirty_delivery_error, is_empty_delivery_error, provider_retry_failure,
+    DaemonWorkspaceService, UNKNOWN_TOOL_NAME, WorkerWorkspaceService as _, provider_retry_failure,
     resolve_effective_sandbox, retry_jitter_millis, run_worker_guarding_panics,
     trace_tool_call_summary, trace_tool_result_summary,
 };
@@ -505,7 +504,7 @@ pub(crate) fn spawn_worker_thread(
                                             }
                                             Err(error)
                                                 if !requested_delivery_commit
-                                                    && is_dirty_delivery_error(&error) =>
+                                                    && error.is_dirty_delivery() =>
                                             {
                                                 requested_delivery_commit = true;
                                                 prompt = "Your worktree contains uncommitted changes, so the delivery cannot be reviewed. Run `git status --porcelain`, then stage every intended change with `git add` and create a commit with `git commit -m` in your assigned worktree. Do not only describe the commands; execute them. After committing, verify `git status --porcelain` is empty.".into();
@@ -515,7 +514,7 @@ pub(crate) fn spawn_worker_thread(
                                             }
                                             Err(error)
                                                 if !assistant_report.trim().is_empty()
-                                                    && is_empty_delivery_error(&error) =>
+                                                    && error.is_empty_delivery() =>
                                             {
                                                 end_trace(&mut aggregator, "completed");
                                                 reporter.report_completed(assistant_report.trim())

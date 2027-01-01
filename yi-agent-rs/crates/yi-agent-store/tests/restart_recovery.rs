@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use futures::future::BoxFuture;
 use tempfile::TempDir;
 use yi_agent_core::RootSessionId;
-use yi_agent_core::subagent::task::{AttemptId, TaskId, WorkspaceLeaseId};
+use yi_agent_core::subagent::task::{AttemptId, ChildWriteMode, TaskId, WorkspaceLeaseId};
 use yi_agent_core::subagent::worker::{
     AgentWorkerFactory, WorkerError, WorkerHandle, WorkerRecoveryAttestation,
     WorkerRecoveryContext, WorkerRecoveryPreflight, WorkerRecoveryPreflightResult, WorkerStart,
@@ -120,6 +120,19 @@ fn seed_interrupted_session(
     database: &std::path::Path,
     child_state: &str,
 ) -> (RootSessionId, TaskId, TaskId) {
+    seed_interrupted_child(database, child_state, ChildWriteMode::Coding)
+}
+
+/// The same shape, with the child's persisted write mode named explicitly.
+///
+/// The mode is the child's durable contract -- it survives a restart and decides
+/// whether the child owns a worktree at all -- so a test that cares about it
+/// cannot leave it to the spawn-time default.
+fn seed_interrupted_child(
+    database: &std::path::Path,
+    child_state: &str,
+    workspace_mode: ChildWriteMode,
+) -> (RootSessionId, TaskId, TaskId) {
     let mut repository = RuntimeRepository::open(database).unwrap();
     let session = RootSessionId::new();
     let root = TaskId::new();
@@ -140,7 +153,21 @@ fn seed_interrupted_session(
     let child = TaskId::new();
     let child_attempt = AttemptId::new();
     repository
-        .create_child_task_with_attempt(&child, &session, &root, 1, &child_attempt, 1, child_state)
+        .create_child_task_with_attempt_and_objective(
+            &child,
+            &session,
+            &root,
+            1,
+            &child_attempt,
+            1,
+            child_state,
+            "Complete the delegated task.",
+            workspace_mode,
+            None,
+            None,
+            None,
+            None,
+        )
         .unwrap();
     (session, root, child)
 }
@@ -507,4 +534,162 @@ async fn a_live_child_of_a_session_container_is_parked_and_does_not_block_hydrat
     // `open` succeeds rather than refusing the daemon as a corrupt database.
     let factory = Arc::new(CountingFactory::default());
     RuntimeCoordinator::open(&database, factory).unwrap();
+}
+
+/// Records the write mode the runtime probes the factory with.
+///
+/// `recovery_context_for` is where a factory learns what the resumed task
+/// actually is: a `Coding` child needs a worktree lease while a `ReadOnly` one
+/// runs in place, and the request's mode is the only thing that tells them
+/// apart. A runtime that drops the mode makes every resumed coding child look
+/// read-only, which is invisible until the checkpoint it writes is judged.
+#[derive(Default)]
+struct ModeRecordingFactory {
+    modes: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl AgentWorkerFactory for ModeRecordingFactory {
+    fn workspace_service_for_project(
+        &self,
+        workspace: &Path,
+    ) -> Option<Arc<dyn WorkerWorkspaceService>> {
+        Some(Arc::new(FixedWorkspaceProvider {
+            root: workspace.to_path_buf(),
+        }))
+    }
+
+    fn recovery_context(&self) -> WorkerRecoveryContext {
+        durable_context()
+    }
+
+    fn recovery_context_for(&self, request: &WorkerStart) -> WorkerRecoveryContext {
+        self.modes
+            .lock()
+            .unwrap()
+            .push(request.workspace_mode.as_str());
+        self.recovery_context()
+    }
+
+    fn preflight_recovery(
+        &self,
+        _request: WorkerRecoveryPreflight,
+    ) -> WorkerRecoveryPreflightResult {
+        WorkerRecoveryPreflightResult::Attested(WorkerRecoveryAttestation {
+            checkpoint_json: r#"{"kind":"recovery_attestation","git_head":"test","git_status":""}"#
+                .into(),
+            tool_state_json: r#"{"state":"available","registered_tools":[]}"#.into(),
+            evidence_json: r#"{"kind":"deterministic_recovery_preflight","result":"attested"}"#
+                .into(),
+        })
+    }
+
+    fn start(&self, request: WorkerStart) -> BoxFuture<'static, Result<WorkerHandle, WorkerError>> {
+        Box::pin(async move { Ok(never_stops(request.cancellation)) })
+    }
+}
+
+#[tokio::test]
+async fn restart_recovery_propagates_the_persisted_workspace_mode_to_the_factory() {
+    // Both modes, because the bug is one-sided: the probe's default is
+    // `ReadOnly`, so only the coding child can observe the mode being dropped.
+    for (mode, expected) in [
+        (ChildWriteMode::Coding, "coding"),
+        (ChildWriteMode::ReadOnly, "read_only"),
+    ] {
+        let directory = TempDir::new().unwrap();
+        let database = directory.path().join("runtime.sqlite");
+        let (_session, _root, child) = seed_interrupted_child(&database, "running", mode);
+        reopen_interrupted(&database);
+
+        let factory = Arc::new(ModeRecordingFactory::default());
+        let modes = Arc::clone(&factory.modes);
+        let coordinator = RuntimeCoordinator::open(&database, factory).unwrap();
+        coordinator.auto_recover_interrupted_children().await;
+
+        assert_eq!(
+            *modes.lock().unwrap(),
+            vec![expected],
+            "a resumed {mode:?} child must be probed with its persisted mode"
+        );
+        assert_eq!(
+            RuntimeRepository::open(&database)
+                .unwrap()
+                .task_state(&child)
+                .unwrap(),
+            "running",
+            "the mode-carrying probe must still let the child resume"
+        );
+    }
+}
+
+/// A factory whose recovery preflight refuses to attest -- what a real one does
+/// when the repository moved under a coding child while the daemon was down.
+struct ConflictFactory {
+    starts: Arc<Mutex<usize>>,
+}
+
+impl AgentWorkerFactory for ConflictFactory {
+    fn recovery_context(&self) -> WorkerRecoveryContext {
+        durable_context()
+    }
+
+    fn preflight_recovery(
+        &self,
+        _request: WorkerRecoveryPreflight,
+    ) -> WorkerRecoveryPreflightResult {
+        WorkerRecoveryPreflightResult::Conflict(
+            "recorded Git HEAD no longer matches checkpoint".into(),
+        )
+    }
+
+    fn start(
+        &self,
+        _request: WorkerStart,
+    ) -> BoxFuture<'static, Result<WorkerHandle, WorkerError>> {
+        let starts = Arc::clone(&self.starts);
+        Box::pin(async move {
+            *starts.lock().unwrap() += 1;
+            Err(WorkerError::Startup(
+                "a conflicted recovery must not start a worker".into(),
+            ))
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_resumed_child_whose_preflight_conflicts_settles_blocked_with_recovery_conflict() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let (_session, _root, child) =
+        seed_interrupted_child(&database, "running", ChildWriteMode::Coding);
+    reopen_interrupted(&database);
+
+    let factory = Arc::new(ConflictFactory {
+        starts: Arc::new(Mutex::new(0)),
+    });
+    let starts = Arc::clone(&factory.starts);
+    let coordinator = RuntimeCoordinator::open(&database, factory).unwrap();
+    coordinator.auto_recover_interrupted_children().await;
+
+    assert_eq!(
+        *starts.lock().unwrap(),
+        0,
+        "a conflicted recovery must not start a worker"
+    );
+    let repository = RuntimeRepository::open(&database).unwrap();
+    assert_eq!(
+        repository.task_state(&child).unwrap(),
+        "blocked",
+        "a child whose resume conflicts must settle blocked, not stay parked"
+    );
+    let terminal = repository
+        .attempt_terminal_json_for_task(&child)
+        .unwrap()
+        .expect("a blocked child records why on its attempt");
+    let terminal: serde_json::Value = serde_json::from_str(&terminal).unwrap();
+    assert_eq!(terminal["reason"], "recovery_conflict");
+    assert!(
+        terminal["evidence"].as_str().unwrap().contains("Git HEAD"),
+        "the conflict must keep the reason the factory gave, got: {terminal}"
+    );
 }
