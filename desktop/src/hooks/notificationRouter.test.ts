@@ -904,6 +904,65 @@ describe("推理遥测的 item/delta 过滤", () => {
       "模型正文",
     ]);
   });
+
+  it("forwards call_seq of thread/inference frames into the telemetry store", () => {
+    const { handlers, telemetry, onDelta } = telemetryHarness();
+    const onCallStarted = vi.spyOn(telemetry, "onCallStarted");
+    const onCallCompleted = vi.spyOn(telemetry, "onCallCompleted");
+
+    handlers.notification!({
+      method: "thread/inference/started",
+      params: { thread_id: THREAD_ID, call_seq: 7, model: "m", prefill_est: 500 },
+    });
+    expect(onCallStarted).toHaveBeenCalledWith(THREAD_ID, {
+      model: "m",
+      prefillEst: 500,
+      callSeq: 7,
+    });
+
+    handlers.notification!({
+      method: "thread/inference/decodeDelta",
+      params: { thread_id: THREAD_ID, call_seq: 7, text: '{"a":1}' },
+    });
+    expect(onDelta).toHaveBeenCalledWith(THREAD_ID, "decode", '{"a":1}', 7);
+
+    handlers.notification!({
+      method: "thread/inference/completed",
+      params: {
+        thread_id: THREAD_ID,
+        call_seq: 7,
+        model: "m",
+        output_tokens: 50,
+        ttft_ms: 100,
+        decode_ms: 1000,
+        total_ms: 1100,
+        aborted: false,
+      },
+    });
+    expect(onCallCompleted).toHaveBeenCalledWith(
+      THREAD_ID,
+      expect.objectContaining({ callSeq: 7 }),
+    );
+  });
+
+  it("drops decodeDelta whose call_seq does not match the active call", () => {
+    const { handlers, telemetry, onDelta } = telemetryHarness();
+
+    handlers.notification!({
+      method: "thread/inference/started",
+      params: { thread_id: THREAD_ID, call_seq: 2, model: "m", prefill_est: 500 },
+    });
+    onDelta.mockClear();
+    handlers.notification!({
+      method: "thread/inference/decodeDelta",
+      params: { thread_id: THREAD_ID, call_seq: 1, text: '{"stale":true}' },
+    });
+
+    // 路由仍然透传（filtering 是 store 的职责），store 侧丢弃该错配帧。
+    expect(onDelta).toHaveBeenCalledWith(THREAD_ID, "decode", '{"stale":true}', 1);
+    expect(telemetry.snapshot(THREAD_ID).phase).toBe("prefill");
+    expect(telemetry.snapshot(THREAD_ID).waterfall).toEqual([]);
+  });
 });
 
 /**

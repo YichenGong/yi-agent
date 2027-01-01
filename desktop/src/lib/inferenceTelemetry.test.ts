@@ -1306,6 +1306,67 @@ describe("InferenceTelemetryStore buffered burst settlement guard", () => {
   });
 });
 
+describe("InferenceTelemetryStore turn boundary and callSeq scoping", () => {
+  it("ignores stray decodeDelta arriving after onTurnCompleted", () => {
+    const clock = { now: 0 };
+    const { store } = makeStore(clock);
+
+    store.onTurnStarted("t1");
+    store.onCallStarted("t1", { model: "m", callSeq: 1 });
+    clock.now = 100;
+    store.onDelta("t1", "text", "a".repeat(200), 1);
+    clock.now = 1100;
+    store.onCallCompleted("t1", {
+      callSeq: 1,
+      outputTokens: 50,
+      decodeMs: 1000,
+      ttftMs: 100,
+      totalMs: 1100,
+      aborted: false,
+    });
+    store.onTurnCompleted("t1");
+
+    clock.now = 1500;
+    store.onDelta("t1", "decode", "a".repeat(200), 1);
+    clock.now = 2100;
+    store.onDelta("t1", "decode", "a".repeat(200), 1);
+
+    const snap = store.snapshot("t1");
+    expect(snap.phase).toBe("idle");
+    expect(snap.liveTokPerSec).toBeNull();
+    expect(snap.decodeTokPerSec).toBeCloseTo(50, 6);
+  });
+
+  it("drops out-of-sequence decodeDelta and completed frames when callSeq does not match active call", () => {
+    const clock = { now: 0 };
+    const { store } = makeStore(clock);
+
+    store.onTurnStarted("t1");
+    store.onCallStarted("t1", { model: "m", callSeq: 2 });
+    clock.now = 100;
+    // Late delta from callSeq 1 must be ignored.
+    store.onDelta("t1", "decode", '{"stale":true}', 1);
+    expect(store.snapshot("t1").phase).toBe("prefill");
+    expect(store.snapshot("t1").waterfall).toHaveLength(0);
+
+    // Late completion from callSeq 1 must not close callSeq 2.
+    store.onCallCompleted("t1", {
+      callSeq: 1,
+      outputTokens: 500,
+      decodeMs: 500,
+      ttftMs: 100,
+      totalMs: 600,
+      aborted: false,
+    });
+    expect(store.snapshot("t1").calls).toHaveLength(0);
+
+    // Matching callSeq 2 works normally.
+    clock.now = 200;
+    store.onDelta("t1", "decode", "a".repeat(200), 2);
+    expect(store.snapshot("t1").phase).toBe("decode");
+  });
+});
+
 describe("inference telemetry preference helpers", () => {
   it("parses only strict boolean true as enabled (parseInferenceTelemetry and inferenceTelemetryFromSettings)", () => {
     const rows: Array<[string, unknown, boolean]> = [

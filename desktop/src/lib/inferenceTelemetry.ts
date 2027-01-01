@@ -123,6 +123,11 @@ export interface CallStartedPayload {
   model: string;
   /** 后端对本次 prompt 的 token 数估算（`prefill_est`）。 */
   prefillEst?: number | null;
+  /**
+   * 本次调用的序号（宿主自增）。用于丢弃上一调用迟到的帧；
+   * 老调用方/老宿主不传时不做任何 `callSeq` 匹配限制。
+   */
+  callSeq?: number;
 }
 
 export interface CallCompletedPayload {
@@ -137,6 +142,8 @@ export interface CallCompletedPayload {
    * 旧版后端不下发该字段（`undefined`）时回退到 `inputTokens`。
    */
   prefillTokens?: number | null;
+  /** 本次调用的序号；与当前活跃调用不符的迟到结算帧直接丢弃。 */
+  callSeq?: number;
 }
 
 export interface ToolTimingPayload {
@@ -278,6 +285,13 @@ interface ThreadState {
   lastOutputTokens: number | null;
   lastEstimated: boolean;
   callSeq: number;
+  /**
+   * 当前活跃调用的序号（来自宿主下发的 `call_seq`），`null` 表示「未声明」。
+   *
+   * 与上面那个本地自增计数器 `callSeq` 是两件事：那个只用于给
+   * `InferenceCallRecord.callSeq` 编号，这个用来识别「上一调用迟到的帧」。
+   */
+  activeCallSeq: number | null;
   /** 本次调用开始的时刻，用于首字时估算 Prefill 耗时。 */
   callStartedAt: number | null;
   /** `thread/inference/started` 带来的 prompt token 估算。 */
@@ -339,6 +353,7 @@ function createThreadState(now: number): ThreadState {
     lastOutputTokens: null,
     lastEstimated: false,
     callSeq: 0,
+    activeCallSeq: null,
     callStartedAt: null,
     currentPrefillEst: null,
     prefillMeasuredThisCall: false,
@@ -398,6 +413,7 @@ export class InferenceTelemetryStore {
     const state = this.ensure(threadId);
     state.pendingTurnReset = true;
     state.callCompleted = false;
+    state.activeCallSeq = null;
     state.callDeltaCount = 0;
     state.callMaxDeltaTokens = 0;
     state.callStreamedTokens = 0;
@@ -417,7 +433,10 @@ export class InferenceTelemetryStore {
   onTurnCompleted(threadId: string): void {
     const state = this.threads.get(threadId);
     if (!state) return;
-    state.callCompleted = false;
+    // 回合已结束：置 true 才能挡住迟到/游离的 decodeDelta——否则它会把
+    // phase 从 idle 拉回 "decode" 并重新点亮实时窗口（spec §2.4）。
+    state.callCompleted = true;
+    state.activeCallSeq = null;
     state.callDeltaCount = 0;
     state.callMaxDeltaTokens = 0;
     state.callStreamedTokens = 0;
@@ -450,15 +469,21 @@ export class InferenceTelemetryStore {
     state.lastSampleTs = now;
     // 新调用的 prefill 计时起点。上一次测出的 prefill/decode 速度一律保留。
     state.callStartedAt = now;
+    state.activeCallSeq = payload.callSeq ?? null;
     state.currentPrefillEst = positiveFinite(payload.prefillEst);
     state.prefillMeasuredThisCall = false;
     this.notify();
   }
 
-  onDelta(threadId: string, channel: WaterfallChannel, text: string): void {
+  onDelta(threadId: string, channel: WaterfallChannel, text: string, callSeq?: number): void {
     if (!text) return;
     const state = this.ensure(threadId);
     if (state.callCompleted) return;
+    // 错配的迟到帧（上一调用的残余）：当前调用已声明序号时只认自己那一号。
+    // 任一侧未声明（老宿主不传 `call_seq`）时不设限，保持向后兼容。
+    if (callSeq != null && state.activeCallSeq != null && callSeq !== state.activeCallSeq) {
+      return;
+    }
     const now = this.now();
 
     if (state.phase !== "tool") {
@@ -519,6 +544,14 @@ export class InferenceTelemetryStore {
 
   onCallCompleted(threadId: string, payload: CallCompletedPayload): void {
     const state = this.ensure(threadId);
+    // 上一调用迟到的结算帧绝不能关掉当前这次调用（spec §2.4）。
+    if (
+      payload.callSeq != null &&
+      state.activeCallSeq != null &&
+      payload.callSeq !== state.activeCallSeq
+    ) {
+      return;
+    }
     const now = this.now();
     const { outputTokens, decodeMs, ttftMs, totalMs, aborted } = payload;
 
@@ -628,6 +661,7 @@ export class InferenceTelemetryStore {
     // Phase is owned by call lifecycle: the next onCallStarted resets it to
     // "prefill", onToolTiming flips it to "tool", onTurnCompleted to "idle".
     state.callCompleted = true;
+    state.activeCallSeq = null;
     state.callDeltaCount = 0;
     state.callMaxDeltaTokens = 0;
     state.callStreamedTokens = 0;
