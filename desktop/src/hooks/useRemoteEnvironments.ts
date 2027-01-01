@@ -118,6 +118,9 @@ export function normalizeInstallProgress(
   if (typeof progress.mode === "string" && progress.mode.length > 0) {
     normalized.mode = progress.mode;
   }
+  if (typeof progress.detail === "string" && progress.detail.trim().length > 0) {
+    normalized.detail = progress.detail.trim();
+  }
   return normalized;
 }
 
@@ -133,7 +136,8 @@ function sameProgress(
     (x.totalBytes ?? null) === (y.totalBytes ?? null) &&
     (x.bytesPerSec ?? null) === (y.bytesPerSec ?? null) &&
     (x.resumed ?? null) === (y.resumed ?? null) &&
-    (x.mode ?? null) === (y.mode ?? null)
+    (x.mode ?? null) === (y.mode ?? null) &&
+    (x.detail ?? null) === (y.detail ?? null)
   );
 }
 

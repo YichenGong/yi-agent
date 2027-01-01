@@ -212,6 +212,7 @@ export const enSettings: Record<keyof typeof zhSettings, string> = {
   "settings.remoteServer.stage.downloading": "Downloading remote components…",
   "settings.remoteServer.stage.uploading": "Uploading to the remote host…",
   "settings.remoteServer.stage.unpacking": "Installing on the remote host…",
+  "settings.remoteServer.stage.building": "Building local dev binary…",
   "settings.remoteServer.badge.resumed": "Resumed",
   "settings.remoteServer.badge.delta": "Delta",
   "settings.remoteServer.version": " · version {version}",
@@ -223,6 +224,9 @@ export const enSettings: Record<keyof typeof zhSettings, string> = {
   "settings.remoteServer.binaryMissingHint":
     "The remote yi-agent binary is missing and automatic recovery failed. Reinstall to reconnect.",
   "settings.remoteServer.reinstallAndConnect": "Reinstall & connect",
+  "settings.remoteServer.devBinaryUnavailableHint":
+    "Could not automatically build a matching dev binary for the remote host (see reason above). Commit your changes or install the missing toolchain and retry, or upload a local binary manually.",
+  "settings.remoteServer.chooseLocalBinary": "Choose local binary",
   "settings.remoteServer.trustHint":
     "This host's key is not trusted yet. Trusting it writes its fingerprint to known_hosts so later connections no longer ask.",
   "settings.remoteServer.trustAndRetry": "Trust host and retry",

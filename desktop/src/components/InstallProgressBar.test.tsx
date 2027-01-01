@@ -87,6 +87,40 @@ describe("InstallProgressBar", () => {
     expect(container.querySelectorAll(".truncate")).toHaveLength(1);
   });
 
+  it("renders indeterminate pulsing bar with live detail text and no '0 B'", () => {
+    render(
+      <InstallProgressBar
+        label="正在本地编译开发版…"
+        progress={{
+          transferredBytes: 0,
+          mode: "zigbuild",
+          detail: "yi-agent-app-server (18, 12s)",
+        }}
+      />,
+    );
+    const bar = screen.getByRole("progressbar");
+    expect(bar.getAttribute("aria-valuenow")).toBeNull();
+    expect(screen.getByText("正在本地编译开发版…")).toBeTruthy();
+    expect(screen.getByText("yi-agent-app-server (18, 12s)")).toBeTruthy();
+    expect(screen.queryByText(/0 B/)).toBeNull();
+  });
+
+  it("renders compact indeterminate bar with live detail text", () => {
+    render(
+      <InstallProgressBar
+        compact
+        label="正在本地编译开发版…"
+        progress={{
+          transferredBytes: 0,
+          mode: "zigbuild",
+          detail: "serde (4, 3s)",
+        }}
+      />,
+    );
+    expect(screen.getByText("正在本地编译开发版…")).toBeTruthy();
+    expect(screen.getByText("serde (4, 3s)")).toBeTruthy();
+  });
+
   it("renders a compact indeterminate layout as a single truncated label", () => {
     render(
       <InstallProgressBar

@@ -2,7 +2,10 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { useRemoteEnvironments } from "./useRemoteEnvironments";
+import {
+  normalizeInstallProgress,
+  useRemoteEnvironments,
+} from "./useRemoteEnvironments";
 
 const mocks = vi.hoisted(() => {
   const listeners = new Map<string, (e: { payload?: unknown }) => void>();
@@ -92,6 +95,35 @@ beforeEach(() => {
 });
 
 describe("useRemoteEnvironments statuses", () => {
+  it("keeps trimmed detail on install progress and ignores empty or non-string detail", () => {
+    expect(
+      normalizeInstallProgress({
+        transferredBytes: 0,
+        mode: "zigbuild",
+        detail: "  yi-agent-app-server (18, 12s)  ",
+      } as never),
+    ).toEqual({
+      transferredBytes: 0,
+      mode: "zigbuild",
+      detail: "yi-agent-app-server (18, 12s)",
+    });
+
+    // 空白 detail 不进入归一化结果：前端用「有没有这个键」判断要不要展示。
+    const blank = normalizeInstallProgress({
+      transferredBytes: 0,
+      detail: "   ",
+    } as never);
+    expect(blank).toEqual({ transferredBytes: 0 });
+    expect(blank && "detail" in blank).toBe(false);
+
+    const nonString = normalizeInstallProgress({
+      transferredBytes: 0,
+      detail: 42,
+    } as never);
+    expect(nonString).toEqual({ transferredBytes: 0 });
+    expect(nonString && "detail" in nonString).toBe(false);
+  });
+
   it("maps remote_status rows into StatusRow and keeps errorCode precedence", async () => {
     mocks.state.slots = {
       gpu: {

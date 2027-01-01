@@ -38,6 +38,14 @@ export function InstallProgressBar({
     typeof progress?.bytesPerSec === "number"
       ? formatSpeed(progress.bytesPerSec)
       : null;
+  // 不确定态 + 宿主给了实时文案（本地编译开发版）时展示它，而不是写死一段
+  // 不会变的话；确定态仍按字节数画百分比，`detail` 不参与。
+  const customDetail =
+    !determinate &&
+    typeof progress?.detail === "string" &&
+    progress.detail.trim().length > 0
+      ? progress.detail.trim()
+      : null;
 
   const track = determinate ? (
     <div
@@ -70,9 +78,16 @@ export function InstallProgressBar({
       return (
         <div className="flex min-w-0 flex-col gap-1">
           {track}
-          <div className="min-w-0 truncate text-[11px] leading-tight text-fg-subtle tabular-nums">
-            {label}
-          </div>
+          {customDetail !== null ? (
+            <div className="flex min-w-0 items-center gap-1 text-[11px] leading-tight text-fg-subtle tabular-nums">
+              <span className="shrink-0">{label}</span>
+              <span className="min-w-0 flex-1 truncate">{customDetail}</span>
+            </div>
+          ) : (
+            <div className="min-w-0 truncate text-[11px] leading-tight text-fg-subtle tabular-nums">
+              {label}
+            </div>
+          )}
         </div>
       );
     }
@@ -96,7 +111,7 @@ export function InstallProgressBar({
         `${formatBytes(progress?.transferredBytes ?? 0)} / ${formatBytes(total ?? 0)}`,
         ...(speed ? [speed] : []),
       ].join(" · ")
-    : null;
+    : customDetail;
 
   return (
     <div className="flex min-w-0 flex-col gap-1">

@@ -222,6 +222,8 @@ function stageLabel(stage: string, locale = getActiveLocale()): string {
       return translate("settings.remoteServer.stage.uploading", undefined, locale);
     case "unpacking":
       return translate("settings.remoteServer.stage.unpacking", undefined, locale);
+    case "building":
+      return translate("settings.remoteServer.stage.building", undefined, locale);
     default:
       return stage;
   }
@@ -592,6 +594,8 @@ function ServerRow({
   const stage = slot?.stage ?? null;
   const untrustedHostKey = slot?.errorCode === "host_key_untrusted";
   const binaryMissing = slot?.errorCode === "remote_binary_missing";
+  const devBinaryUnavailable =
+    slot?.errorCode === "remote_dev_binary_unavailable";
   const runningVersion = slot?.runningVersion ?? null;
   const target = server.port == null ? server.host : `${server.host}:${server.port}`;
   // 「配置的目标版本」与「实际跑着的版本」是两件事：改了配置但还没重连时，
@@ -654,6 +658,25 @@ function ServerRow({
           actionLabel={t("settings.remoteServer.reinstallAndConnect")}
           disabled={busy}
           onAction={onReinstall}
+        />
+      ) : null}
+
+      {/*
+       * 开发版通道未能定位/交叉编译出与远端匹配的二进制（脏工作区、commit 不符、
+       * 缺 zig 等）。原因在上方那条断线横幅里；这里给出唯一能立刻走通的出路——
+       * 自己选一个本地二进制上传。
+       */}
+      {devBinaryUnavailable ? (
+        <RowWarningBanner
+          message={t("settings.remoteServer.devBinaryUnavailableHint")}
+          actionLabel={t("settings.remoteServer.chooseLocalBinary")}
+          disabled={busy}
+          onAction={() => {
+            void (async () => {
+              const picked = await pickLocalBinary();
+              if (picked !== null) onPickFrom(picked);
+            })();
+          }}
         />
       ) : null}
 

@@ -93,6 +93,8 @@ function remoteStageLabel(stage: string, t: TranslateFn): string {
       return t("settings.remoteServer.stage.uploading");
     case "unpacking":
       return t("settings.remoteServer.stage.unpacking");
+    case "building":
+      return t("settings.remoteServer.stage.building");
     default:
       return stage;
   }
