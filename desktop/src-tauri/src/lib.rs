@@ -80,6 +80,7 @@ pub fn run() {
             bridge::prepare_for_update,
             bridge::remote_connect,
             bridge::remote_disconnect,
+            bridge::remote_stop_server,
             bridge::remote_status,
             bridge::remote_enabled,
             bridge::remote_list,

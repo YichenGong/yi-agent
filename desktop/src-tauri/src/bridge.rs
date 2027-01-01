@@ -294,6 +294,14 @@ pub struct Sidecar {
     /// 动新循环的句柄或状态，避免重复点击「连接」造成双监督循环互踩或孤儿 ssh。
     generations: Mutex<HashMap<ProfileKey, u64>>,
 
+    /// 下一次拉起远端槽位时要带 `--replace` 的槽位。
+    ///
+    /// 只在「用户强制重装」（`remote_connect(force_reinstall: true)`）时写入，
+    /// 由 `spawn_remote_once` **取走一次**（`take`）：强制重装后第一次 `attach`
+    /// 必须换掉远端跑着的旧常驻进程，而此后监督循环的自动重连必须回到不带
+    /// `--replace`——一次网络闪断不该重启一个本来健康的常驻进程。
+    pending_replace: Mutex<std::collections::HashSet<ProfileKey>>,
+
     /// 正在退出。
     ///
     /// 与 `desired` 不同：`desired` 是「用户希望连着」，用户随时可以重新打开；
@@ -316,6 +324,7 @@ impl Sidecar {
             states: Mutex::new(HashMap::new()),
             running_versions: Mutex::new(HashMap::new()),
             generations: Mutex::new(HashMap::new()),
+            pending_replace: Mutex::new(std::collections::HashSet::new()),
             shutting_down: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -518,6 +527,22 @@ impl Sidecar {
     /// 撤销「希望连着」并返回它此前是否存在过。
     fn unmark_desired(&self, key: &ProfileKey) -> bool {
         self.desired
+            .lock()
+            .map(|mut guard| guard.remove(key))
+            .unwrap_or(false)
+    }
+
+    /// 标下「这个槽位下一次拉起要带 `--replace`」（强制重装后调用一次）。
+    fn mark_pending_replace(&self, key: &ProfileKey) {
+        if let Ok(mut guard) = self.pending_replace.lock() {
+            guard.insert(key.clone());
+        }
+    }
+
+    /// 取走该槽位的 `--replace` 意图。**只能取一次**：取到即清空，监督循环的后续
+    /// 重连因此自动回到「不替换」。
+    fn take_pending_replace(&self, key: &ProfileKey) -> bool {
+        self.pending_replace
             .lock()
             .map(|mut guard| guard.remove(key))
             .unwrap_or(false)
@@ -1864,7 +1889,13 @@ async fn connect_remote(
 
     match outcome {
         Ok(_) => {
-            app.state::<Sidecar>().mark_desired(&key);
+            let state = app.state::<Sidecar>();
+            // 强制重装后第一次拉起必须 `--replace`：远端可能正跑着旧版本的常驻
+            // 进程，而用户刚上传的新二进制需要它让位。只标一次（见 `pending_replace`）。
+            if force {
+                state.mark_pending_replace(&key);
+            }
+            state.mark_desired(&key);
             spawn(&app, key)
         }
         Err(error) => {
@@ -2118,6 +2149,10 @@ fn ensure_installed(
 
 /// 用户主动断开：撤销「希望连着」再杀进程。
 ///
+/// **只断开本地这条 SSH 连接**：远端常驻 `app-server` 不受影响，用户的任务继续
+/// 在远端跑，重连后 `attach` 会接回同一个进程。要真的把远端服务停掉用
+/// [`remote_stop_server`]。
+///
 /// **顺序很重要**：先撤销意图，监督循环才不会在下一轮立刻把进程拉回来。
 ///
 /// **刻意不过闸**：这是收尾动作。开关刚被关掉时前端可能正在收尾，此时再要求
@@ -2135,6 +2170,147 @@ pub fn remote_disconnect(app: AppHandle, server_id: String) -> Result<(), String
     state.clear_error(&key);
     state.set_state(&app, &key, SlotState::Disconnected, None, None);
     Ok(())
+}
+
+/// 停止远端常驻 `app-server`：`app-server stop`，一次性的短 ssh。
+///
+/// 与 [`remote_disconnect`] 的区别正是这个功能的用途：断开只是挂掉本地这条 SSH，
+/// 远端进程还在跑；这台机器上的任务要真的停，必须有人过去发一条 `stop`。
+///
+/// **必须先过闸**：这条命令会在远端机器上杀进程，开关关着时不该可达。
+/// `stop_remote_server` 的签名要求 [`RemoteGateToken`]，而令牌只有 [`remote_gate`]
+/// 能铸造，所以漏闸是编译错误。
+#[tauri::command]
+pub async fn remote_stop_server(app: AppHandle, server_id: String) -> Result<(), String> {
+    let gate = remote_gate()?;
+    stop_remote_server(gate, app, server_id).await
+}
+
+/// [`remote_stop_server`] 的真实实现。要求 [`RemoteGateToken`]：调用方必须先过闸。
+async fn stop_remote_server(
+    _gate: RemoteGateToken,
+    app: AppHandle,
+    server_id: String,
+) -> Result<(), String> {
+    validate_profile_id(&server_id).map_err(|error| error.to_string())?;
+    // 先把服务器配置读出来：未知 id 不该被当成一次「成功停止」（否则设置页会
+    // 报一个假的成功）。读配置是纯本地操作，放在断开之前不影响任何副作用。
+    let config = crate::remote::config::load(&remote_config_path());
+    let server = config
+        .servers
+        .into_iter()
+        .find(|server| server.id == server_id)
+        .ok_or_else(|| format!("unknown remote server `{server_id}`"))?;
+    // 断开本地槽位（与 `remote_disconnect` 同一套）：监督循环立刻停手，才不会在
+    // 下面那条 `stop` 把守护进程杀掉后，又用 `attach` 把它拉起来。
+    remote_disconnect(app, server_id)?;
+    let home = instance_home().ok_or_else(|| "home directory is unavailable".to_string())?;
+    let version = resolve_binary_version(server.binary_version.as_deref());
+    let mux = crate::remote::install::mux_socket_path(&home, server.host.as_str(), server.port);
+    tauri::async_runtime::spawn_blocking(move || {
+        stop_remote_daemon(&server, &version, mux.as_deref())
+    })
+    .await
+    .map_err(|error| format!("remote stop task failed: {error}"))?
+}
+
+/// `remote_stop_server` 的单次 ssh 超时。
+///
+/// `app-server stop` 只会杀一个进程（自带 5s+2s 的等待上限），15s 是 SSH 握手
+/// （含 ConnectTimeout=20 之下的慢网）加上那条命令本身；再久就该判卡住而不是
+/// 让用户对着一个转圈的按钮等下去。
+const REMOTE_STOP_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 跑一次 `app-server stop`（阻塞，最长 [`REMOTE_STOP_TIMEOUT`]）。
+///
+/// 远端没有装这一版二进制（退出码 127）视作「本来就没在跑」返回 `Ok(())`：
+/// 用户点「停止远端服务」要的结果（这台机器上没有服务在跑）已经达成，报一条
+/// `No such file or directory` 只会让人以为停不掉。
+fn stop_remote_daemon(
+    server: &RemoteServer,
+    version: &str,
+    mux: Option<&Path>,
+) -> Result<(), String> {
+    let argv = crate::remote::argv::remote_stop_argv_with_mux(server, version, mux)
+        .map_err(|error| error.to_string())?;
+    crate::remote::install::ensure_ssh_client_available("ssh")?;
+    let (code, stderr_tail) = run_ssh_within(&argv, REMOTE_STOP_TIMEOUT)?;
+    stop_verdict(code, &stderr_tail)
+}
+
+/// `app-server stop` 的退出码判定（纯函数，便于单测）。
+///
+/// - `0`：已停止，或本来就没在跑（`stop` 自己幂等）；
+/// - `127`：远端 shell 找不到那条 `exec $HOME/.yi-agent/bin/<ver>/yi-agent`——同
+///   样视作「没有服务在跑」。远端还没装这一版时这不是故障，用户的目的已达成；
+/// - 其它：真失败（网络、权限、指纹未信任……），把 stderr 原样交给用户。
+fn stop_verdict(exit_code: Option<i32>, stderr_tail: &str) -> Result<(), String> {
+    match exit_code {
+        Some(0) => Ok(()),
+        Some(127) => Ok(()),
+        Some(code) => Err(format!(
+            "`app-server stop` failed (exit {code}): {}",
+            stderr_tail.trim()
+        )),
+        None => Err(format!(
+            "`app-server stop` was killed by a signal: {}",
+            stderr_tail.trim()
+        )),
+    }
+}
+
+/// 起一条 `ssh` 并在 `timeout` 内等它退出，返回（退出码, stderr 尾部）。
+///
+/// **超时必须真的 kill**：超时后留着的 ssh 会在本机堆积——用户连点几次「停止
+/// 远端服务」就是一排同样卡住的进程（与 `install::run_guarded` 同一个理由）。
+/// 不走那边的 `run_guarded`：它的超时是 30s 且写死在安装链路里，而 `stop` 是
+/// 一次幂等的收尾命令，15s 就该判卡住。
+fn run_ssh_within(argv: &[String], timeout: Duration) -> Result<(Option<i32>, String), String> {
+    let mut builder = std::process::Command::new("ssh");
+    crate::remote::install::configure_no_window(&mut builder);
+    builder.args(argv);
+    // stdout 丢掉：`app-server stop` 没有要交给用户看的标准输出，留着不读的管道
+    // 只会在远端意外多写几句时把子进程堵死。
+    builder.stdout(Stdio::null());
+    builder.stderr(Stdio::piped());
+    let mut child = builder
+        .spawn()
+        .map_err(|error| format!("ssh spawn failed: {error}"))?;
+    let stderr = child.stderr.take();
+    let reader = thread::spawn(move || {
+        use std::io::Read;
+        let mut buffer = Vec::new();
+        if let Some(mut stderr) = stderr {
+            let _ = stderr.read_to_end(&mut buffer);
+        }
+        String::from_utf8_lossy(&buffer).into_owned()
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let tail = reader.join().unwrap_or_default();
+                return Ok((status.code(), tail));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return Err(format!(
+                        "`app-server stop` timed out after {}s",
+                        timeout.as_secs()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = reader.join();
+                return Err(format!("ssh wait failed: {error}"));
+            }
+        }
+    }
 }
 
 /// 当前所有槽位状态。只在远端开关开着时可用。
@@ -2921,8 +3097,11 @@ fn spawn_remote_once(
     let mux = instance_home().and_then(|home| {
         crate::remote::install::mux_socket_path(&home, server.host.as_str(), server.port)
     });
-    let argv = crate::remote::argv::remote_argv_with_mux(server, &version, mux.as_deref())
-        .map_err(|error| error.to_string())?;
+    // 强制重装后的第一次 spawn 带 `--replace`（取走即清空，监督循环后续重连不再带）。
+    let replace = app.state::<Sidecar>().take_pending_replace(key);
+    let argv =
+        crate::remote::argv::remote_argv_with_options(server, &version, mux.as_deref(), replace)
+            .map_err(|error| error.to_string())?;
 
     let mut cmd = std::process::Command::new("ssh");
     cmd.args(argv);
@@ -4036,6 +4215,82 @@ mod tests {
             .shutting_down
             .store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(!should_respawn(&state, &key));
+    }
+
+    /// 强制重装的 `--replace` 只作用于**下一次** spawn。
+    ///
+    /// 语义（spec §5.1）：`connect_remote(force_reinstall: true)` 之后第一次拉起
+    /// 必须 `--replace`，把远端可能跑着的旧常驻进程换掉；此后的监督循环自动重连
+    /// 必须回到不带 `--replace`（网络闪断不该重启一个健康的常驻进程）。
+    #[test]
+    fn pending_replace_is_consumed_by_one_spawn_only() {
+        let state = Sidecar::new();
+        let key = ProfileKey::Remote("gpu".into());
+        assert!(
+            !state.take_pending_replace(&key),
+            "nothing pending before a forced reinstall"
+        );
+
+        state.mark_pending_replace(&key);
+        assert!(
+            state.take_pending_replace(&key),
+            "the first spawn after a forced reinstall must carry --replace"
+        );
+        assert!(
+            !state.take_pending_replace(&key),
+            "a later supervisor respawn must not restart the daemon again"
+        );
+        assert!(
+            !state.take_pending_replace(&ProfileKey::Remote("other".into())),
+            "the flag is per slot"
+        );
+    }
+
+    /// `app-server stop` 的退出码判定：0 与 127 都算「没有在跑」，其余是真失败。
+    #[test]
+    fn remote_stop_verdict_treats_a_missing_binary_as_not_running() {
+        assert_eq!(stop_verdict(Some(0), ""), Ok(()));
+        assert_eq!(
+            stop_verdict(
+                Some(127),
+                "sh: 1: /home/u/.yi-agent/bin/0.1.31/yi-agent: not found"
+            ),
+            Ok(()),
+            "远端没装这一版二进制时，stop 的目的（没有服务在跑）已经达成"
+        );
+        let failed = stop_verdict(Some(1), "ssh: connect to host 10.0.0.5 port 22: refused")
+            .expect_err("a real failure must surface");
+        assert!(failed.contains("1"), "{failed}");
+        assert!(failed.contains("refused"), "{failed}");
+        assert!(stop_verdict(None, "killed by signal 9").is_err());
+    }
+
+    /// `remote_stop_server` 必须在**任何副作用之前**过闸。
+    ///
+    /// 原先那条 `every_remote_command_is_gated_or_is_cleanup` 静态审计已经删掉
+    /// （闸门现在由 `RemoteGateToken` 收口：helper 的签名要令牌，漏闸就编译不过）。
+    /// 这条只补上令牌管不到的那一半——入口那一条 `remote_gate()?` 语句的位置：
+    /// `remote_stop_server` 收 `AppHandle`，`#[tauri::command]` 把它按 `Wry`
+    /// 单态化，行为级测不到它的拒绝路径（同 `remote_connect` / `remote_status`）。
+    #[test]
+    fn remote_stop_server_gates_before_any_side_effect() {
+        let source = include_str!("bridge.rs");
+        let entry = source
+            .find("pub async fn remote_stop_server")
+            .expect("remote_stop_server must exist in bridge.rs");
+        let body = &source[entry..];
+        let gate = body
+            .find("remote_gate()?")
+            .expect("remote_stop_server must call remote_gate()");
+        let delegate = body
+            .find("stop_remote_server(gate")
+            .expect("remote_stop_server must hand the token to its helper");
+        assert!(gate < delegate, "the gate must come before the helper call");
+        // 闸门失败即返回：`?` 不能丢。
+        assert!(
+            body[..delegate].contains("remote_gate()?;"),
+            "a bare `remote_gate()` would not stop the command: {body:?}"
+        );
     }
 
     /// 用户主动断开后，监督循环必须能看出「这次不该重连」。
