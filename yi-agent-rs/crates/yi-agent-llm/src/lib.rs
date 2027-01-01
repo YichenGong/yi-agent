@@ -5,6 +5,7 @@
 
 pub mod anthropic;
 mod auth;
+pub mod chatgpt;
 pub mod http;
 pub mod openai;
 pub mod probe;
