@@ -289,6 +289,66 @@ describe("SettingsFeaturesTab (desktop)", () => {
       ),
     ).toBeTruthy();
   });
+
+  it("keeps all four feature checkboxes independently clickable without outer label wrapping", () => {
+    const onToggleIsland = vi.fn();
+    const onToggleInference = vi.fn();
+    const onToggleLiveStage = vi.fn();
+    const onToggleCesDemo = vi.fn();
+
+    const { container } = render(
+      <SettingsFeaturesTab
+        dynamicIslandEnabled={false}
+        onToggleDynamicIsland={onToggleIsland}
+        inferenceTelemetryEnabled={false}
+        onToggleInferenceTelemetry={onToggleInference}
+        liveStageEnabled={false}
+        onToggleLiveStage={onToggleLiveStage}
+        cesDemoEnabled={false}
+        onToggleCesDemo={onToggleCesDemo}
+      />,
+    );
+
+    const rows: Array<{
+      title: string;
+      ariaLabel: string;
+      onToggle: ReturnType<typeof vi.fn>;
+    }> = [
+      { title: "灵动岛", ariaLabel: "灵动岛开关", onToggle: onToggleIsland },
+      {
+        title: "推理速度可视化",
+        ariaLabel: "推理速度可视化开关",
+        onToggle: onToggleInference,
+      },
+      { title: "实时演播台", ariaLabel: "实时演播台开关", onToggle: onToggleLiveStage },
+      { title: "CES Demo 模式", ariaLabel: "CES Demo 模式开关", onToggle: onToggleCesDemo },
+    ];
+
+    const visualBoxes = container.querySelectorAll(".ui-checkbox-box");
+    expect(visualBoxes.length).toBe(4);
+    visualBoxes.forEach((box) => {
+      expect(box.classList.contains("pointer-events-none")).toBe(true);
+    });
+
+    for (const { title, ariaLabel, onToggle } of rows) {
+      const input = screen.getByRole("checkbox", { name: ariaLabel });
+      // 未被外层 <label> 包裹，但原生 input 自身铺满热区而非 sr-only
+      expect(input.closest("label")).toBeNull();
+      expect(input.classList.contains("sr-only")).toBe(false);
+      expect(input.classList.contains("size-full")).toBe(true);
+
+      // 直接点击 checkbox 控件触发一次
+      fireEvent.click(input);
+      expect(onToggle).toHaveBeenCalledTimes(1);
+      expect(onToggle).toHaveBeenCalledWith(true);
+
+      // 点击左侧 <label htmlFor> 同样触发一次
+      onToggle.mockClear();
+      fireEvent.click(screen.getByText(title));
+      expect(onToggle).toHaveBeenCalledTimes(1);
+      expect(onToggle).toHaveBeenCalledWith(true);
+    }
+  });
 });
 
 describe("SettingsFeaturesTab (mobile)", () => {
