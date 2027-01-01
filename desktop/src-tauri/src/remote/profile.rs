@@ -93,6 +93,92 @@ pub fn resolve_binary_version(configured: Option<&str>) -> String {
         .unwrap_or_else(|| DEFAULT_BINARY_VERSION.to_string())
 }
 
+/// 远端二进制的通道与版本描述：严格区分 `release` 与 `dev`，防止 dev 桌面端
+/// 静默回退去下载不兼容的 GitHub Release。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteChannel {
+    /// 正式版（或用户在 `remote.json` 里显式覆盖的 `binary_version`）。
+    Release { version: String },
+    /// 开发版：锁定当前桌面端编译时的已提交 commit SHA，绝不走 GitHub Release 下载。
+    Dev {
+        /// 安全的目录段（不含 `+`），如 `0.1.31-dev-797f59856`。
+        dir_key: String,
+        /// 远端 `yi-agent --version` 必须精确匹配的字符串，如 `0.1.31-dev+797f59856`。
+        expected_version: String,
+        /// 编译时短 commit SHA。
+        git_sha: Option<String>,
+        /// 当前桌面端二进制自身是否构建自脏工作区。
+        desktop_dirty: bool,
+    },
+}
+
+impl RemoteChannel {
+    pub fn dir_key(&self) -> &str {
+        match self {
+            RemoteChannel::Release { version } => version,
+            RemoteChannel::Dev { dir_key, .. } => dir_key,
+        }
+    }
+
+    pub fn expected_version(&self) -> &str {
+        match self {
+            RemoteChannel::Release { version } => version,
+            RemoteChannel::Dev {
+                expected_version, ..
+            } => expected_version,
+        }
+    }
+
+    pub fn is_dev(&self) -> bool {
+        matches!(self, RemoteChannel::Dev { .. })
+    }
+}
+
+pub fn resolve_remote_channel(
+    configured: Option<&str>,
+    build_kind: &str,
+    wrapper_version: &str,
+    git_sha: Option<&str>,
+    desktop_dirty: bool,
+) -> RemoteChannel {
+    if let Some(explicit) = configured.map(str::trim).filter(|v| !v.is_empty()) {
+        return RemoteChannel::Release {
+            version: explicit.to_string(),
+        };
+    }
+    if build_kind != "dev" {
+        return RemoteChannel::Release {
+            version: DEFAULT_BINARY_VERSION.to_string(),
+        };
+    }
+    match git_sha.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(sha) => RemoteChannel::Dev {
+            dir_key: format!("{wrapper_version}-dev-{sha}"),
+            expected_version: format!("{wrapper_version}-dev+{sha}"),
+            git_sha: Some(sha.to_string()),
+            desktop_dirty,
+        },
+        None => RemoteChannel::Dev {
+            dir_key: format!("{wrapper_version}-dev-nogit"),
+            expected_version: format!("{wrapper_version}+nogit"),
+            git_sha: None,
+            desktop_dirty,
+        },
+    }
+}
+
+pub fn resolve_server_channel(configured: Option<&str>) -> RemoteChannel {
+    let sha = option_env!("YI_AGENT_DEV_GIT_SHA").filter(|v| !v.is_empty());
+    let dirty = option_env!("YI_AGENT_DEV_GIT_DIRTY") == Some("1");
+    resolve_remote_channel(
+        configured,
+        env!("YI_AGENT_BUILD_KIND"),
+        env!("YI_AGENT_WRAPPER_VERSION"),
+        sha,
+        dirty,
+    )
+}
+
 /// `user@host` 或 `host`，字符集与 spec 一致。前导 `-` 会被 ssh 当成选项。
 pub(crate) fn host_is_safe(raw: &str) -> bool {
     if raw.is_empty() || raw.starts_with('-') {
@@ -254,6 +340,66 @@ mod tests {
             DEFAULT_BINARY_VERSION.to_string()
         );
         assert_eq!(resolve_binary_version(Some("0.2.0")), "0.2.0".to_string());
+    }
+
+    #[test]
+    fn resolve_remote_channel_release_uses_default_version() {
+        let ch = resolve_remote_channel(None, "release", "0.1.31", Some("797f59856"), false);
+        assert_eq!(
+            ch,
+            RemoteChannel::Release {
+                version: DEFAULT_BINARY_VERSION.to_string(),
+            }
+        );
+        assert!(!ch.is_dev());
+        assert_eq!(ch.dir_key(), DEFAULT_BINARY_VERSION);
+        assert_eq!(ch.expected_version(), DEFAULT_BINARY_VERSION);
+        assert!(version_is_safe(ch.dir_key()));
+    }
+
+    #[test]
+    fn resolve_remote_channel_dev_with_sha_builds_safe_dir_key_and_expected_version() {
+        let ch = resolve_remote_channel(None, "dev", "0.1.31", Some("797f59856"), false);
+        assert_eq!(
+            ch,
+            RemoteChannel::Dev {
+                dir_key: "0.1.31-dev-797f59856".to_string(),
+                expected_version: "0.1.31-dev+797f59856".to_string(),
+                git_sha: Some("797f59856".to_string()),
+                desktop_dirty: false,
+            }
+        );
+        assert!(ch.is_dev());
+        assert!(version_is_safe(ch.dir_key()));
+        assert!(ch.dir_key().starts_with(|c: char| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn resolve_remote_channel_dev_without_sha_uses_nogit() {
+        let ch = resolve_remote_channel(None, "dev", "0.1.31", None, true);
+        assert_eq!(
+            ch,
+            RemoteChannel::Dev {
+                dir_key: "0.1.31-dev-nogit".to_string(),
+                expected_version: "0.1.31+nogit".to_string(),
+                git_sha: None,
+                desktop_dirty: true,
+            }
+        );
+        assert!(version_is_safe(ch.dir_key()));
+    }
+
+    #[test]
+    fn resolve_remote_channel_explicit_override_beats_dev_mode() {
+        let ch =
+            resolve_remote_channel(Some(" 0.1.30 "), "dev", "0.1.31", Some("797f59856"), false);
+        assert_eq!(
+            ch,
+            RemoteChannel::Release {
+                version: "0.1.30".to_string(),
+            }
+        );
+        assert!(!ch.is_dev());
     }
 
     /// 防的是默认远端版本落后于真实发布：常量必须与 `tauri.conf.json` 同源，
