@@ -5,14 +5,15 @@ use std::time::Duration;
 
 use tracing_subscriber::layer::SubscriberExt as _;
 use yi_agent_core::subagent::supervisor::{
-    AgentSupervisor, SpawnError, SupervisorEvent, WorkerStartError,
+    AgentSupervisor, SpawnError, SupervisorError, SupervisorEvent, WorkerStartError,
 };
 use yi_agent_core::subagent::task::{
     DeliveryReport, InheritedSandbox, PauseReason, RecoveryEvidence, RootSessionId, TaskDepth,
     TaskEvent, TaskId, TaskState,
 };
 use yi_agent_core::subagent::worker::{
-    AgentWorkerFactory, SpawnRequest, WorkerError, WorkerHandle, WorkerStart,
+    AgentWorkerFactory, SpawnRequest, WorkerError, WorkerHandle, WorkerMailboxItem, WorkerMessage,
+    WorkerStart,
 };
 use yi_agent_core::{ChildWriteMode, ProviderTurnGate, ProviderTurnLease};
 
@@ -159,10 +160,12 @@ async fn a_delivered_child_notifies_the_parent_worker() {
         .handle_for(&root)
         .expect("parent worker was started")
         .subscribe_messages();
-    let message = tokio::time::timeout(Duration::from_secs(1), mailbox.recv())
-        .await
-        .expect("the parent worker must be notified of its child's delivery")
-        .expect("the parent mailbox stays open");
+    let message = direct_message(
+        tokio::time::timeout(Duration::from_secs(1), mailbox.recv())
+            .await
+            .expect("the parent worker must be notified of its child's delivery")
+            .expect("the parent mailbox stays open"),
+    );
     assert!(
         message.body.contains("deadbeef"),
         "the parent learns the delivered commit, got {:?}",
@@ -606,10 +609,12 @@ async fn queued_user_override_is_delivered_when_its_worker_starts() {
         .as_ref()
         .unwrap()
         .subscribe_messages();
-    let message = tokio::time::timeout(Duration::from_millis(100), mailbox.recv())
-        .await
-        .expect("queued user message should reach the worker")
-        .expect("worker inbox remains open");
+    let message = direct_message(
+        tokio::time::timeout(Duration::from_millis(100), mailbox.recv())
+            .await
+            .expect("queued user message should reach the worker")
+            .expect("worker inbox remains open"),
+    );
 
     assert_eq!(message.body, "explain the blocker first");
 }
@@ -636,7 +641,7 @@ async fn worker_consumption_acknowledges_a_user_override_only_after_inbox_receip
         .as_ref()
         .unwrap()
         .subscribe_messages();
-    let received = mailbox.recv().await.unwrap();
+    let received = direct_message(mailbox.recv().await.unwrap());
     assert_eq!(received.id, message_id);
     assert!(supervisor.take_consumed_user_override_ids().is_empty());
 
@@ -1244,4 +1249,107 @@ fn a_running_parent_can_still_spawn() {
     supervisor
         .spawn(parent.clone())
         .expect("a running parent must spawn normally");
+}
+
+fn direct_message(item: WorkerMailboxItem) -> WorkerMessage {
+    match item {
+        WorkerMailboxItem::DirectMessage(message) => message,
+        other => panic!("expected a direct message, got {other:?}"),
+    }
+}
+
+/// A system wind-down is a watchdog signal, not agent mail: it reaches the
+/// target worker even when the sender/recipient are not adjacent.
+#[tokio::test]
+async fn send_wind_down_reaches_a_non_adjacent_worker_without_adjacency_checks() {
+    let mut supervisor = AgentSupervisor::new(RootSessionId::new());
+    let root = supervisor.root_task_id().clone();
+    let child = supervisor.spawn(root.clone()).unwrap();
+    let leaf = supervisor.spawn(child.clone()).unwrap();
+    let factory = HandleCollectingWorkerFactory::default();
+    supervisor.start_worker(&factory, &root).await.unwrap();
+    supervisor.start_worker(&factory, &child).await.unwrap();
+    supervisor.start_worker(&factory, &leaf).await.unwrap();
+
+    // Root and leaf are not adjacent; `send_message` would refuse this pair.
+    supervisor
+        .send_wind_down(&leaf, 120, "wrap up now".into())
+        .unwrap();
+    let mut mailbox = factory
+        .handle_for(&leaf)
+        .expect("leaf worker was started")
+        .subscribe_messages();
+    let item = tokio::time::timeout(Duration::from_secs(1), mailbox.recv())
+        .await
+        .expect("the leaf mailbox must receive the wind-down")
+        .expect("the leaf mailbox stays open");
+    assert!(
+        matches!(
+            item,
+            WorkerMailboxItem::WindDown {
+                remaining_secs: 120,
+                ref message,
+            } if message == "wrap up now"
+        ),
+        "unexpected mailbox item: {item:?}"
+    );
+
+    // A child is reachable too, and the direct-message channel still carries
+    // `DirectMessage` after the enum extension.
+    supervisor
+        .send_wind_down(&child, 60, "finish the commit".into())
+        .unwrap();
+    let mut child_mailbox = factory
+        .handle_for(&child)
+        .expect("child worker was started")
+        .subscribe_messages();
+    let item = child_mailbox
+        .recv()
+        .await
+        .expect("child mailbox stays open");
+    assert!(matches!(
+        item,
+        WorkerMailboxItem::WindDown {
+            remaining_secs: 60,
+            ..
+        }
+    ));
+
+    factory
+        .handle_for(&root)
+        .expect("root worker was started")
+        .deliver_message("plain body");
+    let item = factory
+        .handle_for(&root)
+        .expect("root worker was started")
+        .subscribe_messages()
+        .recv()
+        .await
+        .expect("root mailbox stays open");
+    assert!(matches!(
+        item,
+        WorkerMailboxItem::DirectMessage(WorkerMessage { ref body, .. }) if body == "plain body"
+    ));
+}
+
+#[tokio::test]
+async fn send_wind_down_rejects_unknown_tasks_and_tasks_without_a_worker() {
+    let supervisor = AgentSupervisor::new(RootSessionId::new());
+    let root = supervisor.root_task_id().clone();
+
+    let unknown = TaskId::new();
+    assert!(
+        matches!(
+            supervisor.send_wind_down(&unknown, 60, "wrap up".into()),
+            Err(SupervisorError::TaskNotFound(task)) if task == unknown
+        ),
+        "an unknown task must be reported as TaskNotFound"
+    );
+    assert!(
+        matches!(
+            supervisor.send_wind_down(&root, 60, "wrap up".into()),
+            Err(SupervisorError::Worker(_))
+        ),
+        "a task with no worker handle must be reported as Worker(..)"
+    );
 }

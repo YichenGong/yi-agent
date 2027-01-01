@@ -2865,7 +2865,7 @@ mod tests {
     /// recorded request, a queued event) rather than sleeping for a guessed
     /// duration. A guessed delay races whenever the machine is loaded, which is
     /// exactly how these tests flaked under parallel execution.
-    async fn wait_until(condition: impl Fn() -> bool, description: &str) {
+    pub(crate) async fn wait_until(condition: impl Fn() -> bool, description: &str) {
         let timeout = Duration::from_secs(10);
         let deadline = tokio::time::Instant::now() + timeout;
         loop {

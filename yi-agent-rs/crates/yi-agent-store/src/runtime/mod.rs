@@ -43,7 +43,9 @@ use crate::repository::{
     RepositoryError, RuntimeEvent, RuntimeRepository, ScheduleOccurrenceResult, WatchdogEvidence,
     WatchdogTerminal,
 };
-use crate::schedule::{MissedRunPolicy, WatchdogOutcome, WatchdogTokenDelta, evaluate_watchdog};
+use crate::schedule::{
+    MissedRunPolicy, WatchdogOutcome, WatchdogTokenDelta, evaluate_watchdog, evaluate_wind_down,
+};
 use crate::terminal::text_completion_report;
 
 mod control;

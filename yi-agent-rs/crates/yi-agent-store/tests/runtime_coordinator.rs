@@ -6082,3 +6082,335 @@ async fn read_only_spawn_allows_dirty_git_workdir() {
         .await
         .expect("a read-only child may inspect a dirty git workdir");
 }
+
+// ---------------------------------------------------------------------------
+// Watchdog wind-down: one durable claim, one advisory notice, no terminal.
+// ---------------------------------------------------------------------------
+
+/// Limits that only govern the wall clock: the wind-down window opens at 540s
+/// and the hard timeout lands at 600s, with no idle/budget deadlines to fire
+/// first and muddy the verdict.
+fn wind_down_limits() -> WatchdogLimits {
+    WatchdogLimits {
+        max_turns: None,
+        max_tokens: None,
+        max_cost_micros: None,
+        max_wall_time_secs: Some(600),
+        wind_down_secs: Some(60),
+        max_idle_time_secs: None,
+        max_resource_wait_secs: None,
+        max_provider_retries: None,
+        max_tool_retries: None,
+        max_rework_cycles: None,
+    }
+}
+
+fn wind_down_events(
+    events: &[yi_agent_store::repository::PersistedEvent],
+    task: &TaskId,
+) -> Vec<yi_agent_store::repository::PersistedEvent> {
+    events
+        .iter()
+        .filter(|event| event.task_id == *task && event.event == RuntimeEvent::TaskWindDown)
+        .cloned()
+        .collect()
+}
+
+async fn active_attempt(database: &Path, task: &TaskId) -> AttemptId {
+    Connection::open(database)
+        .unwrap()
+        .query_row(
+            "SELECT active_attempt_id FROM tasks WHERE id = ?1",
+            [task.to_string()],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn mark_wind_down_sent_claims_the_notice_once_and_appends_one_event() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let coordinator = RuntimeCoordinator::open(&database, Arc::new(RecordingFactory)).unwrap();
+    let session = coordinator.create_session().unwrap();
+    let task = coordinator.root_task_id(&session).unwrap();
+    let attempt = active_attempt(&database, &task).await;
+    let started = Utc::now();
+    RuntimeRepository::open(&database)
+        .unwrap()
+        .save_attempt_watchdog_snapshot(
+            &task,
+            &attempt,
+            &wind_down_limits(),
+            &WatchdogUsage::default(),
+            None,
+            started,
+            None,
+        )
+        .unwrap();
+
+    let now = started + ChronoDuration::seconds(560);
+    let mut repository = RuntimeRepository::open(&database).unwrap();
+    assert!(
+        repository
+            .mark_wind_down_sent(&task, &attempt, 40, now)
+            .unwrap(),
+        "the first claim must win"
+    );
+    assert!(
+        !repository
+            .mark_wind_down_sent(&task, &attempt, 40, now)
+            .unwrap(),
+        "a second claim must not send again"
+    );
+    assert!(
+        !repository
+            .mark_wind_down_sent(&task, &AttemptId::new(), 40, now)
+            .unwrap(),
+        "an attempt that does not exist is not a claim either"
+    );
+
+    let usage = repository.watchdog_usage(&task, &attempt).unwrap();
+    assert_eq!(
+        usage.wind_down_sent_at,
+        Some(now),
+        "the one-shot flag lives in usage_json and must persist"
+    );
+    let events = repository.event_records_after(0).unwrap();
+    let wind_downs = wind_down_events(&events, &task);
+    assert_eq!(wind_downs.len(), 1, "exactly one task_wind_down event");
+    let payload: serde_json::Value = serde_json::from_str(&wind_downs[0].payload_json).unwrap();
+    assert_eq!(payload["remaining_secs"], 40);
+}
+
+#[tokio::test]
+async fn evaluate_watchdogs_sends_a_wind_down_once_inside_the_window() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let factory = Arc::new(MessageRecordingFactory::default());
+    let coordinator = RuntimeCoordinator::open(&database, factory.clone()).unwrap();
+    let session = coordinator.create_session().unwrap();
+    let task = coordinator.root_task_id(&session).unwrap();
+    coordinator.start_worker(&session, &task).await.unwrap();
+
+    let attempt = active_attempt(&database, &task).await;
+    let mut repository = RuntimeRepository::open(&database).unwrap();
+    let started = Utc::now();
+    repository
+        .save_attempt_watchdog_snapshot(
+            &task,
+            &attempt,
+            &wind_down_limits(),
+            &WatchdogUsage::default(),
+            None,
+            started,
+            None,
+        )
+        .unwrap();
+    let started = repository
+        .attempt_watchdog_snapshot(&attempt)
+        .unwrap()
+        .unwrap()
+        .observation
+        .attempt_started_at;
+
+    // 560s in: 40s remain, inside the 60s lead window, short of the 600s wall.
+    let tick = started + ChronoDuration::seconds(560);
+    assert_eq!(
+        coordinator.evaluate_watchdogs(tick).await.unwrap(),
+        0,
+        "a wind-down is not a terminal verdict"
+    );
+    assert_eq!(
+        coordinator.task_state(&task).unwrap(),
+        "running",
+        "the task keeps running after a wind-down"
+    );
+    assert_eq!(
+        repository
+            .watchdog_usage(&task, &attempt)
+            .unwrap()
+            .wind_down_sent_at,
+        Some(tick)
+    );
+    let events = repository.event_records_after(0).unwrap();
+    assert_eq!(wind_down_events(&events, &task).len(), 1);
+
+    let handle = factory.handles.lock().unwrap()[0].clone();
+    let mut mailbox = handle.subscribe_messages();
+    let item = tokio::time::timeout(Duration::from_secs(1), mailbox.recv())
+        .await
+        .expect("the worker must receive its wind-down")
+        .expect("the worker mailbox stays open");
+    match item {
+        yi_agent_core::subagent::worker::WorkerMailboxItem::WindDown {
+            remaining_secs,
+            message,
+        } => {
+            assert_eq!(remaining_secs, 40);
+            assert!(
+                message.contains("Wrap up") && message.contains("40s"),
+                "the notice must say how long is left and what to do: {message}"
+            );
+        }
+        other => panic!("expected a wind-down, got {other:?}"),
+    }
+
+    // A second tick must send nothing: no second notice, no second event.
+    let second_tick = started + ChronoDuration::seconds(561);
+    assert_eq!(
+        coordinator.evaluate_watchdogs(second_tick).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        repository
+            .watchdog_usage(&task, &attempt)
+            .unwrap()
+            .wind_down_sent_at,
+        Some(tick),
+        "the timestamp must not move on a later tick"
+    );
+    let events = repository.event_records_after(0).unwrap();
+    assert_eq!(wind_down_events(&events, &task).len(), 1);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), mailbox.recv())
+            .await
+            .is_err(),
+        "a second tick must not deliver a second wind-down"
+    );
+    assert_eq!(
+        coordinator.task_state(&task).unwrap(),
+        "running",
+        "repeated wind-down ticks never settle the task"
+    );
+}
+
+#[tokio::test]
+async fn hard_wall_timeout_wins_over_wind_down_at_the_wall_limit() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let factory = Arc::new(MessageRecordingFactory::default());
+    let coordinator = RuntimeCoordinator::open(&database, factory.clone()).unwrap();
+    let session = coordinator.create_session().unwrap();
+    let task = coordinator.root_task_id(&session).unwrap();
+    coordinator.start_worker(&session, &task).await.unwrap();
+
+    let attempt = active_attempt(&database, &task).await;
+    let mut repository = RuntimeRepository::open(&database).unwrap();
+    repository
+        .save_attempt_watchdog_snapshot(
+            &task,
+            &attempt,
+            &wind_down_limits(),
+            &WatchdogUsage::default(),
+            None,
+            Utc::now(),
+            None,
+        )
+        .unwrap();
+    let started = repository
+        .attempt_watchdog_snapshot(&attempt)
+        .unwrap()
+        .unwrap()
+        .observation
+        .attempt_started_at;
+
+    // At the limit the hard wall-clock verdict must win: no advisory notice.
+    let tick = started + ChronoDuration::seconds(600);
+    assert_eq!(
+        coordinator.evaluate_watchdogs(tick).await.unwrap(),
+        1,
+        "the wall-clock limit still settles the attempt"
+    );
+    assert_eq!(coordinator.task_state(&task).unwrap(), "timed_out");
+    let usage = repository.watchdog_usage(&task, &attempt).unwrap();
+    assert_eq!(
+        usage.wind_down_sent_at, None,
+        "a terminated attempt must not also get a wind-down"
+    );
+    let events = repository.event_records_after(0).unwrap();
+    assert!(
+        wind_down_events(&events, &task).is_empty(),
+        "no task_wind_down event may accompany the hard timeout"
+    );
+    let handle = factory.handles.lock().unwrap()[0].clone();
+    let mut mailbox = handle.subscribe_messages();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), mailbox.recv())
+            .await
+            .is_err(),
+        "a timed-out worker must not receive a wind-down"
+    );
+}
+
+#[tokio::test]
+async fn a_session_container_root_gets_no_wind_down() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let workspace = directory.path().join("project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let workspace_position = WorkerWorkspace {
+        lease_id: WorkspaceLeaseId::new(),
+        repository_root: workspace.clone(),
+        path: workspace.clone(),
+        branch: String::new(),
+        parent_branch: String::new(),
+        base_commit: String::new(),
+    };
+    let factory = Arc::new(WorkspaceObservingFactory {
+        starts: Arc::new(Mutex::new(Vec::new())),
+        handles: Arc::new(Mutex::new(Vec::new())),
+        workspace_service: Arc::new(StaticWorkspaceService {
+            workspace: workspace_position,
+        }),
+    });
+    let coordinator = RuntimeCoordinator::open(&database, factory).unwrap();
+    // A plain application-root attach promotes the root to a session container.
+    let attached = coordinator
+        .attach_application_root("project:container:wind-down", &workspace, &[], None)
+        .await
+        .unwrap();
+    let root: TaskId = attached.root_task_id;
+
+    let attempt = active_attempt(&database, &root).await;
+    let mut repository = RuntimeRepository::open(&database).unwrap();
+    repository
+        .save_attempt_watchdog_snapshot(
+            &root,
+            &attempt,
+            &wind_down_limits(),
+            &WatchdogUsage::default(),
+            None,
+            Utc::now(),
+            None,
+        )
+        .unwrap();
+    let started = repository
+        .attempt_watchdog_snapshot(&attempt)
+        .unwrap()
+        .unwrap()
+        .observation
+        .attempt_started_at;
+
+    assert_eq!(
+        coordinator
+            .evaluate_watchdogs(started + ChronoDuration::seconds(560))
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        wind_down_events(&repository.event_records_after(0).unwrap(), &root).is_empty(),
+        "a session container is not governed by worker wind-downs"
+    );
+    assert_eq!(
+        repository
+            .watchdog_usage(&root, &attempt)
+            .unwrap()
+            .wind_down_sent_at,
+        None
+    );
+    assert_eq!(coordinator.task_state(&root).unwrap(), "queued");
+}

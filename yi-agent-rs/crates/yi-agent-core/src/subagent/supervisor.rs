@@ -1683,6 +1683,30 @@ impl AgentSupervisor {
         self.deliver_message(sender, draft, true)
     }
 
+    /// Delivers a watchdog wind-down notice to the task's live worker.
+    ///
+    /// This is a system signal, not agent-to-agent mail: it deliberately skips
+    /// the parent-child adjacency and terminal-mailbox checks that govern
+    /// [`Self::send_message`]. The caller records the at-most-once timestamp
+    /// before calling, so an error here is only a race with worker exit.
+    pub fn send_wind_down(
+        &self,
+        task_id: &TaskId,
+        remaining_secs: u64,
+        message: String,
+    ) -> Result<(), SupervisorError> {
+        let record = self
+            .records
+            .get(task_id)
+            .ok_or_else(|| SupervisorError::TaskNotFound(task_id.clone()))?;
+        let worker = record.worker.as_ref().ok_or_else(|| {
+            SupervisorError::Worker(format!("task {task_id} has no active worker"))
+        })?;
+        worker
+            .deliver_wind_down(remaining_secs, message)
+            .map_err(|error| SupervisorError::Worker(error.to_string()))
+    }
+
     /// Shared mailbox delivery path. `enforce_live_sender` is normally `true`,
     /// keeping the rule that a terminal task cannot inject new work. It is
     /// `false` only for a child announcing its own terminal delivery: that child

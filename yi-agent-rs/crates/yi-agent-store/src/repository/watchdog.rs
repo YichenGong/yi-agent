@@ -260,6 +260,66 @@ impl RuntimeRepository {
         Ok(())
     }
 
+    /// Durably claims the attempt's one-shot pre-timeout wind-down notice.
+    ///
+    /// Returns `true` only for the caller that flipped `usage.wind_down_sent_at`
+    /// from `None` to `Some(now)`; a second caller (or a later scan, or a task
+    /// whose active attempt moved on) gets `false` and must not send again. The
+    /// flag lives inside `usage_json` — `attempt_watchdogs` has no dedicated
+    /// column — and is committed together with the `task_wind_down` audit event
+    /// in one Immediate transaction, so the notice is at-most-once even across a
+    /// crash between deciding and delivering.
+    pub fn mark_wind_down_sent(
+        &mut self,
+        task: &TaskId,
+        attempt: &AttemptId,
+        remaining_secs: u64,
+        now: DateTime<Utc>,
+    ) -> Result<bool, RepositoryError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row: Option<(String, bool)> = transaction
+            .query_row(
+                "SELECT attempt_watchdogs.usage_json,
+                        tasks.active_attempt_id = attempt_watchdogs.attempt_id
+                 FROM attempt_watchdogs JOIN tasks ON tasks.id = attempt_watchdogs.task_id
+                 WHERE attempt_watchdogs.task_id = ?1 AND attempt_watchdogs.attempt_id = ?2",
+                params![task.to_string(), attempt.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((usage_json, is_active_attempt)) = row else {
+            return Ok(false);
+        };
+        if !is_active_attempt {
+            return Ok(false);
+        }
+        let mut usage: WatchdogUsage = serde_json::from_str(&usage_json).map_err(|error| {
+            RepositoryError::InvalidWatchdogSnapshot {
+                attempt: attempt.to_string(),
+                reason: format!("invalid usage JSON: {error}"),
+            }
+        })?;
+        if usage.wind_down_sent_at.is_some() {
+            return Ok(false);
+        }
+        usage.wind_down_sent_at = Some(now);
+        transaction.execute(
+            "UPDATE attempt_watchdogs SET usage_json = ?1
+             WHERE task_id = ?2 AND attempt_id = ?3",
+            params![
+                serde_json::to_string(&usage)?,
+                task.to_string(),
+                attempt.to_string(),
+            ],
+        )?;
+        let payload = serde_json::json!({ "remaining_secs": remaining_secs }).to_string();
+        append_event_with_payload(&transaction, task, RuntimeEvent::TaskWindDown, &payload)?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
     /// 读取某次 attempt 的用量快照。上层聚合与测试共用。
     pub fn watchdog_usage(
         &self,

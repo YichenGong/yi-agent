@@ -271,3 +271,7 @@ impl Mailbox {
         }
     }
 }
+
+/// A worker's live inbox item, re-exported here so callers that already import
+/// the durable mailbox types find the wind-down channel beside them.
+pub use super::worker::WorkerMailboxItem;
