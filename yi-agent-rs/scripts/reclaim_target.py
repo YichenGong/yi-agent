@@ -62,7 +62,8 @@ HELP = """\
 用法：
   bash scripts/reclaim-target.sh                 # 预演（默认，只报告不删）
   bash scripts/reclaim-target.sh --apply         # 真的删
-  --include-worktrees     同时清 .worktrees/* 的 target
+  （每个 target 自动带上隔离的 msrv 子目录 <target>/msrv-check，无需额外开关）
+  --include-worktrees     同时清 .worktrees/* 与 .worktrees/kanban/* 的 target
   --target DIR            只清指定 target 目录
   --skip-incremental      跳过 D1
   --skip-deps             跳过 D2、D4 与 D6
@@ -893,18 +894,48 @@ def _apply_auto_preset(opts: Options) -> None:
         opts.max_age_days = 7
 
 
+def _append_target_with_msrv(targets: list[Path], seen: set[Path], target: Path) -> None:
+    """把 target 及其隔离的 msrv 子 target（`<target>/msrv-check`）加入候选。
+
+    `check-msrv.sh` 把 MSRV 构建落到这个子目录（另一个 rustc 的产物，主工具链
+    永远不会覆盖它）。不跟着主 target 一起扫，它会只增不减。
+    符号链接不跟：避免把外面的大目录当成我们的回收对象。
+    """
+    resolved = target.resolve() if target.exists() else target
+    if resolved not in seen:
+        seen.add(resolved)
+        targets.append(target)
+    msrv = target / "msrv-check"
+    if msrv.exists() and not msrv.is_symlink() and msrv.is_dir():
+        msrv_resolved = msrv.resolve()
+        if msrv_resolved not in seen:
+            seen.add(msrv_resolved)
+            targets.append(msrv)
+
+
 def _resolve_targets(opts: Options, rs_dir: Path, repo_root: Path) -> list[str]:
-    """候选 target 目录：显式指定 > 主仓库 + （可选）各 worktree。"""
+    """候选 target 目录：显式指定 > 主仓库 + （可选）各 worktree。
+
+    每个 target 都自动带上隔离的 msrv 子目录；worktree 侧同时扫直接嵌套
+    （`.worktrees/<name>/`）与两层嵌套（`.worktrees/kanban/<card>/`）——
+    分支名带 `/` 时 worktree 路径就多一层，只扫一层会一个都匹配不到。
+    """
+    targets: list[Path] = []
+    seen: set[Path] = set()
     if opts.explicit_target:
-        return [opts.explicit_target]
-    targets = [str(rs_dir / "target")]
+        _append_target_with_msrv(targets, seen, Path(opts.explicit_target))
+        return [str(t) for t in targets]
+    _append_target_with_msrv(targets, seen, rs_dir / "target")
     if opts.include_worktrees:
         wt_root = repo_root / ".worktrees"
         if wt_root.is_dir():
-            for wt in sorted(wt_root.glob("*/yi-agent-rs/target")):
+            found = sorted(wt_root.glob("*/yi-agent-rs/target")) + sorted(
+                wt_root.glob("kanban/*/yi-agent-rs/target")
+            )
+            for wt in found:
                 if wt.is_dir():
-                    targets.append(str(wt))
-    return targets
+                    _append_target_with_msrv(targets, seen, wt)
+    return [str(t) for t in targets]
 
 
 def _attempt(failure_message: str, default, action):

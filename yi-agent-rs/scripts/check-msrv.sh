@@ -49,6 +49,14 @@ fi
 actual="$("$toolchain/bin/rustc" --version)"
 printf 'msrv-check: %s declared, building with: %s\n' "$msrv" "$actual"
 
+# 隔离 MSRV 构建：MSRV 工具链的 rustc 与主工具链不同，写进共享的
+# `target/` 会把主工具链的增量缓存全部作废（下次重编从零开始，分钟级）。
+# 落到 `<manifest>/target/msrv-check` 后主 target 一点不受影响，且它仍在
+# reclaim_target.py 的扫描范围内（自动带上这个子目录）。调用方显式给了
+# CARGO_TARGET_DIR 就照用，不覆盖。
+manifest_dir_abs="$(cd "$manifest_dir" && pwd)"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$manifest_dir_abs/target/msrv-check}"
+
 cd "$manifest_dir"
 PATH="$toolchain/bin:$PATH" cargo check --workspace --all-targets
 printf 'msrv-check: ok (%s)\n' "$msrv"
