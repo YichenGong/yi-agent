@@ -603,7 +603,7 @@ build-remote-dev target="x86_64-unknown-linux-gnu":
     fi
     src="${CARGO_TARGET_DIR:-target}/{{ target }}/release/yi-agent"
     # 实例主目录规则镜像桌面端 `instance_home_from_env`
-    # （crates/yi-agent-paths/src/lib.rs:88-100）：YI_AGENT_HOME 为空/空白时退回
+    # （crates/yi-agent-paths/src/lib.rs:91-103）：YI_AGENT_HOME 为空/空白时退回
     # `$HOME/.yi-agent`；否则对覆盖值去掉尾斜杠后，若 basename 不是 `.yi-agent` 就再拼一层。
     # 桌面端按同一规则解析 remote-dev 目录，这里写错会导致产物找不到、每次重新编译。
     home="${YI_AGENT_HOME:-}"
