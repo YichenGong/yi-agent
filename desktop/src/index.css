@@ -823,6 +823,32 @@ html[data-platform="windows"] {
 }
 
 /*
+ * 搜索结果跳转后的高亮脉冲。
+ *
+ * 搜索命中某一行时把 `.settings-highlight-pulse` 挂上去，背景从「抬升层」色淡出到
+ * 透明，让用户一眼看到跳到了哪一行。只动 `background-color`，不碰布局。
+ * `prefers-reduced-motion: reduce` 下直接取消动画（系统要求减少动效时不做闪动）。
+ */
+@keyframes settings-highlight-pulse {
+  0% {
+    background-color: color-mix(in srgb, var(--color-raised) 85%, transparent);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+.settings-highlight-pulse {
+  animation: settings-highlight-pulse 1.2s ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-highlight-pulse {
+    animation: none;
+  }
+}
+
+/*
  * 扫码覆盖层（`PairingScreen` 的「扫码」全屏层）。
  *
  * 它是 `fixed inset-0`，脱离 `body` 的安全区内边距——与上面 `.settings-shell`
