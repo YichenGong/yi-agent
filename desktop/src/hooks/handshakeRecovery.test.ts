@@ -100,6 +100,8 @@ function harness(
     registry?: ClientRegistry<RpcClient>;
     /** `build/info` 报上来的服务端版本（缺省不记录）。 */
     setServerVersion?: (v: string | null) => void;
+    /** 握手带回的槽位端组件版本（`initialize` 的 `serverInfo.version`）。 */
+    onSlotServerVersion?: (slot: string, version: string | null) => void;
     /** 把夹具的 client 预登记进这个槽位（跨端中继按槽位反查连接）。 */
     peerRelaySlot?: string;
     /** 跨端中继的握手声明（生产由 `App` 提供；缺省不声明）。 */
@@ -206,6 +208,7 @@ function harness(
     setCurrentError: (msg: string) => events.push(`currentError:${msg}`),
     setBuildKind: () => {},
     setServerVersion: options.setServerVersion,
+    onSlotServerVersion: options.onSlotServerVersion,
     setLeadAgentEnabled: (v: boolean) => events.push(`lead:${v}`),
     setPersistentModeFlagEnabled: (v: boolean) =>
       events.push(`persistentFlag:${v}`),
@@ -1428,5 +1431,53 @@ describe("build/info 版本上报", () => {
     });
     await missingHarness.handshake();
     expect(missing).toHaveBeenCalledWith(null);
+  });
+});
+
+/**
+ * 槽位端组件版本（`initialize` 的 `serverInfo.version`）的上报契约。
+ *
+ * 主界面的「远端版本偏斜」横幅完全靠这一条：只有握手带回了槽位端版本，
+ * App 才谈得上比较远端与本机。三条边界：读到就报、没带报 `null`、不知道
+ * 是哪台机器（注册表里查不到槽位）干脆不报——宁可静默，也不要瞎比较。
+ */
+describe("槽位端组件版本上报（onSlotServerVersion）", () => {
+  it("reports serverInfo.version of the slot the client belongs to", async () => {
+    const onSlotServerVersion = vi.fn();
+    const h = harness({
+      peerRelaySlot: "srv-gpu",
+      onSlotServerVersion,
+      methods: {
+        initialize: () =>
+          Promise.resolve({ serverInfo: { version: "0.1.29" } }),
+      },
+    });
+    await h.handshake();
+    expect(onSlotServerVersion).toHaveBeenCalledTimes(1);
+    expect(onSlotServerVersion).toHaveBeenCalledWith("srv-gpu", "0.1.29");
+  });
+
+  it("reports null when the server carries no serverInfo.version", async () => {
+    const onSlotServerVersion = vi.fn();
+    const h = harness({
+      peerRelaySlot: "srv-gpu",
+      onSlotServerVersion,
+      methods: { initialize: () => Promise.resolve({}) },
+    });
+    await h.handshake();
+    expect(onSlotServerVersion).toHaveBeenCalledWith("srv-gpu", null);
+  });
+
+  it("stays silent when the client is not in the registry (unknown slot)", async () => {
+    const onSlotServerVersion = vi.fn();
+    const h = harness({
+      onSlotServerVersion,
+      methods: {
+        initialize: () =>
+          Promise.resolve({ serverInfo: { version: "0.1.29" } }),
+      },
+    });
+    await h.handshake();
+    expect(onSlotServerVersion).not.toHaveBeenCalled();
   });
 });

@@ -21,6 +21,7 @@ import { parseSyncPlan } from "../lib/syncPlan";
 import { parseTheme } from "../lib/theme";
 import { parseFontScale } from "../lib/fontScale";
 import { parseLanguage } from "../lib/language";
+import { parseServerVersion } from "../lib/remoteVersionSkew";
 import { dynamicIslandFromSettings } from "../lib/dynamicIsland";
 import { onboardingStatus } from "../lib/onboarding";
 import { readSelectedThread } from "../lib/selectedThread";
@@ -145,6 +146,14 @@ export interface HandshakeRecoveryDeps
    * 与 `setBuildKind` 同一趟读取、同一降级口径：读不到就当没有，由壳版本兜底。
    */
   setServerVersion?: (v: string | null) => void;
+  /**
+   * 某个槽位握手带回的组件版本（`initialize` 响应的 `serverInfo.version`；
+   * 老服务端没带 / 读不到时为 `null`）。
+   *
+   * 主界面的「远端版本偏斜」横幅据此比较远端与本机版本（远端更旧才提醒）。
+   * 缺省不回调：未接这条线的调用方（单测夹具、手机端）行为不变。
+   */
+  onSlotServerVersion?: (slot: Slot, version: string | null) => void;
   setLeadAgentEnabled: (v: boolean) => void;
   /**
    * 长跑持久模式实验开关（`flags/list` 的 `persistent_mode` 行）。
@@ -307,6 +316,7 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
     setCurrentError,
     setBuildKind,
     setServerVersion,
+    onSlotServerVersion,
     setLeadAgentEnabled,
     setPersistentModeFlagEnabled,
     setInferenceTelemetryEnabled,
@@ -418,6 +428,13 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
       // 旧连接的迟到回包：一个字段都不写，也不输耗时。
       if (isStale()) return;
       perf.markInit();
+      // 握手带回的槽位端组件版本：主界面的「版本偏斜」横幅据此比较远端与本机
+      // 版本（只提醒远端更旧）。查不到槽位（单测夹具的空注册表）就不报——不知道
+      // 是哪台机器时宁可不比较。
+      const serverSlot = slotOfClient(client);
+      if (serverSlot !== undefined) {
+        onSlotServerVersion?.(serverSlot, parseServerVersion(initialized));
+      }
       syncPlanRef.current = parseSyncPlan(initialized);
       // 电脑可能刚换 Wi-Fi / 换 IP：每次远端握手都拿最新的局域网地址覆盖缓存，
       // 下一次重连或切回前台就能直接走新地址。老服务端不带该字段 ⇒ 原样保留。

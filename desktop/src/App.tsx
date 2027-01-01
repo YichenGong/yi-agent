@@ -8,6 +8,7 @@ import {
 } from "react";
 import { isIos, isRemoteClient, isTauriRuntime } from "./lib/platform";
 import { resolveAppVersion } from "./lib/appVersion";
+import { isRemoteVersionOutdated } from "./lib/remoteVersionSkew";
 import { storedRemoteConfig } from "./lib/remoteConfig";
 import { useIsMobile } from "./lib/useIsMobile";
 import { useMobileViewport } from "./hooks/useMobileViewport";
@@ -553,6 +554,26 @@ export default function App() {
    */
   const [serverVersion, setServerVersion] = useState<string | null>(null);
   const [shellVersion, setShellVersion] = useState<string | null>(null);
+  /**
+   * 各槽位握手带回的组件版本（`initialize` 的 `serverInfo.version`；没带为 `null`）。
+   *
+   * 主界面的「远端版本偏斜」横幅据此比较远端与本机版本：远端更旧才提醒，且只
+   * 提醒、不拦路、不自动重装——那台机器上可能正跑着长任务。按槽位记，切来切去
+   * 不丢；版本变了（重装/升级成功）会被下一次握手覆盖。
+   */
+  const [remoteServerVersions, setRemoteServerVersions] = useState<
+    Record<string, string | null>
+  >({});
+  /**
+   * 已被用户「稍后」掉的版本偏斜，键是 `(slot, remoteVersion)` 拼出的串。
+   *
+   * 只记在内存里：同一个偏斜不再反复打扰；远端换了版本就是新的偏斜，会重新
+   * 提醒。用集合而不是单个键——几台旧机器之间来回切时，不会互相抹掉对方已
+   * 读过的「稍后」。
+   */
+  const [dismissedSkewKeys, setDismissedSkewKeys] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -2597,6 +2618,16 @@ export default function App() {
       setCurrentError,
       setBuildKind,
       setServerVersion,
+      /**
+       * 远端槽位握手带回的组件版本：存进按槽位的版本表，供主界面判断「远端比
+       * 本机旧」。本机槽位不参与比较（`build/info` 版本本来就取自它）。
+       */
+      onSlotServerVersion: (slot, version) => {
+        if (slot === LOCAL_SLOT) return;
+        setRemoteServerVersions((prev) =>
+          prev[slot] === version ? prev : { ...prev, [slot]: version },
+        );
+      },
       setLeadAgentEnabled,
       setPersistentModeFlagEnabled,
       setInferenceTelemetryEnabled,
@@ -3913,6 +3944,66 @@ export default function App() {
   // 整个 `body` 都是同一个组件，没必要再在 App 里先算一遍。
   // 版本展示串：壳版本优先、后端 `build/info` 兜底；两处都缺时为 `null`。
   const appVersion = resolveAppVersion(shellVersion, serverVersion);
+
+  /**
+   * 「升级到本机版本」：先清掉该服务器的手动版本锁（`binary_version: null` ⇒
+   * 跟随本机版本），再重连该槽位让新组件生效。
+   *
+   * 顺序不能反：先 `remote_connect` 会照着旧的被锁版本再装一遍，白跑一趟。
+   * `remote_upsert` 是整体覆盖写（宿主只按 id 合并 `workspaces` / 缓存架构），
+   * 所以 `id`/`label`/`host`/`port` 必须原样带上，少一项就把服务器条目改残。
+   */
+  const upgradeRemoteToLocalVersion = async (slot: Slot) => {
+    const server = environmentServers.find((s) => s.id === slot);
+    if (server === undefined) return;
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("remote_upsert", {
+        server: {
+          id: server.id,
+          label: server.label,
+          host: server.host,
+          port: server.port ?? null,
+          binary_version: null,
+        },
+      });
+      await invoke("remote_connect", { serverId: slot });
+    } catch (e) {
+      setCurrentError(formatError(e));
+    }
+  };
+
+  /**
+   * 远端版本偏斜横幅的当帧快照（`null` = 不渲染）。
+   *
+   * 只在「远端更旧」时提醒：远端更新（用户主动升了远端）、版本相同、或任一侧
+   * 读不到版本都不打扰，免得把正常状态说成故障。`serverVersion` 用后端
+   * `build/info` 的本机版本而不是壳版本——两者在开发构建里常常一个有一个没有，
+   * 而远端组件版本就是照它对齐的。
+   */
+  const activeRemoteVersion = remoteServerVersions[activeSlot] ?? null;
+  const skewKey =
+    activeSlot !== LOCAL_SLOT && activeRemoteVersion !== null
+      ? `${activeSlot}:${activeRemoteVersion}`
+      : null;
+  const remoteVersionSkewBanner =
+    remoteEnabled &&
+    skewKey !== null &&
+    activeRemoteVersion !== null &&
+    serverVersion !== null &&
+    !dismissedSkewKeys.has(skewKey) &&
+    isRemoteVersionOutdated(activeRemoteVersion, serverVersion)
+      ? {
+          remoteVersion: activeRemoteVersion,
+          localVersion: serverVersion,
+          onUpgrade: () => {
+            void upgradeRemoteToLocalVersion(activeSlot);
+          },
+          onDismiss: () => {
+            setDismissedSkewKeys((prev) => new Set(prev).add(skewKey));
+          },
+        }
+      : null;
   const layoutModel: MainLayoutModel = {
     sess,
     prefs,
@@ -3920,6 +4011,7 @@ export default function App() {
     trace,
     search,
     telemetrySnapshot,
+    remoteVersionSkewBanner,
     selection: { selectThread, loadOlderItems },
     mutations: {
       browseWorkspace: onBrowse,

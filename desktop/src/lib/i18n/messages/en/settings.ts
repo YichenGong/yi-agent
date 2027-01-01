@@ -206,9 +206,21 @@ export const enSettings: Record<keyof typeof zhSettings, string> = {
   "settings.remoteServer.badge.resumed": "Resumed",
   "settings.remoteServer.badge.delta": "Delta",
   "settings.remoteServer.version": " · version {version}",
+  "settings.remoteServer.runningVersion": " · running {version}",
+  "settings.remoteServer.reinstall": "Reinstall",
+  "settings.remoteServer.versionPendingHint":
+    "Currently running {running}; reconnect to switch to target version {target}.",
+  "settings.remoteServer.reconnectToSwitch": "Reconnect & switch",
+  "settings.remoteServer.binaryMissingHint":
+    "The remote yi-agent binary is missing and automatic recovery failed. Reinstall to reconnect.",
+  "settings.remoteServer.reinstallAndConnect": "Reinstall & connect",
   "settings.remoteServer.trustHint":
     "This host's key is not trusted yet. Trusting it writes its fingerprint to known_hosts so later connections no longer ask.",
   "settings.remoteServer.trustAndRetry": "Trust host and retry",
+  "settings.remoteServer.versionSkew.message":
+    "The remote component ({remote}) is older than the local build ({local}); some newer features may be unavailable.",
+  "settings.remoteServer.versionSkew.upgrade": "Upgrade to local version",
+  "settings.remoteServer.versionSkew.dismiss": "Later",
   "settings.remoteServer.manualUpload": "Upload binary manually",
   "settings.remoteServer.willUpload": "Will upload {path}",
   "settings.remoteServer.cancel": "Cancel",
@@ -224,6 +236,7 @@ export const enSettings: Record<keyof typeof zhSettings, string> = {
   "settings.remoteServer.action.disconnect": "Disconnect",
   "settings.remoteServer.action.removeWorkspace": "Remove folder",
   "settings.remoteServer.action.trust": "Trust host",
+  "settings.remoteServer.action.reinstall": "Reinstall",
   "settings.remoteServer.actionFailed": "{action} failed: {message}",
   "settings.remoteServer.form.label": "Display name",
   "settings.remoteServer.form.host":
