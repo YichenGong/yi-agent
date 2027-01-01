@@ -189,6 +189,12 @@ impl RuntimeCoordinator {
         }
         let mut recovery_request = WorkerStart::new(task.clone(), attempt.clone(), session.clone());
         recovery_request = recovery_request.with_subagent_role(subagent_role);
+        // The probe carries the mode for the same reason the start does: a
+        // factory judges a `Coding` child by its worktree lease and a `ReadOnly`
+        // child by its bare workspace. Left at the struct default (`ReadOnly`)
+        // every resumed coding child would be recorded as a read-only
+        // checkpoint, and the next restart would skip its Git verification.
+        recovery_request = recovery_request.with_workspace_mode(workspace_mode);
         if let Some(workspace) = workspace_assignment.clone() {
             recovery_request = recovery_request.with_workspace(workspace);
         }

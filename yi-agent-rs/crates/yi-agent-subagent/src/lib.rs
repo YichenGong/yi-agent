@@ -615,32 +615,39 @@ impl DaemonAgentWorkerFactory {
         workspace: PathBuf,
         workspace_mode: ChildWriteMode,
     ) -> WorkerRecoveryContext {
+        let tool_names = self.worker_tool_names_for_workspace(workspace.clone());
+        let tool_state_json = json!({
+            "state": "available",
+            "registered_tools": tool_names,
+        })
+        .to_string();
+        let workspace_lease_id = Some(format!("workspace:{}", workspace.display()));
+        // A read-only worker runs in place: there is no worktree to lease and
+        // no Git position to verify, so probing `rev-parse HEAD` / `status` here
+        // would record evidence the recovery gate has to ignore anyway -- and
+        // that goes stale the moment the parent commits or edits a file while
+        // the child is parked. The checkpoint names its kind and nothing else.
+        if workspace_mode == ChildWriteMode::ReadOnly {
+            return WorkerRecoveryContext {
+                workspace_lease_id,
+                worktree_lease: None,
+                checkpoint_json: json!({ "kind": "read_only_checkpoint" }).to_string(),
+                tool_state_json,
+            };
+        }
         let git_root = git_output(&workspace, &["rev-parse", "--show-toplevel"]);
         let git_head = git_output(&workspace, &["rev-parse", "HEAD"]);
         let git_status = git_command_output(&workspace, &["status", "--porcelain"]).ok();
-        let tool_names = self.worker_tool_names_for_workspace(workspace.clone());
-        // A read-only worker runs in place: when the position is not a git
-        // worktree there is nothing to recover into, and the checkpoint says so
-        // explicitly rather than leaving an empty lease to be misread.
-        let (worktree_lease, checkpoint_kind) = match (git_root, workspace_mode) {
-            (Some(directory), _) => (Some(format!("worktree:{directory}")), "worker_admission"),
-            (None, ChildWriteMode::ReadOnly) => (None, "read_only_checkpoint"),
-            (None, ChildWriteMode::Coding) => (None, "worker_admission"),
-        };
         WorkerRecoveryContext {
-            workspace_lease_id: Some(format!("workspace:{}", workspace.display())),
-            worktree_lease,
+            workspace_lease_id,
+            worktree_lease: git_root.map(|directory| format!("worktree:{directory}")),
             checkpoint_json: json!({
-                "kind": checkpoint_kind,
+                "kind": "worker_admission",
                 "git_head": git_head,
                 "git_status": git_status,
             })
             .to_string(),
-            tool_state_json: json!({
-                "state": "available",
-                "registered_tools": tool_names,
-            })
-            .to_string(),
+            tool_state_json,
         }
     }
 }
@@ -1206,29 +1213,54 @@ fn recovery_workspace_path(context: &WorkerRecoveryContext) -> Option<PathBuf> {
 /// Performs the recovery gate before an Agent or ordinary worker tool exists.
 fn validate_recovery_context(
     context: &WorkerRecoveryContext,
-    mut actual: Vec<String>,
+    actual: Vec<String>,
 ) -> Result<WorkerRecoveryAttestation, String> {
-    let workspace = context
+    let recorded_workspace = context
         .workspace_lease_id
         .as_deref()
         .and_then(|value| value.strip_prefix("workspace:"))
         .ok_or_else(|| "recorded workspace lease is missing".to_string())?;
+    let checkpoint: Value = serde_json::from_str(&context.checkpoint_json)
+        .map_err(|_| "recorded checkpoint is invalid".to_string())?;
+    let workspace = std::path::Path::new(recorded_workspace)
+        .canonicalize()
+        .map_err(|_| "recorded workspace cannot be inspected".to_string())?;
+    // A read-only worker owns no worktree and holds no Git position, so its
+    // checkpoint names only its kind: the directory and the tool manifest are
+    // all that is left to go stale. The kind is the explicit permission, never
+    // an inference from a missing worktree lease -- otherwise a coding worker
+    // that lost its lease would be admitted as if it were read-only.
+    if checkpoint.get("kind").and_then(Value::as_str) == Some("read_only_checkpoint") {
+        let actual = validate_recorded_tools(context, actual)?;
+        return Ok(WorkerRecoveryAttestation {
+            // This replaces the attempt's durable checkpoint, so the kind has to
+            // survive it: a second restart reads this row back and would
+            // otherwise see a non-read-only checkpoint with no worktree lease.
+            checkpoint_json: json!({ "kind": "read_only_checkpoint" }).to_string(),
+            tool_state_json: json!({
+                "state": "available",
+                "registered_tools": actual,
+            })
+            .to_string(),
+            evidence_json: json!({
+                "kind": "deterministic_recovery_preflight",
+                "workspace": workspace,
+                "result": "attested",
+            })
+            .to_string(),
+        });
+    }
     let worktree = context
         .worktree_lease
         .as_deref()
         .and_then(|value| value.strip_prefix("worktree:"))
         .ok_or_else(|| "recorded worktree lease is missing".to_string())?;
-    let workspace = std::path::Path::new(workspace)
-        .canonicalize()
-        .map_err(|_| "recorded workspace cannot be inspected".to_string())?;
     let worktree = std::path::Path::new(worktree)
         .canonicalize()
         .map_err(|_| "recorded worktree cannot be inspected".to_string())?;
     if !workspace.starts_with(&worktree) {
         return Err("recorded workspace and worktree cannot prove a safe base".into());
     }
-    let checkpoint: Value = serde_json::from_str(&context.checkpoint_json)
-        .map_err(|_| "recorded checkpoint is invalid".to_string())?;
     let expected_head = checkpoint
         .get("git_head")
         .and_then(Value::as_str)
@@ -1247,6 +1279,36 @@ fn validate_recovery_context(
     if actual_status != expected_status {
         return Err("recorded Git status no longer matches checkpoint".into());
     }
+    let actual = validate_recorded_tools(context, actual)?;
+    Ok(WorkerRecoveryAttestation {
+        checkpoint_json: json!({
+            "kind": "recovery_attestation",
+            "git_head": actual_head,
+            "git_status": actual_status,
+        })
+        .to_string(),
+        tool_state_json: json!({
+            "state": "available",
+            "registered_tools": actual,
+        })
+        .to_string(),
+        evidence_json: json!({
+            "kind": "deterministic_recovery_preflight",
+            "workspace": workspace,
+            "worktree": worktree,
+            "result": "attested",
+        })
+        .to_string(),
+    })
+}
+
+/// Checks the recorded tool manifest against the tools the worker really has.
+///
+/// Returns the worker's tool list in the sorted order the attestation records.
+fn validate_recorded_tools(
+    context: &WorkerRecoveryContext,
+    mut actual: Vec<String>,
+) -> Result<Vec<String>, String> {
     let tool_state: Value = serde_json::from_str(&context.tool_state_json)
         .map_err(|_| "recorded tool state is invalid".to_string())?;
     if tool_state.get("state").and_then(Value::as_str) != Some("available") {
@@ -1268,26 +1330,7 @@ fn validate_recovery_context(
     if expected != actual {
         return Err("recorded tool state no longer matches the worker".into());
     }
-    Ok(WorkerRecoveryAttestation {
-        checkpoint_json: json!({
-            "kind": "recovery_attestation",
-            "git_head": actual_head,
-            "git_status": actual_status,
-        })
-        .to_string(),
-        tool_state_json: json!({
-            "state": "available",
-            "registered_tools": actual,
-        })
-        .to_string(),
-        evidence_json: json!({
-            "kind": "deterministic_recovery_preflight",
-            "workspace": workspace,
-            "worktree": worktree,
-            "result": "attested",
-        })
-        .to_string(),
-    })
+    Ok(actual)
 }
 
 /// The live conversation of whoever is calling a delegation tool.
@@ -2616,6 +2659,52 @@ mod tests {
         .with_sandbox(sandbox, Vec::new())
     }
 
+    /// A factory whose recovery probes and preflights both judge `directory`.
+    fn recovery_factory(directory: &std::path::Path) -> DaemonAgentWorkerFactory {
+        DaemonAgentWorkerFactory::new(
+            Arc::new(RecordingProvider::default()),
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            directory.join("runtime.sock"),
+        )
+        .with_workspace(directory.to_path_buf())
+    }
+
+    /// The probe request a start in `workspace` under `mode` would carry.
+    fn workspace_request(workspace: &std::path::Path, mode: ChildWriteMode) -> WorkerStart {
+        WorkerStart::new(TaskId::new(), AttemptId::new(), RootSessionId::new())
+            .with_workspace(worker_workspace(workspace))
+            .with_workspace_mode(mode)
+    }
+
+    /// Moves HEAD and leaves an uncommitted file behind: the two Git facts a
+    /// coding checkpoint verifies and a read-only one has to ignore.
+    fn move_head_and_dirty_the_worktree(directory: &std::path::Path) {
+        std::fs::write(directory.join("later.txt"), "a later commit\n").unwrap();
+        for args in [vec!["add", "-A"], vec!["commit", "-m", "a later commit"]] {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(directory)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        std::fs::write(directory.join("dirty.txt"), "uncommitted\n").unwrap();
+    }
+
+    fn preflight(
+        factory: &DaemonAgentWorkerFactory,
+        context: WorkerRecoveryContext,
+    ) -> WorkerRecoveryPreflightResult {
+        factory.preflight_recovery(WorkerRecoveryPreflight {
+            task_id: TaskId::new(),
+            attempt_id: AttemptId::new(),
+            context,
+        })
+    }
+
     #[tokio::test]
     async fn child_worker_registry_allows_git_index_writes_in_its_repository() {
         let repository = TempDir::new().unwrap();
@@ -3562,6 +3651,164 @@ mod tests {
             WorkerRecoveryPreflightResult::Conflict(reason) if reason.contains("tool state")
         ));
         assert!(provider.requests.lock().unwrap().is_empty());
+    }
+
+    /// A read-only child owns no worktree, so a restart must not judge it by the
+    /// repository its parent kept editing while it was parked.
+    #[test]
+    fn read_only_task_recovers_after_git_head_and_status_change() {
+        let directory = TempDir::new().unwrap();
+        initialize_git_repository(directory.path());
+        let factory = recovery_factory(directory.path());
+        let context = factory.recovery_context_for(&workspace_request(
+            directory.path(),
+            ChildWriteMode::ReadOnly,
+        ));
+
+        assert_eq!(
+            context.worktree_lease, None,
+            "a read-only position has no worktree to lease"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&context.checkpoint_json).unwrap(),
+            json!({ "kind": "read_only_checkpoint" }),
+            "the checkpoint says what it is and nothing about Git"
+        );
+        assert_eq!(
+            context.workspace_lease_id,
+            Some(format!("workspace:{}", directory.path().display())),
+            "the workspace lease is what pins the directory the worker ran in"
+        );
+
+        move_head_and_dirty_the_worktree(directory.path());
+
+        let result = preflight(&factory, context);
+        assert!(
+            matches!(result, WorkerRecoveryPreflightResult::Attested(_)),
+            "a read-only child must recover across Git changes, got: {result:?}"
+        );
+    }
+
+    /// The read-only exemption is scoped to read-only: a coding child whose
+    /// repository moved under it still conflicts.
+    #[test]
+    fn coding_task_still_blocks_on_recovery_conflict_after_git_change() {
+        let directory = TempDir::new().unwrap();
+        initialize_git_repository(directory.path());
+        let factory = recovery_factory(directory.path());
+        let context = factory
+            .recovery_context_for(&workspace_request(directory.path(), ChildWriteMode::Coding));
+        assert!(
+            context.worktree_lease.is_some(),
+            "a coding child still leases its worktree"
+        );
+
+        move_head_and_dirty_the_worktree(directory.path());
+
+        let result = preflight(&factory, context);
+        assert!(
+            matches!(
+                result,
+                WorkerRecoveryPreflightResult::Conflict(ref reason) if reason.contains("Git HEAD")
+            ),
+            "a coding child must still conflict after HEAD moved, got: {result:?}"
+        );
+    }
+
+    /// Skipping the Git checks must not skip the checks that still apply to a
+    /// read-only child: the directory has to exist and the tools have to match.
+    #[test]
+    fn read_only_checkpoint_still_fails_when_workdir_missing_or_tools_changed() {
+        let directory = TempDir::new().unwrap();
+        initialize_git_repository(directory.path());
+        let factory = recovery_factory(directory.path());
+        let context = factory.recovery_context_for(&workspace_request(
+            directory.path(),
+            ChildWriteMode::ReadOnly,
+        ));
+
+        let mut tool_changed = context.clone();
+        tool_changed.tool_state_json =
+            r#"{"state":"available","registered_tools":["unexpected_tool"]}"#.into();
+        let result = preflight(&factory, tool_changed);
+        assert!(
+            matches!(
+                result,
+                WorkerRecoveryPreflightResult::Conflict(ref reason) if reason.contains("tool state")
+            ),
+            "a read-only checkpoint must still reject changed tools, got: {result:?}"
+        );
+
+        let view = directory.path().join("view");
+        std::fs::create_dir(&view).unwrap();
+        let factory = recovery_factory(&view);
+        let context =
+            factory.recovery_context_for(&workspace_request(&view, ChildWriteMode::ReadOnly));
+        std::fs::remove_dir(&view).unwrap();
+        let result = preflight(&factory, context);
+        assert!(
+            matches!(
+                result,
+                WorkerRecoveryPreflightResult::Conflict(ref reason)
+                    if reason.contains("workspace cannot be inspected")
+            ),
+            "a read-only checkpoint must still reject a deleted directory, got: {result:?}"
+        );
+    }
+
+    /// The attestation replaces the attempt's durable checkpoint, so a read-only
+    /// attestation has to stay a read-only checkpoint or the *second* restart
+    /// reads a worktree-less non-read-only row and blocks.
+    #[test]
+    fn read_only_attestation_still_attests_on_the_next_restart() {
+        let directory = TempDir::new().unwrap();
+        initialize_git_repository(directory.path());
+        let factory = recovery_factory(directory.path());
+        let context = factory.recovery_context_for(&workspace_request(
+            directory.path(),
+            ChildWriteMode::ReadOnly,
+        ));
+
+        let WorkerRecoveryPreflightResult::Attested(attestation) =
+            preflight(&factory, context.clone())
+        else {
+            panic!("a fresh read-only checkpoint must be attested");
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(&attestation.checkpoint_json).unwrap(),
+            json!({ "kind": "read_only_checkpoint" }),
+            "the attested checkpoint must stay a read-only checkpoint"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&attestation.tool_state_json).unwrap()["state"],
+            "available"
+        );
+        let evidence: Value = serde_json::from_str(&attestation.evidence_json).unwrap();
+        assert_eq!(evidence["result"], "attested");
+        assert_eq!(evidence["kind"], "deterministic_recovery_preflight");
+        assert_eq!(
+            evidence["workspace"],
+            canonical_or_self(directory.path())
+                .to_string_lossy()
+                .as_ref()
+        );
+        assert!(
+            evidence.get("worktree").is_none(),
+            "a read-only position has no worktree to report, got: {evidence}"
+        );
+
+        // A second restart: the attested rows are now the durable evidence.
+        move_head_and_dirty_the_worktree(directory.path());
+        let resumed = WorkerRecoveryContext {
+            checkpoint_json: attestation.checkpoint_json,
+            tool_state_json: attestation.tool_state_json,
+            ..context
+        };
+        let result = preflight(&factory, resumed);
+        assert!(
+            matches!(result, WorkerRecoveryPreflightResult::Attested(_)),
+            "the second restart must still attest, got: {result:?}"
+        );
     }
 
     #[test]
