@@ -38,6 +38,7 @@ const APP_COMMANDS: &[&str] = &[
     "kill_remote_slots",
     "remote_connect",
     "remote_disconnect",
+    "remote_stop_server",
     "remote_status",
     "remote_enabled",
     "remote_list",

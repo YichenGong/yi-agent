@@ -919,14 +919,20 @@ pub fn finalize_command(
     )
 }
 
-/// 远端旧版本回收：保留 `keep_version` 以及最近 1 个旧版本目录，其余删除。
+/// 远端旧版本回收：保留 `keep_version`、最近 1 个旧版本目录，以及**正在运行**
+/// 的那一版（`remote-app-server.meta.json` 的 `version`），其余删除。
 ///
 /// 只认「名字以 ASCII 数字开头、是目录、含可执行 `yi-agent`」的条目，避免误删
 /// 用户放进 `bin/` 的其他东西；`keep_version` 本身永不删除。POSIX sh 写法。
+///
+/// 为什么要额外看 `meta.json`：常驻 app-server 是把二进制从 `bin/<ver>/yi-agent`
+/// 拉起来的进程，删掉那个目录等于给活着的 daemon 抽掉脚下的地板——它崩溃后再也
+/// 拉不起来，而 meta.json 里的版本可能既不是 `keep_version` 也不是「最新旧版」
+/// （例如用户升级后一直没重连，跑着的还是两次升级前的版本）。
 pub fn remote_prune_old_versions_cmd(keep_version: &str) -> String {
     let keep = sh_quote(keep_version);
     format!(
-        "ROOT=\"$HOME/.yi-agent/bin\"; KEEP={keep}; KEPT=''; if [ -d \"$ROOT\" ]; then for d in $(ls -1t \"$ROOT\" 2>/dev/null); do case \"$d\" in [0-9]*) ;; *) continue;; esac; [ -d \"$ROOT/$d\" ] || continue; [ -x \"$ROOT/$d/yi-agent\" ] || continue; [ \"$d\" = \"$KEEP\" ] && continue; if [ -z \"$KEPT\" ]; then KEPT=\"$d\"; else rm -rf \"$ROOT/$d\"; fi; done; fi"
+        "ROOT=\"$HOME/.yi-agent/bin\"; KEEP={keep}; RUNNING=$(sed -n 's/.*\"version\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$HOME/.yi-agent/remote-app-server.meta.json\" 2>/dev/null | head -n 1); KEPT=''; if [ -d \"$ROOT\" ]; then for d in $(ls -1t \"$ROOT\" 2>/dev/null); do case \"$d\" in [0-9]*) ;; *) continue;; esac; [ -d \"$ROOT/$d\" ] || continue; [ -x \"$ROOT/$d/yi-agent\" ] || continue; [ \"$d\" = \"$KEEP\" ] && continue; [ -n \"$RUNNING\" ] && [ \"$d\" = \"$RUNNING\" ] && continue; if [ -z \"$KEPT\" ]; then KEPT=\"$d\"; else rm -rf \"$ROOT/$d\"; fi; done; fi"
     )
 }
 
@@ -1869,6 +1875,86 @@ mod tests {
         assert!(cmd.contains("[ \"$d\" = \"$KEEP\" ] && continue"), "{cmd}");
         assert!(cmd.contains("rm -rf \"$ROOT/$d\""), "{cmd}");
         assert!(!cmd.contains('\n'), "{cmd}");
+        // 正在运行的那一版由常驻进程自己写在 meta.json 里，必须一并保护：
+        // 删掉它等于给一个活着的 daemon 抽掉二进制（升级到新版后旧目录被清）。
+        assert!(
+            cmd.contains(
+                "RUNNING=$(sed -n 's/.*\"version\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$HOME/.yi-agent/remote-app-server.meta.json\" 2>/dev/null | head -n 1)"
+            ),
+            "{cmd}"
+        );
+        assert!(
+            cmd.contains("[ -n \"$RUNNING\" ] && [ \"$d\" = \"$RUNNING\" ] && continue"),
+            "{cmd}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_prune_old_versions_protects_the_running_version() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let yi_agent_root = home.join(".yi-agent");
+        let bin_root = yi_agent_root.join("bin");
+        // 新→旧：0.1.31（目标）> 0.1.30（最新旧版）> 0.1.29（正在运行）> 0.1.28（更老）
+        for (version, mtime) in [
+            ("0.1.28", 1_000_000u64),
+            ("0.1.29", 2_000_000),
+            ("0.1.30", 3_000_000),
+            ("0.1.31", 4_000_000),
+        ] {
+            let version_dir = bin_root.join(version);
+            std::fs::create_dir_all(&version_dir).unwrap();
+            let binary = version_dir.join("yi-agent");
+            std::fs::write(&binary, b"#!/bin/sh\n").unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(mtime);
+            std::fs::File::open(&version_dir)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        }
+        // 常驻 app-server 自报正在运行的版本：0.1.29 的目录不能删。
+        std::fs::create_dir_all(&yi_agent_root).unwrap();
+        std::fs::write(
+            yi_agent_root.join("remote-app-server.meta.json"),
+            r#"{"pid":4242,"version":"0.1.29","socket_path":"/home/u/.yi-agent/remote-app-server.sock","started_at":1767225600}"#,
+        )
+        .unwrap();
+
+        let script = format!(
+            "HOME={}; {}",
+            sh_quote(&home.to_string_lossy()),
+            remote_prune_old_versions_cmd("0.1.31")
+        );
+        let output = Command::new("/bin/sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "prune script failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            bin_root.join("0.1.31").exists(),
+            "keep_version must survive"
+        );
+        assert!(
+            bin_root.join("0.1.30").exists(),
+            "newest old version must survive"
+        );
+        assert!(
+            bin_root.join("0.1.29").exists(),
+            "the version a persistent app-server is running from must survive"
+        );
+        assert!(
+            !bin_root.join("0.1.28").exists(),
+            "anything older than the newest old version must be pruned"
+        );
     }
 
     #[cfg(unix)]
