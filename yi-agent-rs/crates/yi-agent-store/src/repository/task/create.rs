@@ -116,7 +116,16 @@ impl RuntimeRepository {
                 objective,
             ],
         )?;
-        insert_attempt(&transaction, attempt, task, attempt_number, state)?;
+        // A root task is the conversation, not a subagent: the subagent timeout
+        // policy does not describe it, so it keeps the built-in baseline limits.
+        insert_attempt(
+            &transaction,
+            attempt,
+            task,
+            attempt_number,
+            state,
+            &WatchdogLimits::default(),
+        )?;
         transaction.commit()?;
         Ok(())
     }
@@ -177,6 +186,7 @@ impl RuntimeRepository {
             None,
             None,
             None,
+            &SubagentTimeoutPolicy::default(),
         )
     }
 
@@ -196,6 +206,7 @@ impl RuntimeRepository {
         thread_id: Option<&str>,
         inherited_sandbox: Option<InheritedSandbox>,
         subagent_role: Option<SubagentRole>,
+        timeout_policy: &SubagentTimeoutPolicy,
     ) -> Result<(), RepositoryError> {
         let transaction = self.connection.transaction()?;
         let delivery_json = serde_json::to_string(&serde_json::json!({ "objective": objective }))?;
@@ -221,7 +232,11 @@ impl RuntimeRepository {
                 subagent_role.map(|role| role.as_str()),
             ],
         )?;
-        insert_attempt(&transaction, attempt, task, attempt_number, state)?;
+        // The attempt's own watchdog limits are resolved from the task's mode and
+        // role at creation time and ride in the same transaction as the row, so a
+        // spawned subagent starts with its configured wall budget and wind-down.
+        let limits = resolve_watchdog_limits(timeout_policy, workspace_mode, subagent_role);
+        insert_attempt(&transaction, attempt, task, attempt_number, state, &limits)?;
         transaction.commit()?;
         Ok(())
     }

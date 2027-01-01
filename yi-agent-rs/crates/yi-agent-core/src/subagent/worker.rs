@@ -237,6 +237,46 @@ mod tests {
     use super::*;
     use crate::subagent::task::WorkspaceLeaseId;
 
+    /// An idle mailbox is woken by `deliver_wind_down` (the epoch bump is what
+    /// lets `recv` wake from an empty queue) and the item arrives whole; the
+    /// direct-message channel keeps working via the enum.
+    #[tokio::test]
+    async fn deliver_wind_down_wakes_an_idle_mailbox_and_direct_messages_still_arrive() {
+        let handle = WorkerHandle::new(CancellationToken::new());
+        let mut mailbox = handle.subscribe_messages();
+        handle
+            .deliver_wind_down(45, "wrap up".into())
+            .expect("the in-memory queue cannot fail");
+        let item = tokio::time::timeout(std::time::Duration::from_secs(1), mailbox.recv())
+            .await
+            .expect("the wind-down must wake an idle mailbox")
+            .expect("the mailbox stays open");
+        assert!(
+            matches!(
+                item,
+                WorkerMailboxItem::WindDown {
+                    remaining_secs: 45,
+                    ref message,
+                } if message == "wrap up"
+            ),
+            "unexpected item: {item:?}"
+        );
+
+        handle.deliver_message("plain body");
+        let item = tokio::time::timeout(std::time::Duration::from_secs(1), mailbox.recv())
+            .await
+            .expect("a direct message must wake an idle mailbox")
+            .expect("the mailbox stays open");
+        assert!(
+            matches!(
+                item,
+                WorkerMailboxItem::DirectMessage(WorkerMessage { ref body, .. })
+                    if body == "plain body"
+            ),
+            "unexpected item: {item:?}"
+        );
+    }
+
     #[test]
     fn worker_start_retains_the_task_workspace_lease() {
         let workspace = WorkspaceLeaseId::new();
@@ -428,7 +468,7 @@ pub struct WorkerHandle {
     events: Arc<Mutex<Vec<WorkerEvent>>>,
     watchdog_events: Arc<Mutex<Vec<WorkerWatchdogEvent>>>,
     trace_events: Arc<Mutex<Vec<TraceFact>>>,
-    messages: Arc<Mutex<VecDeque<WorkerMessage>>>,
+    messages: Arc<Mutex<VecDeque<WorkerMailboxItem>>>,
     message_updates: watch::Sender<u64>,
     stop_confirmation: StopConfirmation,
 }
@@ -439,10 +479,26 @@ pub struct WorkerMessage {
     pub body: String,
 }
 
+/// One item on a worker's live inbox.
+///
+/// `DirectMessage` is agent-to-agent mail and keeps the original delivery
+/// contract (the worker aborts its current turn so the message becomes the next
+/// prompt). `WindDown` is a system watchdog notice: the worker must not cancel
+/// its turn, because a running tool (`cargo test`, `git commit`) is exactly the
+/// work the notice asks it to finish.
+#[derive(Debug, Clone)]
+pub enum WorkerMailboxItem {
+    DirectMessage(WorkerMessage),
+    WindDown {
+        remaining_secs: u64,
+        message: String,
+    },
+}
+
 /// A single-worker inbox. Its update channel allows an idle worker to await a
 /// message without polling while the queue preserves messages until consumed.
 pub struct WorkerMailbox {
-    messages: Arc<Mutex<VecDeque<WorkerMessage>>>,
+    messages: Arc<Mutex<VecDeque<WorkerMailboxItem>>>,
     updates: watch::Receiver<u64>,
 }
 
@@ -466,7 +522,7 @@ impl WorkerPauseSignal {
 }
 
 impl WorkerMailbox {
-    pub async fn recv(&mut self) -> Option<WorkerMessage> {
+    pub async fn recv(&mut self) -> Option<WorkerMailboxItem> {
         loop {
             if let Some(message) = self
                 .messages
@@ -729,10 +785,31 @@ impl WorkerHandle {
     }
 
     pub fn deliver_worker_message(&self, message: WorkerMessage) {
+        self.deliver_item(WorkerMailboxItem::DirectMessage(message));
+    }
+
+    /// Delivers a watchdog wind-down notice onto the worker's live inbox.
+    ///
+    /// The in-memory queue cannot fail, so the `Result` only keeps the delivery
+    /// contract uniform with the other channels; callers treat `Err` as a race
+    /// with worker exit.
+    pub fn deliver_wind_down(
+        &self,
+        remaining_secs: u64,
+        message: String,
+    ) -> Result<(), WorkerError> {
+        self.deliver_item(WorkerMailboxItem::WindDown {
+            remaining_secs,
+            message,
+        });
+        Ok(())
+    }
+
+    fn deliver_item(&self, item: WorkerMailboxItem) {
         self.messages
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push_back(message);
+            .push_back(item);
         self.message_updates
             .send_modify(|epoch| *epoch = epoch.saturating_add(1));
     }
@@ -944,6 +1021,16 @@ pub trait AgentWorkerFactory: Send + Sync {
     /// polled to derive a long-lived copy.
     fn live_admission_limits(&self) -> Option<Arc<dyn AdmissionLimitsSource>> {
         None
+    }
+
+    /// Configured subagent wall-clock / wind-down budget.
+    ///
+    /// The coordinator reads this when it is opened and stamps the resolved
+    /// per-attempt limits at spawn time, so a subagent's timeout does not
+    /// depend on a per-tick re-read. Factories that do not override it keep
+    /// the built-in default policy (2700s wall clock, 300s wind-down).
+    fn subagent_timeout_policy(&self) -> crate::live_settings::SubagentTimeoutPolicy {
+        crate::live_settings::SubagentTimeoutPolicy::default()
     }
 
     /// The application's workspace service, when it has one. It both places

@@ -95,6 +95,15 @@ impl RuntimeCoordinator {
             observation.task_state = watchdog.task_state.clone();
             let Some(outcome) = evaluate_watchdog(&watchdog.snapshot.limits, &observation, now)
             else {
+                // No hard verdict. Inside the pre-timeout lead window the
+                // attempt gets one advisory wind-down so it can finish and
+                // commit instead of being cut mid-step. This is NOT terminal:
+                // no lease is released and `terminal_count` is untouched.
+                if let Some(remaining_secs) =
+                    evaluate_wind_down(&watchdog.snapshot.limits, &observation, now)
+                {
+                    self.send_wind_down(&watchdog, remaining_secs, now).await;
+                }
                 continue;
             };
             let terminal = match outcome {
@@ -150,6 +159,72 @@ impl RuntimeCoordinator {
         // a watchdog kill is the other way a queued resident's slot frees up.
         self.maybe_wake_queued_residents().await;
         Ok(terminal_count)
+    }
+
+    /// Durably claims and delivers the attempt's one-shot wind-down notice.
+    ///
+    /// Order is load-bearing: the timestamp and the `task_wind_down` event are
+    /// committed before the supervisor is touched, so the notice is at-most-once
+    /// even if the process dies between the two halves. Every failure after that
+    /// commit is a race with worker exit (session gone, worker gone, closed
+    /// mailbox) and only warns: one attempt's exit must never abort the sweep.
+    async fn send_wind_down(
+        &self,
+        watchdog: &crate::repository::PersistedWatchdogTask,
+        remaining_secs: u64,
+        now: DateTime<Utc>,
+    ) {
+        let claimed = match lock_unpoisoned(&self.repository).mark_wind_down_sent(
+            &watchdog.task_id,
+            &watchdog.attempt_id,
+            remaining_secs,
+            now,
+        ) {
+            Ok(claimed) => claimed,
+            Err(error) => {
+                tracing::warn!(
+                    session = %watchdog.session_id,
+                    task = %watchdog.task_id,
+                    error = %error,
+                    "watchdog wind-down could not be recorded; other attempts continue"
+                );
+                return;
+            }
+        };
+        if !claimed {
+            return;
+        }
+        let minutes = remaining_secs / 60;
+        let seconds = remaining_secs % 60;
+        let notice = format!(
+            "Watchdog wind-down: about {minutes}m {seconds}s of wall-clock time remain for this task. Wrap up now: finish the current step, commit any verified coding work, and return a concise status summary. If the wall-clock limit is reached the task is terminated."
+        );
+        let supervisor = match self.supervisor(&watchdog.session_id) {
+            Ok(supervisor) => supervisor,
+            Err(error) => {
+                tracing::warn!(
+                    session = %watchdog.session_id,
+                    task = %watchdog.task_id,
+                    error = %error,
+                    "watchdog wind-down target session is gone; the worker has already exited"
+                );
+                return;
+            }
+        };
+        // Hold the supervisor lock only for the synchronous delivery: it never
+        // awaits, so nothing else waits behind a worker's inbox push.
+        let result = {
+            let supervisor = supervisor.lock().await;
+            supervisor.send_wind_down(&watchdog.task_id, remaining_secs, notice)
+        };
+        if let Err(error) = result {
+            tracing::warn!(
+                session = %watchdog.session_id,
+                task = %watchdog.task_id,
+                error = %error,
+                "watchdog wind-down could not be delivered; the worker has already exited"
+            );
+        }
     }
 
     /// Fires all schedules due at `now` into newly isolated root sessions.

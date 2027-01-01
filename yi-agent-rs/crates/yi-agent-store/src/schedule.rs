@@ -5,7 +5,9 @@ use std::fmt;
 use chrono::{DateTime, Local, Utc};
 use croner::parser::{CronParser, Seconds};
 use serde::{Deserialize, Serialize};
+use yi_agent_core::live_settings::DEFAULT_SUBAGENT_WIND_DOWN_SECS;
 use yi_agent_core::subagent::task::{BudgetKind, TaskState, TimeoutKind};
+use yi_agent_core::{ChildWriteMode, SubagentRole, SubagentTimeoutPolicy};
 
 /// A validated user-facing schedule. The expression always uses standard
 /// five-field cron; the parser is explicitly configured to reject seconds.
@@ -153,6 +155,12 @@ pub struct WatchdogLimits {
     pub max_tokens: Option<u64>,
     pub max_cost_micros: Option<u64>,
     pub max_wall_time_secs: Option<u64>,
+    /// How long before `max_wall_time_secs` the attempt is told to wrap up.
+    ///
+    /// `None`/`Some(0)` disables the notice. Rows persisted before this field
+    /// existed have no key and deserialize to `Some(300)`.
+    #[serde(default = "default_wind_down_secs")]
+    pub wind_down_secs: Option<u64>,
     pub max_idle_time_secs: Option<u64>,
     pub max_resource_wait_secs: Option<u64>,
     pub max_provider_retries: Option<u16>,
@@ -167,12 +175,35 @@ impl Default for WatchdogLimits {
             max_tokens: None,
             max_cost_micros: None,
             max_wall_time_secs: Some(2_700),
+            wind_down_secs: default_wind_down_secs(),
             max_idle_time_secs: Some(300),
             max_resource_wait_secs: None,
             max_provider_retries: Some(15),
             max_tool_retries: Some(2),
             max_rework_cycles: Some(2),
         }
+    }
+}
+
+/// Legacy rows without `wind_down_secs` and freshly built default limits both
+/// mean the built-in 300s wind-down lead time.
+fn default_wind_down_secs() -> Option<u64> {
+    Some(DEFAULT_SUBAGENT_WIND_DOWN_SECS)
+}
+
+/// Builds one subagent attempt's watchdog limits from the configured timeout
+/// policy: `(mode, role)` decide the wall-clock budget and the wind-down lead,
+/// every other limit keeps its built-in default.
+pub fn resolve_watchdog_limits(
+    policy: &SubagentTimeoutPolicy,
+    mode: ChildWriteMode,
+    role: Option<SubagentRole>,
+) -> WatchdogLimits {
+    let (max_wall_time_secs, wind_down_secs) = policy.resolve(mode, role);
+    WatchdogLimits {
+        max_wall_time_secs,
+        wind_down_secs,
+        ..WatchdogLimits::default()
     }
 }
 
@@ -206,6 +237,13 @@ pub struct WatchdogUsage {
     /// `serde(default)` 让本次改造前落盘的 `usage_json`（没有这个键）照样能读。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_provider_error: Option<String>,
+    /// When the pre-timeout wind-down notice was recorded for this attempt.
+    ///
+    /// The notice is one-shot per attempt: the watchdog only evaluates
+    /// `evaluate_wind_down` while this is `None`. `serde(default)` keeps
+    /// `usage_json` rows written before this field readable (they read `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wind_down_sent_at: Option<DateTime<Utc>>,
 }
 
 /// 一次 watchdog 进度上报里携带的 token 分项增量。
@@ -327,6 +365,37 @@ pub fn evaluate_watchdog(
     None
 }
 
+/// Returns `Some(remaining_secs)` when a running attempt has entered its
+/// pre-timeout wind-down window and still deserves the notice.
+///
+/// Only `TaskState::Running` is eligible: a queued or resource-waiting attempt
+/// is not burning its wall clock, and the hard deadline owns
+/// `elapsed >= max_wall` (the watchdog scan evaluates `evaluate_watchdog`
+/// first). `usage.wind_down_sent_at` makes the notice one-shot per attempt,
+/// and the lead time is clamped to half of `max_wall` so a short wall budget
+/// does not fire the notice at `t = 0`.
+pub fn evaluate_wind_down(
+    limits: &WatchdogLimits,
+    observation: &WatchdogObservation,
+    now: DateTime<Utc>,
+) -> Option<u64> {
+    if observation.task_state != TaskState::Running {
+        return None;
+    }
+    if observation.usage.wind_down_sent_at.is_some() {
+        return None;
+    }
+    let max_wall = limits.max_wall_time_secs.filter(|secs| *secs > 0)?;
+    let wind_down = limits.wind_down_secs.filter(|secs| *secs > 0)?;
+    let effective_wd = wind_down.min(max_wall / 2);
+    let elapsed = now
+        .signed_duration_since(observation.attempt_started_at)
+        .num_seconds()
+        .max(0) as u64;
+    let remaining = max_wall.checked_sub(elapsed)?;
+    (elapsed < max_wall && remaining <= effective_wd).then_some(remaining)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimePolicy {
     /// Conservative default for a *scheduled root* (4). This is NOT the daemon's
@@ -400,6 +469,7 @@ mod tests {
             max_tokens: None,
             max_cost_micros: None,
             max_wall_time_secs: Some(900),
+            wind_down_secs: Some(300),
             max_idle_time_secs: Some(300),
             max_resource_wait_secs: Some(60),
             max_provider_retries: Some(3),
@@ -686,6 +756,272 @@ mod tests {
             Some(WatchdogOutcome::BudgetExhausted(
                 BudgetKind::ProviderRetries
             )),
+        );
+    }
+
+    fn wind_down_limits(
+        max_wall_time_secs: Option<u64>,
+        wind_down_secs: Option<u64>,
+    ) -> WatchdogLimits {
+        WatchdogLimits {
+            max_wall_time_secs,
+            wind_down_secs,
+            ..WatchdogLimits::default()
+        }
+    }
+
+    fn wind_down_observation(
+        now: DateTime<Utc>,
+        state: TaskState,
+        elapsed_secs: i64,
+    ) -> WatchdogObservation {
+        WatchdogObservation {
+            attempt_started_at: now - Duration::seconds(elapsed_secs),
+            last_meaningful_at: now,
+            resource_wait_started_at: None,
+            usage: WatchdogUsage::default(),
+            task_state: state,
+        }
+    }
+
+    #[test]
+    fn evaluate_wind_down_never_fires_for_queued_or_resource_waiting_tasks() {
+        let now = Utc::now();
+        let limits = wind_down_limits(Some(100), Some(20));
+        assert_eq!(
+            evaluate_wind_down(
+                &limits,
+                &wind_down_observation(now, TaskState::Running, 90),
+                now
+            ),
+            Some(10),
+            "precondition: the same elapsed time inside the window fires for a running attempt",
+        );
+        for state in [TaskState::Queued, waiting_for_resource()] {
+            assert_eq!(
+                evaluate_wind_down(&limits, &wind_down_observation(now, state.clone(), 90), now),
+                None,
+                "{state:?} is waiting for admission, not running: it must never wind down",
+            );
+        }
+    }
+
+    #[test]
+    fn evaluate_wind_down_waits_until_the_lead_window_opens() {
+        let now = Utc::now();
+        let limits = wind_down_limits(Some(100), Some(20));
+        assert_eq!(
+            evaluate_wind_down(
+                &limits,
+                &wind_down_observation(now, TaskState::Running, 79),
+                now
+            ),
+            None,
+            "one second before the window opens there is nothing to announce",
+        );
+        assert_eq!(
+            evaluate_wind_down(
+                &limits,
+                &wind_down_observation(now, TaskState::Running, 80),
+                now
+            ),
+            Some(20),
+            "the window opens exactly at max_wall - effective_wd",
+        );
+        assert_eq!(
+            evaluate_wind_down(
+                &limits,
+                &wind_down_observation(now, TaskState::Running, 95),
+                now
+            ),
+            Some(5),
+        );
+    }
+
+    #[test]
+    fn evaluate_wind_down_clamps_lead_time_to_half_of_a_short_wall_limit() {
+        let now = Utc::now();
+        // max_wall = 60, wd = 300 -> effective_wd = min(300, 30) = 30.
+        let limits = wind_down_limits(Some(60), Some(300));
+        assert_eq!(
+            evaluate_wind_down(
+                &limits,
+                &wind_down_observation(now, TaskState::Running, 29),
+                now
+            ),
+            None,
+            "a short wall clock must not fire wind-down at t = 0",
+        );
+        assert_eq!(
+            evaluate_wind_down(
+                &limits,
+                &wind_down_observation(now, TaskState::Running, 30),
+                now
+            ),
+            Some(30),
+        );
+        assert_eq!(
+            evaluate_wind_down(
+                &limits,
+                &wind_down_observation(now, TaskState::Running, 59),
+                now
+            ),
+            Some(1),
+        );
+    }
+
+    #[test]
+    fn evaluate_wind_down_never_fires_at_or_past_the_hard_deadline() {
+        let now = Utc::now();
+        let limits = wind_down_limits(Some(100), Some(20));
+        assert_eq!(
+            evaluate_wind_down(
+                &limits,
+                &wind_down_observation(now, TaskState::Running, 100),
+                now
+            ),
+            None,
+            "the hard timeout owns the deadline; wind-down must not shadow it",
+        );
+        assert_eq!(
+            evaluate_wind_down(
+                &limits,
+                &wind_down_observation(now, TaskState::Running, 150),
+                now
+            ),
+            None,
+        );
+
+        // max_wall = 1 -> max_wall / 2 == 0 -> effective_wd = 0: no window at all.
+        let tiny = wind_down_limits(Some(1), Some(10));
+        assert_eq!(
+            evaluate_wind_down(
+                &tiny,
+                &wind_down_observation(now, TaskState::Running, 0),
+                now
+            ),
+            None,
+            "a 1s wall limit has no room for a lead window",
+        );
+    }
+
+    #[test]
+    fn evaluate_wind_down_is_one_shot_per_attempt() {
+        let now = Utc::now();
+        let limits = wind_down_limits(Some(100), Some(20));
+        let mut observation = wind_down_observation(now, TaskState::Running, 90);
+        observation.usage.wind_down_sent_at = Some(now - Duration::seconds(5));
+        assert_eq!(
+            evaluate_wind_down(&limits, &observation, now),
+            None,
+            "an attempt that already received its notice must not be told twice",
+        );
+    }
+
+    #[test]
+    fn evaluate_wind_down_requires_a_finite_wall_clock_and_an_enabled_lead_time() {
+        let now = Utc::now();
+        let observation = wind_down_observation(now, TaskState::Running, 90);
+        for (max_wall, wind_down) in [
+            (None, Some(20)),
+            (Some(0), Some(20)),
+            (Some(100), None),
+            (Some(100), Some(0)),
+        ] {
+            assert_eq!(
+                evaluate_wind_down(&wind_down_limits(max_wall, wind_down), &observation, now),
+                None,
+                "max_wall = {max_wall:?}, wind_down = {wind_down:?} leaves no announceable window",
+            );
+        }
+    }
+
+    /// 本次改造前落盘的 `limits_json` 没有 `wind_down_secs` 这个键：`serde(default)`
+    /// 让它照样能读，并补上 300 秒的内建收尾提前量。
+    #[test]
+    fn legacy_watchdog_limits_json_without_wind_down_secs_defaults_to_three_hundred() {
+        let legacy = r#"{"max_turns":30,"max_tokens":null,"max_cost_micros":null,"max_wall_time_secs":900,"max_idle_time_secs":300,"max_resource_wait_secs":60,"max_provider_retries":3,"max_tool_retries":2,"max_rework_cycles":2}"#;
+        let limits: WatchdogLimits = serde_json::from_str(legacy).unwrap();
+        assert_eq!(limits.max_wall_time_secs, Some(900));
+        assert_eq!(limits.wind_down_secs, Some(300));
+
+        let disabled: WatchdogLimits = serde_json::from_str(
+            r#"{"max_turns":30,"max_tokens":null,"max_cost_micros":null,"max_wall_time_secs":900,"max_idle_time_secs":300,"max_resource_wait_secs":60,"max_provider_retries":3,"max_tool_retries":2,"max_rework_cycles":2,"wind_down_secs":0}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            disabled.wind_down_secs,
+            Some(0),
+            "an explicit 0 must survive as disabled, not fall back to the default",
+        );
+
+        let none: WatchdogLimits = serde_json::from_str(
+            r#"{"max_turns":30,"max_tokens":null,"max_cost_micros":null,"max_wall_time_secs":900,"max_idle_time_secs":300,"max_resource_wait_secs":60,"max_provider_retries":3,"max_tool_retries":2,"max_rework_cycles":2,"wind_down_secs":null}"#,
+        )
+        .unwrap();
+        assert_eq!(none.wind_down_secs, None);
+    }
+
+    /// 本次改造前落盘的 `usage_json` 没有 `wind_down_sent_at` 这个键：
+    /// `serde(default)` 让它读成 `None`，未设置时也不回写这个键。
+    #[test]
+    fn legacy_watchdog_usage_json_without_wind_down_sent_at_reads_as_none() {
+        let legacy = r#"{"turns":2,"tokens":300,"cost_micros":5,"provider_retries":1,"tool_retries":0,"rework_cycles":0}"#;
+        let usage: WatchdogUsage = serde_json::from_str(legacy).unwrap();
+        assert_eq!(usage.wind_down_sent_at, None);
+        assert!(
+            !serde_json::to_string(&usage)
+                .unwrap()
+                .contains("wind_down_sent_at"),
+            "an unset wind_down_sent_at must not appear in the serialized usage"
+        );
+
+        let sent = WatchdogUsage {
+            wind_down_sent_at: Some(Utc::now()),
+            ..WatchdogUsage::default()
+        };
+        let round_tripped: WatchdogUsage =
+            serde_json::from_str(&serde_json::to_string(&sent).unwrap()).unwrap();
+        assert_eq!(round_tripped.wind_down_sent_at, sent.wind_down_sent_at);
+    }
+
+    #[test]
+    fn resolve_watchdog_limits_applies_the_policy_to_mode_and_role() {
+        use yi_agent_core::{ChildWriteMode, SubagentRole, SubagentTimeoutPolicy};
+        let policy = SubagentTimeoutPolicy {
+            default_max_wall_time_secs: 1_000,
+            wind_down_secs: 45,
+            by_mode: std::collections::BTreeMap::from([(ChildWriteMode::Coding, 600)]),
+            by_role: std::collections::BTreeMap::from([(SubagentRole::Explore, 900)]),
+        };
+
+        let by_role =
+            resolve_watchdog_limits(&policy, ChildWriteMode::Coding, Some(SubagentRole::Explore));
+        assert_eq!(by_role.max_wall_time_secs, Some(900));
+        assert_eq!(by_role.wind_down_secs, Some(45));
+
+        let by_mode = resolve_watchdog_limits(&policy, ChildWriteMode::Coding, None);
+        assert_eq!(by_mode.max_wall_time_secs, Some(600));
+        assert_eq!(by_mode.wind_down_secs, Some(45));
+
+        let default = resolve_watchdog_limits(&policy, ChildWriteMode::ReadOnly, None);
+        assert_eq!(default.max_wall_time_secs, Some(1_000));
+        assert_eq!(default.wind_down_secs, Some(45));
+        assert_eq!(
+            default.max_idle_time_secs,
+            Some(300),
+            "limits outside the timeout policy keep the built-in defaults",
+        );
+
+        let unlimited = SubagentTimeoutPolicy {
+            default_max_wall_time_secs: 0,
+            ..SubagentTimeoutPolicy::default()
+        };
+        let resolved = resolve_watchdog_limits(&unlimited, ChildWriteMode::ReadOnly, None);
+        assert_eq!(
+            (resolved.max_wall_time_secs, resolved.wind_down_secs),
+            (None, None),
+            "unlimited wall time disables the wind-down too",
         );
     }
 }

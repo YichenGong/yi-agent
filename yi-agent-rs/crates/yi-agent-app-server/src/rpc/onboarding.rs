@@ -237,6 +237,7 @@ mod tests {
             max_turns: 20,
             max_resident_subagents: yi_agent_runtime::config::RESIDENT_SUBAGENTS_DEFAULT,
             max_direct_children: yi_agent_runtime::config::DIRECT_CHILDREN_DEFAULT,
+            subagent_timeout_policy: yi_agent_core::SubagentTimeoutPolicy::default(),
             workdir: PathBuf::from("/tmp/onboarding-rpc-test"),
             system_prompt: None,
             append_system_prompt: None,

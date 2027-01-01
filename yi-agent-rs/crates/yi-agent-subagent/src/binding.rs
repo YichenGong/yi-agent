@@ -485,6 +485,7 @@ mod tests {
             max_turns: 4,
             max_resident_subagents: 8,
             max_direct_children: yi_agent_runtime::config::DIRECT_CHILDREN_DEFAULT,
+            subagent_timeout_policy: yi_agent_core::SubagentTimeoutPolicy::default(),
             workdir: workdir.to_path_buf(),
             system_prompt: None,
             append_system_prompt: None,

@@ -167,6 +167,7 @@ fn seed_interrupted_child(
             None,
             None,
             None,
+            &yi_agent_core::SubagentTimeoutPolicy::default(),
         )
         .unwrap();
     (session, root, child)

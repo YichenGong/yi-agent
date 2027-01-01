@@ -1560,6 +1560,7 @@ mod persisted_to_ipc_conversion_tests {
             (RuntimeEvent::TaskBlocked, "task_blocked"),
             (RuntimeEvent::TaskStalled, "task_stalled"),
             (RuntimeEvent::TaskTimedOut, "task_timed_out"),
+            (RuntimeEvent::TaskWindDown, "task_wind_down"),
             (RuntimeEvent::TaskBudgetExhausted, "task_budget_exhausted"),
             (RuntimeEvent::TaskFailed, "task_failed"),
             (RuntimeEvent::TaskRecoveryRequired, "task_recovery_required"),

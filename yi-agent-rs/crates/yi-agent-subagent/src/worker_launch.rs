@@ -14,7 +14,9 @@ use yi_agent_core::ProviderTurnGate;
 use yi_agent_core::live_settings::SharedSettingsSource;
 use yi_agent_core::subagent::task::ChildWriteMode;
 use yi_agent_core::subagent::trace::TraceAggregator;
-use yi_agent_core::subagent::worker::{WorkerError, WorkerHandle, WorkerStart, WorkerWorkspace};
+use yi_agent_core::subagent::worker::{
+    WorkerError, WorkerHandle, WorkerMailboxItem, WorkerStart, WorkerWorkspace,
+};
 use yi_agent_core::{Agent, AgentConfig, AgentEvent, Provider, Tool, ToolRegistry};
 
 use crate::{
@@ -26,6 +28,11 @@ use crate::{
     truncate_provider_error,
 };
 use yi_agent_core::subagent::worker::StopWitness;
+
+/// Tag carried by a watchdog wind-down interjection. The worker tags it so a
+/// notice that was never folded into the transcript can be recognised and
+/// carried into the next turn instead of being dropped.
+const WIND_DOWN_TAG: &str = "watchdog_wind_down";
 
 /// Everything the synchronous half resolves, handed to the thread half.
 ///
@@ -326,7 +333,24 @@ pub(crate) fn spawn_worker_thread(
             let mut provider_retries = 0;
             let mut requested_delivery_commit = false;
             let mut retrying_provider = false;
+            // One-shot watchdog notice that could not be folded into a live
+            // run (no inbox, inbox full, or returned unconsumed when the turn
+            // was interrupted). Declared OUTSIDE `'run` on purpose: an outer
+            // provider retry restarts `'run`, while a direct message owns
+            // `message_prompt`, and neither may drop or overwrite a notice the
+            // watchdog will not send again. Cleared on a forwarded cancel or
+            // pause: an advisory notice must never resurrect a terminal run.
+            let mut pending_wind_down: Option<String> = None;
             'run: loop {
+                // A fresh turn (not a session-replay retry) carries any pending
+                // wind-down into its prompt so the model always sees it. A
+                // forwarded cancel or pause cleared the slot, so a terminal
+                // run can never be resurrected by an advisory notice.
+                if !retrying_provider
+                    && let Some(notice) = pending_wind_down.take()
+                {
+                    prompt = merge_wind_down_prompt(&prompt, &notice);
+                }
                 let stream = match if retrying_provider {
                     agent.retry_current_session().await
                 } else {
@@ -340,6 +364,21 @@ pub(crate) fn spawn_worker_thread(
                     }
                 };
                 let agent_cancellation = agent.cancel_token();
+                // Each `run()` installs a fresh inbox for that pass, so the
+                // handle must be captured per pass too: a handle from an
+                // earlier run would feed a dead inbox.
+                let inbox = agent.inbox_handle();
+                // A pending wind-down survives a session-replay retry: the
+                // merge above is skipped on purpose, because
+                // `retry_current_session` never takes `prompt`. Without this
+                // flush the notice would sit unread for the whole retried
+                // session, so hand it to the fresh inbox now. On a fresh turn
+                // the merge already consumed the slot, making this a no-op.
+                if let Some(notice) = pending_wind_down.take()
+                    && let Err(kept) = interject_wind_down(inbox.as_ref(), &notice)
+                {
+                    pending_wind_down = Some(kept);
+                }
                 let mut stream = Box::pin(stream);
                 let mut cancellation_forwarded = false;
                 let mut pause_forwarded = false;
@@ -363,7 +402,7 @@ pub(crate) fn spawn_worker_thread(
                     }
                     tokio::select! {
                         message = mailbox.recv(), if message_prompt.is_none() => {
-                            let Some(message) = message else {
+                            let Some(item) = message else {
                                 end_trace(
                                     &mut aggregator,
                                     "failed: worker mailbox closed",
@@ -371,24 +410,53 @@ pub(crate) fn spawn_worker_thread(
                                 reporter.report_failure("worker mailbox closed");
                                 break 'run;
                             };
-                            // Agent cancellation rolls back an incomplete tool turn.
-                            // The next run keeps the session and adds this message.
-                            message_prompt = Some(format!(
-                                "Direct task message received. Incorporate it before continuing:\n{}",
-                                message.body,
-                            ));
-                            // The message is now bound to the next prompt. Report this
-                            // checkpoint so the daemon can durably prevent replay.
-                            reporter.report_message_consumed(message.id);
-                            agent_cancellation.cancel();
+                            match item {
+                                WorkerMailboxItem::DirectMessage(message) => {
+                                    // Agent cancellation rolls back an incomplete tool turn.
+                                    // The next run keeps the session and adds this message.
+                                    message_prompt = Some(format!(
+                                        "Direct task message received. Incorporate it before continuing:\n{}",
+                                        message.body,
+                                    ));
+                                    // The message is now bound to the next prompt. Report this
+                                    // checkpoint so the daemon can durably prevent replay.
+                                    reporter.report_message_consumed(message.id);
+                                    agent_cancellation.cancel();
+                                }
+                                WorkerMailboxItem::WindDown {
+                                    remaining_secs: _,
+                                    message,
+                                } => {
+                                    // A wind-down is advisory. It must NOT cancel the
+                                    // turn: a running tool (`cargo test`, `git commit`)
+                                    // is exactly the work the notice asks the agent to
+                                    // finish. Interjecting lets the running turn fold it
+                                    // in at its next model step; anything that cannot be
+                                    // interjected now goes to `pending_wind_down`, never
+                                    // `message_prompt`: a direct message owns that slot,
+                                    // and an outer provider retry resets it. A run that
+                                    // is already being cancelled or paused is terminal,
+                                    // so the notice is dropped instead of kept.
+                                    keep_wind_down_unless_terminal(
+                                        &mut pending_wind_down,
+                                        interject_wind_down(inbox.as_ref(), &message).err(),
+                                        cancellation_forwarded,
+                                        pause_forwarded,
+                                    );
+                                }
+                            }
                         },
                         _ = cancellation.cancelled(), if !cancellation_forwarded => {
                             agent_cancellation.cancel();
                             cancellation_forwarded = true;
+                            // A cancelled run is terminal: an advisory notice
+                            // must not restart it.
+                            pending_wind_down = None;
                         },
                         _ = pause.requested(), if !pause_forwarded => {
                             agent_cancellation.cancel();
                             pause_forwarded = true;
+                            pending_wind_down = None;
                         },
                         // Armed only while a tool is outstanding: a long
                         // healthy call must refresh the idle clock, but
@@ -462,6 +530,15 @@ pub(crate) fn spawn_worker_thread(
                                 if pause_forwarded {
                                     end_trace(&mut aggregator, "paused");
                                     reporter.report_paused();
+                                    break 'run;
+                                }
+                                // A cancellation we forwarded (worker stop or
+                                // hard watchdog timeout) is terminal: never
+                                // take `message_prompt` or a pending wind-down
+                                // into another run after it.
+                                if cancellation_forwarded {
+                                    end_trace(&mut aggregator, "cancelled");
+                                    reporter.report_cancelled();
                                     break 'run;
                                 }
                                 if matches!(
@@ -548,6 +625,11 @@ pub(crate) fn spawn_worker_thread(
                                     reporter.report_paused();
                                     break 'run;
                                 }
+                                if cancellation_forwarded {
+                                    end_trace(&mut aggregator, "cancelled");
+                                    reporter.report_cancelled();
+                                    break 'run;
+                                }
                                 if let Some(next_prompt) = message_prompt.take() {
                                     prompt = next_prompt;
                                     retrying_provider = false;
@@ -610,6 +692,27 @@ pub(crate) fn spawn_worker_thread(
                                 // call.
                                 reporter.report_meaningful_progress();
                             }
+                            Some(AgentEvent::InterjectionsReturned { items }) => {
+                                // The run ended before it could fold the
+                                // interjection into the transcript. A
+                                // wind-down must not be dropped with it: move
+                                // it to `pending_wind_down` (never
+                                // `message_prompt`, which a direct message may
+                                // already own) so the next fresh prompt carries
+                                // it. A forwarded cancel or pause is terminal
+                                // for this run, so the notice must NOT
+                                // resurrect it.
+                                let returned = items
+                                    .into_iter()
+                                    .find(|item| item.tag.as_deref() == Some(WIND_DOWN_TAG))
+                                    .map(|item| item.text);
+                                keep_wind_down_unless_terminal(
+                                    &mut pending_wind_down,
+                                    returned,
+                                    cancellation_forwarded,
+                                    pause_forwarded,
+                                );
+                            }
                             Some(_) => {}
                         }
                     }
@@ -638,6 +741,57 @@ pub(crate) fn spawn_worker_thread(
     Ok(handle)
 }
 
+/// Routes a wind-down notice into the live run's inbox when possible.
+///
+/// Returns the untouched message on `Err` so the caller can hold it for the
+/// next turn's prompt: a notice that cannot be interjected (no live run, or a
+/// full inbox) must never be dropped.
+fn interject_wind_down(
+    inbox: Option<&yi_agent_core::InboxHandle>,
+    message: &str,
+) -> Result<(), String> {
+    let Some(inbox) = inbox else {
+        return Err(message.to_string());
+    };
+    inbox
+        .interject(message.to_string(), Some(WIND_DOWN_TAG.to_string()))
+        .map(|_| ())
+        .map_err(|_| message.to_string())
+}
+
+/// Keeps a wind-down notice for the next fresh prompt unless this run is
+/// already terminal.
+///
+/// `notice` is `Some` when a notice could not be handed to the live run (no
+/// inbox, full inbox, or returned unconsumed by the agent loop) and `None` when
+/// the running turn already accepted it. A forwarded cancellation or pause is
+/// terminal: any pending notice is dropped so an advisory message can never
+/// start another run after a stop or a hard watchdog timeout.
+fn keep_wind_down_unless_terminal(
+    pending: &mut Option<String>,
+    notice: Option<String>,
+    cancellation_forwarded: bool,
+    pause_forwarded: bool,
+) {
+    if cancellation_forwarded || pause_forwarded {
+        *pending = None;
+        return;
+    }
+    if let Some(notice) = notice {
+        *pending = Some(notice);
+    }
+}
+
+/// Merges a pending wind-down notice into a fresh turn's prompt. The notice is
+/// appended (never replaces the prompt) so the turn keeps its objective and
+/// still sees the advisory instruction.
+fn merge_wind_down_prompt(prompt: &str, notice: &str) -> String {
+    if prompt.trim().is_empty() {
+        return notice.to_string();
+    }
+    format!("{prompt}\n\n{notice}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -645,7 +799,7 @@ mod tests {
     use std::path::PathBuf;
 
     use yi_agent_core::subagent::task::{AttemptId, ChildWriteMode, RootSessionId, TaskId};
-    use yi_agent_core::subagent::worker::{WorkerStart, WorkerWorkspace};
+    use yi_agent_core::subagent::worker::{AgentWorkerFactory, WorkerStart, WorkerWorkspace};
     use yi_agent_tools::SandboxMode;
 
     use crate::tests::RecordingProvider;
@@ -694,6 +848,448 @@ mod tests {
 
     /// A read-only child stays read-only no matter how permissive the factory's
     /// sandbox is: the clamp is a safety property, not a hint.
+    /// A provider whose first call parks until the test releases it, so the
+    /// test can deliver a wind-down into a genuinely running turn.
+    #[derive(Default)]
+    struct GatedProvider {
+        requests: std::sync::Mutex<Vec<yi_agent_core::ProviderRequest>>,
+        release_first_call: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for GatedProvider {
+        async fn call_stream(
+            &self,
+            request: yi_agent_core::ProviderRequest,
+        ) -> Result<
+            futures::stream::BoxStream<'static, yi_agent_core::ProviderEvent>,
+            yi_agent_core::ProviderError,
+        > {
+            let index = {
+                let mut requests = self.requests.lock().unwrap();
+                requests.push(request);
+                requests.len()
+            };
+            if index == 1 {
+                self.release_first_call.notified().await;
+            }
+            Ok(futures::stream::iter([yi_agent_core::ProviderEvent::Stop {
+                reason: yi_agent_core::StopReason::EndTurn,
+            }])
+            .boxed())
+        }
+    }
+
+    fn prompt_texts(request: &yi_agent_core::ProviderRequest) -> Vec<String> {
+        request
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter_map(|block| match block {
+                yi_agent_core::ContentBlock::Text(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A wind-down pushed onto a running worker must never cancel its turn:
+    /// it is interjected into the live run's inbox (tagged) so the running
+    /// turn folds it in at its next model step, and the worker keeps working.
+    #[tokio::test]
+    async fn wind_down_is_interjected_into_the_running_turn_without_cancelling_it() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(GatedProvider::default());
+        let factory = DaemonAgentWorkerFactory::new(
+            provider.clone(),
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            directory.path().join("runtime.sock"),
+        );
+        let request = request()
+            .with_workspace(workspace())
+            .with_workspace_mode(ChildWriteMode::ReadOnly);
+        let cancellation = request.cancellation.clone();
+        let handle = factory.start(request).await.unwrap();
+
+        crate::tests::wait_until(
+            || provider.requests.lock().unwrap().len() == 1,
+            "the worker to enter its first provider call",
+        )
+        .await;
+
+        handle
+            .deliver_wind_down(90, "WIND_DOWN_MARKER: wrap up now".into())
+            .unwrap();
+        // The mailbox is polled by the running turn; give it time to receive
+        // the item before releasing the provider.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !cancellation.is_cancelled(),
+            "a wind-down must never cancel the worker's turn"
+        );
+        let live_events = handle.take_events();
+        assert!(
+            !live_events.iter().any(|event| matches!(
+                event,
+                yi_agent_core::subagent::worker::WorkerEvent::Cancelled
+            )),
+            "a wind-down must not report cancellation: {live_events:?}"
+        );
+
+        provider.release_first_call.notify_one();
+        crate::tests::wait_until(
+            || provider.requests.lock().unwrap().len() == 2,
+            "the running turn to fold the wind-down into its next provider call",
+        )
+        .await;
+
+        let requests = provider.requests.lock().unwrap();
+        let second_prompt = prompt_texts(&requests[1]).join("\n");
+        assert!(
+            second_prompt.contains("WIND_DOWN_MARKER"),
+            "the wind-down must reach the running turn's transcript, got: {second_prompt}"
+        );
+        assert!(
+            !second_prompt.contains("Direct task message received"),
+            "a wind-down is not agent mail: {second_prompt}"
+        );
+        drop(requests);
+        assert!(
+            !cancellation.is_cancelled(),
+            "the worker must stay live after receiving a wind-down"
+        );
+        handle.cancel();
+    }
+
+    /// A wind-down that cannot be interjected (no live run, or a full inbox)
+    /// comes back untouched so the caller can hold it for the next turn's
+    /// prompt instead of dropping it.
+    #[test]
+    fn wind_down_falls_back_to_a_pending_next_turn_prompt() {
+        let notice = "WIND_DOWN_FALLBACK: wrap up now";
+
+        // No live run: the notice is handed back for the pending slot.
+        let error = interject_wind_down(None, notice)
+            .expect_err("no live inbox must fall back to the pending prompt");
+        assert_eq!(error, notice);
+
+        // Full inbox: the interjection is refused, so the notice is handed back.
+        let full = yi_agent_core::InboxHandle::new();
+        for index in 0..16 {
+            full.interject(format!("occupant {index}"), None)
+                .expect("the inbox holds sixteen items");
+        }
+        // The seventeenth is refused, so a wind-down into that same inbox is too.
+        let inbox = Some(&full);
+        let error = interject_wind_down(inbox, notice)
+            .expect_err("a full inbox must fall back to the pending prompt");
+        assert_eq!(error, notice);
+    }
+
+    /// A live inbox receives the notice tagged, so a later
+    /// `InterjectionsReturned` can recognise it and carry it into the next turn.
+    #[test]
+    fn wind_down_interjects_into_a_live_inbox_with_the_watchdog_tag() {
+        let handle = yi_agent_core::InboxHandle::new();
+        interject_wind_down(Some(&handle), "wrap up now").expect("a live inbox accepts the notice");
+        let drained = handle.lock().drain_all();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].text, "wrap up now");
+        assert_eq!(drained[0].tag.as_deref(), Some(WIND_DOWN_TAG));
+    }
+
+    /// A pending notice (one that could not be interjected) survives into the
+    /// next fresh prompt with the objective intact, and a forwarded cancel or
+    /// pause drops it so a terminal run is never resurrected by the advisory
+    /// notice.
+    #[test]
+    fn pending_wind_down_reaches_the_next_turn_and_never_resurrects_terminal_runs() {
+        let notice = "WIND_DOWN_MARKER: wrap up now";
+
+        let mut pending = None;
+        keep_wind_down_unless_terminal(&mut pending, Some(notice.to_string()), false, false);
+        assert_eq!(pending.as_deref(), Some(notice));
+        let kept = pending
+            .take()
+            .expect("a live turn keeps the pending notice");
+        let merged = merge_wind_down_prompt("do the thing", &kept);
+        assert_eq!(merged, format!("do the thing\n\n{notice}"));
+        assert_eq!(
+            merge_wind_down_prompt("   ", notice),
+            notice,
+            "an empty prompt is the notice itself"
+        );
+
+        // An interjection the running turn already accepted leaves the pending
+        // slot untouched.
+        let mut pending = None;
+        keep_wind_down_unless_terminal(&mut pending, None, false, false);
+        assert!(pending.is_none());
+
+        // A forwarded cancellation is terminal: the notice is dropped.
+        let mut pending = Some("older notice".to_string());
+        keep_wind_down_unless_terminal(&mut pending, Some(notice.to_string()), true, false);
+        assert!(
+            pending.is_none(),
+            "a cancelled run must never be restarted by a wind-down"
+        );
+
+        // A forwarded pause is terminal too.
+        let mut pending = Some("older notice".to_string());
+        keep_wind_down_unless_terminal(&mut pending, Some(notice.to_string()), false, true);
+        assert!(
+            pending.is_none(),
+            "a paused run must never be restarted by a wind-down"
+        );
+    }
+
+    /// A wind-down interjected into a live turn that a `DirectMessage`
+    /// interrupts is returned by the agent loop (`InterjectionsReturned`) and
+    /// must still reach the next turn's prompt: the one-shot watchdog notice is
+    /// never dropped because the direct message owned `message_prompt`.
+    #[tokio::test]
+    async fn wind_down_returned_by_an_interrupted_turn_reaches_the_next_turn_prompt() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(GatedProvider::default());
+        let factory = DaemonAgentWorkerFactory::new(
+            provider.clone(),
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            directory.path().join("runtime.sock"),
+        );
+        let request = request()
+            .with_workspace(workspace())
+            .with_workspace_mode(ChildWriteMode::ReadOnly);
+        let handle = factory.start(request).await.unwrap();
+
+        crate::tests::wait_until(
+            || provider.requests.lock().unwrap().len() == 1,
+            "the worker to enter its first provider call",
+        )
+        .await;
+
+        // Both items queue in the worker mailbox in order: the wind-down is
+        // interjected into the live inbox, then the direct message interrupts
+        // the turn before that inbox is ever drained into the transcript.
+        handle
+            .deliver_wind_down(90, "WIND_DOWN_MARKER: wrap up now".into())
+            .unwrap();
+        handle.deliver_message("DIRECT_MARKER: change of plan");
+
+        crate::tests::wait_until(
+            || provider.requests.lock().unwrap().len() == 2,
+            "the interrupted turn to resume with the direct message",
+        )
+        .await;
+
+        let requests = provider.requests.lock().unwrap();
+        let second_prompt = prompt_texts(&requests[1]).join("\n");
+        assert!(
+            second_prompt.contains("DIRECT_MARKER"),
+            "the direct message must still drive the next turn: {second_prompt}"
+        );
+        assert!(
+            second_prompt.contains("WIND_DOWN_MARKER"),
+            "the returned wind-down must not be dropped when a direct message owns the prompt slot: {second_prompt}"
+        );
+        drop(requests);
+        handle.cancel();
+    }
+
+    /// A tool that parks until the test releases it and reports that it was
+    /// entered. It holds a real turn open at a point where the agent loop
+    /// cannot drain its inbox, which is what lets a test fill that inbox
+    /// deterministically.
+    #[derive(Default)]
+    struct GatedTool {
+        started: std::sync::atomic::AtomicBool,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for GatedTool {
+        fn name(&self) -> &str {
+            "gated_wind_down_tool"
+        }
+
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false})
+        }
+
+        fn description(&self) -> &str {
+            "Parks until the test releases it."
+        }
+
+        async fn call(&self, _args: serde_json::Value) -> yi_agent_core::ToolResult {
+            self.started
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.release.notified().await;
+            yi_agent_core::ToolResult::text("released")
+        }
+    }
+
+    /// A provider whose second request fails with the one provider failure the
+    /// outer launcher owns (`ProviderError::Stream`, never retried by the inner
+    /// agent loop), and which then asks for one tool round trip so the retried
+    /// run always crosses an inbox drain before its final request.
+    #[derive(Default)]
+    struct OuterRetryStreamFailureProvider {
+        requests: std::sync::Mutex<Vec<yi_agent_core::ProviderRequest>>,
+    }
+
+    fn tool_use_events(id: &str, name: &str) -> Vec<yi_agent_core::ProviderEvent> {
+        vec![
+            yi_agent_core::ProviderEvent::ToolUseStart {
+                id: id.into(),
+                name: name.into(),
+            },
+            yi_agent_core::ProviderEvent::ToolUseDelta {
+                id: id.into(),
+                partial_json: "{}".into(),
+            },
+            yi_agent_core::ProviderEvent::ToolUseEnd { id: id.into() },
+            yi_agent_core::ProviderEvent::Stop {
+                reason: yi_agent_core::StopReason::EndTurn,
+            },
+        ]
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for OuterRetryStreamFailureProvider {
+        async fn call_stream(
+            &self,
+            request: yi_agent_core::ProviderRequest,
+        ) -> Result<
+            futures::stream::BoxStream<'static, yi_agent_core::ProviderEvent>,
+            yi_agent_core::ProviderError,
+        > {
+            let index = {
+                let mut requests = self.requests.lock().unwrap();
+                requests.push(request);
+                requests.len()
+            };
+            match index {
+                1 => Ok(
+                    futures::stream::iter(tool_use_events("call_1", "gated_wind_down_tool"))
+                        .boxed(),
+                ),
+                2 => Err(yi_agent_core::ProviderError::Stream(
+                    "malformed stream payload".into(),
+                )),
+                3 => Ok(
+                    futures::stream::iter(tool_use_events("call_2", "missing_probe_tool")).boxed(),
+                ),
+                _ => Ok(futures::stream::iter([
+                    yi_agent_core::ProviderEvent::TextDelta("done".into()),
+                    yi_agent_core::ProviderEvent::Stop {
+                        reason: yi_agent_core::StopReason::EndTurn,
+                    },
+                ])
+                .boxed()),
+            }
+        }
+    }
+
+    /// A wind-down that could not be interjected (the live inbox was full) must
+    /// survive the outer provider retry: `retry_current_session` replays the
+    /// session without taking the prompt, so the notice has to be flushed into
+    /// the retried run's fresh inbox or it stays unread for the whole retried
+    /// session. It still never cancels the worker.
+    #[tokio::test]
+    async fn pending_wind_down_is_flushed_into_a_retried_run_inbox() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let gated_tool = Arc::new(GatedTool::default());
+        let mut tools = ToolRegistry::new();
+        tools.register(gated_tool.clone());
+        let provider = Arc::new(OuterRetryStreamFailureProvider::default());
+        let factory = DaemonAgentWorkerFactory::new(
+            provider.clone(),
+            Arc::new(tools),
+            AgentConfig::default(),
+            directory.path().join("runtime.sock"),
+        )
+        // Short heartbeat while a tool is outstanding: it is the only worker
+        // fact that proves the worker polled its mailbox after the deliveries.
+        .with_tool_heartbeat_interval(Duration::from_millis(25));
+        let request = request()
+            .with_workspace(workspace())
+            .with_workspace_mode(ChildWriteMode::ReadOnly);
+        let cancellation = request.cancellation.clone();
+        let handle = factory.start(request).await.unwrap();
+
+        crate::tests::wait_until(
+            || gated_tool.started.load(std::sync::atomic::Ordering::SeqCst),
+            "the worker to enter the gated tool call",
+        )
+        .await;
+
+        // The agent is parked inside the tool call, so it cannot drain its
+        // inbox: sixteen wind-downs fill it and the seventeenth cannot be
+        // interjected, which makes it pending for the next pass.
+        for index in 0..16 {
+            handle
+                .deliver_wind_down(90, format!("WIND_DOWN_FILLER_{index}: wrap up now"))
+                .unwrap();
+        }
+        handle
+            .deliver_wind_down(90, "WIND_DOWN_RETRY_MARKER: wrap up now".into())
+            .unwrap();
+
+        // A heartbeat fact reported after the deliveries can only come from a
+        // poll that already drained the mailbox: the worker processes a
+        // non-empty queue without yielding inside that poll. Releasing the tool
+        // afterwards therefore guarantees the seventeenth notice was refused by
+        // the full inbox rather than left queued on the mailbox.
+        handle.take_watchdog_events();
+        crate::tests::wait_until(
+            || {
+                handle.take_watchdog_events().iter().any(|event| {
+                    matches!(
+                        event,
+                        yi_agent_core::subagent::worker::WorkerWatchdogEvent::MeaningfulProgress
+                    )
+                })
+            },
+            "the worker to poll its mailbox while the tool call is parked",
+        )
+        .await;
+        gated_tool.release.notify_one();
+
+        // request 1: tool call, request 2: the retryable stream failure,
+        // request 3: the retried run, request 4: after the retried run's tool
+        // round trip, where the restored notice must be in the transcript.
+        crate::tests::wait_until(
+            || provider.requests.lock().unwrap().len() >= 4,
+            "the retried run to finish a tool round trip after its first request",
+        )
+        .await;
+
+        let requests = provider.requests.lock().unwrap();
+        let retried_prompt = prompt_texts(&requests[3]).join("\n");
+        assert!(
+            retried_prompt.contains("WIND_DOWN_RETRY_MARKER"),
+            "the pending wind-down must reach the retried run's model, got: {retried_prompt}"
+        );
+        assert!(
+            !retried_prompt.contains("Direct task message received"),
+            "a wind-down is not agent mail: {retried_prompt}"
+        );
+        drop(requests);
+        assert!(
+            !cancellation.is_cancelled(),
+            "a wind-down must never cancel the worker"
+        );
+        let events = handle.take_events();
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                yi_agent_core::subagent::worker::WorkerEvent::Cancelled
+            )),
+            "a wind-down must not report cancellation: {events:?}"
+        );
+        handle.cancel();
+    }
+
     #[test]
     fn resolve_worker_plan_forces_read_only_for_a_read_only_child() {
         let request = request()

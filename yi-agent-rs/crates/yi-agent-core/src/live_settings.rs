@@ -6,7 +6,89 @@
 //! request is constructed). Keep this module free of `yi-agent-runtime` types
 //! and of any filesystem access: importing either would invert the layering.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::subagent::task::{ChildWriteMode, SubagentRole};
+
+/// Default subagent wall-clock budget: 45 minutes.
+///
+/// Mirrors `yi_agent_store::schedule::WatchdogLimits::default().max_wall_time_secs`;
+/// core cannot depend on the store crate, so the two literals are pinned by test.
+pub const DEFAULT_SUBAGENT_MAX_WALL_TIME_SECS: u64 = 2_700;
+
+/// Default lead time before the hard wall-clock timeout: 5 minutes.
+pub const DEFAULT_SUBAGENT_WIND_DOWN_SECS: u64 = 300;
+
+fn default_subagent_max_wall_time_secs() -> u64 {
+    DEFAULT_SUBAGENT_MAX_WALL_TIME_SECS
+}
+
+fn default_subagent_wind_down_secs() -> u64 {
+    DEFAULT_SUBAGENT_WIND_DOWN_SECS
+}
+
+/// Hierarchical wall-clock and wind-down budget for subagents.
+///
+/// Resolution order is `by_role > by_mode > default_max_wall_time_secs`; `0`
+/// means "unlimited" for the wall clock and "disabled" for the wind-down
+/// notice. A process resolves this policy once and hands it to the runtime, so
+/// one attempt's limits are decided at spawn time rather than per tick.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentTimeoutPolicy {
+    /// Wall-clock budget when neither the role nor the mode overrides it.
+    /// `0` = unlimited (and no wind-down, which needs a finite wall limit).
+    #[serde(default = "default_subagent_max_wall_time_secs")]
+    pub default_max_wall_time_secs: u64,
+    /// Lead time before the hard timeout in which the subagent is told to wrap
+    /// up. `0` = disabled.
+    #[serde(default = "default_subagent_wind_down_secs")]
+    pub wind_down_secs: u64,
+    /// Per-`ChildWriteMode` wall-clock budgets.
+    #[serde(default)]
+    pub by_mode: BTreeMap<ChildWriteMode, u64>,
+    /// Per-`SubagentRole` wall-clock budgets; the narrowest override.
+    #[serde(default)]
+    pub by_role: BTreeMap<SubagentRole, u64>,
+}
+
+impl Default for SubagentTimeoutPolicy {
+    fn default() -> Self {
+        Self {
+            default_max_wall_time_secs: DEFAULT_SUBAGENT_MAX_WALL_TIME_SECS,
+            wind_down_secs: DEFAULT_SUBAGENT_WIND_DOWN_SECS,
+            by_mode: BTreeMap::new(),
+            by_role: BTreeMap::new(),
+        }
+    }
+}
+
+impl SubagentTimeoutPolicy {
+    /// Resolves `(max_wall_time_secs, wind_down_secs)` for one attempt.
+    ///
+    /// `None` means "no limit" / "no wind-down". A zero wall budget is
+    /// unlimited and therefore carries no wind-down either: there is no hard
+    /// timeout to wind down before.
+    pub fn resolve(
+        &self,
+        mode: ChildWriteMode,
+        role: Option<SubagentRole>,
+    ) -> (Option<u64>, Option<u64>) {
+        let max_wall = role
+            .and_then(|role| self.by_role.get(&role).copied())
+            .or_else(|| self.by_mode.get(&mode).copied())
+            .unwrap_or(self.default_max_wall_time_secs);
+        if max_wall == 0 {
+            return (None, None);
+        }
+        (
+            Some(max_wall),
+            (self.wind_down_secs > 0).then_some(self.wind_down_secs),
+        )
+    }
+}
 
 /// One complete, effective settings snapshot for a single semantic operation.
 ///
@@ -128,6 +210,127 @@ pub trait AdmissionLimitsSource: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    fn policy() -> SubagentTimeoutPolicy {
+        SubagentTimeoutPolicy::default()
+    }
+
+    #[test]
+    fn subagent_timeout_policy_defaults_to_2700_seconds_and_300_wind_down() {
+        let default = policy();
+        assert_eq!(default.default_max_wall_time_secs, 2_700);
+        assert_eq!(default.wind_down_secs, 300);
+        assert!(default.by_mode.is_empty());
+        assert!(default.by_role.is_empty());
+        assert_eq!(
+            default.resolve(ChildWriteMode::Coding, None),
+            (Some(2_700), Some(300))
+        );
+        assert_eq!(
+            default.resolve(ChildWriteMode::ReadOnly, Some(SubagentRole::Explore)),
+            (Some(2_700), Some(300))
+        );
+    }
+
+    #[test]
+    fn subagent_timeout_policy_resolve_prefers_role_over_mode_over_default() {
+        let policy = SubagentTimeoutPolicy {
+            default_max_wall_time_secs: 1_800,
+            wind_down_secs: 120,
+            by_mode: BTreeMap::from([(ChildWriteMode::Coding, 5_400)]),
+            by_role: BTreeMap::from([(SubagentRole::Coding, 7_200)]),
+        };
+
+        assert_eq!(
+            policy.resolve(ChildWriteMode::Coding, Some(SubagentRole::Coding)),
+            (Some(7_200), Some(120)),
+            "a role override beats the mode override"
+        );
+        assert_eq!(
+            policy.resolve(ChildWriteMode::Coding, Some(SubagentRole::Review)),
+            (Some(5_400), Some(120)),
+            "a mode override beats the default when the role has none"
+        );
+        assert_eq!(
+            policy.resolve(ChildWriteMode::Coding, None),
+            (Some(5_400), Some(120))
+        );
+        assert_eq!(
+            policy.resolve(ChildWriteMode::ReadOnly, Some(SubagentRole::Review)),
+            (Some(1_800), Some(120)),
+            "an unconfigured pair falls back to the default wall budget"
+        );
+    }
+
+    #[test]
+    fn subagent_timeout_policy_zero_wall_time_is_unlimited_and_disables_wind_down() {
+        let by_default = SubagentTimeoutPolicy {
+            default_max_wall_time_secs: 0,
+            ..SubagentTimeoutPolicy::default()
+        };
+        assert_eq!(
+            by_default.resolve(ChildWriteMode::Coding, None),
+            (None, None),
+            "0 wall time means unlimited and no wind-down without a finite wall limit"
+        );
+
+        let by_role = SubagentTimeoutPolicy {
+            default_max_wall_time_secs: 2_700,
+            by_mode: BTreeMap::from([(ChildWriteMode::Coding, 900)]),
+            by_role: BTreeMap::from([(SubagentRole::Coding, 0)]),
+            ..SubagentTimeoutPolicy::default()
+        };
+        assert_eq!(
+            by_role.resolve(ChildWriteMode::Coding, Some(SubagentRole::Coding)),
+            (None, None),
+            "a role's 0 disables the limit even when a mode budget is set"
+        );
+        assert_eq!(
+            by_role.resolve(ChildWriteMode::Coding, Some(SubagentRole::Plan)),
+            (Some(900), Some(300))
+        );
+    }
+
+    #[test]
+    fn subagent_timeout_policy_zero_wind_down_disables_the_notice() {
+        let policy = SubagentTimeoutPolicy {
+            default_max_wall_time_secs: 600,
+            wind_down_secs: 0,
+            by_mode: BTreeMap::new(),
+            by_role: BTreeMap::new(),
+        };
+        assert_eq!(
+            policy.resolve(ChildWriteMode::Coding, None),
+            (Some(600), None)
+        );
+    }
+
+    #[test]
+    fn subagent_timeout_policy_deserializes_missing_fields_as_defaults() {
+        let empty: SubagentTimeoutPolicy = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, SubagentTimeoutPolicy::default());
+        assert_eq!(
+            empty.resolve(ChildWriteMode::Coding, None),
+            (Some(2_700), Some(300)),
+            "an old policy JSON falls back to the built-in 2700/300 defaults"
+        );
+
+        let partial: SubagentTimeoutPolicy = serde_json::from_str(
+            r#"{"wind_down_secs":60,"by_mode":{"coding":3600},"by_role":{"coding":4500}}"#,
+        )
+        .unwrap();
+        assert_eq!(partial.default_max_wall_time_secs, 2_700);
+        assert_eq!(partial.wind_down_secs, 60);
+        assert_eq!(
+            partial.resolve(ChildWriteMode::Coding, Some(SubagentRole::Coding)),
+            (Some(4_500), Some(60))
+        );
+
+        let round_trip = serde_json::to_string(&partial).unwrap();
+        let restored: SubagentTimeoutPolicy = serde_json::from_str(&round_trip).unwrap();
+        assert_eq!(restored, partial);
+    }
 
     #[test]
     fn error_display_carries_only_the_code() {

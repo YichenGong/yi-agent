@@ -15,6 +15,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 use uuid::Uuid;
 use yi_agent_core::Message;
 use yi_agent_core::ProviderTurnGate;
+use yi_agent_core::SubagentTimeoutPolicy;
 use yi_agent_core::subagent::SubagentRole;
 use yi_agent_core::subagent::mailbox::MailboxMessage;
 use yi_agent_core::subagent::scheduler::{
@@ -42,7 +43,9 @@ use crate::repository::{
     RepositoryError, RuntimeEvent, RuntimeRepository, ScheduleOccurrenceResult, WatchdogEvidence,
     WatchdogTerminal,
 };
-use crate::schedule::{MissedRunPolicy, WatchdogOutcome, WatchdogTokenDelta, evaluate_watchdog};
+use crate::schedule::{
+    MissedRunPolicy, WatchdogOutcome, WatchdogTokenDelta, evaluate_watchdog, evaluate_wind_down,
+};
 use crate::terminal::text_completion_report;
 
 mod control;
@@ -291,6 +294,9 @@ pub struct RuntimeCoordinator {
     fork_max_bytes: u64,
     /// Direct-child limit inherited by every supervisor this coordinator creates.
     max_direct_children: usize,
+    /// Subagent wall-clock / wind-down policy, read off the factory at `open`
+    /// and resolved per attempt at spawn time.
+    subagent_timeout_policy: SubagentTimeoutPolicy,
     /// The factory's live admission source, when the host wired runtime settings.
     ///
     /// Read inside the actual admission paths below, never sampled into a
@@ -346,6 +352,10 @@ impl AgentWorkerFactory for WorkspaceAssignedFactory<'_> {
 
     fn provider_profile_id(&self) -> Option<String> {
         self.inner.provider_profile_id()
+    }
+
+    fn subagent_timeout_policy(&self) -> SubagentTimeoutPolicy {
+        self.inner.subagent_timeout_policy()
     }
 
     fn recovery_context(&self) -> WorkerRecoveryContext {
@@ -413,6 +423,10 @@ impl AgentWorkerFactory for RoleAssignedFactory<'_> {
 
     fn max_direct_children(&self) -> usize {
         self.inner.max_direct_children()
+    }
+
+    fn subagent_timeout_policy(&self) -> SubagentTimeoutPolicy {
+        self.inner.subagent_timeout_policy()
     }
 
     fn live_admission_limits(&self) -> Option<Arc<dyn yi_agent_core::AdmissionLimitsSource>> {
@@ -668,6 +682,9 @@ impl RuntimeCoordinator {
         // recovery loops below build supervisors before `Self` exists, so the
         // limit is read off the factory here and threaded through as a local.
         let max_direct_children = factory.max_direct_children();
+        // Resolved once per coordinator: the policy is a static per-process
+        // configuration, and every spawned attempt derives its own limits from it.
+        let subagent_timeout_policy = factory.subagent_timeout_policy();
         let recovered_tasks = repository.recovered_tasks()?;
         let mut supervisors: HashMap<RootSessionId, Arc<AsyncMutex<AgentSupervisor>>> =
             HashMap::new();
@@ -850,6 +867,7 @@ impl RuntimeCoordinator {
             fork_uploads: Mutex::new(HashMap::new()),
             fork_max_bytes,
             max_direct_children,
+            subagent_timeout_policy,
             live_admission,
             static_resident_capacity: resident_capacity,
             draining: AtomicBool::new(false),
@@ -875,6 +893,19 @@ impl RuntimeCoordinator {
     /// may own, inherited from the worker factory at `open`.
     pub fn max_direct_children(&self) -> usize {
         self.max_direct_children
+    }
+
+    /// Overrides the subagent timeout policy for this coordinator. Every attempt
+    /// created afterwards resolves its watchdog limits from it; attempts already
+    /// spawned keep the limits they were persisted with.
+    pub fn with_subagent_timeout_policy(mut self, policy: SubagentTimeoutPolicy) -> Self {
+        self.subagent_timeout_policy = policy;
+        self
+    }
+
+    /// The subagent timeout policy this coordinator resolves attempt limits from.
+    pub fn subagent_timeout_policy(&self) -> &SubagentTimeoutPolicy {
+        &self.subagent_timeout_policy
     }
 
     /// The live resident subagent capacity. Exists so tests assert the value

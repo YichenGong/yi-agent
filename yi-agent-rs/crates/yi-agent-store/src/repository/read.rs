@@ -474,6 +474,7 @@ mod summary_tests {
                 None,
                 None,
                 None,
+                &SubagentTimeoutPolicy::default(),
             )
             .unwrap();
         (child, attempt)
@@ -762,6 +763,7 @@ mod summary_tests {
                 Some("thread-a"),
                 None,
                 None,
+                &SubagentTimeoutPolicy::default(),
             )
             .unwrap();
         let child_b = TaskId::new();
@@ -780,6 +782,7 @@ mod summary_tests {
                 Some("thread-b"),
                 None,
                 None,
+                &SubagentTimeoutPolicy::default(),
             )
             .unwrap();
 

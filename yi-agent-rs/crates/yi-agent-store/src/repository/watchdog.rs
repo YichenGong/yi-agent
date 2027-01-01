@@ -260,6 +260,66 @@ impl RuntimeRepository {
         Ok(())
     }
 
+    /// Durably claims the attempt's one-shot pre-timeout wind-down notice.
+    ///
+    /// Returns `true` only for the caller that flipped `usage.wind_down_sent_at`
+    /// from `None` to `Some(now)`; a second caller (or a later scan, or a task
+    /// whose active attempt moved on) gets `false` and must not send again. The
+    /// flag lives inside `usage_json` — `attempt_watchdogs` has no dedicated
+    /// column — and is committed together with the `task_wind_down` audit event
+    /// in one Immediate transaction, so the notice is at-most-once even across a
+    /// crash between deciding and delivering.
+    pub fn mark_wind_down_sent(
+        &mut self,
+        task: &TaskId,
+        attempt: &AttemptId,
+        remaining_secs: u64,
+        now: DateTime<Utc>,
+    ) -> Result<bool, RepositoryError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row: Option<(String, bool)> = transaction
+            .query_row(
+                "SELECT attempt_watchdogs.usage_json,
+                        tasks.active_attempt_id = attempt_watchdogs.attempt_id
+                 FROM attempt_watchdogs JOIN tasks ON tasks.id = attempt_watchdogs.task_id
+                 WHERE attempt_watchdogs.task_id = ?1 AND attempt_watchdogs.attempt_id = ?2",
+                params![task.to_string(), attempt.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((usage_json, is_active_attempt)) = row else {
+            return Ok(false);
+        };
+        if !is_active_attempt {
+            return Ok(false);
+        }
+        let mut usage: WatchdogUsage = serde_json::from_str(&usage_json).map_err(|error| {
+            RepositoryError::InvalidWatchdogSnapshot {
+                attempt: attempt.to_string(),
+                reason: format!("invalid usage JSON: {error}"),
+            }
+        })?;
+        if usage.wind_down_sent_at.is_some() {
+            return Ok(false);
+        }
+        usage.wind_down_sent_at = Some(now);
+        transaction.execute(
+            "UPDATE attempt_watchdogs SET usage_json = ?1
+             WHERE task_id = ?2 AND attempt_id = ?3",
+            params![
+                serde_json::to_string(&usage)?,
+                task.to_string(),
+                attempt.to_string(),
+            ],
+        )?;
+        let payload = serde_json::json!({ "remaining_secs": remaining_secs }).to_string();
+        append_event_with_payload(&transaction, task, RuntimeEvent::TaskWindDown, &payload)?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
     /// 读取某次 attempt 的用量快照。上层聚合与测试共用。
     pub fn watchdog_usage(
         &self,
@@ -527,6 +587,7 @@ impl RuntimeRepository {
         attempt_number: u32,
         state: &str,
         event: RuntimeEvent,
+        timeout_policy: &SubagentTimeoutPolicy,
     ) -> Result<i64, RepositoryError> {
         let transaction = self
             .connection
@@ -552,7 +613,26 @@ impl RuntimeRepository {
                 task: task.to_string(),
             });
         }
-        insert_attempt(&transaction, attempt, task, attempt_number, state)?;
+        // Resolve the successor's watchdog limits from the task's persisted mode
+        // and role: a subagent keeps honoring the configured timeout policy across
+        // retries, while a root task (depth 0) is not a subagent and keeps the
+        // built-in baseline limits.
+        let (workspace_mode, subagent_role, depth): (String, Option<String>, i64) = transaction
+            .query_row(
+                "SELECT workspace_mode, subagent_role, depth FROM tasks WHERE id = ?1",
+                params![task.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+        let limits = if depth > 0 {
+            resolve_watchdog_limits(
+                timeout_policy,
+                ChildWriteMode::parse(&workspace_mode).unwrap_or(ChildWriteMode::Coding),
+                subagent_role.as_deref().and_then(SubagentRole::parse),
+            )
+        } else {
+            WatchdogLimits::default()
+        };
+        insert_attempt(&transaction, attempt, task, attempt_number, state, &limits)?;
         if let Some((checkpoint_json, tool_state_json)) = recovery_context {
             transaction.execute(
                 "UPDATE attempts SET checkpoint_json = ?1, usage_json = ?2 WHERE id = ?3",
@@ -657,7 +737,17 @@ impl RuntimeRepository {
                     "UPDATE tasks SET active_attempt_id = ?1 WHERE id = ?2",
                     params![attempt.to_string(), task_id],
                 )?;
-                insert_attempt(&transaction, &attempt, &task, number, "running")?;
+                // Recovery runs before any coordinator exists, so there is no
+                // configured policy to resolve here: the compat attempt keeps the
+                // built-in baseline limits (2700s wall clock, 300s wind-down).
+                insert_attempt(
+                    &transaction,
+                    &attempt,
+                    &task,
+                    number,
+                    "running",
+                    &WatchdogLimits::default(),
+                )?;
             }
         }
         let recovered_attempts: i64 = transaction.query_row(

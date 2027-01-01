@@ -777,6 +777,7 @@ mod provider_turn_admission_tests {
                     2,
                     "queued",
                     RuntimeEvent::TaskQueued,
+                    &yi_agent_core::SubagentTimeoutPolicy::default(),
                 )
                 .unwrap();
         }
@@ -1233,5 +1234,212 @@ mod extra_roots_resolution_tests {
         );
         // 父子都没有 → 空。
         assert!(resolve_extra_roots(None, None).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod subagent_timeout_policy_tests {
+    use super::*;
+    use crate::schedule::WatchdogLimits;
+    use std::collections::BTreeMap;
+
+    /// A factory that reports a specific subagent timeout policy, so the test can
+    /// prove the configured policy reaches the coordinator and each attempt's
+    /// persisted watchdog limits.
+    struct PolicyFactory {
+        policy: yi_agent_core::SubagentTimeoutPolicy,
+    }
+
+    impl AgentWorkerFactory for PolicyFactory {
+        fn is_available(&self) -> bool {
+            false
+        }
+
+        fn subagent_timeout_policy(&self) -> yi_agent_core::SubagentTimeoutPolicy {
+            self.policy.clone()
+        }
+
+        fn start(
+            &self,
+            _request: WorkerStart,
+        ) -> futures::future::BoxFuture<'static, Result<WorkerHandle, WorkerError>> {
+            Box::pin(async { Err(WorkerError::Startup("unused".into())) })
+        }
+    }
+
+    fn policy() -> yi_agent_core::SubagentTimeoutPolicy {
+        yi_agent_core::SubagentTimeoutPolicy {
+            default_max_wall_time_secs: 1_000,
+            wind_down_secs: 45,
+            by_mode: BTreeMap::from([(ChildWriteMode::ReadOnly, 700)]),
+            by_role: BTreeMap::from([(SubagentRole::Explore, 900)]),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_spawned_child_attempt_persists_limits_resolved_from_the_factory_policy() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let database = directory.path().join("runtime.sqlite");
+        let coordinator =
+            RuntimeCoordinator::open(&database, Arc::new(PolicyFactory { policy: policy() }))
+                .unwrap();
+        assert_eq!(
+            coordinator.subagent_timeout_policy(),
+            &policy(),
+            "the factory's policy must reach the coordinator, not just the default"
+        );
+
+        let session = coordinator
+            .create_session_with_objective_and_mode(
+                "policy aware root".into(),
+                ChildWriteMode::ReadOnly,
+                None,
+            )
+            .unwrap();
+        let root = coordinator.root_task_id(&session).unwrap();
+
+        let by_mode = coordinator
+            .spawn_child_with_objective(
+                &session,
+                &root,
+                "mode override child".into(),
+                ChildWriteMode::ReadOnly,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let by_role = coordinator
+            .spawn_child_with_objective(
+                &session,
+                &root,
+                "role override child".into(),
+                ChildWriteMode::ReadOnly,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(SubagentRole::Explore),
+            )
+            .await
+            .unwrap();
+
+        let repository = lock_unpoisoned(&coordinator.repository);
+        let limits_of = |task: &TaskId| {
+            let attempt = repository.active_attempt_id(task).unwrap();
+            repository
+                .attempt_watchdog_snapshot(&attempt)
+                .unwrap()
+                .expect("every attempt has a watchdog snapshot")
+                .limits
+        };
+
+        let mode_limits = limits_of(&by_mode);
+        assert_eq!(mode_limits.max_wall_time_secs, Some(700));
+        assert_eq!(mode_limits.wind_down_secs, Some(45));
+
+        let role_limits = limits_of(&by_role);
+        assert_eq!(
+            role_limits.max_wall_time_secs,
+            Some(900),
+            "the role override is narrower than the mode override"
+        );
+        assert_eq!(role_limits.wind_down_secs, Some(45));
+
+        let root_limits = limits_of(&root);
+        assert_eq!(
+            root_limits.max_wall_time_secs,
+            WatchdogLimits::default().max_wall_time_secs,
+            "a root session is not a subagent and keeps the baseline wall limit"
+        );
+        assert_eq!(
+            root_limits.wind_down_secs,
+            WatchdogLimits::default().wind_down_secs
+        );
+    }
+
+    #[tokio::test]
+    async fn a_successor_attempt_resolves_limits_from_the_policy_and_the_tasks_mode_role() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let database = directory.path().join("runtime.sqlite");
+        let coordinator =
+            RuntimeCoordinator::open(&database, Arc::new(PolicyFactory { policy: policy() }))
+                .unwrap();
+        let session = coordinator
+            .create_session_with_objective_and_mode(
+                "successor policy root".into(),
+                ChildWriteMode::ReadOnly,
+                None,
+            )
+            .unwrap();
+        let root = coordinator.root_task_id(&session).unwrap();
+
+        let child = coordinator
+            .spawn_child_with_objective(
+                &session,
+                &root,
+                "retried child".into(),
+                ChildWriteMode::ReadOnly,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(SubagentRole::Explore),
+            )
+            .await
+            .unwrap();
+
+        let successor = AttemptId::new();
+        let mut repository = lock_unpoisoned(&coordinator.repository);
+        repository
+            .activate_successor_attempt(
+                &child,
+                &successor,
+                2,
+                "queued",
+                RuntimeEvent::TaskQueued,
+                &policy(),
+            )
+            .unwrap();
+        let limits = repository
+            .attempt_watchdog_snapshot(&successor)
+            .unwrap()
+            .expect("the successor attempt has a watchdog snapshot")
+            .limits;
+        assert_eq!(limits.max_wall_time_secs, Some(900));
+        assert_eq!(limits.wind_down_secs, Some(45));
+
+        // A root successor keeps the built-in baseline: the subagent policy does
+        // not describe root sessions.
+        let root_successor = AttemptId::new();
+        repository
+            .activate_successor_attempt(
+                &root,
+                &root_successor,
+                2,
+                "queued",
+                RuntimeEvent::TaskQueued,
+                &policy(),
+            )
+            .unwrap();
+        let root_limits = repository
+            .attempt_watchdog_snapshot(&root_successor)
+            .unwrap()
+            .expect("the root successor has a watchdog snapshot")
+            .limits;
+        assert_eq!(
+            root_limits.max_wall_time_secs,
+            WatchdogLimits::default().max_wall_time_secs
+        );
+        assert_eq!(
+            root_limits.wind_down_secs,
+            WatchdogLimits::default().wind_down_secs
+        );
     }
 }

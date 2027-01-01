@@ -178,6 +178,7 @@ impl RuntimeCoordinator {
                     attempt.number,
                     "recovery_gated",
                     RuntimeEvent::TaskQueued,
+                    &self.subagent_timeout_policy,
                 )?;
                 lock_unpoisoned(&self.recovery_contexts)
                     .entry(task.clone())

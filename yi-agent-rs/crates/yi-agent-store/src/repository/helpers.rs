@@ -58,13 +58,13 @@ pub(super) fn insert_attempt(
     task: &TaskId,
     number: u32,
     state: &str,
+    limits: &WatchdogLimits,
 ) -> Result<(), RepositoryError> {
     transaction.execute(
         "INSERT INTO attempts (id, task_id, number, state, budget_json, usage_json)
          VALUES (?1, ?2, ?3, ?4, '{}', '{}')",
         params![attempt.to_string(), task.to_string(), number, state],
     )?;
-    let limits = WatchdogLimits::default();
     transaction.execute(
         "INSERT INTO attempt_watchdogs (
             attempt_id, task_id, limits_json, usage_json, last_meaningful_event_id,
@@ -73,7 +73,7 @@ pub(super) fn insert_attempt(
         params![
             attempt.to_string(),
             task.to_string(),
-            serde_json::to_string(&limits)?,
+            serde_json::to_string(limits)?,
             serde_json::to_string(&WatchdogUsage::default())?,
             Utc::now().to_rfc3339(),
         ],

@@ -13,11 +13,12 @@ pub(crate) use yi_agent_core::subagent::worker::{
     WorkerRecoveryAttestation, WorkerRecoveryContext,
 };
 pub(crate) use yi_agent_core::{
-    AttemptId, ChildWriteMode, InheritedSandbox, RootSessionId, TaskId,
+    AttemptId, ChildWriteMode, InheritedSandbox, RootSessionId, SubagentTimeoutPolicy, TaskId,
 };
 
 pub(crate) use crate::schedule::{
     ScheduleDefinition, WatchdogLimits, WatchdogObservation, WatchdogTokenDelta, WatchdogUsage,
+    resolve_watchdog_limits,
 };
 pub(crate) use crate::terminal::text_completion_report;
 
@@ -222,6 +223,8 @@ pub enum RuntimeEvent {
     TaskBlocked,
     TaskStalled,
     TaskTimedOut,
+    /// A one-shot pre-timeout notice was durably marked as sent to the worker.
+    TaskWindDown,
     TaskBudgetExhausted,
     TaskFailed,
     TaskRecoveryRequired,
@@ -248,6 +251,7 @@ impl RuntimeEvent {
             Self::TaskBlocked => "task_blocked",
             Self::TaskStalled => "task_stalled",
             Self::TaskTimedOut => "task_timed_out",
+            Self::TaskWindDown => "task_wind_down",
             Self::TaskBudgetExhausted => "task_budget_exhausted",
             Self::TaskFailed => "task_failed",
             Self::TaskRecoveryRequired => "task_recovery_required",
@@ -274,6 +278,7 @@ impl RuntimeEvent {
             "task_blocked" => Ok(Self::TaskBlocked),
             "task_stalled" => Ok(Self::TaskStalled),
             "task_timed_out" => Ok(Self::TaskTimedOut),
+            "task_wind_down" => Ok(Self::TaskWindDown),
             "task_budget_exhausted" => Ok(Self::TaskBudgetExhausted),
             "task_failed" => Ok(Self::TaskFailed),
             "task_recovery_required" => Ok(Self::TaskRecoveryRequired),
@@ -1093,6 +1098,7 @@ mod tests {
                 2,
                 "running",
                 RuntimeEvent::TaskStarted,
+                &SubagentTimeoutPolicy::default(),
             )
             .unwrap();
         repository

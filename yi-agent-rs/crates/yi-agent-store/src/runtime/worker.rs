@@ -387,6 +387,7 @@ impl RuntimeCoordinator {
                 attempt.number,
                 "queued",
                 RuntimeEvent::TaskQueued,
+                &self.subagent_timeout_policy,
             )?;
         }
         if self.factory.is_available() {
@@ -569,6 +570,7 @@ impl RuntimeCoordinator {
                         successor.number,
                         "queued",
                         RuntimeEvent::TaskQueued,
+                        &self.subagent_timeout_policy,
                     )
                     .is_err()
                 {

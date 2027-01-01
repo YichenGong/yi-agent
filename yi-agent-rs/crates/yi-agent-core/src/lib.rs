@@ -42,7 +42,7 @@ pub use context_status::{
 };
 pub use live_settings::{
     AdmissionLimits, AdmissionLimitsSource, AgentSettingsSource, LiveAgentSnapshot,
-    LiveCompactSnapshot, LiveSettingsError, SharedSettingsSource,
+    LiveCompactSnapshot, LiveSettingsError, SharedSettingsSource, SubagentTimeoutPolicy,
 };
 pub use managed_run::{
     BudgetedAgentEvent, ManagedAgentRun, ManagedRunControl, ManagedRunLimits, TrackedAgentRun,

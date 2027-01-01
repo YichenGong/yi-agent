@@ -419,7 +419,7 @@ impl TaskAttempt {
 }
 
 /// Whether a task owns a writable git worktree or runs in place read-only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChildWriteMode {
     /// Create a git worktree; the worker may write files and deliver a commit.
