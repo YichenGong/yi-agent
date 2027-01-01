@@ -369,7 +369,7 @@ async fn boot_auto_resume_resumes_interrupted_normal_session_and_clears_ledger()
     let mut h = Harness::with_boot_auto_resume(
         auto_resume_cfg(dir.path()),
         provider_factory(Arc::clone(&provider)),
-        crate::auto_resume_gate::constant(true),
+        crate::feature_gates::constant(true),
         false,
         move |resident_dir, workdir| {
             seed_thread_meta(workdir, tid, None, None);
@@ -438,7 +438,7 @@ async fn boot_auto_resume_resumes_kanban_card_with_driver_prompt() {
     let mut h = Harness::with_boot_auto_resume(
         auto_resume_cfg(dir.path()),
         provider_factory(Arc::clone(&provider)),
-        crate::auto_resume_gate::constant(true),
+        crate::feature_gates::constant(true),
         false,
         move |resident_dir, workdir| {
             seed_thread_meta(workdir, tid, Some("demo-project"), Some("kanban/card-1"));
@@ -505,7 +505,7 @@ async fn boot_auto_resume_skips_awaiting_approval_and_clears_entry() {
     let mut h = Harness::with_boot_auto_resume(
         auto_resume_cfg(dir.path()),
         provider_factory(Arc::clone(&provider)),
-        crate::auto_resume_gate::constant(true),
+        crate::feature_gates::constant(true),
         false,
         move |resident_dir, workdir| {
             seed_thread_meta(workdir, tid, None, None);
@@ -570,7 +570,7 @@ async fn boot_auto_resume_enforces_crash_loop_limit_and_stale_ttl() {
     let mut h = Harness::with_boot_auto_resume(
         auto_resume_cfg(dir.path()),
         provider_factory(Arc::clone(&provider)),
-        crate::auto_resume_gate::constant(true),
+        crate::feature_gates::constant(true),
         false,
         move |resident_dir, workdir| {
             seed_thread_meta(workdir, tid_loop, None, None);
@@ -644,7 +644,7 @@ async fn boot_auto_resume_is_noop_when_flag_disabled() {
     let mut h = Harness::with_boot_auto_resume(
         auto_resume_cfg(dir.path()),
         provider_factory(Arc::clone(&provider)),
-        crate::auto_resume_gate::constant(false),
+        crate::feature_gates::constant(false),
         false,
         move |resident_dir, workdir| {
             seed_thread_meta(workdir, tid, None, None);
@@ -744,7 +744,7 @@ async fn boot_auto_resume_restores_persistent_mode_when_both_flags_enabled() {
     let mut h = Harness::with_boot_auto_resume(
         auto_resume_cfg(dir.path()),
         provider_factory(Arc::clone(&provider)),
-        crate::auto_resume_gate::constant(true),
+        crate::feature_gates::constant(true),
         true,
         move |resident_dir, workdir| {
             seed_thread_meta(workdir, tid, None, None);
@@ -823,7 +823,7 @@ async fn boot_auto_resume_resumes_at_attempt_two_and_advances_to_three() {
     let mut h = Harness::with_boot_auto_resume(
         auto_resume_cfg(dir.path()),
         provider_factory(Arc::clone(&provider)),
-        crate::auto_resume_gate::constant(true),
+        crate::feature_gates::constant(true),
         false,
         move |resident_dir, workdir| {
             seed_thread_meta(workdir, tid, None, None);
@@ -909,7 +909,7 @@ async fn boot_auto_resume_propagates_extra_session_env_to_restored_shell() {
     let mut h = Harness::with_boot_auto_resume(
         auto_resume_cfg(dir.path()),
         provider_factory(Arc::clone(&provider)),
-        crate::auto_resume_gate::constant(true),
+        crate::feature_gates::constant(true),
         false,
         move |resident_dir, workdir| {
             seed_thread_meta(workdir, tid, Some("demo-project"), Some("kanban/card-env"));
@@ -993,7 +993,7 @@ async fn boot_auto_resume_recovers_first_turn_before_first_item_completes() {
     let mut h1 = Harness::with_boot_auto_resume(
         auto_resume_cfg(&workdir),
         provider_factory(Arc::clone(&provider1)),
-        crate::auto_resume_gate::constant(true),
+        crate::feature_gates::constant(true),
         false,
         |_resident_dir, _workdir| {},
     )
@@ -1073,7 +1073,7 @@ async fn boot_auto_resume_recovers_first_turn_before_first_item_completes() {
     let mut h2 = Harness::with_boot_auto_resume(
         auto_resume_cfg(&workdir),
         provider_factory(Arc::clone(&provider2)),
-        crate::auto_resume_gate::constant(true),
+        crate::feature_gates::constant(true),
         false,
         move |resident_dir, _workdir| {
             std::fs::write(
@@ -1160,7 +1160,7 @@ async fn boot_auto_resume_recovers_session_started_before_flag_was_enabled() {
     let mut h1 = Harness::with_boot_auto_resume(
         auto_resume_cfg(&workdir),
         provider_factory(Arc::clone(&provider1)),
-        crate::auto_resume_gate::constant(false),
+        crate::feature_gates::constant(false),
         false,
         |_resident_dir, _workdir| {},
     )
@@ -1224,7 +1224,7 @@ async fn boot_auto_resume_recovers_session_started_before_flag_was_enabled() {
     let mut h2 = Harness::with_boot_auto_resume(
         auto_resume_cfg(&workdir),
         provider_factory(Arc::clone(&provider2)),
-        crate::auto_resume_gate::constant(true),
+        crate::feature_gates::constant(true),
         false,
         move |resident_dir, _workdir| {
             std::fs::write(
@@ -1364,7 +1364,7 @@ async fn boot_auto_resume_retries_transient_busy_thread_lock() {
     let mut h = Harness::with_boot_auto_resume(
         auto_resume_cfg(&workdir),
         provider_factory(Arc::clone(&provider)),
-        crate::auto_resume_gate::constant(true),
+        crate::feature_gates::constant(true),
         false,
         move |resident_dir, workdir| {
             seed_thread_meta(workdir, tid, None, None);
@@ -1448,7 +1448,7 @@ async fn eof_teardown_preserves_running_session_for_restart_resume() {
     let mut h1 = Harness::with_boot_auto_resume(
         auto_resume_cfg(&workdir),
         provider_factory(Arc::clone(&provider1)),
-        crate::auto_resume_gate::constant(true),
+        crate::feature_gates::constant(true),
         false,
         |_resident_dir, _workdir| {},
     )
@@ -1523,7 +1523,7 @@ async fn eof_teardown_preserves_running_session_for_restart_resume() {
     let mut h2 = Harness::with_boot_auto_resume(
         auto_resume_cfg(&workdir),
         provider_factory(Arc::clone(&provider2)),
-        crate::auto_resume_gate::constant(true),
+        crate::feature_gates::constant(true),
         false,
         move |resident_dir, _workdir| {
             std::fs::write(
@@ -1586,7 +1586,7 @@ async fn eof_teardown_does_not_advance_last_completed_at() {
     let mut h1 = Harness::with_boot_auto_resume(
         auto_resume_cfg(&workdir),
         provider_factory(Arc::clone(&provider1)),
-        crate::auto_resume_gate::constant(true),
+        crate::feature_gates::constant(true),
         false,
         |_resident_dir, _workdir| {},
     )
@@ -1676,7 +1676,7 @@ async fn explicit_turn_interrupt_still_removes_ledger_entry() {
     let mut h = Harness::with_boot_auto_resume(
         auto_resume_cfg(&workdir),
         provider_factory(Arc::clone(&provider)),
-        crate::auto_resume_gate::constant(true),
+        crate::feature_gates::constant(true),
         false,
         |_resident_dir, _workdir| {},
     )
@@ -1863,7 +1863,7 @@ async fn busy_thread_lock_beyond_boot_backoff_retries_in_main_loop_and_resumes()
     let mut h = Harness::with_boot_auto_resume(
         auto_resume_cfg(&workdir),
         provider_factory(Arc::clone(&provider)),
-        crate::auto_resume_gate::constant(true),
+        crate::feature_gates::constant(true),
         false,
         move |resident_dir, workdir| {
             seed_thread_meta(workdir, tid, Some("demo-project"), Some("kanban/card-busy"));
@@ -2020,7 +2020,7 @@ async fn persistently_busy_thread_lock_does_not_delete_ledger_entry() {
     let peer_inbox = crate::peer_messaging::PeerInbox::new();
     let peer_gate = crate::feature_gates::constant(false);
     let persistent_gate = crate::feature_gates::constant(false);
-    let auto_resume_gate = crate::auto_resume_gate::constant(true);
+    let auto_resume_gate = crate::feature_gates::constant(true);
     let mut ctx = crate::server::auto_resume::BootAutoResumeCtx {
         threads: &mut threads,
         pending_activation: &mut pending_activation,

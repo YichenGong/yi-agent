@@ -4,7 +4,7 @@
 //! 同步落到 `<resident_dir>/active-sessions.json`；进程崩溃或强杀时条目留在磁盘，
 //! 重启后由启动自动续跑调度器读取并按 [`select_resumable_entries`] 过滤。
 //!
-//! 写盘不受 [`crate::auto_resume_gate::AutoResumeGate`] 门控：`active-sessions.json`
+//! 写盘不受 [`crate::feature_gates::FeatureGate`] 门控：`active-sessions.json`
 //! 是常开的轻量运行态索引，运行中开关是否开启都会记录；该门控只决定进程启动时
 //! 是否真正执行自动续跑（由 `run_boot_auto_resume` 检查）。
 //!

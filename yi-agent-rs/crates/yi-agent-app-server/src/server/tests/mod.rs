@@ -885,7 +885,7 @@ impl Harness {
             Arc::new(|| true),
             None,
             None,
-            Some(crate::auto_resume_gate::constant(enabled)),
+            Some(crate::feature_gates::constant(enabled)),
             None,
         )
     }
@@ -893,9 +893,7 @@ impl Harness {
     /// 重启自动续跑开关的自定义判定函数（scope 固定 `Admin`）。给闭包而不是
     /// `bool`：用例要能证明「运行期拨动对 `initialize` 能力位立即生效」。
     #[allow(dead_code)]
-    pub(crate) async fn with_auto_resume_gate(
-        gate: crate::auto_resume_gate::AutoResumeGate,
-    ) -> Self {
+    pub(crate) async fn with_auto_resume_gate(gate: crate::feature_gates::FeatureGate) -> Self {
         Self::with_config_and_scope_and_watchman_and_kanban_in(
             test_config(),
             build_test_agent,
@@ -921,7 +919,7 @@ impl Harness {
     pub(crate) async fn with_boot_auto_resume<F, S>(
         cfg: RuntimeConfig,
         build: F,
-        auto_resume_gate: crate::auto_resume_gate::AutoResumeGate,
+        auto_resume_gate: crate::feature_gates::FeatureGate,
         persistent_on: bool,
         seed: S,
     ) -> Self
@@ -1323,7 +1321,7 @@ impl Harness {
         live_side_parents: Option<Arc<crate::side_conversation::LiveSideParents>>,
         // 重启自动续跑开关。`None` 时接到 `auto_resume_switch`（默认关）；
         // `Some(gate)` 供 `with_auto_resume_flag(true)` 在启动前就打开门。
-        auto_resume_gate: Option<crate::auto_resume_gate::AutoResumeGate>,
+        auto_resume_gate: Option<crate::feature_gates::FeatureGate>,
         // 启动前的夹具回调（重启自动续跑 E2E 用）。在 `serve()` spawn 之前同步执行。
         boot_seed: Option<BootSeed>,
     ) -> Self
@@ -1365,8 +1363,8 @@ impl Harness {
         // 重启自动续跑开关：默认接到可翻转的 `auto_resume_switch`（假），
         // 需要启动前就打开的用例传 `Some(constant(true))`。
         let auto_resume_switch = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let auto_resume_gate: crate::auto_resume_gate::AutoResumeGate = auto_resume_gate
-            .unwrap_or_else(|| {
+        let auto_resume_gate: crate::feature_gates::FeatureGate =
+            auto_resume_gate.unwrap_or_else(|| {
                 let switch = Arc::clone(&auto_resume_switch);
                 Arc::new(move || switch.load(std::sync::atomic::Ordering::SeqCst))
             });
@@ -3123,7 +3121,7 @@ impl MergedHarness {
                 peer_gate: crate::feature_gates::constant(false),
                 peer_relay: None,
                 persistent_gate: crate::feature_gates::constant(false),
-                auto_resume_gate: crate::auto_resume_gate::constant(false),
+                auto_resume_gate: crate::feature_gates::constant(false),
                 onboarding_preferences_path: PathBuf::new(),
                 resident_dir: PathBuf::new(),
                 // 空路径 = 不读真实 home；这些用例不查 skill。
@@ -3568,7 +3566,7 @@ mod auto_resume_capability {
         on.shutdown().await;
 
         let switch = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let gate: crate::auto_resume_gate::AutoResumeGate = {
+        let gate: crate::feature_gates::FeatureGate = {
             let switch = Arc::clone(&switch);
             Arc::new(move || switch.load(std::sync::atomic::Ordering::SeqCst))
         };

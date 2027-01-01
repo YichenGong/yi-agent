@@ -4,7 +4,8 @@
 //! - `yi-agent-flags` 实验开关：组长（[`LEAD_AGENT_FLAG`]）、持久模式
 //!   （[`PERSISTENT_MODE_FLAG`]）；
 //! - 已转正为默认功能的历史开关：看板（[`KANBAN_FLAG`]）、旁问
-//!   （[`SIDE_CONVERSATION_FLAG`]）、会话互聊（[`SESSION_MESSAGING_FLAG`]）；
+//!   （[`SIDE_CONVERSATION_FLAG`]）、会话互聊（[`SESSION_MESSAGING_FLAG`]）、
+//!   重启自动续跑（[`AUTO_RESUME_ON_RESTART_FLAG`]）；
 //! - 进程级 `AtomicBool` 运行期闸门：实时演播台（`live_preview`）与
 //!   CES Demo（重导出 [`yi_agent_runtime::ces_demo_gate`]）。
 //!
@@ -101,6 +102,9 @@ pub const KANBAN_FLAG: &str = "superpowers_kanban";
 
 /// 旁问开关的历史键名，仅用于守住它不再回到实验注册表。
 pub const SIDE_CONVERSATION_FLAG: &str = "side_conversation";
+
+/// 重启自动续跑开关的历史键名，仅用于守住它不再回到实验注册表。
+pub const AUTO_RESUME_ON_RESTART_FLAG: &str = "auto_resume_on_restart";
 
 // ---------------------------------------------------------------------------
 // 进程级运行期闸门：live_preview（实时演播台）
@@ -267,6 +271,15 @@ mod tests {
         assert!(
             yi_agent_flags::find(SESSION_MESSAGING_FLAG).is_none(),
             "session_messaging graduated to a default feature and must not be in the experimental registry"
+        );
+    }
+
+    #[test]
+    fn auto_resume_on_restart_is_no_longer_an_experimental_flag() {
+        assert_eq!(AUTO_RESUME_ON_RESTART_FLAG, "auto_resume_on_restart");
+        assert!(
+            yi_agent_flags::find(AUTO_RESUME_ON_RESTART_FLAG).is_none(),
+            "auto_resume_on_restart graduated to a default feature and must not be in the experimental registry"
         );
     }
 

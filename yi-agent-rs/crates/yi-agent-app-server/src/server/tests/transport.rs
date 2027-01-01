@@ -106,7 +106,7 @@ async fn agent_factory_failure_returns_internal_error() {
             peer_gate: crate::feature_gates::constant(false),
             peer_relay: None,
             persistent_gate: crate::feature_gates::constant(false),
-            auto_resume_gate: crate::auto_resume_gate::constant(false),
+            auto_resume_gate: crate::feature_gates::constant(false),
             onboarding_preferences_path: PathBuf::new(),
             resident_dir: PathBuf::new(),
             // 空路径 = 不读真实 home；这些用例不查 skill。

@@ -4,8 +4,9 @@
 //! `serve()` 在所有共享状态就绪、进入 `select!` 主循环与首次 `driver_tick` 之前
 //! 调用 [`run_boot_auto_resume`]，把可续跑的会话冷装配回 `threads` 并投递一条
 //! 恢复提示词。启动阶段因 `thread.lock` 被占用而 `Busy` 的条目不删账本，延后到
-//! 主循环 [`retry_deferred_auto_resume`] 定时重试。受 `auto_resume_on_restart`
-//! 开关门控：开关关闭时不读盘、不删账本、不产生任何副作用。
+//! 主循环 [`retry_deferred_auto_resume`] 定时重试。重启自动续跑已转正为默认功能
+//! （正式版与开发版都默认常开），门控仍保留 [`FeatureGate`] 闭包形态只为测试隔离：
+//! 注入关闭态闭包时不读盘、不删账本、不产生任何副作用。
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -20,7 +21,7 @@ use yi_agent_subagent::thread_root::ThreadRoot;
 use crate::active_session_ledger::{
     ActiveSessionEntry, ActiveSessionLedger, resolve_stale_ttl_secs, select_resumable_entries,
 };
-use crate::auto_resume_gate::AutoResumeGate;
+use crate::feature_gates::FeatureGate;
 use crate::server::{
     BuiltAgent, ChildrenWatch, ProcessWatch, ProjectRuntimes, ServeLauncher,
     SessionAssembleContext, ThreadRoots, TurnEvent,
@@ -125,7 +126,7 @@ pub(crate) struct BootAutoResumeCtx<'a, F: ?Sized> {
     pub(crate) peer_gate: &'a crate::feature_gates::FeatureGate,
     pub(crate) persistent_gate: &'a crate::feature_gates::FeatureGate,
     pub(crate) active_ledger: &'a Arc<ActiveSessionLedger>,
-    pub(crate) auto_resume_gate: &'a AutoResumeGate,
+    pub(crate) auto_resume_gate: &'a FeatureGate,
 }
 
 impl<'a, F: ?Sized> BootAutoResumeCtx<'a, F> {
