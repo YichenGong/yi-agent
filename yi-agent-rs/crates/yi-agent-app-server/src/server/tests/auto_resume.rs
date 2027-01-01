@@ -1569,6 +1569,95 @@ async fn eof_teardown_preserves_running_session_for_restart_resume() {
     h2.shutdown().await;
 }
 
+/// 关停 teardown 主动取消在途 turn 时，`persist_and_finish_turn` 绝不能推进
+/// `.meta.json` 的 `last_completed_at`；否则重启后所有在跑会话都会满足
+/// `last_completed_at > last_read_at`，在侧栏亮小蓝点并在灵动岛误报「跑完了」。
+#[tokio::test(flavor = "multi_thread")]
+async fn eof_teardown_does_not_advance_last_completed_at() {
+    const USER_TEXT: &str = "turn cancelled by server teardown must not stamp completion";
+    let dir = tempfile::TempDir::new().unwrap();
+    let workdir = dir.path().to_path_buf();
+
+    let blocked_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let provider1 = Arc::new(AutoResumeProvider {
+        hold_first_call: Some(Arc::clone(&blocked_gate)),
+        ..Default::default()
+    });
+    let mut h1 = Harness::with_boot_auto_resume(
+        auto_resume_cfg(&workdir),
+        provider_factory(Arc::clone(&provider1)),
+        crate::auto_resume_gate::constant(true),
+        false,
+        |_resident_dir, _workdir| {},
+    )
+    .await;
+    let init = initialize_response(&mut h1).await;
+    assert!(
+        init.get("result").is_some(),
+        "initialize must succeed: {init}"
+    );
+
+    let start = rpc(&mut h1, 2, "thread/start", json!({})).await;
+    let tid = start["result"]["thread_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("thread/start must return a thread_id: {start}"))
+        .to_string();
+    let turn = rpc(
+        &mut h1,
+        3,
+        "turn/start",
+        json!({
+            "threadId": tid,
+            "input": [{ "type": "text", "text": USER_TEXT }]
+        }),
+    )
+    .await;
+    assert!(
+        turn.get("error").is_none(),
+        "turn/start must succeed: {turn}"
+    );
+
+    let resident1 = h1.resident_dir.path().to_path_buf();
+    wait_until(
+        || {
+            provider1.call_count() >= 1
+                && ledger_entries(&resident1)
+                    .iter()
+                    .any(|e| e.thread_id == tid && e.status == LedgerSessionStatus::Running)
+        },
+        "the held turn to enter Running state",
+    )
+    .await;
+
+    let Harness {
+        client_w,
+        handle,
+        resident_dir: _resident_dir,
+        ..
+    } = h1;
+    drop(client_w);
+    let res = tokio::time::timeout(EVENT_WAIT, handle)
+        .await
+        .expect("server must shut down within timeout")
+        .expect("server task must not panic");
+    assert!(res.is_ok(), "serve() must return Ok on EOF: {res:?}");
+
+    // 直接读取磁盘 `.meta.json`：teardown 取消绝不能推进 `last_completed_at`。
+    let store = crate::thread_store::ThreadStore::new(&workdir);
+    let meta = store
+        .read_meta(&tid)
+        .expect("thread meta must exist on disk after teardown")
+        .expect("thread meta must be readable after teardown");
+    assert_eq!(
+        meta.last_completed_at, 0,
+        "teardown cancellation must not advance last_completed_at: {meta:?}"
+    );
+    assert!(
+        !meta.is_unread(),
+        "teardown-interrupted session must not be marked unread: {meta:?}"
+    );
+}
+
 /// 反向保证：正常运行时用户主动发起的 `turn/interrupt` 仍须移除账本条目——冻结
 /// 只发生在进程关停收尾，不能让「用户取消的 turn」变成重启续跑目标。
 #[tokio::test(flavor = "multi_thread")]
