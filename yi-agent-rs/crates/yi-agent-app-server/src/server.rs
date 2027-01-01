@@ -358,11 +358,10 @@ pub(crate) struct RuntimeAttachments {
     /// `initialize` 能力位与 `thread/setPersistentMode` 门控、以及每次 `sleep`
     /// 前的自动退场检查都现读它。
     pub(crate) persistent_gate: crate::feature_gates::FeatureGate,
-    /// 重启自动续跑实验开关。**判定函数**而不是 `bool`，理由同 `persistent_gate`：
-    /// 运行期账本写盘与 `initialize` 能力位都每请求现读它。生产构造点统一调
-    /// [`crate::auto_resume_gate::from_process_environment`]，测试注入
-    /// [`crate::auto_resume_gate::constant`]。
-    pub(crate) auto_resume_gate: crate::auto_resume_gate::AutoResumeGate,
+    /// 重启自动续跑开关（已转正为默认功能）。保留**判定函数**形态而非 `bool`：
+    /// 生产构造点统一调 [`crate::feature_gates::always_on`]，测试注入
+    /// [`crate::feature_gates::constant`] 或 `Arc<AtomicBool>` 验证关闭态与实时翻转。
+    pub(crate) auto_resume_gate: crate::feature_gates::FeatureGate,
     /// 测试注入的看板唤醒钩子：`Some` 时 `kanban/add` 与 `kanban/board` 的
     /// 后台拉起走它而不是 `spawn_detached` 真起 daemon。生产为 `None`。
     pub(crate) kanban_wake_override: Option<crate::kanban_wake::KanbanWakeHook>,

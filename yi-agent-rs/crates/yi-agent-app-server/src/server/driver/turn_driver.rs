@@ -135,8 +135,9 @@ pub(crate) struct DriverServices {
     /// 本会话的 `/context` 共享快照句柄。与 `ThreadSession` 上那份是同一个 `Arc`：
     /// driver 在切模型 / 重载 MCP / 改策略后同步元数据，RPC 读它出快照。
     pub(crate) context_inspector: Arc<yi_agent_core::ContextInspector>,
-    /// 实时运行态账本；`None` = 不接账本（裸测试 driver）。写盘受
-    /// [`crate::auto_resume_gate::AutoResumeGate`] 门控，开关关闭时全部 no-op。
+    /// 实时运行态账本；`None` = 不接账本（裸测试 driver）。写盘无条件落盘：
+    /// 账本是常开的轻量运行态索引，`auto_resume_gate` 只决定进程启动时是否执行
+    /// 自动续跑，不影响运行期记录。
     pub(crate) active_ledger: Option<Arc<crate::active_session_ledger::ActiveSessionLedger>>,
     /// 装配本会话时额外注入的环境变量（看板实现卡为其看板句柄）；
     /// 落进账本条目，重启恢复时原样带回。普通会话为空集。
@@ -798,7 +799,7 @@ impl ThreadDriver {
         );
 
         // 实时运行态账本：本轮已落盘 `.partial.json`，把会话记为 Running，供
-        // 进程意外重启后自动续跑。写盘受 `auto_resume_gate` 门控（关闭时 no-op）。
+        // 进程意外重启后自动续跑。写盘无条件落盘，重启续跑默认开启。
         if let Some(ledger) = active_ledger.as_ref() {
             let now_secs = crate::thread_store::now_millis() / 1000;
             let meta = store.read_meta(thread_id).ok().flatten();

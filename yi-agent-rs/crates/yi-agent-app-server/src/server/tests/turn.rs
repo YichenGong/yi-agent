@@ -7724,7 +7724,7 @@ impl PersistApprovalFixture {
             peer_gate: crate::feature_gates::constant(false),
             peer_relay: None,
             persistent_gate: crate::feature_gates::constant(false),
-            auto_resume_gate: crate::auto_resume_gate::constant(false),
+            auto_resume_gate: crate::feature_gates::constant(false),
         };
         let handle = tokio::spawn(crate::server::serve(
             inbound_rx,

@@ -3,8 +3,6 @@
 /// App-Server 重启自动续跑的实时运行态账本（`active-sessions.json`）。
 pub mod active_session_ledger;
 pub mod attachments;
-/// 重启自动续跑运行中会话（`auto_resume_on_restart`）的实时开关判定。
-pub mod auto_resume_gate;
 pub mod broadcast;
 pub mod device_store;
 /// 统一的功能开关判定：实验 flag、已转正功能与进程级运行期闸门。

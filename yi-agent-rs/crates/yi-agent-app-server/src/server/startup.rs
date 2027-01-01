@@ -75,7 +75,7 @@ pub(crate) fn production_attachments(
         persistent_gate: crate::feature_gates::flag_gate(
             crate::feature_gates::PERSISTENT_MODE_FLAG,
         ),
-        auto_resume_gate: crate::auto_resume_gate::from_process_environment(),
+        auto_resume_gate: crate::feature_gates::always_on(),
         side_gate: crate::feature_gates::always_on(),
         kanban_gate: crate::feature_gates::always_on(),
         // ChatGPT 订阅 OAuth 仍是实验开关：每次调用重读 flags.json + 构建硬闸
@@ -155,6 +155,17 @@ mod tests {
         assert!(
             crate::feature_gates::is_enabled(Some(&attachments.peer_gate)),
             "session messaging is a default-on formal feature in production"
+        );
+    }
+
+    #[test]
+    fn production_attachments_enables_auto_resume_by_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let theme = crate::theme_tool::ThemeHandle::new(dir.path().to_path_buf());
+        let attachments = production_attachments(theme, None, dir.path().to_path_buf());
+        assert!(
+            crate::feature_gates::is_enabled(Some(&attachments.auto_resume_gate)),
+            "auto_resume_on_restart is a default-on formal feature in production"
         );
     }
 }
