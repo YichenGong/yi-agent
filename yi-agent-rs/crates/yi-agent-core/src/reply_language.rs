@@ -18,6 +18,8 @@
 //!    wins and the tail window outranks the head window.
 //! 4. Fallback: Unicode script counting with a mixed ZH/EN heuristic.
 
+use std::borrow::Cow;
+
 use crate::message::{ContentBlock, Message, Role};
 
 /// Inputs up to this many bytes are scanned whole; longer inputs are scanned
@@ -213,6 +215,52 @@ fn scan_window(raw: &str, at_text_end: bool) -> ScanWindow {
     }
 }
 
+/// Unicode-lowercased copy of `text` whose byte offsets match `text` exactly.
+///
+/// [`ScanWindow::lower`] is ASCII-only so the English rules keep byte-offset
+/// parity with [`ScanWindow::text`]; that leaves Cyrillic (`Ответь`) and
+/// accented uppercase (`Écris`) untouched, which the non-English patterns need
+/// folded (Spec §5.2 C). `lower` is the starting point and only non-ASCII
+/// uppercase letters that fold to a single character of the same byte width
+/// are patched in; `İ` / `ẞ` / ligatures change byte length and stay as-is, so
+/// offsets remain comparable with [`ScanWindow::lower`] / [`ScanWindow::text`]
+/// without any mapping. Borrows `lower` (no allocation, no copy) unless such a
+/// character exists — the input is an already O(1)-bounded window.
+fn lower_len_stable<'a>(lower: &'a str, text: &str) -> Cow<'a, str> {
+    let bytes = text.as_bytes();
+    let mut folded: Option<String> = None;
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx].is_ascii() {
+            idx += 1;
+            continue;
+        }
+        let ch = text[idx..]
+            .chars()
+            .next()
+            .expect("idx walks char boundaries");
+        let width = ch.len_utf8();
+        let folded_char = if ch.is_uppercase() {
+            let mut it = ch.to_lowercase();
+            match (it.next(), it.next()) {
+                (Some(single), None) if single.len_utf8() == width => Some(single),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(single) = folded_char {
+            let mut buf = [0u8; 4];
+            let replacement = single.encode_utf8(&mut buf);
+            folded
+                .get_or_insert_with(|| String::from(lower))
+                .replace_range(idx..idx + width, replacement);
+        }
+        idx += width;
+    }
+    folded.map_or(Cow::Borrowed(lower), Cow::Owned)
+}
+
 fn floor_char_boundary(text: &str, mut idx: usize) -> usize {
     if idx >= text.len() {
         return text.len();
@@ -252,7 +300,14 @@ fn strip_noise(text: &str) -> String {
             } else {
                 match text[idx + 1..].find('`') {
                     Some(end) => idx = idx + 1 + end + 1,
-                    None => break,
+                    // An unclosed single backtick is a typo, not a code span:
+                    // drop just the backtick so a trailing directive after it
+                    // still survives. Only an unclosed fence swallows the rest.
+                    None => {
+                        out.push(' ');
+                        idx += 1;
+                        continue;
+                    }
                 }
             }
             out.push(' ');
@@ -452,7 +507,7 @@ fn detect_english_explicit(window: &ScanWindow, best: &mut BestMatch) {
         let decided = standalone
             || match prev {
                 Some("in") => {
-                    let verb_led = action_verb_before_in(&words, idx - 1);
+                    let verb_led = action_verb_before_in(window, &words, idx - 1);
                     let short_clause = weak_ok
                         && clause_word_count(
                             window,
@@ -479,12 +534,16 @@ fn detect_english_explicit(window: &ScanWindow, best: &mut BestMatch) {
     }
 }
 
-/// `action verb + up to 3 fillers + in` immediately before `in_idx`.
-fn action_verb_before_in(words: &[Word<'_>], in_idx: usize) -> bool {
+/// `action verb + up to 3 fillers + in` immediately before `in_idx`, never
+/// crossing a sentence break (Spec §5.2 A rule 1).
+fn action_verb_before_in(window: &ScanWindow, words: &[Word<'_>], in_idx: usize) -> bool {
     for back in 1..=4 {
         let Some(idx) = in_idx.checked_sub(back) else {
             break;
         };
+        if sentence_break_between(&window.text, words[idx].offset, words[in_idx].offset) {
+            return false;
+        }
         if back > 1 && !words[idx + 1..in_idx].iter().all(|w| is_filler(w.text)) {
             return false;
         }
@@ -787,15 +846,25 @@ const EU_PATTERNS: &[(&str, ReplyLanguage, &[&str])] = &[
 ];
 
 fn detect_other_explicit(window: &ScanWindow, best: &mut BestMatch) {
-    if !window.text.is_ascii() {
-        scan_followed_patterns(&window.text, JA_PATTERNS, JA_FOLLOWERS, best);
-        scan_followed_patterns(&window.text, KO_PATTERNS, KO_FOLLOWERS, best);
+    // These patterns are non-ASCII (`на русском`, `en français`, `日本語で`),
+    // so `window.lower` (ASCII-only, byte-offset-identical) is not enough:
+    // `"Ответь на русском"` and `"Écris en français"` would miss. Compare
+    // against a Unicode-lowercased copy of the same already-bounded window.
+    let lowered: Cow<'_, str> = if window.text.is_ascii() {
+        Cow::Borrowed(window.lower.as_str())
+    } else {
+        lower_len_stable(&window.lower, &window.text)
+    };
+    let lowered: &str = &lowered;
+    if !lowered.is_ascii() {
+        scan_followed_patterns(lowered, JA_PATTERNS, JA_FOLLOWERS, best);
+        scan_followed_patterns(lowered, KO_PATTERNS, KO_FOLLOWERS, best);
     }
     for (pattern, lang, verbs) in EU_PATTERNS {
         let mut search_from = 0;
-        while let Some(rel) = window.lower[search_from..].find(pattern) {
+        while let Some(rel) = lowered[search_from..].find(pattern) {
             let idx = search_from + rel;
-            let prefix = &window.lower[..idx];
+            let prefix = &lowered[..idx];
             let previous = last_word(prefix);
             if verbs.contains(&previous) || at_clause_boundary(prefix) {
                 best.offer(idx, *lang);
@@ -1260,6 +1329,73 @@ mod tests {
                 "请帮我看下这段代码:\n```rust\n// Please reply in English\nfn main() {}\n```\n有什么问题"
             ),
             Some(ReplyLanguage::Chinese)
+        );
+    }
+
+    #[test]
+    fn non_ascii_uppercase_explicit_directives_still_detect() {
+        // Regression (final review): `ScanWindow::lower` is ASCII-only, so a
+        // sentence-initial Cyrillic or accented uppercase directive missed
+        // Step 1 and fell back to English.
+        assert_eq!(
+            detect_reply_language("Summarize this report. Ответь на русском"),
+            Some(ReplyLanguage::Russian)
+        );
+        assert_eq!(
+            detect_reply_language("Summarize this report. Напиши на русском"),
+            Some(ReplyLanguage::Russian)
+        );
+        assert_eq!(
+            detect_reply_language("Summarize this report. Écris en français"),
+            Some(ReplyLanguage::French)
+        );
+        assert_eq!(
+            detect_reply_language("Summarize this report. EN FRANÇAIS"),
+            Some(ReplyLanguage::French)
+        );
+        assert_eq!(
+            detect_reply_language("Summarize this report. ANTWORTE AUF DEUTSCH"),
+            Some(ReplyLanguage::German)
+        );
+        // `İ` lowercases to two code points, so it keeps its original bytes;
+        // a directive later in the same window must still match and still
+        // win on offset.
+        assert_eq!(
+            detect_reply_language("İstanbul report. Écris en français"),
+            Some(ReplyLanguage::French)
+        );
+    }
+
+    #[test]
+    fn action_verb_before_in_does_not_cross_sentence_boundaries() {
+        // Regression (final review): the previous sentence's action verb used
+        // to be read as a `<verb> in <Lang>` directive.
+        assert_eq!(
+            detect_reply_language(
+                "Please explain. In Chinese history, the Tang dynasty was known for poetry."
+            ),
+            Some(ReplyLanguage::English)
+        );
+        // Positive control: the same verb shape inside one sentence still is
+        // a directive.
+        assert_eq!(
+            detect_reply_language("Please explain in Chinese"),
+            Some(ReplyLanguage::Chinese)
+        );
+    }
+
+    #[test]
+    fn unclosed_single_backtick_does_not_swallow_the_rest_of_the_window() {
+        // Regression (final review): a typo'd single backtick is not a code
+        // span, so a trailing directive survives it.
+        assert_eq!(
+            detect_reply_language("Check `foo and reply in Chinese"),
+            Some(ReplyLanguage::Chinese)
+        );
+        // An unclosed fence still swallows the rest of the window.
+        assert_eq!(
+            detect_reply_language("Check ```foo and reply in Chinese"),
+            Some(ReplyLanguage::English)
         );
     }
 

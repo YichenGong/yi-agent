@@ -2494,7 +2494,8 @@ async fn prepare_think_request(
     // captured *before* that mutation with an explicit stale-screenshot text
     // placeholder. Runs before projection so evicted images never consume the
     // image quota and the cloned request copy is the only thing touched
-    // (`state.messages` / persisted `.jsonl` stay verbatim).
+    // (`state.messages` / persisted `.jsonl` stay verbatim). The same gate also
+    // tail-anchors the ephemeral reply-language reminder on the request copy.
     if effective.is_ces_demo_mode_active() {
         let stale_evicted = crate::image_projection::evict_stale_tool_images(&mut request_messages);
         if stale_evicted > 0 {
