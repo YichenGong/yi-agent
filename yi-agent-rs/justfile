@@ -298,7 +298,7 @@ magpie-agent-yi-agent-check:
 # 是发布步骤。用 `npx vitest run` 而不是 `npm test`：避免以后 test 脚本被改成
 # watch 模式后门禁挂死。用 `npm ci` 而不是 `npm install`：严格按 lock 安装且不改它。
 desktop-check:
-    cd ../desktop && npm ci
+    bash scripts/npm-ci-if-needed.sh ../desktop
     cd ../desktop && npx tsc --noEmit
     cd ../desktop && npx vitest run
 
@@ -331,9 +331,9 @@ kanban-workspace-check:
 #
 # `sdk/` 与 `ui/` 随看板资产在 `kanban/{sdk,ui}`，与三个 crate 同属内建看板。
 kanban-ui-check:
-    cd kanban/sdk && npm ci
+    bash scripts/npm-ci-if-needed.sh kanban/sdk
     cd kanban/sdk && npm run build
-    cd kanban/ui && npm ci
+    bash scripts/npm-ci-if-needed.sh kanban/ui
     cd kanban/ui && npx tsc --noEmit
     cd kanban/ui && npx vitest run
 
@@ -714,3 +714,6 @@ reclaim-check:
 # 写窄会静默少测——两种都不报错，只能靠断言发现。
 affected-check:
     bash scripts/test_test_tiers.sh
+
+npm-ci-stamp-check:
+    bash scripts/test_npm_ci_if_needed.sh
