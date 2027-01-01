@@ -281,6 +281,19 @@ describe("SettingsKanbanTab", () => {
     expect(alert.className).toContain("text-trace-danger");
   });
 
+  it("renders effective limit and running sessions without nested bordered boxes", async () => {
+    // 两个 KPI 直接坐在 `kanban-live` 这张唯一的卡片里，用 `divide-x` 分隔：
+    // 不允许再各自套一层 `border` 子卡片（框框套框框）。
+    render(<SettingsKanbanTab call={vi.fn(async () => makeSettings())} />);
+    const effective = await screen.findByTestId("kanban-effective-limit");
+    const running = screen.getByTestId("kanban-running-sessions");
+    const effectiveCell = effective.parentElement!;
+    const runningCell = running.parentElement!;
+    expect(effectiveCell.className).not.toContain("border");
+    expect(runningCell.className).not.toContain("border");
+    expect(effectiveCell.parentElement?.className).toContain("divide-x");
+  });
+
   it("reseeds the form from the server values when retrying after a failed load", async () => {
     const call = vi
       .fn()
