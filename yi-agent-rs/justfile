@@ -17,7 +17,11 @@ fmt:
 
 # 检查格式但不修改
 fmt-check:
-    cargo fmt --all -- --check
+    bash scripts/fmt-check-parallel.sh
+
+# fmt-check-parallel.sh 的判据自测（假 cargo metadata + 假 rustfmt 驱动，不编译、秒级）。
+fmt-check-test:
+    bash scripts/test_fmt_check_parallel.sh
 
 # 跑 clippy（警告当错误）
 lint:
