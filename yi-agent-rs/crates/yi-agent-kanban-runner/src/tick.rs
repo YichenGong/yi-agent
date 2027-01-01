@@ -109,6 +109,9 @@ pub fn shell_quote(value: &str) -> String {
 /// - 给出卡片 id、源分支、base、开发树、目标树、**绝对** state-dir，
 ///   不依赖 `state --self` 的环境变量（冷装配才注入 env，热会话没有）；
 /// - 说清 daemon 已经持着名额，不要再 `merge-request`；
+/// - 合并前记下 `PRE_MERGE=$(git rev-parse HEAD)`，合并后**同步**跑路径感知的合并门禁
+///   `cd yi-agent-rs && just ci-merge "$PRE_MERGE"`；门禁失败且修不好就 `git reset --hard`
+///   回滚到 `$PRE_MERGE` 并回报 `needs_you`，只有门禁过了才报 `done`；
 /// - 要求合并与验证**同步等待**结束，不留还能写目标树的后台进程；
 /// - 不 push、不删源分支、不删开发树（删了以后就无法冷恢复原会话）。
 pub fn queued_merge_objective(
@@ -132,24 +135,25 @@ pub fn queued_merge_objective(
          permission or sandbox rule: keep using the same approval flow as before, and if the \
          target tree cannot be authorized, stop and report needs_you instead of widening \
          access.\n\n\
-         The merge: take {source} into {base} in the target worktree {target}. The development \
-         worktree {development} is where this conversation started; it is only used to locate \
-         this session. Do not merge there. The project merge slot is already held for you by \
-         the daemon, so do **not** call `yi-agent kanban merge-request`.\n\n\
-         Run the merge and the project's verification **synchronously**: wait for every command \
-         and every writer to finish before you declare the outcome. A background process that \
-         can still write the target tree is not a finished merge, and \"the session looks idle\" \
-         is not proof that some other process stopped. Do not push, do not delete the source \
-         branch, and do not delete the development worktree (deleting it would make this \
-         conversation impossible to restore later). Resolve conflicts in place and commit \
-         them.\n\n\
-         When you are done, record the outcome with your own card id and state directory — do \
-         not rely on `--self`, because a restored session may not have that environment:\n\
-         `yi-agent kanban state {card} done --state-dir {state}` when \
-         `git merge-base --is-ancestor {source} {base}` succeeds, otherwise \
+         The development worktree {development} is where this conversation started; it is only \
+         used to locate this session.\n\n\
+         In the target worktree {target}, record `PRE_MERGE=$(git rev-parse HEAD)`, then take \
+         {source} into {base}: run `git merge --no-ff {source}` (resolving any conflicts in place \
+         and committing the merge commit); do not merge inside the development worktree.\n\
+         The merge slot is already held by the daemon — do **not** call \
+         `yi-agent kanban merge-request`.\n\
+         Run the merge and the project's verification **synchronously** in {target}: \
+         `cd yi-agent-rs && just ci-merge \"$PRE_MERGE\"`. Wait for the verification command and \
+         any writers to exit before proceeding; do not leave background builds, tests, or git \
+         processes running when you report the outcome.\n\
+         If `just ci-merge \"$PRE_MERGE\"` fails and cannot be safely fixed in this turn, roll back \
+         `{base}` in {target} with `git reset --hard \"$PRE_MERGE\"` and report \
          `yi-agent kanban state {card} needs_you --detail '<reason>' --state-dir {state}`.\n\
-         Do not call `merge-finish`: the daemon releases the slot on its own once it sees your \
-         result and observes this session idle."
+         Do not push, do not delete the source branch, and do not delete the development worktree.\n\
+         When verification succeeds and `git merge-base --is-ancestor {source} {base}` succeeds, \
+         report `yi-agent kanban state {card} done --state-dir {state}`.\n\
+         Do not call `yi-agent kanban merge-finish` — the daemon releases the merge slot once your \
+         turn ends."
     )
 }
 
@@ -446,6 +450,20 @@ mod tests {
         assert!(
             flat.contains("do not delete the development worktree"),
             "{flat}"
+        );
+        // 合并前记下 HEAD，合并后跑路径感知的合并门禁，失败则回滚并回报 needs_you。
+        assert!(text.contains("PRE_MERGE=$(git rev-parse HEAD)"), "{text}");
+        assert!(text.contains("git merge --no-ff 'kanban/card-1'"), "{text}");
+        assert!(
+            text.contains("cd yi-agent-rs && just ci-merge \"$PRE_MERGE\""),
+            "{text}"
+        );
+        assert!(text.contains("git reset --hard \"$PRE_MERGE\""), "{text}");
+        assert!(
+            text.contains(
+                "yi-agent kanban state 'card-1' needs_you --detail '<reason>' --state-dir '/p/.yi-agent/kanban'"
+            ),
+            "{text}"
         );
     }
 
