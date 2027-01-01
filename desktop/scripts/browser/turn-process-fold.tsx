@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { AgentMessage } from "../../src/components/MarkdownText";
 import { TurnProcessFold } from "../../src/components/TurnProcessFold";
@@ -12,6 +12,20 @@ function Fixture() {
   const [collapsedTurnExpanded, setCollapsedTurnExpanded] = useState(false);
   const [expandedTurnExpanded, setExpandedTurnExpanded] = useState(true);
   const [activeTurnExpanded, setActiveTurnExpanded] = useState(true);
+
+  // Durable regression check for the expanded-card overflow bug: `ToolCallCard` opens
+  // on click only (`useState(false)` internally, no prop to open it), so a plain
+  // `npm run shot -- --page turn-process-fold` capture would only ever show the
+  // collapsed one-line header. Click the long-content card open once on mount so every
+  // screenshot shows its expanded Input/Result blocks (long spaced command + long
+  // unbreakable `segment_` token + oversized output).
+  useEffect(() => {
+    const fold = document.querySelector('[data-turn-process-fold="turn-expanded"]');
+    // `TurnProcessFold`'s own toggles carry no `aria-controls`, so this uniquely
+    // selects the `ToolCallCard` header button.
+    const toggle = fold?.querySelector<HTMLButtonElement>("button[aria-controls]");
+    if (toggle?.getAttribute("aria-expanded") === "false") toggle.click();
+  }, []);
 
   return (
     <I18nProvider language="zh-CN">
