@@ -777,3 +777,23 @@ affected-check:
 
 npm-ci-stamp-check:
     bash scripts/test_npm_ci_if_needed.sh
+
+# === 本机编译缓存（kache）健康巡检 ===
+#
+# `kache` 是本机可选的大缓存（命中率 ~77%、累计省 ~40h 编译）。麻烦在于沙箱化的
+# agent 会话里 `kache doctor` 必然以 EPERM 失败，于是一个「沙箱限制」和一个
+# 「宿主机真配错了（daemon 掉线 / 缓存超限 / APFS 快照占盘）」看起来一模一样。
+# scripts/check-kache.sh 只读地把两者分开：`[SANDBOX]` 只作提示，`[HOST]` 才是真故障。
+
+# 打印本机 kache 健康诊断（严格只读，不写任何文件，含 $HOME）。
+# 只在**未沙箱化**的宿主终端里跑才有意义——沙箱里 doctor 的 EPERM 是环境问题。
+# 用法：just kache-doctor            只报告，恒 exit 0
+#       just kache-doctor --strict   宿主真实故障时 exit 1
+kache-doctor *ARGS:
+    bash scripts/check-kache.sh {{ ARGS }}
+
+# check-kache.sh 的判据自测（假 kache 驱动，秒级，不碰真实缓存）。
+# 进 fast-checks：判据写宽会把沙箱 EPERM 当成宿主故障（天天假红→训练人忽略门禁），
+# 写窄则真故障也 exit 0；两种都不报错，只能靠断言发现。
+kache-check:
+    bash scripts/test_check_kache.sh

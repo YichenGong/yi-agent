@@ -134,29 +134,32 @@ done
   - 已知 live 失败:`real_openai_*`(硬连 `api.openai.com`)、`e2e_auto_compact_triggers`(依赖 token 计数假设)。
   - 端到端测试载体为 `yi-agent run`(支持 `--json` 输出 JSONL)。
 
-## 跨 worktree 共享编译缓存（可选 sccache）
+## 跨 worktree 共享编译缓存（可选 kache）
 
-多个 `.worktrees/kanban/*` 目录各自保留独立的 `target/` 以避免 `.cargo-lock` 争用，代价是**每个新 worktree 都要冷编译第三方 crate**。宿主装 `sccache` 可跨 worktree 复用第三方依赖的编译产物（此配置属于宿主机，**不要**提交进仓库）。
+多个 `.worktrees/kanban/*` 目录各自保留独立的 `target/` 以避免 `.cargo-lock` 争用，代价是**每个新 worktree 都要冷编译第三方 crate**。宿主机装 `kache`（本地编译缓存；本机 2027-01-01 实测 v2.6.1：24h 命中率 76.7%、寿命内累计省 ~42h 编译）可跨 worktree 复用编译产物。这份配置属于宿主机，**不要**提交进仓库。
 
-1. 安装：
+### 仓库自带的只读诊断（能直接跑）
 
-   ```bash
-   brew install sccache
-   ```
+| 命令 | 做什么 | 退出码 |
+|---|---|---|
+| `just kache-doctor` | 打印本机 kache 健康诊断（`yi-agent-rs/scripts/check-kache.sh`） | 恒 0 |
+| `just kache-doctor --strict` | 同上，但**宿主机真实故障**时退 1 | 0 / 1 |
+| `just kache-check` | 诊断脚本自身的判据自测（假 `kache` 驱动，秒级，不碰真实缓存） | 0 / 1 |
 
-2. 在 `~/.cargo/config.toml` 中加入：
+- **严格只读**：`scripts/check-kache.sh` 只调 `kache doctor` / `kache stats` 与 `[ ! -w <cache dir> ]` 做判断，自身不写任何文件（**包括 `$HOME`**），也不启动或停止 daemon。（`kache doctor` 自己会做一次 store 访问探针——其输出里的 `Store access ✓ directory create/write/remove works`——那是上游行为，不是本脚本；不想让它探就只看 `kache stats`。）
+- **沙箱 vs 宿主机**：沙箱化 agent 会话里 `kache doctor` 必然以 `EPERM` 失败，单看原命令无法区分它和「宿主机真配错了」。脚本把前者归为 `[SANDBOX]` 提示（`--strict` 下同样 exit 0），只有后者打 `[HOST]` 并（在 `--strict` 下）退 1。
+- `kache-check` 已登记进 `just fast-checks`（`yi-agent-rs/scripts/run-fast-checks.sh` 的 `DEFAULT_CHECKS`）：没装 `kache` 的机器只打印 `INFO: kache not installed` 并 exit 0，不会变成新的假红来源。
 
-   ```toml
-   [build]
-   rustc-wrapper = "sccache"
-   ```
+### 宿主机手工操作（agent 会话里做不到，需宿主终端）
 
-3. 可选的 shell 环境变量（缓存上限，默认按磁盘推断）:
+- 看真实主机状态：`kache doctor`、`kache stats`。**必须在未沙箱化的宿主终端里跑**，沙箱里的 EPERM 是环境问题不是主机问题。
+- daemon 掉线（`just kache-doctor` 会打 `HINT: kache daemon is offline`）：`kache daemon start`。
+- 缓存超限 / 回收空间：`kache clean`；上限写在 `~/.config/kache/config.toml` 的 `local_max_size`（本机实测：容量 79.7 GiB / 上限 50.0 GiB，另有 37.3 GiB 只被文件系统快照持有）。
+- 排查快照占盘（脚本会打 `HINT: APFS local snapshots detected`）：`tmutil listlocalsnapshots /`。
+- 路径与二进制覆盖：缓存目录默认 `~/Library/Caches/kache`，可用 `KACHE_CACHE_DIR` 覆盖；可执行文件可用 `KACHE_BIN` 覆盖（自测就靠它注入假二进制）。
 
-   ```bash
-   export SCCACHE_CACHE_SIZE="30G"
-   ```
+### 已知失败形态与处置
 
-4. 查看命中情况：`sccache --show-stats`。
-
-取舍：`sccache` 在 `CARGO_INCREMENTAL=1` 时不会缓存 workspace crate 的编译产物；若在 multi-worktree 自动化里想要更高的跨 worktree 命中率，可设 `CARGO_INCREMENTAL=0`，而单分支迭代仍保留默认的增量编译。
+- **`Link layout ✗`**：`CARGO_TARGET_DIR` 与缓存目录不在同一 APFS 卷、或 uid 不匹配，hardlink 建不出来。用 `df -P` 与 `stat` 比对卷与属主。
+- **`Unit pruning ✗`**：macOS APFS 不会及时更新 atime。用 `kache clean` 并把 `local_max_size` 调小。
+- 未装 `kache` 的机器与远端 CI 行为不变：仓库内不写 `rustc-wrapper`，只在宿主机 `~/.cargo/config.toml` 里配（本机为 `kache via ~/.cargo/config.toml`）。
