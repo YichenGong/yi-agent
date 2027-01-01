@@ -126,6 +126,7 @@ pub(crate) fn test_config() -> RuntimeConfig {
         max_turns: 20,
         max_resident_subagents: yi_agent_runtime::config::RESIDENT_SUBAGENTS_DEFAULT,
         max_direct_children: yi_agent_runtime::config::DIRECT_CHILDREN_DEFAULT,
+        subagent_timeout_policy: yi_agent_core::SubagentTimeoutPolicy::default(),
         // 这里刻意给一个占位路径：`RuntimeConfig` 是值类型，没法在这里挂一个
         // `TempDir` 的所有权（函数返回时目录就被删了）。真正生效的隔离在
         // `Harness::with_config_and_scope` / `new_with_relay` 里——它们各建

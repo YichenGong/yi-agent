@@ -18,6 +18,7 @@ use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 use yi_agent_core::ApiStyle;
+use yi_agent_core::SubagentTimeoutPolicy;
 
 use crate::live_settings::sources::{FrozenRuntimeSources, ValueSource};
 
@@ -146,6 +147,30 @@ pub fn compact_threshold_for(effective_window: u32, ratio: u32) -> u32 {
     (u64::from(effective_window) * u64::from(ratio) / 100).min(u64::from(u32::MAX)) as u32
 }
 
+/// 读一个「秒数」环境变量：空串与解析失败都当「没设」，让优先级落到下一层。
+fn subagent_timeout_env_u64(name: &str) -> Option<u64> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.parse::<u64>().ok())
+}
+
+/// `env > settings.json > 默认值`：两张按 mode/role 的表只来自 settings.json。
+fn resolve_subagent_timeout_policy(settings: &crate::settings::Settings) -> SubagentTimeoutPolicy {
+    let agent = &settings.agent;
+    SubagentTimeoutPolicy {
+        default_max_wall_time_secs: subagent_timeout_env_u64("YI_SUBAGENT_MAX_WALL_TIME_SECS")
+            .or(agent.subagent_max_wall_time_secs)
+            .unwrap_or(yi_agent_core::live_settings::DEFAULT_SUBAGENT_MAX_WALL_TIME_SECS),
+        wind_down_secs: subagent_timeout_env_u64("YI_SUBAGENT_WIND_DOWN_SECS")
+            .or(agent.subagent_wind_down_secs)
+            .unwrap_or(yi_agent_core::live_settings::DEFAULT_SUBAGENT_WIND_DOWN_SECS),
+        by_mode: agent.subagent_max_wall_time_by_mode.clone(),
+        by_role: agent.subagent_max_wall_time_by_role.clone(),
+    }
+}
+
 /// 运行时配置,由调用方覆盖项和环境变量合并而来。
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -167,6 +192,10 @@ pub struct RuntimeConfig {
     /// How many non-terminal direct children one agent may own. Defaults to
     /// [`DIRECT_CHILDREN_DEFAULT`].
     pub max_direct_children: u16,
+    /// Hierarchical subagent wall-clock / wind-down budget, already resolved
+    /// from `env > settings.json > default`. The daemon reads it off the worker
+    /// factory and persists the per-attempt limits at spawn time.
+    pub subagent_timeout_policy: SubagentTimeoutPolicy,
     pub workdir: PathBuf,
     pub system_prompt: Option<String>,
     /// 额外追加到系统提示词后的用户指令（CLI `--append-system-prompt` 或
@@ -451,6 +480,7 @@ impl RuntimeConfig {
         let max_turns = resolved.max_turns;
         let max_resident_subagents = resolved.max_resident_subagents;
         let max_direct_children = resolved.max_direct_children;
+        let subagent_timeout_policy = resolve_subagent_timeout_policy(&settings);
 
         let workdir = resolve_workdir(overrides)?;
 
@@ -555,6 +585,7 @@ impl RuntimeConfig {
                 max_turns,
                 max_resident_subagents,
                 max_direct_children,
+                subagent_timeout_policy,
                 workdir,
                 system_prompt,
                 append_system_prompt,
@@ -665,6 +696,7 @@ pub(crate) fn sample_config() -> RuntimeConfig {
         max_turns: 20,
         max_resident_subagents: RESIDENT_SUBAGENTS_DEFAULT,
         max_direct_children: DIRECT_CHILDREN_DEFAULT,
+        subagent_timeout_policy: SubagentTimeoutPolicy::default(),
         workdir: PathBuf::from("/tmp/test-workdir"),
         system_prompt: None,
         append_system_prompt: None,
@@ -785,6 +817,8 @@ mod tests {
             "YI_AGENT_MAX_HISTORY_IMAGES",
             "YI_AGENT_MAX_IMAGE_DIMENSION",
             "YI_AGENT_HOME",
+            "YI_SUBAGENT_MAX_WALL_TIME_SECS",
+            "YI_SUBAGENT_WIND_DOWN_SECS",
         ]);
         // 测试必须把 HOME 指到一个不存在的位置：否则会读到开发者机器上真实的
         // `~/.yi-agent/settings.json`，其中的非模型键会污染默认值断言。
@@ -817,6 +851,8 @@ mod tests {
             "YI_AGENT_MAX_HISTORY_IMAGES",
             "YI_AGENT_MAX_IMAGE_DIMENSION",
             "YI_AGENT_HOME",
+            "YI_SUBAGENT_MAX_WALL_TIME_SECS",
+            "YI_SUBAGENT_WIND_DOWN_SECS",
         ] {
             env.remove(key);
         }
@@ -2129,6 +2165,8 @@ mod vision_config_tests {
                 "YI_AGENT_HOME",
                 "YI_AGENT_MAX_HISTORY_IMAGES",
                 "YI_AGENT_MAX_IMAGE_DIMENSION",
+                "YI_SUBAGENT_MAX_WALL_TIME_SECS",
+                "YI_SUBAGENT_WIND_DOWN_SECS",
             ];
             let original = names
                 .into_iter()
@@ -2148,6 +2186,8 @@ mod vision_config_tests {
                 "YI_AGENT_HOME",
                 "YI_AGENT_MAX_HISTORY_IMAGES",
                 "YI_AGENT_MAX_IMAGE_DIMENSION",
+                "YI_SUBAGENT_MAX_WALL_TIME_SECS",
+                "YI_SUBAGENT_WIND_DOWN_SECS",
             ] {
                 guard.remove(name);
             }
@@ -2365,5 +2405,146 @@ mod vision_config_tests {
             MAX_IMAGE_DIMENSION_DEFAULT,
             yi_agent_core::agent::DEFAULT_MAX_IMAGE_DIMENSION
         );
+    }
+
+    /// 没有任何来源时：默认 2700s 墙钟、300s 收尾窗口、两张表为空。
+    #[test]
+    fn subagent_timeout_policy_defaults_to_2700_and_300() {
+        let _lock = ENV_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = EnvGuard::new();
+        let fixture = fixture();
+
+        let config = load(&fixture, with_workdir(&fixture));
+        let policy = &config.subagent_timeout_policy;
+        assert_eq!(policy.default_max_wall_time_secs, 2_700);
+        assert_eq!(policy.wind_down_secs, 300);
+        assert!(policy.by_mode.is_empty());
+        assert!(policy.by_role.is_empty());
+    }
+
+    /// settings.json 里的四个键（两张表含）都能落到运行配置上。
+    #[test]
+    fn subagent_timeout_policy_settings_file_values_are_loaded() {
+        let _lock = ENV_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = EnvGuard::new();
+        let fixture = fixture();
+        std::fs::write(
+            &fixture.settings_path,
+            r#"{"agent":{
+                "subagent_max_wall_time_secs":5400,
+                "subagent_wind_down_secs":120,
+                "subagent_max_wall_time_by_mode":{"coding":7200},
+                "subagent_max_wall_time_by_role":{"coding":9000}
+            }}"#,
+        )
+        .unwrap();
+
+        let config = load(&fixture, with_workdir(&fixture));
+        let policy = &config.subagent_timeout_policy;
+        assert_eq!(policy.default_max_wall_time_secs, 5_400);
+        assert_eq!(policy.wind_down_secs, 120);
+        assert_eq!(
+            policy.by_mode.get(&yi_agent_core::ChildWriteMode::Coding),
+            Some(&7_200)
+        );
+        assert_eq!(
+            policy.by_role.get(&yi_agent_core::SubagentRole::Coding),
+            Some(&9_000)
+        );
+        assert_eq!(
+            policy.resolve(
+                yi_agent_core::ChildWriteMode::Coding,
+                Some(yi_agent_core::SubagentRole::Coding)
+            ),
+            (Some(9_000), Some(120))
+        );
+    }
+
+    /// 环境变量压过 settings.json，也压过内建默认值。
+    #[test]
+    fn subagent_timeout_policy_environment_beats_the_settings_file() {
+        let _lock = ENV_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut env = EnvGuard::new();
+        let fixture = fixture();
+        std::fs::write(
+            &fixture.settings_path,
+            r#"{"agent":{"subagent_max_wall_time_secs":5400,"subagent_wind_down_secs":120}}"#,
+        )
+        .unwrap();
+        env.set("YI_SUBAGENT_MAX_WALL_TIME_SECS", "3600");
+        env.set("YI_SUBAGENT_WIND_DOWN_SECS", "60");
+
+        let config = load(&fixture, with_workdir(&fixture));
+        assert_eq!(
+            config.subagent_timeout_policy.default_max_wall_time_secs,
+            3_600
+        );
+        assert_eq!(config.subagent_timeout_policy.wind_down_secs, 60);
+
+        // 没有 settings.json 时，环境变量同样压过内建默认值。
+        let bare = fixture_without_settings();
+        let config = load(&bare, with_workdir(&bare));
+        assert_eq!(
+            config.subagent_timeout_policy.default_max_wall_time_secs,
+            3_600
+        );
+        assert_eq!(config.subagent_timeout_policy.wind_down_secs, 60);
+    }
+
+    /// 空串或无法解析为 u64 的环境变量被忽略，回落到 settings.json。
+    #[test]
+    fn subagent_timeout_policy_ignores_unusable_environment_values() {
+        let _lock = ENV_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut env = EnvGuard::new();
+        let fixture = fixture();
+        std::fs::write(
+            &fixture.settings_path,
+            r#"{"agent":{"subagent_max_wall_time_secs":5400,"subagent_wind_down_secs":120}}"#,
+        )
+        .unwrap();
+        env.set("YI_SUBAGENT_MAX_WALL_TIME_SECS", "  ");
+        env.set("YI_SUBAGENT_WIND_DOWN_SECS", "soon");
+
+        let config = load(&fixture, with_workdir(&fixture));
+        assert_eq!(
+            config.subagent_timeout_policy.default_max_wall_time_secs,
+            5_400
+        );
+        assert_eq!(config.subagent_timeout_policy.wind_down_secs, 120);
+    }
+
+    /// 一份没有新键的旧 settings.json 照样加载，且保持内建默认。
+    #[test]
+    fn subagent_timeout_policy_tolerates_a_legacy_settings_file() {
+        let _lock = ENV_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = EnvGuard::new();
+        let fixture = fixture();
+        std::fs::write(&fixture.settings_path, r#"{"agent":{"max_turns":1234}}"#).unwrap();
+
+        let config = load(&fixture, with_workdir(&fixture));
+        assert_eq!(config.max_turns, 1_234);
+        assert_eq!(
+            config.subagent_timeout_policy,
+            SubagentTimeoutPolicy::default()
+        );
+    }
+
+    fn fixture_without_settings() -> Fixture {
+        let dir = tempfile::TempDir::new().unwrap();
+        Fixture {
+            settings_path: dir.path().join("settings.json"),
+            workdir: dir.path().to_path_buf(),
+            _dir: dir,
+        }
     }
 }

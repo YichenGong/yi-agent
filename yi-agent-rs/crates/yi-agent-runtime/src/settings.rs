@@ -103,6 +103,20 @@ pub struct AgentSettings {
     pub system_prompt: Option<String>,
     #[serde(default, deserialize_with = "de_optional_usize")]
     pub skills_catalog_budget: Option<usize>,
+    /// Subagent wall-clock budget in seconds; `None` = 跟随默认（2700），
+    /// `Some(0)` = 不限时。只从 `settings.json` / env 读，不进 `FIELDS`
+    /// （桌面端表单没有对应控件，见本卡的非目标一节）。
+    #[serde(default, deserialize_with = "de_optional_u64")]
+    pub subagent_max_wall_time_secs: Option<u64>,
+    /// 硬超时之前的收尾窗口（秒）；`None` = 默认 300，`Some(0)` = 关闭。
+    #[serde(default, deserialize_with = "de_optional_u64")]
+    pub subagent_wind_down_secs: Option<u64>,
+    /// 按 `ChildWriteMode`（`coding` / `read_only`）覆盖墙钟预算。
+    #[serde(default)]
+    pub subagent_max_wall_time_by_mode: BTreeMap<yi_agent_core::ChildWriteMode, u64>,
+    /// 按 `SubagentRole` 覆盖墙钟预算；比 `by_mode` 更窄。
+    #[serde(default)]
+    pub subagent_max_wall_time_by_role: BTreeMap<yi_agent_core::SubagentRole, u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2433,5 +2447,62 @@ mod vision_settings_tests {
             all.field_value("unknown.key").is_none(),
             "an unknown key must project to None"
         );
+    }
+
+    /// 四个 subagent 超时键都是可选的：缺失时是空/未设置，出现时按 snake_case 解析。
+    #[test]
+    fn subagent_timeout_policy_settings_fields_deserialize_with_and_without_values() {
+        let legacy: Settings = serde_json::from_str(r#"{"agent":{"max_turns":1234}}"#).unwrap();
+        assert_eq!(legacy.agent.subagent_max_wall_time_secs, None);
+        assert_eq!(legacy.agent.subagent_wind_down_secs, None);
+        assert!(legacy.agent.subagent_max_wall_time_by_mode.is_empty());
+        assert!(legacy.agent.subagent_max_wall_time_by_role.is_empty());
+
+        let configured: Settings = serde_json::from_str(
+            r#"{"agent":{
+                "subagent_max_wall_time_secs":5400,
+                "subagent_wind_down_secs":120,
+                "subagent_max_wall_time_by_mode":{"coding":7200,"read_only":600},
+                "subagent_max_wall_time_by_role":{"coding":9000,"explore":300}
+            }}"#,
+        )
+        .unwrap();
+        assert_eq!(configured.agent.subagent_max_wall_time_secs, Some(5_400));
+        assert_eq!(configured.agent.subagent_wind_down_secs, Some(120));
+        assert_eq!(
+            configured
+                .agent
+                .subagent_max_wall_time_by_mode
+                .get(&yi_agent_core::ChildWriteMode::Coding),
+            Some(&7_200)
+        );
+        assert_eq!(
+            configured
+                .agent
+                .subagent_max_wall_time_by_mode
+                .get(&yi_agent_core::ChildWriteMode::ReadOnly),
+            Some(&600)
+        );
+        assert_eq!(
+            configured
+                .agent
+                .subagent_max_wall_time_by_role
+                .get(&yi_agent_core::SubagentRole::Coding),
+            Some(&9_000)
+        );
+        assert_eq!(
+            configured
+                .agent
+                .subagent_max_wall_time_by_role
+                .get(&yi_agent_core::SubagentRole::Explore),
+            Some(&300)
+        );
+        // 坏值只丢该字段，不让整份 settings 回默认。
+        let bad: Settings = serde_json::from_str(
+            r#"{"agent":{"subagent_max_wall_time_secs":"soon","subagent_wind_down_secs":120}}"#,
+        )
+        .unwrap();
+        assert_eq!(bad.agent.subagent_max_wall_time_secs, None);
+        assert_eq!(bad.agent.subagent_wind_down_secs, Some(120));
     }
 }
