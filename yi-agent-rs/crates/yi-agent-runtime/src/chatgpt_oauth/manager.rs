@@ -1328,10 +1328,13 @@ mod tests {
         let mgr = manager(tmp.path(), &server);
         let now = now_unix();
 
+        // 别拿 `now` 的紧边界做「未过期」用例：`status()` 读的是真实墙钟，这个
+        // 循环每轮都要落盘再读回，一旦跨过整秒，`now + 1` 就会被判成 Expired
+        // （实测偶发 1s 竞态）。取窗口内部值（`now + 60`）覆盖 Expiring 即可。
         let cases = [
             (now + 3600, ChatgptTokenState::Valid),
             (now + 300, ChatgptTokenState::Expiring),
-            (now + 1, ChatgptTokenState::Expiring),
+            (now + 60, ChatgptTokenState::Expiring),
             (now, ChatgptTokenState::Expired),
             (now - 10, ChatgptTokenState::Expired),
         ];
