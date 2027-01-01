@@ -171,6 +171,16 @@ yi-agent 的自动化构建、测试、发布流水线。基于 justfile 作为�
   **七个投影点**：本次 `git diff --stat` 恰好 7 个文件 27 行，`Cargo.lock` 的改动只落在 `yi-agent*` 包（两个 lock 分别为 18 + 2 处）。
   **顺带记下两个已知限制**：`api.github.com` 在本机匿名查询会很快触发限流（本次靠 mini 的 `Worker_*.log` 判定结论）；`raw.githubusercontent.com` 在本机代理下常 `curl (35)`，查 Homebrew 一律用 `git clone --depth 1`。
 
+- [x] v0.1.32 发版：bump 0.1.32 — v0.1.31（`f93756b0b`）之后到 tag commit `07f1db89c` 共 **282 个提交**（205 个非 merge，含 65 个 feat / 58 个 fix）。
+  **先合拢远端文档提交**：本地 main（`657ef6919`）领先 origin/main（`4f8eefd61`，v0.1.31 发布文档提交）282 个提交但本地缺它（`main..origin/main` = 1）→ `git merge --no-ff origin/main`；README 冲突取本地并重算 `ci-cd` 行 82/85→83/86，合并提交 `07f1db89c`。
+  **bump**：`yi-agent-rs/Cargo.toml` 0.1.31→0.1.32，`sync-ios-version.sh` 同步 5 个投影点 + `--check`，两个 lock `cargo update --workspace --offline`（19 + 3 处版本行），`git diff --stat` = 8 文件 30 行；bump 提交 `3d53e988a`（分支 `chore/bump-0.1.32`），合并回 main 为 `2442d3194`；`ios-version-check` / `npm-version-check` / `tag-gate-check` 全过，worktree 里 `just desktop-rust-check` 与 `just ci-fast` 全绿（6889 tests run: 6889 passed, 25 skipped + secret-check）。
+  **合并门禁**：`just ci-merge 657ef6919` 计划 `ci desktop-rust-check`，实测 `CI passed` → `CI merge passed`；合流提交后的 `just ci-merge 2442d3194` 计划 `model-setup-docs-check secret-check` 亦通过。
+  **推 main**：`07f1db89c` 推 origin + github（GitHub 首次报 `cannot lock ref`，`ls-remote` 确认已落地）。GitLab main pipeline **2496** 全绿（`ci-push` / `ci-desktop` / `ci-kanban`）。
+  **DRY_RUN 预演**：mini 上 `DRY_RUN=1` 预演 dmg，首次在「校验 sidecar 自报版本」以 `0.1.32-dev+07f1db89c-dirty` 失败（未打 tag 时的预期行为）；带 `YI_AGENT_BUILD_KIND=release` 重跑 exit 0，`dist/` 产出 dmg + tar.gz + sha256，`releases/v0.1.32` 与 Generic Package 均 404 确零副作用。
+  **tag 与两端发布**：`v0.1.32` 打在 `07f1db89c`（tag 对象 `1d7247cc`），`check-tag-on-main.sh` ok，两端 sha 一致。GitLab tag pipeline **2497** 全绿（`ci-push` 536s / `ci-desktop` 105s / `ci-kanban` 21s / `release:macos-dmg` 372s），GitLab Release 5 资产全 200。GitHub run **53199813942** 四个 job 全 success（macos-release / windows-release / github-release / publish）。
+  **五端产物实测验收**：npm 五个 `@yi-agent/*` 包 `latest` 均 `0.1.32`、五个 `.tgz` 全 200（darwin-x64 tarball 比元数据晚约 2 分钟才 200）、`npm i @yi-agent/yi-agent@0.1.32` 自报 `yi-agent 0.1.32`；GitHub Release 13 资产全 `uploaded`；Homebrew formula `version "0.1.32"`，arm64 sha256 `04f40fd8…` 与实下载的 `yi-agent-aarch64-apple-darwin.tar.gz` 一致。
+  **工作区回收**：bump worktree 已合入 / 干净 / 无活跃卡片 → `git worktree remove`（9.3G）+ `git branch -d chore/bump-0.1.32`。
+
 - [x] v0.1.31 发版：bump 0.1.31 — v0.1.30（`7210b70b1`）之后到 tag commit `f93756b0b` 共 **209 个提交**（154 个非 merge，含 56 个 feat / 45 个 fix）。
   **本地 main 领先 origin/main 208 个提交**（其它会话的合并结果，behind=0、可快进）：bump 分支 `chore/bump-0.1.31` 建在本地 main（`a7bce0e9e`），bump 提交 `35ce1422a`，合并回 main 时 main 已被推进到 `27ed0d48c`，合并提交 `f93756b0b`；push 把 208 个未推提交与 bump 一并推上 origin + github（GitHub 报 `cannot lock ref` 是因为远端已是同一提交 `f93756b0b`，等价于已到）。
   **bump**：`yi-agent-rs/Cargo.toml` 0.1.30→0.1.31，`sync-ios-version.sh` 同步 5 个投影点 + `--check`，两个 lock `cargo update --workspace --offline`（19 + 3 处版本行），`git diff --stat` = 8 文件 30 行；`ios-version-check` / `npm-version-check` / `tag-gate-check` 全过，worktree 里 `just desktop-rust-check` EXIT=0。
