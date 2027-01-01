@@ -2920,7 +2920,7 @@ mod tests {
         #[cfg(unix)]
         configure_process_group_die_with_parent(&mut cmd);
         #[cfg(windows)]
-        configure_tokio_no_window(&mut cmd);
+        crate::process_group::configure_tokio_no_window(&mut cmd);
         let mut child = cmd.spawn().expect("spawn adoptable child");
         let stdout = child.stdout.take().expect("stdout piped");
         let stderr = child.stderr.take().expect("stderr piped");
@@ -3011,7 +3011,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let manager = ProcessManager::new(temp.path().to_path_buf());
         let command = if cfg!(windows) {
-            "[Console]::Out.Write('before`n'); Start-Sleep -Milliseconds 300; [Console]::Out.Write('after`n')"
+            "[Console]::Out.Write(\"before`n\"); Start-Sleep -Milliseconds 300; [Console]::Out.Write(\"after`n\")"
         } else {
             "printf 'before\\n'; sleep 0.3; printf 'after\\n'"
         };
