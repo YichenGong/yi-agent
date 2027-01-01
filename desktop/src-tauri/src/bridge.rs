@@ -225,6 +225,12 @@ struct StatusPayload {
     reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error_code: Option<String>,
+    /// 本次 ssh 实际拉起的远端二进制版本。
+    ///
+    /// 与 `remote.json` 里的目标版本（`binary_version` / 默认版本）分开：
+    /// 用户改了目标版本但还没重连时，两者会不一致，设置页据此提示「重连并切换」。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    running_version: Option<String>,
 }
 
 /// 纯构造：状态映射错了会在单测里直接暴露，而不是等前端显示错。
@@ -232,6 +238,7 @@ fn status_payload(
     state: &SlotState,
     reason: Option<String>,
     error_code: Option<String>,
+    running_version: Option<String>,
 ) -> StatusPayload {
     StatusPayload {
         state: state.as_str(),
@@ -239,6 +246,7 @@ fn status_payload(
         progress: state.progress().cloned(),
         reason,
         error_code,
+        running_version,
     }
 }
 
@@ -272,6 +280,12 @@ pub struct Sidecar {
     /// 与槽位句柄分开：句柄只回答「有没有子进程」，「进程起了但还没握手」与
     /// 「真的连上了」必须能区分。
     states: Mutex<HashMap<ProfileKey, SlotState>>,
+    /// 每个远端槽位**实际拉起**的二进制版本。
+    ///
+    /// `remote.json` 里的是「用户希望跑的版本」，这里是「这次 ssh 真的跑起来的
+    /// 版本」：改了配置但没重连时两者不同，设置页要靠这个差值给出「重连并切换」
+    /// 引导。断开 / 安装中会被清空（那时没有进程在跑）。
+    running_versions: Mutex<HashMap<ProfileKey, String>>,
     /// 每个槽位当前活跃监督循环的代数（单调递增）。
     ///
     /// `spawn` 每次为同一槽位启动新的监督循环都会递增该值并杀掉旧进程；旧循环
@@ -299,6 +313,7 @@ impl Sidecar {
             last_errors: Mutex::new(HashMap::new()),
             error_codes: Mutex::new(HashMap::new()),
             states: Mutex::new(HashMap::new()),
+            running_versions: Mutex::new(HashMap::new()),
             generations: Mutex::new(HashMap::new()),
             shutting_down: std::sync::atomic::AtomicBool::new(false),
         }
@@ -375,6 +390,27 @@ impl Sidecar {
             .and_then(|guard| guard.get(key).cloned())
     }
 
+    /// 记下某槽位这次拉起的二进制版本（`spawn_remote_once` 在起 ssh 前写入）。
+    fn set_running_version(&self, key: &ProfileKey, version: String) {
+        if let Ok(mut guard) = self.running_versions.lock() {
+            guard.insert(key.clone(), version);
+        }
+    }
+
+    /// 槽位没有进程在跑了（断开 / 安装中）：忘掉上一个运行版本。
+    fn clear_running_version(&self, key: &ProfileKey) {
+        if let Ok(mut guard) = self.running_versions.lock() {
+            guard.remove(key);
+        }
+    }
+
+    fn running_version(&self, key: &ProfileKey) -> Option<String> {
+        self.running_versions
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(key).cloned())
+    }
+
     /// 当前状态。未登记的槽位就是 `Disconnected`——没有进程，也没有安装在进行。
     fn state_of(&self, key: &ProfileKey) -> SlotState {
         self.states
@@ -419,7 +455,16 @@ impl Sidecar {
         if let Some(reason) = &reason {
             self.note_error(key, reason.clone());
         }
-        let payload = status_payload(&state, reason, error_code);
+        // 没有进程在跑的状态下不该报运行版本：断开 / 安装中一律清掉旧值，
+        // 免得设置页在已断开时仍显示「运行中 0.1.31」。
+        let running_version = match &state {
+            SlotState::Disconnected | SlotState::Installing { .. } => {
+                self.clear_running_version(key);
+                None
+            }
+            SlotState::Connecting | SlotState::Connected => self.running_version(key),
+        };
+        let payload = status_payload(&state, reason, error_code, running_version);
         emit_with_log(app, &event_name(EventKind::Status, key), payload);
     }
 }
@@ -675,13 +720,34 @@ fn append_tail(buffer: &mut String, chunk: &str) {
 enum ExitVerdict {
     /// 主机指纹未信任：立即停手，等用户点「信任此主机」。
     HostKeyUntrusted,
+    /// 远端 `yi-agent` 二进制不见了（退出码 127 / 找不到文件）：可以自愈一次。
+    BinaryMissing,
     /// 其它失败：照常退避重试，直到 5 次用尽。
     Retry,
 }
 
-fn classify_exit(stderr_tail: &str) -> ExitVerdict {
+/// stderr 是否在说「远端二进制不见了」。
+///
+/// 只认同时提到 `yi-agent` 与缺失词，避免把一般的「命令找不到」误判成缺失
+/// （`ssh: ... not found` 之类的主机名解析失败不该触发重装）。
+fn is_binary_missing_error(stderr_tail: &str) -> bool {
+    let lower = stderr_tail.to_ascii_lowercase();
+    let mentions_bin = lower.contains("yi-agent") || lower.contains(".yi-agent/bin");
+    let mentions_missing =
+        lower.contains("no such file or directory") || lower.contains("not found");
+    mentions_bin && mentions_missing
+}
+
+/// 结合子进程退出码判定「这次退出该怎么办」。
+///
+/// 优先级：主机指纹未信任 > 二进制缺失 > 重试。指纹问题必须原样报给用户，
+/// 不能被自愈吞掉；退出码 127（shell 的 command not found）单独足够定案，
+/// 因为远端命令本身就是一条 `exec yi-agent`，127 只可能来自找不到它。
+fn classify_exit_with_code(exit_code: Option<i32>, stderr_tail: &str) -> ExitVerdict {
     if is_host_key_error(stderr_tail) {
         ExitVerdict::HostKeyUntrusted
+    } else if exit_code == Some(127) || is_binary_missing_error(stderr_tail) {
+        ExitVerdict::BinaryMissing
     } else {
         ExitVerdict::Retry
     }
@@ -703,6 +769,10 @@ pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let mut consecutive_restarts: u32 = 0;
+        // 远端二进制缺失的自愈只做一次：自愈后仍然缺失（或自愈本身失败）就停手，
+        // 免得 ssh 退避重试在「二进制被人删了」这种确定性故障上空转 5 轮。
+        // 每次真的连上过都会复位（见下面的 `reached_connected` 分支）。
+        let mut self_healed_binary = false;
         loop {
             let state = app.state::<Sidecar>();
             if !state.is_current_generation(&key, my_gen) {
@@ -722,6 +792,10 @@ pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
             // 每次尝试独立记账：上一轮的原因不能解释这一轮的退出。
             let mut stderr_buf = String::new();
             let mut reached_connected = false;
+            // 这次子进程的退出码：127 = 远端 shell 找不到那条 `exec yi-agent`
+            // 命令，是「二进制被外部清掉」最硬的信号（stderr 可能被 ssh 的
+            // 诊断信息挤掉，退出码不会）。
+            let mut last_exit_code: Option<i32> = None;
             match spawn_once(&app, &key) {
                 Ok(mut rx) => {
                     // `Ok(rx)` only means `ssh` was spawned; it says nothing about
@@ -779,6 +853,7 @@ pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
                             Next::Event(Some(CommandEvent::Terminated(payload))) => {
                                 // 终止前先把缓冲里还没发的帧排空，保证不丢尾帧。
                                 flush_buffered(&app, &key, &mut batcher);
+                                last_exit_code = payload.code;
                                 // 本地槽位保留历史上的 `exited` 语义：前端靠它
                                 // 判定「宿主没了，需要重新握手」。远端槽位改由
                                 // 下面的 set_state 统一给出 `disconnected`，
@@ -829,26 +904,158 @@ pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
                         if !tail.is_empty() {
                             app.state::<Sidecar>().note_error(&key, tail.clone());
                         }
-                        if classify_exit(&tail) == ExitVerdict::HostKeyUntrusted {
-                            // 指纹没被信任时重试 5 次只是白撞同一面墙，而且每次
-                            // 都让用户多等一轮退避。立刻停手并给出可操作的码。
-                            let state = app.state::<Sidecar>();
-                            state.set_state(
-                                &app,
-                                &key,
-                                SlotState::Disconnected,
-                                Some(tail),
-                                Some("host_key_untrusted".to_string()),
-                            );
-                            state.unmark_desired(&key);
-                            eprintln!("[{}] host key not trusted; stopping retries", key.as_str());
-                            return;
+                        match classify_exit_with_code(last_exit_code, &tail) {
+                            ExitVerdict::HostKeyUntrusted => {
+                                // 指纹没被信任时重试 5 次只是白撞同一面墙，而且每次
+                                // 都让用户多等一轮退避。立刻停手并给出可操作的码。
+                                let state = app.state::<Sidecar>();
+                                state.set_state(
+                                    &app,
+                                    &key,
+                                    SlotState::Disconnected,
+                                    Some(tail),
+                                    Some("host_key_untrusted".to_string()),
+                                );
+                                state.unmark_desired(&key);
+                                eprintln!(
+                                    "[{}] host key not trusted; stopping retries",
+                                    key.as_str()
+                                );
+                                return;
+                            }
+                            ExitVerdict::BinaryMissing if !self_healed_binary => {
+                                // 远端二进制被外部清掉了（换容器、手工清理、升级中断）：
+                                // 先自己装一次再重连，不让用户看到一轮无意义的退避。
+                                self_healed_binary = true;
+                                app.state::<Sidecar>().set_state(
+                                    &app,
+                                    &key,
+                                    SlotState::Installing {
+                                        stage: "probing".to_string(),
+                                        progress: None,
+                                    },
+                                    None,
+                                    None,
+                                );
+                                let heal_handle = app.clone();
+                                let heal_key = key.clone();
+                                let heal_outcome = tauri::async_runtime::spawn_blocking(
+                                    move || -> Result<(), String> {
+                                        let home = instance_home().ok_or_else(|| {
+                                            "home directory is unavailable".to_string()
+                                        })?;
+                                        let config_path = remote_config_path();
+                                        let config = crate::remote::config::load(&config_path);
+                                        let server_id = match &heal_key {
+                                            ProfileKey::Remote(id) => id.clone(),
+                                            ProfileKey::Local => {
+                                                return Err(
+                                                    "only remote slots can self-heal".to_string()
+                                                )
+                                            }
+                                        };
+                                        let server = config
+                                            .servers
+                                            .iter()
+                                            .find(|server| server.id == server_id)
+                                            .ok_or_else(|| {
+                                                format!("unknown remote server `{server_id}`")
+                                            })?;
+                                        let version = resolve_binary_version(
+                                            server.binary_version.as_deref(),
+                                        );
+                                        let progress =
+                                            install_progress_reporter(heal_handle, heal_key);
+                                        let outcome = ensure_installed(
+                                            server, &home, &version, None, false, &progress,
+                                        );
+                                        if let Ok(Some(target)) = &outcome {
+                                            if server.remote_arch.as_deref()
+                                                != Some(target.as_str())
+                                            {
+                                                persist_remote_arch(
+                                                    &config_path,
+                                                    &server.id,
+                                                    target,
+                                                );
+                                            }
+                                        }
+                                        outcome.map(|_| ())
+                                    },
+                                )
+                                .await
+                                .map_err(|error| format!("self-heal task failed: {error}"))
+                                .and_then(|inner| inner);
+                                // 回到 async 后先核对自己是否仍是当前监督循环、用户是否
+                                // 仍然希望连着：期间用户点了「断开」就不该再拉起进程。
+                                if !app.state::<Sidecar>().is_current_generation(&key, my_gen) {
+                                    return;
+                                }
+                                if !should_respawn(&app.state::<Sidecar>(), &key) {
+                                    eprintln!(
+                                        "[{}] no longer desired; supervisor stops",
+                                        key.as_str()
+                                    );
+                                    return;
+                                }
+                                match heal_outcome {
+                                    Ok(()) => {
+                                        eprintln!(
+                                            "[{}] remote yi-agent binary reinstalled; respawning",
+                                            key.as_str()
+                                        );
+                                        // 直接重来：不计入退避次数，也不睡眠。
+                                        continue;
+                                    }
+                                    Err(reason) => {
+                                        let state = app.state::<Sidecar>();
+                                        state.set_state(
+                                            &app,
+                                            &key,
+                                            SlotState::Disconnected,
+                                            Some(reason),
+                                            Some("remote_binary_missing".to_string()),
+                                        );
+                                        state.unmark_desired(&key);
+                                        eprintln!(
+                                            "[{}] remote binary self-heal failed; stopping retries",
+                                            key.as_str()
+                                        );
+                                        return;
+                                    }
+                                }
+                            }
+                            ExitVerdict::BinaryMissing => {
+                                // 自愈过一次仍然缺失：确定性故障，别再退避重试。
+                                let reason = if tail.is_empty() {
+                                    "remote yi-agent binary is missing".to_string()
+                                } else {
+                                    tail
+                                };
+                                let state = app.state::<Sidecar>();
+                                state.set_state(
+                                    &app,
+                                    &key,
+                                    SlotState::Disconnected,
+                                    Some(reason),
+                                    Some("remote_binary_missing".to_string()),
+                                );
+                                state.unmark_desired(&key);
+                                eprintln!(
+                                    "[{}] remote yi-agent binary still missing; stopping retries",
+                                    key.as_str()
+                                );
+                                return;
+                            }
+                            ExitVerdict::Retry => {}
                         }
                     }
                     // 真的连上过才算「上一轮不是启动失败」：这样死主机连撞 5 次
                     // 就会按 spec §4.3 停手，而不是顶着「成功启动」的名义无限重试。
                     if reached_connected {
                         consecutive_restarts = 0;
+                        // 连上过就说明远端那份二进制又能用了：下一次缺失仍然值得自愈。
+                        self_healed_binary = false;
                     }
                     eprintln!("[{}] exited; restarting", key.as_str());
                 }
@@ -1492,6 +1699,81 @@ pub async fn remote_connect(
     connect_remote(gate, app, server_id, from_path, force_reinstall).await
 }
 
+/// 把 `ensure_installed` 的进度事件转成槽位状态推送。
+///
+/// `connect_remote` 与监督循环的二进制自愈跑的是同一套 `ensure_installed`：
+/// 共用这一份实现，既保证两处的节流与阶段语义一致，也免得同一条状态迁移逻辑
+/// 在文件里出现两份。
+///
+/// 调用方在起手前已经把状态设成 `probing`，节流器也以 `probing` 起手：
+/// `ensure_installed` 开头那句 `Stage("probing")` 因此被抑制，不重复 emit，
+/// 也不把已有进度抹掉。
+fn install_progress_reporter(
+    app: AppHandle,
+    key: ProfileKey,
+) -> impl Fn(crate::remote::install::InstallEvent) {
+    let current_stage = Mutex::new("probing".to_string());
+    let throttle = Mutex::new(ProgressThrottle::starting_at("probing"));
+    move |event: crate::remote::install::InstallEvent| {
+        use crate::remote::install::InstallEvent;
+        match event {
+            InstallEvent::Stage(stage) => {
+                *current_stage
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = stage.to_string();
+                // 阶段切换总是放行并重置节流窗口；同名阶段的重复事件被抑制，
+                // 免得把正在推进的 progress 抹成 None。
+                let emit = throttle
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .should_emit(stage, None);
+                if emit {
+                    app.state::<Sidecar>().set_state(
+                        &app,
+                        &key,
+                        SlotState::Installing {
+                            stage: stage.to_string(),
+                            progress: None,
+                        },
+                        None,
+                        None,
+                    );
+                }
+            }
+            InstallEvent::Progress(transfer) => {
+                let progress = InstallProgress {
+                    transferred_bytes: transfer.transferred_bytes,
+                    total_bytes: transfer.total_bytes,
+                    bytes_per_sec: transfer.bytes_per_sec,
+                    resumed: Some(transfer.resumed),
+                    mode: Some(transfer.mode.to_string()),
+                };
+                let stage = current_stage
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                let emit = throttle
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .should_emit(&stage, Some(&progress));
+                // 持锁只做判定，`set_state`（emit 到前端）在锁外执行。
+                if emit {
+                    app.state::<Sidecar>().set_state(
+                        &app,
+                        &key,
+                        SlotState::Installing {
+                            stage,
+                            progress: Some(progress),
+                        },
+                        None,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// [`remote_connect`] 的真实实现。要求 [`RemoteGateToken`]：调用方必须先过闸。
 async fn connect_remote(
     _gate: RemoteGateToken,
@@ -1531,69 +1813,7 @@ async fn connect_remote(
     let task_server = server.clone();
     let task_config = config_path.clone();
     let outcome = tauri::async_runtime::spawn_blocking(move || {
-        let current_stage = Mutex::new("probing".to_string());
-        // `connect_remote` 在 spawn_blocking 之前已经把状态设成 `probing`，节流器
-        // 也以 `probing` 起手：`ensure_installed` 开头那句 Stage("probing") 因此
-        // 被抑制，不重复 emit，也不把已有进度抹掉。
-        let throttle = Mutex::new(ProgressThrottle::starting_at("probing"));
-        let progress = |event: crate::remote::install::InstallEvent| {
-            use crate::remote::install::InstallEvent;
-            match event {
-                InstallEvent::Stage(stage) => {
-                    *current_stage
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = stage.to_string();
-                    // 阶段切换总是放行并重置节流窗口；同名阶段的重复事件被抑制，
-                    // 免得把正在推进的 progress 抹成 None。
-                    let emit = throttle
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .should_emit(stage, None);
-                    if emit {
-                        handle.state::<Sidecar>().set_state(
-                            &handle,
-                            &task_key,
-                            SlotState::Installing {
-                                stage: stage.to_string(),
-                                progress: None,
-                            },
-                            None,
-                            None,
-                        );
-                    }
-                }
-                InstallEvent::Progress(transfer) => {
-                    let progress = InstallProgress {
-                        transferred_bytes: transfer.transferred_bytes,
-                        total_bytes: transfer.total_bytes,
-                        bytes_per_sec: transfer.bytes_per_sec,
-                        resumed: Some(transfer.resumed),
-                        mode: Some(transfer.mode.to_string()),
-                    };
-                    let stage = current_stage
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .clone();
-                    let emit = throttle
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .should_emit(&stage, Some(&progress));
-                    // 持锁只做判定，`set_state`（emit 到前端）在锁外执行。
-                    if emit {
-                        handle.state::<Sidecar>().set_state(
-                            &handle,
-                            &task_key,
-                            SlotState::Installing {
-                                stage,
-                                progress: Some(progress),
-                            },
-                            None,
-                            None,
-                        );
-                    }
-                }
-            }
-        };
+        let progress = install_progress_reporter(handle, task_key);
         let outcome = ensure_installed(
             &task_server,
             &home,
@@ -1837,11 +2057,15 @@ fn ensure_installed(
     // 同主机换架构（容器重建、换了台机器）不该把用户卡在死胡同里。
     let prep_result = reconcile_prep_for_target(server.remote_arch.as_deref(), target, prep_result);
 
-    let prepared_sidecar =
-        match resolve_install_source(from, force_reinstall, probe.version_installed, prep_result)? {
-            None => return Ok(Some(target.to_string())),
-            Some(sidecar) => sidecar,
-        };
+    let prepared_sidecar = match resolve_install_source(
+        from,
+        force_reinstall,
+        probe.version_installed,
+        prep_result,
+    )? {
+        None => return Ok(Some(target.to_string())),
+        Some(sidecar) => sidecar,
+    };
 
     let local_sidecar = if from.is_none() {
         prepared_sidecar.or_else(|| local_sidecar_candidate(target, version))
@@ -1909,6 +2133,9 @@ fn remote_status_impl(_gate: RemoteGateToken, app: AppHandle) -> Result<serde_js
             entry["progress"] = serde_json::to_value(progress)
                 .map_err(|error| format!("could not serialize progress: {error}"))?;
         }
+        if let Some(version) = state.running_version(&key) {
+            entry["runningVersion"] = serde_json::Value::String(version);
+        }
         if let Some(error) = state.last_error(&key) {
             entry["lastError"] = serde_json::Value::String(error);
         }
@@ -1953,11 +2180,17 @@ pub fn remote_enabled() -> bool {
 #[tauri::command]
 pub fn remote_list() -> Result<serde_json::Value, String> {
     if !remote_enabled_now() {
-        return Ok(serde_json::json!({ "enabled": false, "servers": [] }));
+        return Ok(serde_json::json!({
+            "enabled": false,
+            "defaultBinaryVersion": crate::remote::profile::DEFAULT_BINARY_VERSION,
+            "servers": [],
+        }));
     }
     let config = crate::remote::config::load(&remote_config_path());
     Ok(serde_json::json!({
         "enabled": true,
+        // 目标版本与本机 App 版本强绑定：前端拿它当「没手工指定版本」时的期望版本。
+        "defaultBinaryVersion": crate::remote::profile::DEFAULT_BINARY_VERSION,
         "servers": config.servers,
     }))
 }
@@ -2671,6 +2904,11 @@ fn spawn_remote_once(
 
     app.state::<Sidecar>()
         .set_slot(key.clone(), Arc::new(Mutex::new(Some(child))));
+    // 这次 ssh 拉起的版本先记下：`Connecting` 起就会随状态一起推给前端，设置页
+    // 据此知道「实际运行的是哪一版」。必须在 `set_state` 之前写，否则第一个
+    // 状态帧里没有 `runningVersion`。
+    app.state::<Sidecar>()
+        .set_running_version(key, version.clone());
     // 进程起来了但还没收到任何协议帧：只能是 `Connecting`，绝不是 `Connected`。
     app.state::<Sidecar>()
         .set_state(app, key, SlotState::Connecting, None, None);
@@ -3091,6 +3329,11 @@ mod tests {
         let listed = remote_list().expect("remote_list must not error when closed");
         assert_eq!(listed["enabled"], json!(false));
         assert_eq!(listed["servers"], json!([]));
+        // 目标版本与本机 App 版本强绑定：闸门关着也要报，前端不必猜默认值。
+        assert_eq!(
+            listed["defaultBinaryVersion"],
+            json!(crate::remote::profile::DEFAULT_BINARY_VERSION)
+        );
     }
 
     #[test]
@@ -3627,6 +3870,20 @@ mod tests {
         );
     }
 
+    /// 槽位级运行版本表：每个槽位独立，清除只影响自己。
+    #[test]
+    fn running_version_is_tracked_and_cleared_per_slot() {
+        let state = Sidecar::new();
+        let a = ProfileKey::Remote("a".into());
+        let b = ProfileKey::Remote("b".into());
+        assert_eq!(state.running_version(&a), None);
+        state.set_running_version(&a, "0.1.31".to_string());
+        assert_eq!(state.running_version(&a).as_deref(), Some("0.1.31"));
+        assert_eq!(state.running_version(&b), None);
+        state.clear_running_version(&a);
+        assert_eq!(state.running_version(&a), None);
+    }
+
     // 闸门本身的真值表在 `remote::rpc` 里测（它现在是纯函数，注入两个输入
     // 就能穷举）；这里只留槽位语义。
 
@@ -3948,6 +4205,7 @@ mod tests {
                 },
                 None,
                 None,
+                None,
             );
             assert_eq!(payload.state, "installing");
             assert_eq!(payload.stage.as_deref(), Some(stage));
@@ -3957,7 +4215,7 @@ mod tests {
             SlotState::Connecting,
             SlotState::Connected,
         ] {
-            let payload = status_payload(&state, None, None);
+            let payload = status_payload(&state, None, None, None);
             assert_eq!(payload.stage, None, "{state:?} must not claim a stage");
         }
     }
@@ -3972,6 +4230,7 @@ mod tests {
             },
             Some("boom".to_string()),
             Some("host_key_untrusted".to_string()),
+            None,
         );
         let value = serde_json::to_value(&payload).unwrap();
         assert_eq!(value["state"], "installing");
@@ -3985,8 +4244,25 @@ mod tests {
     #[test]
     fn absent_optional_fields_are_omitted_from_the_payload() {
         let value =
-            serde_json::to_value(status_payload(&SlotState::Connected, None, None)).unwrap();
+            serde_json::to_value(status_payload(&SlotState::Connected, None, None, None)).unwrap();
         assert_eq!(value, serde_json::json!({"state": "connected"}));
+    }
+
+    /// `runningVersion` 是可选契约：有值才出现（camelCase），没有就整键缺席。
+    #[test]
+    fn status_payload_includes_running_version_only_when_present() {
+        let with_ver = status_payload(
+            &SlotState::Connected,
+            None,
+            None,
+            Some("0.1.31".to_string()),
+        );
+        let json = serde_json::to_value(&with_ver).unwrap();
+        assert_eq!(json["runningVersion"], "0.1.31");
+
+        let without_ver = status_payload(&SlotState::Disconnected, None, None, None);
+        let json = serde_json::to_value(&without_ver).unwrap();
+        assert!(json.get("runningVersion").is_none());
     }
 
     /// 进度字段是可选契约：None 时整键缺席，Some 时 camelCase 且数值字段齐备。
@@ -3997,6 +4273,7 @@ mod tests {
                 stage: "uploading".to_string(),
                 progress: None,
             },
+            None,
             None,
             None,
         );
@@ -4017,6 +4294,7 @@ mod tests {
                 stage: "uploading".to_string(),
                 progress: Some(progress.clone()),
             },
+            None,
             None,
             None,
         );
@@ -4374,14 +4652,51 @@ mod tests {
     #[test]
     fn a_host_key_failure_short_circuits_the_retry_loop() {
         assert_eq!(
-            classify_exit("Warning: Permanently added 'x'\nHost key verification failed."),
+            classify_exit_with_code(
+                None,
+                "Warning: Permanently added 'x'\nHost key verification failed."
+            ),
             ExitVerdict::HostKeyUntrusted
         );
         assert_eq!(
-            classify_exit("ssh: connect to host example port 22: Connection refused"),
+            classify_exit_with_code(
+                None,
+                "ssh: connect to host example port 22: Connection refused"
+            ),
             ExitVerdict::Retry
         );
-        assert_eq!(classify_exit(""), ExitVerdict::Retry);
+        assert_eq!(classify_exit_with_code(None, ""), ExitVerdict::Retry);
+    }
+
+    /// 远端二进制在运行期被外部清掉：退出码 127 或「找不到文件」都算缺失，
+    /// 但主机指纹未信任优先（它要被原样报给用户，不该被自愈吞掉）。
+    #[test]
+    fn classify_exit_with_code_prioritizes_host_key_then_binary_missing() {
+        assert_eq!(
+            classify_exit_with_code(
+                Some(127),
+                "Host key verification failed.\n/home/u/.yi-agent/bin/0.1.31/yi-agent: not found"
+            ),
+            ExitVerdict::HostKeyUntrusted
+        );
+        assert_eq!(
+            classify_exit_with_code(Some(127), ""),
+            ExitVerdict::BinaryMissing
+        );
+        assert_eq!(
+            classify_exit_with_code(
+                Some(1),
+                "bash: /home/u/.yi-agent/bin/0.1.31/yi-agent: No such file or directory"
+            ),
+            ExitVerdict::BinaryMissing
+        );
+        assert_eq!(
+            classify_exit_with_code(
+                Some(255),
+                "ssh: connect to host example port 22: Connection refused"
+            ),
+            ExitVerdict::Retry
+        );
     }
 
     /// stderr 缓冲只保留尾部：真正的原因总在最后几行。
