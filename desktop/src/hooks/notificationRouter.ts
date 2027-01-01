@@ -570,15 +570,18 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
                 store.onCallStarted(n.params.thread_id, {
                   model: n.params.model,
                   prefillEst: n.params.prefill_est,
+                  // 序号透传给 store：跨调用的迟到帧靠它来识别并丢弃。
+                  callSeq: n.params.call_seq,
                 });
                 break;
               case "thread/inference/decodeDelta":
                 // 工具参数 JSON 流：store 内部已经过 `decodeStreamFormatter`，
                 // 这里喂原文，不再重复解转义。
-                store.onDelta(n.params.thread_id, "decode", n.params.text);
+                store.onDelta(n.params.thread_id, "decode", n.params.text, n.params.call_seq);
                 break;
               case "thread/inference/completed":
                 store.onCallCompleted(n.params.thread_id, {
+                  callSeq: n.params.call_seq,
                   outputTokens: n.params.output_tokens ?? null,
                   inputTokens: n.params.input_tokens ?? null,
                   ...(n.params.prefill_tokens !== undefined

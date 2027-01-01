@@ -13568,11 +13568,23 @@ describe("App 推理速度可视化开关", () => {
     );
 
     // 解码流：工具参数 JSON 分片经解码通道进入瀑布。
-    notify("thread/inference/decodeDelta", {
-      thread_id: "t1",
-      call_seq: 1,
-      text: '{"path":"a.ts",\\n"content":"hi"\n}',
-    });
+    // 分片总量必须与结算的 300 output tokens 同量级：结算守卫会拒绝「流式估算
+    // token 远小于 output_tokens」（差额 > 2.5x）的样本，因为那种差额通常来自
+    // 不进瀑布的隐藏推理。这里按真实工具参数发 ~148 估算 token（ASCII 按 0.25
+    // token/char 计），每帧都低于单帧上限 128 token，窗口累计也低于 256 token。
+    const content = "a".repeat(560);
+    const decodeFrames = [
+      `{"path":"a.ts",\\n"content":"${content.slice(0, 160)}`,
+      content.slice(160, 400),
+      `${content.slice(400)}"\n}`,
+    ];
+    for (const text of decodeFrames) {
+      notify("thread/inference/decodeDelta", {
+        thread_id: "t1",
+        call_seq: 1,
+        text,
+      });
+    }
 
     // 结算：300 tokens / 1.5s = 200 tok/s，面板与状态栏徽章同源。
     notify("thread/inference/completed", {
