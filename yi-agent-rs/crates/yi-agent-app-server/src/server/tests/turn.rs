@@ -2636,6 +2636,10 @@ async fn resume_flags_a_crashed_partial_turn_as_interrupted() {
         "the crash-recovery marker must be interrupted: {completed}"
     );
     assert!(
+        completed["params"].get("completed_at").is_none(),
+        "crash-recovery marker must not fabricate completed_at (would trigger false unread): {completed}"
+    );
+    assert!(
         completed["params"]["error"]
             .as_str()
             .is_some_and(|e| !e.is_empty()),

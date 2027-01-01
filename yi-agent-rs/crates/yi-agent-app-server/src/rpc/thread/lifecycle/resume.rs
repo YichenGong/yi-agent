@@ -705,9 +705,9 @@ async fn replay_history(
                 // 崩溃不是一次「安静的中断」：必须把原因显式带给客户端，
                 // 否则用户只看到一个没有原因的中断标记。
                 error: Some("Turn interrupted: server restarted before completion".to_string()),
-                // 崩溃那轮从未走到收尾，meta 里没有它的完成时间；
-                // 回放这一刻即客户端「得知它结束」的时刻。
-                completed_at: Some(crate::thread_store::now_millis()),
+                // 崩溃那轮从未走到收尾，meta 里没有它的完成时间；不伪造
+                // `completed_at`，避免客户端把崩溃回放误计为未读完成。
+                completed_at: None,
                 // 崩溃那轮没有可信的计时：不伪造 started_at / duration_ms。
                 started_at: None,
                 duration_ms: None,
