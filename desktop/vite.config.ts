@@ -1,13 +1,14 @@
 import { defineConfig } from "vite";
 import { configDefaults } from "vitest/config";
 import react from "@vitejs/plugin-react";
+import { katexWoff2OnlyPlugin } from "./scripts/vite-katex-woff2-only";
 // @ts-expect-error type error without @types/node package
 import process from "node:process";
 const host = process.env.TAURI_DEV_HOST;
 
 // https://vite.dev/config/
 export default defineConfig(() => ({
-  plugins: [react()],
+  plugins: [react(), katexWoff2OnlyPlugin()],
 
   // 两个 HTML 入口：`index.html` 是主窗口，`island.html` 是灵动岛浮窗。
   // 不显式列出的话 Vite 只认 index.html，浮窗加载会 404。
