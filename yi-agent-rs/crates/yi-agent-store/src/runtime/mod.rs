@@ -291,6 +291,13 @@ pub struct RuntimeCoordinator {
     /// resident admission path already holds when it asks).
     static_resident_capacity: u16,
     draining: AtomicBool,
+    /// Whether a resident slot may have been released since the last wake pass.
+    ///
+    /// `release_resident_lease` runs on lock-holding and recursive paths (it is
+    /// called from `start_worker`'s own error handling), so it can only raise
+    /// this flag. `maybe_wake_queued_residents` drains it at a safe async
+    /// checkpoint, outside every state lock.
+    resident_wake_needed: AtomicBool,
     /// Stop proofs taken off worker handles, kept after the supervisor drops the
     /// handle on a terminal transition.
     ///
@@ -533,6 +540,13 @@ impl RuntimeCoordinator {
         if let Some(admissions) = self.provider_turn_admissions.as_ref() {
             admissions.cancel_task(task);
         }
+        // A freed resident slot is the only thing a queued resident waits for, so
+        // every release raises the wake-up flag. This function is called from
+        // lock-holding and recursive paths (including `start_worker`'s own error
+        // handling and the parent-terminal cascade), so it must never start a
+        // worker itself: `maybe_wake_queued_residents` drains the flag at a safe
+        // async checkpoint, outside every state lock.
+        self.resident_wake_needed.store(true, Ordering::Release);
     }
 
     /// Persists every parent-terminal cascade victim in one repository
@@ -805,6 +819,7 @@ impl RuntimeCoordinator {
             live_admission,
             static_resident_capacity: resident_capacity,
             draining: AtomicBool::new(false),
+            resident_wake_needed: AtomicBool::new(false),
             pending_stops: Mutex::new(HashMap::new()),
             stop_sequence: AtomicU64::new(0),
         })
@@ -923,19 +938,24 @@ impl RuntimeCoordinator {
 
     /// Retries admission for resident children that are queued for capacity.
     ///
-    /// A raised limit must reach the *original* queue: the contract is "wake the
+    /// A released slot must reach the *original* queue: the contract is "wake the
     /// tasks already waiting, do not wait for a new user message". Every
     /// candidate here was refused at spawn time and is durable as `queued`, so
     /// this only re-runs the same admission path — it invents no client request
     /// and touches no remote-interaction timestamp.
     ///
+    /// Candidates are tried in global FIFO order by `(created_at, task_id)`. The
+    /// ordering has to be explicit: `resident_waiting` is a set and the
+    /// supervisors are a hash map, so walking them would hand the freed slot to
+    /// whichever task the hash order surfaced first, while the actual grant is
+    /// global (`resident:global`) and goes to the first candidate that asks. A
+    /// task that has been waiting since before its sibling must therefore be the
+    /// one that gets the first chance at the slot.
+    ///
     /// Failures are counted, not propagated: one task whose workspace cannot be
     /// provisioned must not strand the rest of the queue.
     pub async fn wake_queued_residents(&self) -> usize {
-        if self.live_admission.is_none() {
-            return 0;
-        }
-        let waiting: std::collections::HashSet<TaskId> = lock_unpoisoned(&self.resident_waiting)
+        let waiting: HashSet<TaskId> = lock_unpoisoned(&self.resident_waiting)
             .iter()
             .cloned()
             .collect();
@@ -951,44 +971,87 @@ impl RuntimeCoordinator {
                 .map(|(session, handle)| (session.clone(), Arc::clone(handle)))
                 .collect();
 
-        let mut admitted = 0;
+        // A queued id belongs to exactly one supervisor, so each candidate is
+        // collected with the session that owns it while that supervisor is
+        // locked, and the lock is released before the admission path takes it
+        // again. `has_worker` keeps a task another pass already started out of
+        // the list: `start_worker` would report "already owns a worker" and be
+        // counted as a failure.
+        let mut candidates: Vec<(DateTime<Utc>, TaskId, RootSessionId)> = Vec::new();
         for (session, handle) in supervisors {
-            // A queued id belongs to exactly one supervisor. Look it up under a
-            // short lock, then release it before the admission path takes the
-            // same lock again.
-            let queued: Vec<TaskId> = {
-                let supervisor = handle.lock().await;
-                waiting
-                    .iter()
-                    .filter(|task| supervisor.task(task).is_some() && !supervisor.has_worker(task))
-                    .cloned()
-                    .collect()
-            };
-            for task in queued {
-                // Skip tasks another pass already admitted while we walked the
-                // map; `start_worker` would otherwise report "already owns a
-                // worker" and be counted as a failure.
-                let still_waiting = lock_unpoisoned(&self.resident_waiting).contains(&task);
-                if !still_waiting {
+            let supervisor = handle.lock().await;
+            for task in &waiting {
+                if supervisor.has_worker(task) {
                     continue;
                 }
-                match self.start_worker(&session, &task).await {
-                    Ok(()) => admitted += 1,
-                    Err(RuntimeCoordinatorError::ResidentCapacityExhausted) => {
-                        // Still full: leave it queued and stop scanning this
-                        // session rather than retrying the same refusal.
-                        break;
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            error = %error,
-                            "could not admit a queued resident child after a capacity change"
-                        );
-                    }
+                if let Some(queued) = supervisor.task(task) {
+                    candidates.push((queued.created_at, task.clone(), session.clone()));
+                }
+            }
+        }
+        // Global FIFO. The task id breaks a same-instant tie so the order is
+        // deterministic rather than iteration-dependent.
+        candidates.sort_by(|(left_at, left_task, _), (right_at, right_task, _)| {
+            left_at
+                .cmp(right_at)
+                .then_with(|| left_task.as_uuid().cmp(&right_task.as_uuid()))
+        });
+
+        let mut admitted = 0;
+        for (_, task, session) in candidates {
+            // A candidate another pass admitted while we walked the map is no
+            // longer waiting; skip it rather than reporting its refusal.
+            let still_waiting = lock_unpoisoned(&self.resident_waiting).contains(&task);
+            if !still_waiting {
+                continue;
+            }
+            match self.start_worker(&session, &task).await {
+                Ok(()) => admitted += 1,
+                Err(RuntimeCoordinatorError::ResidentCapacityExhausted) => {
+                    // Still full: leave the rest queued. One refusal for capacity
+                    // speaks for every candidate, so stop instead of retrying the
+                    // same refusal down the queue.
+                    //
+                    // The scheduler selects the grantee by root/parent fairness,
+                    // so a permit can be retained for a *different* waiting child
+                    // (see `fair_resident_grant_is_retained_for_the_selected_queued_child`);
+                    // that child has already left `resident_waiting` and is started
+                    // by whoever calls `start_worker` for it. Chasing it from here
+                    // would be a second admission policy, not this pass's job.
+                    break;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "could not admit a queued resident child after a capacity change"
+                    );
                 }
             }
         }
         admitted
+    }
+
+    /// Drains the resident wake-up flag and admits whatever the queue now allows.
+    ///
+    /// `release_resident_lease` can only raise the flag — it is reached from
+    /// lock-holding and recursive paths — so every caller that is at a safe async
+    /// point calls this instead of `wake_queued_residents` directly: an unset flag
+    /// means nobody has freed a slot since the last pass, and the pass is skipped
+    /// entirely.
+    ///
+    /// Draining suppresses the wake-up, so the queue stays parked for the process
+    /// that restarts it. The plan named a second `shutting_down` flag for this;
+    /// `draining` is that same barrier — set by `begin_draining` before any worker
+    /// is cancelled or asked to checkpoint, and never reopened for this process —
+    /// and a duplicate flag would be one guard in two places that can disagree.
+    pub async fn maybe_wake_queued_residents(&self) -> usize {
+        if self.draining.load(Ordering::Acquire) {
+            return 0;
+        }
+        if !self.resident_wake_needed.swap(false, Ordering::AcqRel) {
+            return 0;
+        }
+        self.wake_queued_residents().await
     }
 }
 

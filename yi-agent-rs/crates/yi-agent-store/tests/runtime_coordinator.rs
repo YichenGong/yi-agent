@@ -1853,7 +1853,7 @@ async fn releasing_a_resident_lease_admits_a_queued_child() {
     }
     // Admitting each child as it spawns keeps the store's separate queued-task
     // gate out of the way, so this test only exercises the resident capacity.
-    let (queued_session, queued_child) = {
+    let (_queued_session, queued_child) = {
         let session = coordinator.create_session().unwrap();
         let root = coordinator.root_task_id(&session).unwrap();
         let child = coordinator.spawn_child(&session, &root).await.unwrap();
@@ -1861,24 +1861,22 @@ async fn releasing_a_resident_lease_admits_a_queued_child() {
     };
     assert!(
         coordinator
-            .start_worker(&queued_session, &queued_child)
+            .start_worker(&_queued_session, &queued_child)
             .await
             .is_err()
     );
 
     // Freeing one resident slot must release its capacity so the queued child
-    // becomes admissible. This pins the `release_resident_lease` bookkeeping
-    // that the lock-order fix narrowed without changing its observable effect.
+    // becomes admissible. The release raises the wake-up flag and `cancel_task`
+    // drains it, so the waiting child takes the slot on the spot: the admission
+    // is observable as its own durable state, with no explicit start call (asking
+    // again would now report "task already owns a worker").
     let (victim_session, victim_child) = &children[0];
     coordinator
         .cancel_task(victim_session, victim_child, false)
         .await
         .unwrap();
 
-    coordinator
-        .start_worker(&queued_session, &queued_child)
-        .await
-        .unwrap();
     assert_eq!(coordinator.task_state(&queued_child).unwrap(), "running");
 }
 
@@ -1899,7 +1897,7 @@ async fn fair_resident_grant_is_retained_for_the_selected_queued_child() {
     }
     // Admitting each child as it spawns keeps the store's separate queued-task
     // gate out of the way, so this test only exercises the resident capacity.
-    let (waiting_session, waiting_child) = {
+    let (_waiting_session, waiting_child) = {
         let session = coordinator.create_session().unwrap();
         let root = coordinator.root_task_id(&session).unwrap();
         let child = coordinator.spawn_child(&session, &root).await.unwrap();
@@ -1907,7 +1905,7 @@ async fn fair_resident_grant_is_retained_for_the_selected_queued_child() {
     };
     assert!(
         coordinator
-            .start_worker(&waiting_session, &waiting_child)
+            .start_worker(&_waiting_session, &waiting_child)
             .await
             .is_err()
     );
@@ -1917,6 +1915,13 @@ async fn fair_resident_grant_is_retained_for_the_selected_queued_child() {
         .cancel_task(released_session, released_child, false)
         .await
         .unwrap();
+    // The freed permit is retained for the child that was already waiting, and
+    // the release wakes that queue immediately -- earlier than any later arrival
+    // can ask. The round-robin selection itself is pinned by `yi-agent-core`'s
+    // scheduler tests (`roots_take_turns_when_contending_for_a_permit`,
+    // `same_parent_requests_preserve_fifo_sequence_order`); what this asserts is
+    // the end-to-end outcome: a later arrival cannot steal the freed slot.
+    assert_eq!(coordinator.task_state(&waiting_child).unwrap(), "running");
     let later_session = coordinator.create_session().unwrap();
     let later_root = coordinator.root_task_id(&later_session).unwrap();
     let later_child = coordinator
@@ -1930,12 +1935,173 @@ async fn fair_resident_grant_is_retained_for_the_selected_queued_child() {
             .await
             .is_err()
     );
-    coordinator
-        .start_worker(&waiting_session, &waiting_child)
-        .await
-        .unwrap();
     assert_eq!(coordinator.task_state(&waiting_child).unwrap(), "running");
     assert_eq!(coordinator.task_state(&later_child).unwrap(), "queued");
+}
+
+/// One resident slot and no live admission source.
+///
+/// This is the shape a released slot used to leave behind: nothing but a
+/// settings save could re-run admission, so a queued resident stayed parked
+/// until the operator touched a limit.
+struct SingleResidentSlotFactory;
+
+impl AgentWorkerFactory for SingleResidentSlotFactory {
+    fn recovery_context(&self) -> WorkerRecoveryContext {
+        common::recovery_context()
+    }
+
+    fn max_resident_subagents(&self) -> u16 {
+        1
+    }
+
+    fn start(&self, request: WorkerStart) -> BoxFuture<'static, Result<WorkerHandle, WorkerError>> {
+        Box::pin(async move { Ok(joined_handle(request.cancellation)) })
+    }
+}
+
+/// Seeds one running resident child and two queued ones in the same
+/// conversation, in creation order, and returns `(session, running, older,
+/// younger)`. The single resident slot is held by `running`.
+async fn single_slot_with_two_queued(
+    coordinator: &RuntimeCoordinator,
+) -> (RootSessionId, TaskId, TaskId, TaskId) {
+    let session = coordinator.create_session().unwrap();
+    let root = coordinator.root_task_id(&session).unwrap();
+
+    let running = coordinator.spawn_child(&session, &root).await.unwrap();
+    coordinator.start_worker(&session, &running).await.unwrap();
+
+    // Both later children are refused the single slot and stay durable as
+    // `queued` -- the state Task 1 exempted from the idle/wall watchdog clocks.
+    let older = coordinator.spawn_child(&session, &root).await.unwrap();
+    assert!(
+        coordinator.start_worker(&session, &older).await.is_err(),
+        "the only resident slot is already held"
+    );
+    let younger = coordinator.spawn_child(&session, &root).await.unwrap();
+    assert!(
+        coordinator.start_worker(&session, &younger).await.is_err(),
+        "the only resident slot is already held"
+    );
+    (session, running, older, younger)
+}
+
+/// Reads the durable `attempts.started_at` of a task's active attempt through
+/// the watchdog snapshot the store publishes.
+fn durable_attempt_started_at(database: &Path, task: &TaskId) -> DateTime<Utc> {
+    let attempt: AttemptId = Connection::open(database)
+        .unwrap()
+        .query_row(
+            "SELECT active_attempt_id FROM tasks WHERE id = ?1",
+            [task.to_string()],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+        .parse()
+        .unwrap();
+    RuntimeRepository::open(database)
+        .unwrap()
+        .attempt_watchdog_snapshot(&attempt)
+        .unwrap()
+        .expect("a spawned attempt has a watchdog snapshot")
+        .observation
+        .attempt_started_at
+}
+
+/// A released resident slot must wake the oldest queued resident immediately,
+/// in FIFO order, with no live admission source wired.
+///
+/// The wake-up rides on the slot release itself (`cancel_task`), so no settings
+/// save and no new user message are involved. Ordering is global FIFO by
+/// `(created_at, task_id)`, not the order in which the coordinator happens to
+/// walk its hash maps.
+#[tokio::test]
+async fn queued_resident_wakes_immediately_in_fifo_order_without_live_admission() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let coordinator =
+        RuntimeCoordinator::open(&database, Arc::new(SingleResidentSlotFactory)).unwrap();
+    assert!(
+        coordinator.live_admission_wakeup().is_none(),
+        "this test runs on static capacity: no live admission source is wired"
+    );
+    let (session, running, older, younger) = single_slot_with_two_queued(&coordinator).await;
+    assert_eq!(coordinator.task_state(&running).unwrap(), "running");
+    assert_eq!(coordinator.task_state(&older).unwrap(), "queued");
+    assert_eq!(coordinator.task_state(&younger).unwrap(), "queued");
+
+    let released_at = Utc::now();
+    coordinator
+        .cancel_task(&session, &running, false)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        coordinator.task_state(&older).unwrap(),
+        "running",
+        "the released slot must go to the oldest queued resident right away"
+    );
+    assert_eq!(
+        coordinator.task_state(&younger).unwrap(),
+        "queued",
+        "one freed slot admits exactly one queued resident"
+    );
+    assert_eq!(
+        coordinator.maybe_wake_queued_residents().await,
+        0,
+        "the release's wake-up was already drained by cancel_task, so nothing is left dirty"
+    );
+
+    // The winner's clock starts when it is dequeued, not when it was spawned:
+    // Task 1 re-bases `attempts.started_at` on the queued -> running transition,
+    // so the wall clock charges the work rather than the wait.
+    let started_at = durable_attempt_started_at(&database, &older);
+    assert!(
+        started_at >= released_at,
+        "the dequeued attempt must start at or after the slot was released \
+         (started_at = {started_at}, released_at = {released_at})"
+    );
+}
+
+/// Once the runtime is draining, a freed resident slot must not wake the queue.
+///
+/// `begin_draining` is the shutdown barrier: it is set before any worker is
+/// cancelled or asked to checkpoint, and this daemon process never reopens it.
+/// The guard in `maybe_wake_queued_residents` is defence in depth here --
+/// `ensure_admitting` refuses every start while draining, so the child would be
+/// left queued either way; what this pins is that the queue survives shutdown
+/// parked for the next process. The guard itself is pinned by the unit test
+/// `draining_leaves_the_resident_wakeup_flag_untouched`.
+#[tokio::test]
+async fn shutdown_suppresses_queued_resident_wakeup() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let coordinator =
+        RuntimeCoordinator::open(&database, Arc::new(SingleResidentSlotFactory)).unwrap();
+    let (session, running, older, _younger) = single_slot_with_two_queued(&coordinator).await;
+
+    coordinator.begin_draining().await.unwrap();
+    coordinator
+        .cancel_task(&session, &running, false)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        coordinator.task_state(&older).unwrap(),
+        "queued",
+        "a draining runtime must leave the queue parked for the next process"
+    );
+    assert_eq!(
+        coordinator.maybe_wake_queued_residents().await,
+        0,
+        "a draining runtime must not run the wake pass at all"
+    );
+    assert_eq!(
+        coordinator.task_state(&older).unwrap(),
+        "queued",
+        "repeated wake attempts must not admit anything once draining started"
+    );
 }
 
 #[tokio::test]

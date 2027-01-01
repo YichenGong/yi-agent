@@ -302,6 +302,18 @@ impl Daemon {
                         "daemon worker reconciliation failed; retrying next tick"
                     );
                 }
+                // A worker that just went terminal released its resident slot in
+                // the reconcile above, which can only raise a flag (it runs on
+                // lock-holding paths). Drain it here -- no lock held, no settings
+                // save needed -- so the oldest queued resident takes the slot on
+                // this tick rather than on the next capacity change.
+                let admitted = runtime.block_on(coordinator.maybe_wake_queued_residents());
+                if admitted > 0 {
+                    tracing::info!(
+                        admitted,
+                        "admitted queued resident children after a worker released its slot"
+                    );
+                }
                 // A stop that landed while reconciliation ran must not be
                 // followed by the minute maintenance: schedule evaluation and
                 // watchdog termination can take far longer than the caller's
@@ -464,6 +476,16 @@ impl Daemon {
                 error = %error,
                 "watchdog evaluation failed; over-budget attempts survive until the next tick"
             ),
+        }
+        // Watchdog terminations release resident slots, and the release only
+        // raises a flag. Drain it on the same tick so a queued resident does not
+        // wait a whole minute for the slot a watchdog just freed.
+        let admitted = runtime.block_on(coordinator.maybe_wake_queued_residents());
+        if admitted > 0 {
+            tracing::info!(
+                admitted,
+                "admitted queued resident children after the watchdog released a slot"
+            );
         }
         // Trace retention is cleanup, not work: a failure here must never wedge
         // the accept loop, but a wedged database must be visible rather than silent.

@@ -131,6 +131,10 @@ impl RuntimeCoordinator {
                 ),
             }
         }
+        // Every terminal verdict above released its resident slot, which only
+        // raised the wake-up flag. Drain it now that no supervisor lock is held:
+        // a watchdog kill is the other way a queued resident's slot frees up.
+        self.maybe_wake_queued_residents().await;
         Ok(terminal_count)
     }
 

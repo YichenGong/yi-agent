@@ -82,6 +82,14 @@ impl RuntimeCoordinator {
                 .await;
             self.release_confirmed_stops();
         }
+        // The wake pass below locks every supervisor, and this session's own
+        // guard is a non-reentrant async mutex, so it has to go first. Nothing
+        // after this point reads the supervisor.
+        drop(supervisor);
+        // Every confirmed release above raised the resident wake-up flag; drain
+        // it here, where no state lock is held, so the freed slot reaches the
+        // queue now instead of on the next capacity save.
+        self.maybe_wake_queued_residents().await;
         Ok(())
     }
 
