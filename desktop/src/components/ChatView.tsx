@@ -141,6 +141,7 @@ const ChatItem = memo(
     call,
     onLoadFullItem,
     onOpenThread,
+    environmentLabelOf,
     query,
     index = -1,
     region = "history",
@@ -159,7 +160,8 @@ const ChatItem = memo(
     /** 展开被截断的 toolCall 时取全文；无会话/桌面端为 `undefined`。 */
     onLoadFullItem?: (itemId: string) => Promise<void>;
     /** 点击跨会话来信气泡的来源徽标时跳转到对应会话。 */
-    onOpenThread?: (threadId: string) => void;
+    onOpenThread?: (threadId: string, environment?: string) => void;
+    environmentLabelOf?: (env: string) => string;
     /** 搜索关键词。空串表示未在搜索，不产生任何 mark。 */
     query: string;
     /**
@@ -267,6 +269,7 @@ const ChatItem = memo(
               call={call}
               query={query}
               onOpenThread={onOpenThread}
+              environmentLabelOf={environmentLabelOf}
               renderImage={(path) => (
                 <BubbleImage path={path} threadId={threadId} call={call} />
               )}
@@ -369,6 +372,7 @@ const ChatItem = memo(
     prev.onLoadFullItem === next.onLoadFullItem &&
     // 跨会话来信跳转回调（宿主 `useCallback`，稳定引用）。
     prev.onOpenThread === next.onOpenThread &&
+    prev.environmentLabelOf === next.environmentLabelOf &&
     // 重试回调与它的禁用位：禁用位会在压缩开始/结束、turn 起止时翻转，不比较就
     // 会让失败卡上的「重试」按钮停在旧的可点/不可点状态。
     prev.onRetryCompact === next.onRetryCompact &&
@@ -414,6 +418,7 @@ function LiveTail({
   call,
   onLoadFullItem,
   onOpenThread,
+  environmentLabelOf,
   query,
   onRetryCompact,
   compactRetryDisabled,
@@ -427,7 +432,8 @@ function LiveTail({
   threadId: string | null;
   call: ImageReadCall;
   onLoadFullItem?: (itemId: string) => Promise<void>;
-  onOpenThread?: (threadId: string) => void;
+  onOpenThread?: (threadId: string, environment?: string) => void;
+  environmentLabelOf?: (env: string) => string;
   query: string;
   onRetryCompact?: (noticeId: string) => void;
   compactRetryDisabled?: boolean;
@@ -447,6 +453,7 @@ function LiveTail({
       call={call}
       onLoadFullItem={onLoadFullItem}
       onOpenThread={onOpenThread}
+      environmentLabelOf={environmentLabelOf}
       query={query}
       index={index}
       region="tail"
@@ -497,6 +504,7 @@ const HistoryWindow = memo(
     call,
     onLoadFullItem,
     onOpenThread,
+    environmentLabelOf,
     query,
     onRetryCompact,
     compactRetryDisabled,
@@ -513,7 +521,8 @@ const HistoryWindow = memo(
     threadId: string | null;
     call: ImageReadCall;
     onLoadFullItem?: (itemId: string) => Promise<void>;
-    onOpenThread?: (threadId: string) => void;
+    onOpenThread?: (threadId: string, environment?: string) => void;
+    environmentLabelOf?: (env: string) => string;
     /**
      * Not read by the component body — it exists so the memo comparator below
      * can see the bump and re-render this subtree in place. It is a prop rather
@@ -548,6 +557,7 @@ const HistoryWindow = memo(
           call={call}
           onLoadFullItem={onLoadFullItem}
           onOpenThread={onOpenThread}
+          environmentLabelOf={environmentLabelOf}
           query={query}
           index={i}
           region="history"
@@ -575,6 +585,7 @@ const HistoryWindow = memo(
     prev.call === next.call &&
     prev.onLoadFullItem === next.onLoadFullItem &&
     prev.onOpenThread === next.onOpenThread &&
+    prev.environmentLabelOf === next.environmentLabelOf &&
     prev.query === next.query &&
     prev.onRetryCompact === next.onRetryCompact &&
     prev.compactRetryDisabled === next.compactRetryDisabled &&
@@ -611,6 +622,7 @@ function GroupedHistoryWindow({
   call,
   onLoadFullItem,
   onOpenThread,
+  environmentLabelOf,
   query,
   onRetryCompact,
   compactRetryDisabled,
@@ -629,7 +641,8 @@ function GroupedHistoryWindow({
   threadId: string | null;
   call: ImageReadCall;
   onLoadFullItem?: (itemId: string) => Promise<void>;
-  onOpenThread?: (threadId: string) => void;
+  onOpenThread?: (threadId: string, environment?: string) => void;
+  environmentLabelOf?: (env: string) => string;
   query: string;
   onRetryCompact?: (noticeId: string) => void;
   compactRetryDisabled?: boolean;
@@ -665,6 +678,7 @@ function GroupedHistoryWindow({
           call={call}
           onLoadFullItem={onLoadFullItem}
           onOpenThread={onOpenThread}
+          environmentLabelOf={environmentLabelOf}
           query={query}
           onRetryCompact={onRetryCompact}
           compactRetryDisabled={compactRetryDisabled}
@@ -683,6 +697,7 @@ function GroupedHistoryWindow({
         call={call}
         onLoadFullItem={onLoadFullItem}
         onOpenThread={onOpenThread}
+        environmentLabelOf={environmentLabelOf}
         query={query}
         index={pos}
         region="history"
@@ -804,6 +819,7 @@ export function ChatView({
   call,
   onLoadFullItem,
   onOpenThread,
+  environmentLabelOf,
   structuralVersion = 0,
   textVersion = 0,
   query = "",
@@ -856,8 +872,12 @@ export function ChatView({
    * 不传——桌面端从不发 `compactToolCalls`，条目不会带 `truncated`。
    */
   onLoadFullItem?: (itemId: string) => Promise<void>;
-  /** 点击跨会话来信气泡的来源徽标时跳转到对应会话（宿主用 `selectThread`）。 */
-  onOpenThread?: (threadId: string) => void;
+  /**
+   * 点击跨会话来信气泡的来源徽标时跳转到对应会话（宿主用 `selectThread`）；
+   * 跨端来信带上来源环境，宿主据此先切槽位再选会话（spec §5.2）。
+   */
+  onOpenThread?: (threadId: string, environment?: string) => void;
+  environmentLabelOf?: (env: string) => string;
   /**
    * Bumped by `Session` when the transcript's *structure* changes (a slot is
    * replaced, an item inserted or removed). Passed into the frozen prefix as a
@@ -2579,6 +2599,7 @@ export function ChatView({
               call={effectiveCall}
               onLoadFullItem={onLoadFullItem}
               onOpenThread={onOpenThread}
+              environmentLabelOf={environmentLabelOf}
               query={query}
               onRetryCompact={onRetryCompact}
               compactRetryDisabled={compactRetryDisabled}
@@ -2598,6 +2619,7 @@ export function ChatView({
                 call={effectiveCall}
                 onLoadFullItem={onLoadFullItem}
                 onOpenThread={onOpenThread}
+                environmentLabelOf={environmentLabelOf}
                 query={query}
                 onRetryCompact={onRetryCompact}
                 compactRetryDisabled={compactRetryDisabled}
@@ -2613,6 +2635,7 @@ export function ChatView({
                   call={effectiveCall}
                   onLoadFullItem={onLoadFullItem}
                   onOpenThread={onOpenThread}
+                  environmentLabelOf={environmentLabelOf}
                   query={query}
                   onRetryCompact={onRetryCompact}
                   compactRetryDisabled={compactRetryDisabled}

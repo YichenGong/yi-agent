@@ -3363,7 +3363,7 @@ describe("ChatView incoming session messages", () => {
     expect(bubble.textContent).not.toContain("[来自会话");
 
     fireEvent.click(screen.getByTestId("incoming-session-jump"));
-    expect(onOpenThread).toHaveBeenCalledWith("thread-src");
+    expect(onOpenThread).toHaveBeenCalledWith("thread-src", undefined);
 
     // 普通用户消息仍按普通气泡渲染（不套 incoming-session 外壳）。
     expect(screen.getByText("好的，我马上看")).toBeTruthy();
@@ -3399,7 +3399,28 @@ describe("ChatView incoming session messages", () => {
       />,
     );
     fireEvent.click(screen.getByTestId("incoming-session-jump"));
-    expect(onOpenThread).toHaveBeenCalledWith("t-9");
+    expect(onOpenThread).toHaveBeenCalledWith("t-9", undefined);
+  });
+
+  it("forwards the source environment and renders its label for cross-environment messages", () => {
+    const onOpenThread = vi.fn();
+    render(
+      <ChatView
+        items={[
+          {
+            type: "userMessage",
+            id: "u-peer-env",
+            text: "[来自会话 srv-gpu:t-42 | 训练任务 @ trainer] loss 降了",
+          },
+        ]}
+        onOpenThread={onOpenThread}
+        environmentLabelOf={(env) => (env === "srv-gpu" ? "GPU 机器" : env)}
+      />,
+    );
+
+    expect(screen.getByTestId("incoming-session-environment").textContent).toBe("GPU 机器");
+    fireEvent.click(screen.getByTestId("incoming-session-jump"));
+    expect(onOpenThread).toHaveBeenCalledWith("t-42", "srv-gpu");
   });
 });
 

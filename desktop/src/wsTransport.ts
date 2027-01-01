@@ -1,6 +1,5 @@
 import { ConnectionError } from "./lib/connectionError";
-import type { ApprovalRequest } from "./lib/protocol";
-import type { Transport } from "./lib/rpc";
+import type { ReverseRequestFrame, Transport } from "./lib/rpc";
 
 /** Minimal shape of the browser `WebSocket` this transport relies on. */
 export type WebSocketFactory = (url: string) => WebSocket;
@@ -65,7 +64,7 @@ async function decodeBinaryFrame(data: ArrayBuffer | Blob): Promise<string> {
  */
 function createFrameRouter() {
   const messageHandlers = new Set<(message: unknown) => void>();
-  const requestHandlers = new Set<(request: ApprovalRequest) => void>();
+  const requestHandlers = new Set<(request: ReverseRequestFrame) => void>();
   const statusHandlers = new Set<(status: { state: string; code?: number | null }) => void>();
 
   /** Classify one already-decoded JSON text frame and fan it out. */
@@ -79,7 +78,7 @@ function createFrameRouter() {
     if (typeof v !== "object" || v === null) return;
     const frame = v as { id?: unknown; method?: string };
     if (frame.method !== undefined && frame.id !== undefined) {
-      for (const h of requestHandlers) h(v as ApprovalRequest);
+      for (const h of requestHandlers) h(v as ReverseRequestFrame);
     } else {
       for (const h of messageHandlers) h(v);
     }
@@ -167,7 +166,7 @@ function createFrameRouter() {
  *
  * Frames are classified the way `RpcClient` expects:
  * - `{id, result|error}` (no `method`) → a response → `onMessage`;
- * - `{method, id}` → a reverse request (tool approval) → `onRequest`;
+ * - `{method, id}` → a reverse request (tool approval or a `peer/*` frame) → `onRequest`;
  * - `{method}` (no `id`) → a notification → `onMessage`.
  */
 export function wsTransport(

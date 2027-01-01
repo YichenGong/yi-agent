@@ -21,12 +21,31 @@ function isNotInitialized(error: unknown): boolean {
  */
 export type RequestFn = (method: string, params: unknown) => Promise<unknown>;
 
+/**
+ * One server→client reverse request frame (`method` + `id`): the client must
+ * answer it with `respond`/`respondRaw`.
+ *
+ * Historically the only such frame was the tool-approval request, so the whole
+ * path was typed as `ApprovalRequest`. The desktop now acts as a JSON-RPC relay
+ * hub between environments (spec §6.1), so `peer/*` frames travel the same
+ * path; the transport stays generic and `RpcClient` routes by `method`.
+ */
+export interface ReverseRequestFrame {
+  id: string;
+  method: string;
+  params?: unknown;
+}
+
+/** The only reverse request the approval UI is allowed to see. */
+const APPROVAL_METHOD = "item/toolCall/requestApproval";
+
 /** Abstracts the Tauri IPC boundary so the client is unit-testable. */
 export interface Transport {
   send(message: { id: number; method: string; params: unknown }): Promise<void>;
-  respond(id: string, result: Decision): Promise<void>;
+  /** Answer a reverse request. `result` is arbitrary JSON (a `Decision`, or a peer payload). */
+  respond(id: string, result: unknown): Promise<void>;
   onMessage(cb: (message: unknown) => void): () => void;
-  onRequest(cb: (request: ApprovalRequest) => void): () => void;
+  onRequest(cb: (request: ReverseRequestFrame) => void): () => void;
   onStatus(cb: (status: { state: string; code?: number | null }) => void): () => void;
   /**
    * Drop every event subscription this transport registered.
@@ -77,6 +96,13 @@ export class RpcClient {
    */
   private statusHandlers = new Set<(status: { state: string; code?: number | null }) => void>();
   /**
+   * 反向请求订阅者（审批 + 各类 `peer/*`）。与 statusHandlers 同形：transport
+   * 那一侧只挂**一个**转发器，再按 `method` 分发给这些订阅者。
+   */
+  private reverseHandlers = new Set<(request: ReverseRequestFrame) => void>();
+  /** transport 反向请求转发订阅；懒建（首个订阅者）且**只建一次**。 */
+  private unsubscribeTransportRequests: (() => void) | null = null;
+  /**
    * transport 状态转发订阅；懒建（首个 `onStatus` 订阅者）且**只建一次**。
    *
    * 逐个订阅者各建一个转发器会把同一条状态投递 N 遍，故必须单例。
@@ -120,8 +146,11 @@ export class RpcClient {
     this.unsubscribeTransport();
     this.unsubscribeTransportStatus?.();
     this.unsubscribeTransportStatus = null;
+    this.unsubscribeTransportRequests?.();
+    this.unsubscribeTransportRequests = null;
     this.notificationHandlers.clear();
     this.statusHandlers.clear();
+    this.reverseHandlers.clear();
     // 抛结构化错误而不是裸字符串：这个 message 会一路冒到对话红条上，用户既
     // 看不懂也不知道该做什么。`formatError` 据类型翻成一句可操作的中文
     // （见 `connectionError.ts`）。message 保持英文，日志与单测照旧可读。
@@ -139,7 +168,40 @@ export class RpcClient {
   }
 
   onApproval(handler: (request: ApprovalRequest) => void): () => void {
-    return this.transport.onRequest(handler);
+    // 严格按 `method` 过筛：审批队列只能看到工具审批请求。跨环境会话互通之后
+    // 同一 transport 上还会有 `peer/*` 反向请求，漏掉这道筛子就会把会话/消息帧
+    // 送进审批 UI（用户会看到一个没有工具名的审批框）。
+    return this.addReverseHandler((request) => {
+      if (request.method !== APPROVAL_METHOD) return;
+      handler(request as unknown as ApprovalRequest);
+    });
+  }
+
+  /**
+   * Subscribe to one reverse-request method (`peer/listRemoteSessions`, …).
+   *
+   * The handler receives the raw frame; answering it is the caller's job through
+   * {@link respondRaw}. Frames of other methods never reach it.
+   */
+  onReverseRequest(method: string, handler: (request: ReverseRequestFrame) => void): () => void {
+    return this.addReverseHandler((request) => {
+      if (request.method !== method) return;
+      handler(request);
+    });
+  }
+
+  /** 注册一个反向请求订阅者，并按需建立（一次）transport → 订阅者的转发。 */
+  private addReverseHandler(handler: (request: ReverseRequestFrame) => void): () => void {
+    this.reverseHandlers.add(handler);
+    if (!this.unsubscribeTransportRequests) {
+      this.unsubscribeTransportRequests = this.transport.onRequest((request) => {
+        if (this.disposed) return;
+        for (const h of this.reverseHandlers) h(request);
+      });
+    }
+    return () => {
+      this.reverseHandlers.delete(handler);
+    };
   }
 
   onStatus(handler: (status: { state: string; code?: number | null }) => void): () => void {
@@ -243,6 +305,14 @@ export class RpcClient {
 
   async respond(id: string, decision: Decision): Promise<void> {
     await this.transport.respond(id, decision);
+  }
+
+  /**
+   * 回答一条反向请求，`result` 是**任意 JSON**（`peer/*` 的响应载荷不是
+   * `Decision`，见 spec §6.1）。审批走 {@link respond}，语义相同、类型更严。
+   */
+  async respondRaw(id: string, result: unknown): Promise<void> {
+    await this.transport.respond(id, result);
   }
 
   private onMessage(raw: unknown): void {

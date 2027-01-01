@@ -77,6 +77,14 @@ export interface ConnectionLifecycleDeps {
    */
   probeTimeoutMs?: number;
   /**
+   * 把某槽位的客户端接入跨环境会话中继（spec §6）：注册 `peer/*` 反向请求
+   * 处理器，返回取消订阅。缺省不接（手机端与单测夹具不声明中继能力）。
+   *
+   * **必须随连接一起换**：`attachSlot` 是挂在 client 实例上的，换连接而不摘旧
+   * 注册，两条 client 会各自回一次帧——发起方 app-server 把它当协议错误。
+   */
+  peerRelayAttach?: (slot: Slot, client: RpcClient) => () => void;
+  /**
    * 旁支能力登记处（按 client 身份）。
    *
    * 手机为每个远端项目各建一条连接，每条都要**独立**解析自己的能力位：不能拿
@@ -88,6 +96,13 @@ export interface ConnectionLifecycleDeps {
 export interface ConnectionLifecycle {
   /** 建某槽位的连接。**只替换该槽位**，绝不动别的槽位。 */
   connectSlot: (slot?: Slot) => RpcClient;
+  /**
+   * 摘掉某槽位的跨端中继注册（槽位被移除时调用，必须在 `registry.remove` 之前）。
+   * 幂等：没有注册或已摘过都是空操作。
+   */
+  detachPeerRelay: (slot: Slot) => void;
+  /** 摘掉全部槽位的跨端中继注册（生命周期卸载时调用）。 */
+  detachAllPeerRelay: () => void;
   /** 让 `clientRef` 指向当前活动槽位的客户端。切槽位/重连后都要调一次。 */
   syncActiveClient: () => void;
   connect: () => RpcClient;
@@ -157,7 +172,31 @@ export function createConnectionLifecycle(
     setListSynced,
     onSlotAlive,
     probeTimeoutMs = FOREGROUND_PROBE_TIMEOUT_MS,
+    peerRelayAttach,
   } = deps;
+
+  /**
+   * 各槽位当前那次中继注册的取消订阅。
+   *
+   * 由两条路径维护：`connectSlot` 换 client 时按槽位摘除旧的（保证「旧注册先摘、
+   * 旧连接再销毁」），槽位被摘掉（用户断开/删除远端服务器、关掉远端总闸）或生命
+   * 周期卸载时由 {@link detachPeerRelay} / {@link detachAllPeerRelay} 摘除——否则
+   * 表里会留着指向已销毁连接的闭包。
+   */
+  const peerRelayDetachers = new Map<Slot, () => void>();
+
+  /** 摘掉某槽位当前的中继注册（没有就什么都不做）。幂等。 */
+  const detachPeerRelay = (slot: Slot) => {
+    const detach = peerRelayDetachers.get(slot);
+    if (!detach) return;
+    peerRelayDetachers.delete(slot);
+    detach();
+  };
+
+  /** 摘掉全部槽位的中继注册（生命周期卸载时用）。 */
+  const detachAllPeerRelay = () => {
+    for (const slot of [...peerRelayDetachers.keys()]) detachPeerRelay(slot);
+  };
 
   /**
    * 建某槽位的连接。**只替换该槽位**，绝不动别的槽位。
@@ -187,7 +226,12 @@ export function createConnectionLifecycle(
       connectionGeneration: nextTraceConnectionGeneration(),
       client,
     });
+    // 先摘旧的中继注册再 `put`：`put` 内部就会 dispose 上一个实例，而中继的
+    // 处理器是挂在实例上的——晚摘一步，旧连接仍可能在销毁前抢答一条帧。
+    detachPeerRelay(slot);
     registryRef.current.put(slot, client);
+    const peerRelayOff = peerRelayAttach?.(slot, client);
+    if (peerRelayOff) peerRelayDetachers.set(slot, peerRelayOff);
     wireClient(client, slot);
     return client;
   };
@@ -337,6 +381,8 @@ export function createConnectionLifecycle(
 
   return {
     connectSlot,
+    detachPeerRelay,
+    detachAllPeerRelay,
     syncActiveClient,
     connect,
     reconnectNow,

@@ -100,6 +100,10 @@ function harness(
     registry?: ClientRegistry<RpcClient>;
     /** `build/info` 报上来的服务端版本（缺省不记录）。 */
     setServerVersion?: (v: string | null) => void;
+    /** 把夹具的 client 预登记进这个槽位（跨端中继按槽位反查连接）。 */
+    peerRelaySlot?: string;
+    /** 跨端中继的握手声明（生产由 `App` 提供；缺省不声明）。 */
+    peerRelayHandshakeParams?: (slot: string) => Record<string, unknown> | undefined;
   } = {},
 ) {
   const events: string[] = [];
@@ -150,10 +154,12 @@ function harness(
     },
   } as unknown as RpcClient;
   clientRef.current = client;
+  const registry = options.registry ?? new ClientRegistry<RpcClient>();
+  if (options.peerRelaySlot !== undefined) registry.put(options.peerRelaySlot, client);
 
   const handshake = createHandshakeRecovery({
     clientRef,
-    registryRef: { current: options.registry ?? new ClientRegistry<RpcClient>() },
+    registryRef: { current: registry },
     syncPlanRef: { current: new Map() },
     sess: {
       refreshWorkspaces: async () => {
@@ -256,6 +262,7 @@ function harness(
     },
     setListSynced: (v: boolean) => events.push(`listSynced:${v}`),
     onPerfSummary: (summary: HandshakePerfSummary) => void perfSummaries.push(summary),
+    peerRelayHandshakeParams: options.peerRelayHandshakeParams,
   });
 
   return {
@@ -907,6 +914,46 @@ describe("首屏尾部预取", () => {
     localStorage.removeItem(REMOTE_STORAGE_KEY);
     await desktop.handshake();
     expect(seen[1]).not.toHaveProperty("compression");
+  });
+
+  it("initialize 声明跨端中继能力与槽位身份（peerRelay / slotId / slotLabel）", async () => {
+    const seen: unknown[] = [];
+    const h = harness({
+      peerRelaySlot: "srv-gpu",
+      peerRelayHandshakeParams: (slot) => ({
+        peerRelay: true,
+        slotId: slot,
+        slotLabel: slot === "local" ? "本机" : "GPU 机器",
+      }),
+      methods: {
+        initialize: (params) => {
+          seen.push(params);
+          return Promise.resolve({});
+        },
+      },
+    });
+    await h.handshake();
+    expect(seen[0]).toMatchObject({
+      peerRelay: true,
+      slotId: "srv-gpu",
+      slotLabel: "GPU 机器",
+    });
+  });
+
+  it("没接线（或查不到槽位）时 initialize 不带跨端中继字段", async () => {
+    const seen: unknown[] = [];
+    const h = harness({
+      methods: {
+        initialize: (params) => {
+          seen.push(params);
+          return Promise.resolve({});
+        },
+      },
+    });
+    await h.handshake();
+    expect(seen[0]).not.toHaveProperty("peerRelay");
+    expect(seen[0]).not.toHaveProperty("slotId");
+    expect(seen[0]).not.toHaveProperty("slotLabel");
   });
 
   it("listAll 还扣着时 readItems 已经并发发出，且先返回就提前落地", async () => {

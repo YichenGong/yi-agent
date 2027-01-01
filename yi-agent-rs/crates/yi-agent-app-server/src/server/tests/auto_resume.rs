@@ -1936,6 +1936,8 @@ async fn persistently_busy_thread_lock_does_not_delete_ledger_entry() {
         workspaces: &workspaces,
         live_side_parents: None,
         live_sessions: None,
+        // 本用例只验证续跑重试与退避：不接桌面端中继。
+        peer_relay: None,
         build_agent: &build_agent,
         lead_inbox: &lead_inbox,
         lead_action_inbox: &lead_action_inbox,

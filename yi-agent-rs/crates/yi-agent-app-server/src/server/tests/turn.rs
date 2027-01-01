@@ -7187,6 +7187,10 @@ async fn turn_interrupt_rpc_result(
     let mut peer_exchange_guard = crate::peer_messaging::PeerExchangeGuard::default();
     let peer_inbox = crate::peer_messaging::PeerInbox::new();
     let peer_gate: crate::feature_gates::FeatureGate = crate::feature_gates::constant(false);
+    // 本用例只走 `turn/interrupt`：中继没人读，自建一份与生产同形的实例即可。
+    let peer_relay = std::sync::Arc::new(crate::peer_messaging::PeerRelayClient::new(
+        std::sync::Arc::clone(&hub),
+    ));
     let persistent_gate: crate::feature_gates::FeatureGate = crate::feature_gates::constant(false);
     let active_ledger = std::sync::Arc::new(
         crate::active_session_ledger::ActiveSessionLedger::new(std::path::Path::new("")),
@@ -7240,6 +7244,7 @@ async fn turn_interrupt_rpc_result(
             peer_exchange_guard: &mut peer_exchange_guard,
             peer_inbox: &peer_inbox,
             peer_gate: &peer_gate,
+            peer_relay: &peer_relay,
             persistent_gate: &persistent_gate,
             active_ledger: &active_ledger,
             side_gate: &side_gate,

@@ -125,6 +125,9 @@ pub(crate) struct ServeLauncher<'a, F: ?Sized> {
     pub(crate) live_side_parents: Option<&'a Arc<crate::side_conversation::LiveSideParents>>,
     /// 本进程活会话表（只读视图），给后台探测投递图片上限。`None` = 宿主无此能力。
     pub(crate) live_sessions: Option<&'a Arc<crate::live_sessions::LiveSessions>>,
+    /// 桌面端中继：交给 `start_thread_core`，使被驱动/冷唤醒会话的互聊工具也能
+    /// 发反向请求（spec §4.2）。`None` = 该宿主没有中继。
+    pub(crate) peer_relay: Option<&'a Arc<crate::peer_messaging::PeerRelayClient>>,
     pub(crate) build_agent: &'a F,
     /// 组长信箱:普通会话经 `ask_lead` 投递的消息从这里被消费。与主循环共享
     /// 同一个实例(见 `serve` 的注入),自造一份会投进没人听的通道。
@@ -341,6 +344,7 @@ where
             self.live_settings,
             self.live_side_parents,
             self.live_sessions,
+            self.peer_relay,
             self.peer_inbox,
             self.peer_gate,
             self.persistent_gate,
@@ -725,6 +729,7 @@ where
             self.live_settings,
             self.live_side_parents,
             self.live_sessions,
+            self.peer_relay,
             self.peer_inbox,
             self.peer_gate,
             self.persistent_gate,

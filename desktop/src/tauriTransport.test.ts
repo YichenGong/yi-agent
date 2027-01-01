@@ -46,7 +46,7 @@ describe("tauriTransport", () => {
   it("addresses a remote slot on send and respond", async () => {
     const transport = tauriTransport("alpha");
     await transport.send({ id: 7, method: "thread/start", params: { a: 1 } });
-    await transport.respond("req-1", { kind: "accept" } as never);
+    await transport.respond("req-1", { kind: "accept" });
     expect(invoke).toHaveBeenNthCalledWith(1, "rpc", {
       id: 7,
       method: "thread/start",
@@ -75,6 +75,27 @@ describe("tauriTransport", () => {
     ]);
     listeners.get("app-server://message/alpha")?.({ payload: "hello" });
     expect(seen).toEqual(["hello"]);
+    transport.dispose();
+    await vi.waitFor(() => expect(listeners.size).toBe(0));
+  });
+
+  it("delivers the raw reverse-request payload (method included) to onRequest", async () => {
+    // 客户端按 `method` 过筛审批帧，前提就是 transport 原样交出桥接转发的那一帧：
+    // 一旦这里丢了 `method`（比如只挑出 `params`），审批 UI 会永远收不到请求。
+    const transport = tauriTransport("alpha");
+    const seen: unknown[] = [];
+    transport.onRequest((r) => seen.push(r));
+    await vi.waitFor(() => expect(listeners.has("app-server://request/alpha")).toBe(true));
+
+    const frame = {
+      jsonrpc: "2.0",
+      id: "peer-1",
+      method: "peer/listRemoteSessions",
+      params: { cursor: null },
+    };
+    listeners.get("app-server://request/alpha")?.({ payload: frame });
+
+    expect(seen).toEqual([frame]);
     transport.dispose();
     await vi.waitFor(() => expect(listeners.size).toBe(0));
   });

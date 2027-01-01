@@ -92,6 +92,9 @@ pub(crate) async fn start_thread_core(
     // 宿主级活会话表。`None` = 该宿主不支持探测热生效（裸装配的测试）；那时
     // 不登记，探测只广播不投递，与热生效上线前逐字一致。
     live_sessions: Option<&Arc<crate::live_sessions::LiveSessions>>,
+    // 桌面端中继：转交 `attach_delegation`，使新会话的互聊工具能发反向请求
+    // （spec §4.2）。`None` = 该宿主没有中继，行为与改动前逐字一致。
+    peer_relay: Option<&Arc<crate::peer_messaging::PeerRelayClient>>,
     // 普通会话跨项目互聊的信箱与开关：转交 `attach_delegation`，使新会话的
     // 工具集与主循环共享同一个信箱、且开关按当前值现读。
     peer_inbox: &crate::peer_messaging::PeerInbox,
@@ -142,6 +145,7 @@ pub(crate) async fn start_thread_core(
         peer_inbox,
         peer_gate,
         live_sessions,
+        peer_relay,
         defer_tool_setup,
         built,
     )

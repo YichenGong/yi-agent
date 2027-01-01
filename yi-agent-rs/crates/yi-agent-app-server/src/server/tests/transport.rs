@@ -99,6 +99,7 @@ async fn agent_factory_failure_returns_internal_error() {
             lead_gate: crate::feature_gates::constant(false),
             peer_inbox: crate::peer_messaging::PeerInbox::new(),
             peer_gate: crate::feature_gates::constant(false),
+            peer_relay: None,
             persistent_gate: crate::feature_gates::constant(false),
             auto_resume_gate: crate::auto_resume_gate::constant(false),
             onboarding_preferences_path: PathBuf::new(),

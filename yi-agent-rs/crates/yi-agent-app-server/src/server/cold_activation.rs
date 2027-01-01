@@ -57,6 +57,9 @@ pub(crate) struct ColdActivationInput<'a, F: ?Sized> {
     pub(crate) peer_inbox: &'a crate::peer_messaging::PeerInbox,
     pub(crate) peer_gate: &'a crate::feature_gates::FeatureGate,
     pub(crate) live_sessions: Option<&'a std::sync::Arc<crate::live_sessions::LiveSessions>>,
+    /// 桌面端中继：转交 `attach_delegation_async`，使冷恢复的会话互聊工具能发
+    /// 反向请求（spec §4.2）。
+    pub(crate) peer_relay: Option<&'a std::sync::Arc<crate::peer_messaging::PeerRelayClient>>,
     pub(crate) persistent_gate: &'a crate::feature_gates::FeatureGate,
 }
 
@@ -164,6 +167,7 @@ where
         peer_inbox,
         peer_gate,
         live_sessions,
+        peer_relay,
         persistent_gate,
     } = input;
 
@@ -237,6 +241,7 @@ where
         peer_inbox,
         peer_gate,
         live_sessions,
+        peer_relay,
         defer_tool_setup,
         built,
     )
@@ -448,6 +453,7 @@ mod tests {
                 peer_inbox: &self.peer_inbox,
                 peer_gate: &self.peer_gate,
                 live_sessions: None,
+                peer_relay: None,
                 persistent_gate: &self.persistent_gate,
             }
         }

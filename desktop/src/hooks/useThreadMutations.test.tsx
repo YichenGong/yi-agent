@@ -332,6 +332,21 @@ describe("useThreadMutations", () => {
     expect(deps.trace.controller.dropThread).toHaveBeenCalled();
   });
 
+  it("deleteThread 成功后清掉该会话的跨端熔断计数（spec §6.4）", async () => {
+    const store = new ThreadStore();
+    store.seed([summary("t1")]);
+    const onPeerRelayThreadReset = vi.fn();
+    const deps = makeDeps({ store, onPeerRelayThreadReset });
+    requestSpy(deps).mockResolvedValueOnce({});
+    const { result } = renderHook(() => useThreadMutations(deps));
+
+    await act(async () => {
+      await result.current.deleteThread("t1");
+    });
+    // 带上真正被删的那个槽位——删的是哪台机器上的会话，清的就是哪一份计数。
+    expect(onPeerRelayThreadReset).toHaveBeenCalledWith("t1", "local");
+  });
+
   it("deleteThread 在确认框上取消时什么都不删", async () => {
     const store = new ThreadStore();
     store.seed([summary("t1")]);

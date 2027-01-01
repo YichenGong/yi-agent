@@ -117,6 +117,7 @@ fn only_the_lead_sees_the_memory_tools() {
             crate::peer_messaging::PeerInbox::new(),
             None,
             None,
+            None, /* peer_relay: 这些夹具不接桌面端中继 */
         )
         .expect("tooling")
     };
@@ -246,6 +247,7 @@ fn only_the_lead_sees_the_view_tools() {
             crate::peer_messaging::PeerInbox::new(),
             None,
             None,
+            None, /* peer_relay: 这些夹具不接桌面端中继 */
         )
         .expect("tooling")
     };
@@ -370,6 +372,7 @@ fn a_lead_in_a_repo_subdirectory_sees_the_memory_tools() {
         crate::peer_messaging::PeerInbox::new(),
         None,
         None,
+        None, /* peer_relay: 这些夹具不接桌面端中继 */
     )
     .expect("tooling");
     let names = tooling.registry.names();
@@ -1070,6 +1073,7 @@ fn a_card_session_does_not_get_ask_lead() {
         crate::peer_messaging::PeerInbox::new(),
         None,
         None,
+        None, /* peer_relay: 这些夹具不接桌面端中继 */
     )
     .expect("tooling")
     .registry
@@ -1098,6 +1102,7 @@ fn a_card_session_does_not_get_ask_lead() {
         crate::peer_messaging::PeerInbox::new(),
         None,
         None,
+        None, /* peer_relay: 这些夹具不接桌面端中继 */
     )
     .expect("tooling")
     .registry
@@ -1164,6 +1169,7 @@ fn a_merge_round_session_does_not_get_ask_lead() {
         crate::peer_messaging::PeerInbox::new(),
         None,
         None,
+        None, /* peer_relay: 这些夹具不接桌面端中继 */
     )
     .expect("tooling")
     .registry
@@ -1239,6 +1245,7 @@ fn the_lead_does_not_get_ask_lead() {
             crate::peer_messaging::PeerInbox::new(),
             None,
             None,
+            None, /* peer_relay: 这些夹具不接桌面端中继 */
         )
         .expect("tooling")
     };

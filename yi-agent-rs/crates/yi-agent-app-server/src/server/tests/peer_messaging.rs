@@ -221,6 +221,7 @@ fn peer_tools_registration_respects_flag_and_session_kind() {
             crate::peer_messaging::PeerInbox::new(),
             peer_gate,
             None,
+            None, /* peer_relay: 这些夹具不接桌面端中继 */
         )
         .expect("tooling")
         .registry
@@ -969,6 +970,515 @@ async fn peer_exchange_guard_blocks_after_six_and_resets_on_user_turn() {
         .await
         .unwrap_err();
     assert_eq!(err, "会话互聊功能未开启。");
+
+    h.shutdown().await;
+}
+
+/// Task 3 acceptance 1: `initialize` accepts the optional `peerRelay` / `slotId`
+/// / `slotLabel` fields, and `peer/listSessions` returns this environment's
+/// ordinary sessions (lead and kanban worktree sessions excluded).
+#[tokio::test(flavor = "multi_thread")]
+async fn initialize_configures_peer_relay_and_peer_list_sessions_returns_ordinary_threads() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let project = dir.path().join("project-alpha");
+    std::fs::create_dir_all(&project).unwrap();
+    let a_dir = project.canonicalize().unwrap();
+
+    let mut cfg = test_config();
+    cfg.workdir = a_dir.clone();
+    let mut h = Harness::with_cfg_and_peer_flag(cfg, true).await;
+    // Handshake with the optional peer relay fields (desktop sends these).
+    h.send(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "peerRelay": true, "slotId": "srv-a", "slotLabel": "Server A" }
+        })
+        .to_string(),
+    )
+    .await;
+    let init = h
+        .read_matching(64, |v| v.get("id") == Some(&json!(1)))
+        .await;
+    assert!(
+        init.get("result").is_some(),
+        "initialize with peerRelay fields must succeed: {init}"
+    );
+    register_project(&mut h, 10, &a_dir).await;
+
+    let a_str = a_dir.to_string_lossy().to_string();
+    let started = rpc(&mut h, 20, "thread/start", json!({ "cwd": a_str })).await;
+    let ordinary = started["result"]["thread_id"]
+        .as_str()
+        .expect("ordinary thread id")
+        .to_string();
+
+    // Excluded members: a real lead meta and a kanban card worktree meta.
+    let store = crate::thread_store::ThreadStore::new(&a_dir);
+    let (lead, _created) = crate::lead::ensure_lead_meta(&store, &a_dir).expect("lead meta");
+    let mut card = peer_meta("thread-card-peer", &a_dir, Some("卡片"), 60);
+    card.cwd = a_dir.join(".worktrees/kanban/card-1").display().to_string();
+    store.create(&card).unwrap();
+
+    let resp = rpc(&mut h, 30, "peer/listSessions", json!({})).await;
+    assert!(
+        resp.get("error").is_none(),
+        "peer/listSessions must succeed: {resp}"
+    );
+    let rows = resp["result"]["sessions"]
+        .as_array()
+        .expect("sessions array");
+    let ids: Vec<&str> = rows
+        .iter()
+        .map(|r| r["thread_id"].as_str().expect("thread_id"))
+        .collect();
+    assert!(
+        ids.contains(&ordinary.as_str()),
+        "ordinary thread must be listed: {rows:?}"
+    );
+    assert!(
+        !ids.contains(&lead.thread_id.as_str()),
+        "the lead must be excluded: {rows:?}"
+    );
+    assert!(
+        !ids.contains(&"thread-card-peer"),
+        "a kanban worktree session must be excluded: {rows:?}"
+    );
+
+    // `limit` is clamped to 1..=100 (0 behaves like 1, not an empty list).
+    let clamped = rpc(&mut h, 31, "peer/listSessions", json!({ "limit": 0 })).await;
+    assert!(
+        clamped.get("error").is_none(),
+        "peer/listSessions with limit 0 must succeed: {clamped}"
+    );
+    let rows = clamped["result"]["sessions"]
+        .as_array()
+        .expect("sessions array");
+    assert_eq!(rows.len(), 1, "limit 0 must clamp to 1: {rows:?}");
+
+    h.shutdown().await;
+}
+
+/// Task 3 acceptance 2: `peer/deliverMessage` delivers a remote message into a
+/// local ordinary session with the cross-environment source prefix and returns
+/// a receipt.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_deliver_message_delivers_remote_message_with_env_prefix() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let project = dir.path().join("project-alpha");
+    std::fs::create_dir_all(&project).unwrap();
+    let a_dir = project.canonicalize().unwrap();
+
+    let seen: PeerSeen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut cfg = test_config();
+    cfg.workdir = a_dir.clone();
+    let mut h = Harness::with_config_and_lead(
+        cfg,
+        peer_recording_factory(Arc::clone(&seen)),
+        PERMISSION_TIMEOUT,
+        false,
+    )
+    .await;
+    h.peer_switch.store(true, Ordering::SeqCst);
+    initialize(&mut h).await;
+    register_project(&mut h, 10, &a_dir).await;
+
+    let a_str = a_dir.to_string_lossy().to_string();
+    let started = rpc(&mut h, 20, "thread/start", json!({ "cwd": a_str })).await;
+    let target = started["result"]["thread_id"]
+        .as_str()
+        .expect("target thread id")
+        .to_string();
+
+    // Delivered synchronously on the main loop, so the notifications for the
+    // target thread may precede the RPC response on the wire: read both
+    // explicitly instead of using the `rpc` helper (which drops id-less frames).
+    h.send(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "peer/deliverMessage",
+            "params": {
+                "from_environment": "local",
+                "from_environment_label": "本机",
+                "from_thread_id": "thread-origin",
+                "from_title": "Web",
+                "from_project": "frontend",
+                "to_thread_id": target.clone(),
+                "message": "hello from local"
+            }
+        })
+        .to_string(),
+    )
+    .await;
+    // The header carries `<from_environment>:<thread_id>` and the forwarded
+    // title/project — never `from_environment_label`.
+    let expected = "[来自会话 local:thread-origin | Web @ frontend] hello from local";
+    let deadline = tokio::time::Instant::now() + EVENT_WAIT;
+    let mut receipt: Option<String> = None;
+    let mut delivered: Option<String> = None;
+    while tokio::time::Instant::now() < deadline && (receipt.is_none() || delivered.is_none()) {
+        let v = h.read_value().await;
+        if v.get("id") == Some(&json!(30)) {
+            assert!(
+                v.get("error").is_none(),
+                "peer/deliverMessage must succeed: {v}"
+            );
+            receipt = Some(
+                v["result"]["receipt"]
+                    .as_str()
+                    .expect("receipt must be a string")
+                    .to_string(),
+            );
+        } else if v.get("method").and_then(|m| m.as_str()) == Some("item/started")
+            && v["params"]["thread_id"] == json!(target)
+            && v["params"]["item"]["type"] == json!("userMessage")
+        {
+            delivered = v["params"]["item"]["text"].as_str().map(str::to_string);
+        }
+    }
+    assert_eq!(
+        receipt.as_deref(),
+        Some(format!("消息已异步投递至会话 {target}。").as_str())
+    );
+    assert_eq!(
+        delivered.as_deref(),
+        Some(expected),
+        "the delivered userMessage must carry the cross-env header"
+    );
+
+    wait_for_lead_turn_to_settle(&a_dir, &target, &[expected]).await;
+    peer_wait_until_turn_released(&mut h, &target).await;
+
+    h.shutdown().await;
+}
+
+/// Task 3 acceptance 3: `peer/deliverMessage` rejects unknown targets and lead
+/// targets as JSON-RPC errors, and rejects empty required fields.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_deliver_message_rejects_lead_and_missing_target() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let project = dir.path().join("project-alpha");
+    std::fs::create_dir_all(&project).unwrap();
+    let a_dir = project.canonicalize().unwrap();
+
+    let mut cfg = test_config();
+    cfg.workdir = a_dir.clone();
+    let mut h = Harness::with_cfg_and_peer_flag(cfg, true).await;
+    initialize(&mut h).await;
+    register_project(&mut h, 10, &a_dir).await;
+
+    let store = crate::thread_store::ThreadStore::new(&a_dir);
+    let (lead, _created) = crate::lead::ensure_lead_meta(&store, &a_dir).expect("lead meta");
+
+    // Unknown target.
+    let missing = "thread-missing-peer";
+    let resp = rpc(
+        &mut h,
+        20,
+        "peer/deliverMessage",
+        json!({
+            "from_environment": "local",
+            "from_thread_id": "thread-origin",
+            "to_thread_id": missing,
+            "message": "找不到"
+        }),
+    )
+    .await;
+    let err = resp.get("error").expect("unknown target must error");
+    assert!(
+        err["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&format!("未找到目标会话 {missing}。")),
+        "unexpected error: {resp}"
+    );
+
+    // Lead target.
+    let resp = rpc(
+        &mut h,
+        21,
+        "peer/deliverMessage",
+        json!({
+            "from_environment": "local",
+            "from_thread_id": "thread-origin",
+            "to_thread_id": lead.thread_id.clone(),
+            "message": "给组长"
+        }),
+    )
+    .await;
+    let err = resp.get("error").expect("lead target must error");
+    assert!(
+        err["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("目标会话是项目组长会话"),
+        "unexpected error: {resp}"
+    );
+
+    // Empty message and empty sender identity are parameter errors, not silent
+    // successes.
+    for (req_id, params) in [
+        (
+            22u64,
+            json!({
+                "from_environment": "local",
+                "from_thread_id": "thread-origin",
+                "to_thread_id": lead.thread_id.clone(),
+                "message": "   "
+            }),
+        ),
+        (
+            23u64,
+            json!({
+                "from_environment": " ",
+                "from_thread_id": "thread-origin",
+                "to_thread_id": lead.thread_id.clone(),
+                "message": "空来源环境"
+            }),
+        ),
+        (
+            24u64,
+            json!({
+                "from_environment": "local",
+                "from_thread_id": "thread-origin",
+                "to_thread_id": "",
+                "message": "空目标"
+            }),
+        ),
+    ] {
+        let resp = rpc(&mut h, req_id, "peer/deliverMessage", params).await;
+        assert!(
+            resp.get("error").is_some(),
+            "request {req_id} must be rejected: {resp}"
+        );
+    }
+
+    h.shutdown().await;
+}
+
+/// Task 3 acceptance 4: a `ClientResponse` whose id carries the `peer-req-`
+/// prefix is routed to the relay (completing the pending reverse request) and is
+/// **never** mistaken for an approval answer — no `item/toolCall/approvalResolved`
+/// notification may be broadcast for it. Also pins that `initialize` writes the
+/// optional handshake fields into the injected relay.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_req_client_response_does_not_broadcast_approval_resolved() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let project = dir.path().join("project-alpha");
+    std::fs::create_dir_all(&project).unwrap();
+    let a_dir = project.canonicalize().unwrap();
+
+    let mut cfg = test_config();
+    cfg.workdir = a_dir.clone();
+    let mut h = Harness::with_cfg_and_peer_flag(cfg, true).await;
+    // Handshake with the optional peer relay fields (what the desktop sends).
+    h.send(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "peerRelay": true, "slotId": "srv-a", "slotLabel": "Server A" }
+        })
+        .to_string(),
+    )
+    .await;
+    let init = h
+        .read_matching(64, |v| v.get("id") == Some(&json!(1)))
+        .await;
+    assert!(
+        init.get("result").is_some(),
+        "initialize with peerRelay fields must succeed: {init}"
+    );
+    let relay_config = h.peer_relay.config();
+    assert!(relay_config.enabled, "initialize must enable the relay");
+    assert_eq!(relay_config.slot_id, "srv-a");
+    assert_eq!(relay_config.slot_label, "Server A");
+    register_project(&mut h, 10, &a_dir).await;
+
+    // Kick off a reverse request on the shared relay: it must surface on this
+    // connection as a `peer-req-*` frame addressed to the client.
+    let relay = Arc::clone(&h.peer_relay);
+    let pending = tokio::spawn(async move {
+        relay
+            .request(
+                "peer/listRemoteSessions",
+                json!({}),
+                Duration::from_secs(10),
+            )
+            .await
+    });
+    let frame = h
+        .read_matching(64, |v| {
+            v.get("method") == Some(&json!("peer/listRemoteSessions"))
+        })
+        .await;
+    let req_id = frame["id"]
+        .as_str()
+        .expect("reverse request id must be a string")
+        .to_string();
+    assert!(
+        req_id.starts_with("peer-req-"),
+        "reverse request id keeps the peer-req- prefix: {frame}"
+    );
+
+    // Answer it with a plain JSON-RPC response frame.
+    let answer = json!({ "sessions": [{ "environment": "local", "thread_id": "t1" }] });
+    h.send(&json!({ "jsonrpc": "2.0", "id": req_id, "result": answer }).to_string())
+        .await;
+    let outcome = tokio::time::timeout(EVENT_WAIT, pending)
+        .await
+        .expect("relay request must resolve")
+        .expect("request task must not panic");
+    assert_eq!(
+        outcome.expect("relay request must succeed"),
+        answer,
+        "the relay request must resolve with the ClientResponse result"
+    );
+
+    // A stray/late `peer-req-*` response (no pending entry) is a silent no-op:
+    // no error frame, no approval broadcast.
+    h.send(&json!({ "jsonrpc": "2.0", "id": "peer-req-999999", "result": {} }).to_string())
+        .await;
+
+    // Barrier: the main loop dispatches frames in order, so once this RPC is
+    // answered every frame above has been processed. None of the frames read on
+    // the way may be an approval-resolved notification.
+    h.send(
+        &json!({ "jsonrpc": "2.0", "id": 99, "method": "workspace/list", "params": {} })
+            .to_string(),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + EVENT_WAIT;
+    let mut saw_approval_resolved = false;
+    let mut saw_barrier = false;
+    while tokio::time::Instant::now() < deadline && !saw_barrier {
+        let Some(v) = h.try_read_value(Duration::from_millis(500)).await else {
+            continue;
+        };
+        if v.get("method").and_then(|m| m.as_str()) == Some("item/toolCall/approvalResolved") {
+            saw_approval_resolved = true;
+        }
+        if v.get("id") == Some(&json!(99)) {
+            saw_barrier = true;
+        }
+    }
+    assert!(saw_barrier, "workspace/list barrier must be answered");
+    assert!(
+        !saw_approval_resolved,
+        "a peer-req-* ClientResponse must never broadcast item/toolCall/approvalResolved"
+    );
+
+    h.shutdown().await;
+}
+
+/// Review fix (Task 3): `peer/deliverMessage` injects a `userMessage` turn into
+/// an arbitrary ordinary thread, which is the same capability surface as
+/// `turn/start`. A read-only (`Scope::Observe`) client must therefore be
+/// rejected with `insufficient_scope` before the params are even parsed.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_deliver_message_requires_control_scope() {
+    let mut h = Harness::with_scope(Scope::Observe).await;
+    initialize(&mut h).await;
+
+    let resp = rpc(
+        &mut h,
+        30,
+        "peer/deliverMessage",
+        json!({
+            "from_environment": "local",
+            "from_thread_id": "thread-origin",
+            "to_thread_id": "thread-target",
+            "message": "an observe client must not drive a turn"
+        }),
+    )
+    .await;
+    assert_eq!(
+        resp["error"]["code"],
+        json!(-32014),
+        "peer/deliverMessage must require Scope::Control: {resp}"
+    );
+
+    // `peer/listSessions` stays readable: it only lists sessions, no turn is driven.
+    let listed = rpc(&mut h, 31, "peer/listSessions", json!({})).await;
+    assert!(
+        listed.get("error").is_none(),
+        "peer/listSessions must remain available to a read-only client: {listed}"
+    );
+
+    h.shutdown().await;
+}
+
+/// Review fix (Task 3): the relay config is process-wide (one app-server serves
+/// Desktop plus paired mobile/CLI clients). A later client's `initialize {}`
+/// — which omits all three optional relay fields — must leave an already
+/// declared relay untouched instead of silently disabling cross-environment
+/// messaging. Only an explicit, Control-scoped declaration may write it.
+#[tokio::test(flavor = "multi_thread")]
+async fn initialize_without_peer_relay_fields_preserves_relay_config() {
+    let mut h = Harness::with_cfg_and_peer_flag(test_config(), true).await;
+
+    h.send(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "peerRelay": true, "slotId": "srv-a", "slotLabel": "Server A" }
+        })
+        .to_string(),
+    )
+    .await;
+    let first = h
+        .read_matching(64, |v| v.get("id") == Some(&json!(1)))
+        .await;
+    assert!(
+        first.get("result").is_some(),
+        "initialize with peerRelay fields must succeed: {first}"
+    );
+    let declared = h.peer_relay.config();
+    assert!(declared.enabled && declared.slot_id == "srv-a" && declared.slot_label == "Server A");
+
+    // A plain `initialize {}` (mobile / CLI / old client) must not clobber it.
+    h.send(&json!({ "jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {} }).to_string())
+        .await;
+    let second = h
+        .read_matching(64, |v| v.get("id") == Some(&json!(2)))
+        .await;
+    assert!(
+        second.get("result").is_some(),
+        "plain initialize must still succeed: {second}"
+    );
+    let after_plain = h.peer_relay.config();
+    assert!(
+        after_plain.enabled,
+        "a client that omits peerRelay must not disable an active relay"
+    );
+    assert_eq!(after_plain.slot_id, "srv-a");
+    assert_eq!(after_plain.slot_label, "Server A");
+
+    // An explicit `peerRelay: false` from a Control client is still honoured.
+    h.send(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "initialize",
+            "params": { "peerRelay": false }
+        })
+        .to_string(),
+    )
+    .await;
+    let third = h
+        .read_matching(64, |v| v.get("id") == Some(&json!(3)))
+        .await;
+    assert!(
+        third.get("result").is_some(),
+        "explicit peerRelay:false initialize must succeed: {third}"
+    );
+    assert!(
+        !h.peer_relay.config().enabled,
+        "an explicit peerRelay:false declaration must disable the relay"
+    );
 
     h.shutdown().await;
 }

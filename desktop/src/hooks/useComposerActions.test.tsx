@@ -188,6 +188,29 @@ describe("useComposerActions", () => {
     expect(deps.sess.refreshThreads).not.toHaveBeenCalledWith();
   });
 
+  it("send 成功后清掉该会话的跨端熔断计数（用户手工介入，spec §6.4）", async () => {
+    const store = new ThreadStore();
+    seedIdle(store);
+    const onPeerRelayThreadReset = vi.fn();
+    const deps = makeDeps({ store, onPeerRelayThreadReset });
+    requestSpy(deps).mockResolvedValueOnce({});
+    const { result } = renderHook(() => useComposerActions(deps));
+
+    await act(async () => {
+      await result.current.send("hello");
+    });
+    expect(onPeerRelayThreadReset).toHaveBeenCalledWith("t1");
+
+    // 发送失败（方法无法自愈）不算用户接手：不得清计数。
+    onPeerRelayThreadReset.mockClear();
+    seedIdle(store, "t2");
+    requestSpy(deps).mockRejectedValueOnce(new Error("boom"));
+    await act(async () => {
+      await result.current.send("hello again");
+    });
+    expect(onPeerRelayThreadReset).not.toHaveBeenCalled();
+  });
+
   it("send 在运行中且无附件时发 turn/interject", async () => {
     const store = new ThreadStore();
     seedIdle(store);

@@ -3,6 +3,7 @@ import type {
   ContentCacheLedger,
 } from "./appLedgers";
 import type { RpcClient } from "../lib/rpc";
+import type { Slot } from "../lib/slots";
 import { isRemoteClient } from "../lib/platform";
 import type {
   ListAllResponse,
@@ -253,6 +254,14 @@ export interface HandshakeRecoveryDeps
    */
   sideCapability: SideCapabilityRegistry;
   /**
+   * 跨环境会话互通的握手声明（spec §2.2）：返回要并进 `initialize` 的字段
+   * （`{ peerRelay: true, slotId, slotLabel }`），返回 `undefined` 表示**不声明**。
+   *
+   * 缺省不声明：老调用方（单测夹具、手机端）字节不变，服务端据此退化为仅同
+   * 环境互聊（spec §7「客户端未声明 peerRelay」一行）。
+   */
+  peerRelayHandshakeParams?: (slot: Slot) => Record<string, unknown> | undefined;
+  /**
    * 一次握手的开始：返回这一轮的 epoch。
    *
    * 同一条 client 上可能先后跑两次握手（重连很快，前一轮的回包还没到）。只有
@@ -319,7 +328,32 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
     onTraceHandshakeReady,
     setListSynced: setListSyncedDep,
     onPerfSummary,
+    peerRelayHandshakeParams,
   } = deps;
+
+  /**
+   * 这条连接属于哪个槽位。
+   *
+   * 由注册表反查而不是给 `handshake` 加参数：`connectSlot` 先 `put` 再握手，
+   * 所以任何握手路径（首连 / 重连 / 切槽位按需建连 / 自愈重放）都能查到，
+   * 漏传参数的调用点不会静默把远端当成 `local`。查不到（单测夹具的空注册表）
+   * 时不声明中继能力——不知道自己是哪个环境时，宁可不说话。
+   */
+  const slotOfClient = (client: RpcClient): Slot | undefined => {
+    const registry = registryRef.current;
+    for (const slot of registry.keys()) {
+      if (registry.get(slot) === client) return slot;
+    }
+    return undefined;
+  };
+
+  /** 跨端中继的 `initialize` 附加字段；槽位查不到或调用方没接线时不声明。 */
+  const peerRelayInitializeParams = (
+    slot: Slot | undefined,
+  ): Record<string, unknown> | undefined => {
+    if (slot === undefined || peerRelayHandshakeParams === undefined) return undefined;
+    return peerRelayHandshakeParams(slot);
+  };
 
   const setListSynced = setListSyncedDep ?? (() => {});
 
@@ -376,7 +410,10 @@ export function createHandshakeRecovery(deps: HandshakeRecoveryDeps) {
         remote && supportsGzipDecompression() ? { compression: ["gzip"] } : {};
       const initialized = await client.request<Record<string, unknown>>(
         "initialize",
-        remote ? { resumeHints: hints, ...wantedCompression } : {},
+        {
+          ...(remote ? { resumeHints: hints, ...wantedCompression } : {}),
+          ...(peerRelayInitializeParams(slotOfClient(client)) ?? {}),
+        },
       );
       // 旧连接的迟到回包：一个字段都不写，也不输耗时。
       if (isStale()) return;

@@ -2076,6 +2076,7 @@ fn rebuilding_a_thread_agent_keeps_one_session_handle() {
         crate::peer_messaging::PeerInbox::new(),
         None,
         None,
+        None, /* peer_relay: 这些夹具不接桌面端中继 */
     )
     .expect("tooling");
     // Taken *before* the rebuild: a clone shares the caller slot the tools

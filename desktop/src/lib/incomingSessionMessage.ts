@@ -4,6 +4,11 @@ export type IncomingSessionOrigin =
   | {
       kind: "peer";
       threadId: string;
+      /**
+       * 来源环境（槽位 id）。跨端来信的后缀是 `<env>:<thread_id>`（spec §2.2），
+       * 老的同端格式没有冒号，此时整个头段就是 threadId。
+       */
+      environment?: string;
       title?: string;
       project?: string;
     }
@@ -79,12 +84,29 @@ function parsePeerHeader(headerContent: string): Extract<IncomingSessionOrigin, 
   if (headerContent.length === 0 || /^\s/.test(headerContent)) return null;
 
   const firstSpace = headerContent.search(/\s/);
-  const threadId = firstSpace === -1 ? headerContent : headerContent.slice(0, firstSpace);
-  if (threadId.length === 0) return null;
+  const rawId = firstSpace === -1 ? headerContent : headerContent.slice(0, firstSpace);
+  if (rawId.length === 0) return null;
+
+  // 头段可能是跨端的 `<env>:<thread_id>`，也可能是同端的老格式 `<thread_id>`。
+  // 只在**首个**冒号切分：threadId 自身（uberspace/文件名式 id）不再被继续切。
+  // 冒号两侧任一为空（`:thread-1` / `local:`）是残缺前缀——宁可整条不认，也不要
+  // 猜一个环境出来：猜错会让「跳到来源会话」跳进另一台机器的同名会话。
+  let environment: string | undefined;
+  let threadId = rawId;
+  const colonIdx = rawId.indexOf(":");
+  if (colonIdx !== -1) {
+    const env = rawId.slice(0, colonIdx);
+    const tid = rawId.slice(colonIdx + 1);
+    if (env.length === 0 || tid.length === 0) return null;
+    environment = env;
+    threadId = tid;
+  }
 
   const rest = firstSpace === -1 ? "" : headerContent.slice(firstSpace).trim();
   if (rest.length === 0) {
-    return { kind: "peer", threadId };
+    const bare: Extract<IncomingSessionOrigin, { kind: "peer" }> = { kind: "peer", threadId };
+    if (environment !== undefined) bare.environment = environment;
+    return bare;
   }
 
   let titlePart = rest;
@@ -115,6 +137,7 @@ function parsePeerHeader(headerContent: string): Extract<IncomingSessionOrigin, 
     kind: "peer",
     threadId,
   };
+  if (environment !== undefined) origin.environment = environment;
   if (title !== undefined) origin.title = title;
   if (project !== undefined) origin.project = project;
   return origin;

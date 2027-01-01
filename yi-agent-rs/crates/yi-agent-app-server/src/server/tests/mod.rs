@@ -670,6 +670,11 @@ pub(crate) struct Harness {
     /// `peer_rx` 分支 → `PeerActionCtx::handle_peer_message`。
     #[allow(dead_code)]
     pub(crate) peer_inbox: crate::peer_messaging::PeerInbox,
+    /// 桌面端中继（与主循环共享同一实例）。`initialize` 握手里带 `peerRelay`
+    /// 等字段时写进它；用例经它发起反向请求，再从同一条连接上回
+    /// `peer-req-*` 响应，断言路由不走审批广播。
+    #[allow(dead_code)]
+    pub(crate) peer_relay: Arc<crate::peer_messaging::PeerRelayClient>,
     /// 宿主自己那份旁支桥接（工厂产物）。
     ///
     /// 与 `MergedHarness` 同一手法：工厂在 hub 就位后构造,产物记进这个槽,
@@ -1403,6 +1408,12 @@ impl Harness {
         // 与主循环共享同一个扇出中心,便于测试直接断言订阅状态
         // (`thread/subscribe` 的效果)。
         let hub = Arc::new(crate::broadcast::Broadcaster::new());
+        // 桌面端中继：与主循环共享同一实例（clone 共用同一份等待表/配置）。
+        // 初始配置为「关闭」（`initialize` 不带 `peerRelay` 时也落回关闭），
+        // 故注入它不改变任何既有用例的线上行为。
+        let peer_relay = Arc::new(crate::peer_messaging::PeerRelayClient::new(Arc::clone(
+            &hub,
+        )));
         // 主题句柄与 `cfg.workdir` 一致：`ui/settings/read` 从 `cfg.workdir`
         // 读、`write` 经句柄落盘，两者不同则会各看各的。
         let theme = crate::theme_tool::ThemeHandle::new(cfg.workdir.clone());
@@ -1487,6 +1498,9 @@ impl Harness {
                 })),
                 peer_inbox: peer_inbox.clone(),
                 peer_gate,
+                // 与主循环共享同一份中继：握手帧里的 `peerRelay` / `slotId` /
+                // `slotLabel` 写进它，用例也能经 `h.peer_relay` 发反向请求。
+                peer_relay: Some(Arc::clone(&peer_relay)),
                 persistent_gate,
                 auto_resume_gate,
             },
@@ -1516,6 +1530,7 @@ impl Harness {
             persistent_switch,
             auto_resume_switch,
             peer_inbox,
+            peer_relay,
             side_bridge_slot,
         }
     }
@@ -2346,6 +2361,7 @@ fn tooling_registry_for(
         crate::peer_messaging::PeerInbox::new(),
         None,
         None,
+        None, /* peer_relay: 这些夹具不接桌面端中继 */
     )
     .expect("tooling")
     .registry
@@ -3078,6 +3094,7 @@ impl MergedHarness {
                 lead_gate: crate::feature_gates::constant(false),
                 peer_inbox: crate::peer_messaging::PeerInbox::new(),
                 peer_gate: crate::feature_gates::constant(false),
+                peer_relay: None,
                 persistent_gate: crate::feature_gates::constant(false),
                 auto_resume_gate: crate::auto_resume_gate::constant(false),
                 onboarding_preferences_path: PathBuf::new(),

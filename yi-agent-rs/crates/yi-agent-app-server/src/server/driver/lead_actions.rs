@@ -69,6 +69,9 @@ pub(crate) struct LeadActionCtx<'a> {
     pub(crate) workspaces: &'a Arc<WorkspaceIndex>,
     pub(crate) live_side_parents: Option<&'a Arc<crate::side_conversation::LiveSideParents>>,
     pub(crate) live_sessions: Option<&'a Arc<crate::live_sessions::LiveSessions>>,
+    /// 桌面端中继。冷启动的普通会话要让互聊工具发反向请求（spec §4.2），故随
+    /// `start_thread_core` / [`ServeLauncher`] 同路转交。
+    pub(crate) peer_relay: Option<&'a Arc<crate::peer_messaging::PeerRelayClient>>,
     pub(crate) side_bridge: &'a Arc<crate::side_conversation::SideAppBridge>,
     pub(crate) cfg: &'a RuntimeConfig,
     pub(crate) models_path: &'a Path,
@@ -207,6 +210,7 @@ impl LeadActionCtx<'_> {
             self.live_settings,
             self.live_side_parents,
             self.live_sessions,
+            self.peer_relay,
             self.peer_inbox,
             self.peer_gate,
             self.persistent_gate,
@@ -544,6 +548,7 @@ impl LeadActionCtx<'_> {
             workspaces: self.workspaces,
             live_side_parents: self.live_side_parents,
             live_sessions: self.live_sessions,
+            peer_relay: self.peer_relay,
             build_agent: self.build_agent,
             lead_inbox: self.lead_inbox,
             lead_action_inbox: self.lead_action_inbox,

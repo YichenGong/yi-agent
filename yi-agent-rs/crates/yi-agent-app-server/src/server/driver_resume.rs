@@ -212,6 +212,7 @@ where
                 peer_inbox: self.peer_inbox,
                 peer_gate: self.peer_gate,
                 live_sessions: self.live_sessions,
+                peer_relay: self.peer_relay,
                 persistent_gate: self.persistent_gate,
             },
         )

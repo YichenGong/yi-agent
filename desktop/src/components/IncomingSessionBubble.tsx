@@ -72,6 +72,7 @@ export function IncomingSessionBubble({
   parsed,
   query,
   onOpenThread,
+  environmentLabelOf,
   renderImage,
   fileNameOf,
 }: {
@@ -80,7 +81,12 @@ export function IncomingSessionBubble({
   threadId: string | null;
   call: ImageReadCall;
   query: string;
-  onOpenThread?: (threadId: string) => void;
+  /**
+   * 点击来源徽标：跨环境来信带上来源槽位（spec §5.2），宿主据此先切槽位再选会话。
+   */
+  onOpenThread?: (threadId: string, environment?: string) => void;
+  /** 把来源环境 id 翻成展示名（本机 / 远端 profile 名）；缺省直接显示 id。 */
+  environmentLabelOf?: (env: string) => string;
   renderImage: (path: string) => ReactNode;
   fileNameOf: (path: string) => string;
 }) {
@@ -97,6 +103,11 @@ export function IncomingSessionBubble({
   const peerTargetLabel =
     origin.kind === "peer" ? (origin.title ?? shortenThreadId(origin.threadId)) : "";
   const peerTooltipTarget = origin.kind === "peer" ? (origin.title ?? origin.threadId) : "";
+  // 来源环境徽标（仅跨端来信有）：环境 id 只用于 title，给人看的是解析后的标签。
+  const peerEnvironmentLabel =
+    origin.kind === "peer" && origin.environment !== undefined
+      ? (environmentLabelOf?.(origin.environment) ?? origin.environment)
+      : null;
 
   return (
     <div
@@ -121,7 +132,7 @@ export function IncomingSessionBubble({
               <button
                 type="button"
                 data-testid="incoming-session-jump"
-                onClick={() => onOpenThread(origin.threadId)}
+                onClick={() => onOpenThread(origin.threadId, origin.environment)}
                 title={t("chat.incoming.jumpToSessionTitle", { target: peerTooltipTarget })}
                 aria-label={t("chat.incoming.jumpToSessionAria", { target: peerTooltipTarget })}
                 className="group inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1 rounded px-0.5 font-semibold text-incoming-peer-accent hover:underline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-fg-subtle"
@@ -141,6 +152,15 @@ export function IncomingSessionBubble({
                 <span className="truncate">
                   <HighlightText text={peerTargetLabel} query={query} />
                 </span>
+              </span>
+            )}
+            {peerEnvironmentLabel !== null && (
+              <span
+                data-testid="incoming-session-environment"
+                title={origin.environment}
+                className={`max-w-full truncate rounded-full px-1.5 py-0.5 text-[11px] font-medium text-fg-muted ${chipBgClass}`}
+              >
+                <HighlightText text={peerEnvironmentLabel} query={query} />
               </span>
             )}
             {origin.project && (

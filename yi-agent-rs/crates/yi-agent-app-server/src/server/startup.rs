@@ -70,6 +70,8 @@ pub(crate) fn production_attachments(
         lead_gate: crate::feature_gates::flag_gate(crate::feature_gates::LEAD_AGENT_FLAG),
         peer_inbox: crate::peer_messaging::PeerInbox::new(),
         peer_gate: crate::feature_gates::always_on(),
+        // 中继由 `serve()` 按主循环的 `hub` 自建（进程内唯一一份）。
+        peer_relay: None,
         persistent_gate: crate::feature_gates::flag_gate(
             crate::feature_gates::PERSISTENT_MODE_FLAG,
         ),

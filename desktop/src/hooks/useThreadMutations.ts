@@ -92,6 +92,13 @@ export interface ThreadMutationsDeps
   onRemoteWorkspaceAdded?: (serverId: string, path: string) => Promise<void> | void;
   /** 侧栏自动展开某个工作区（按 `ws.key`，远端为 `remote:<server>:<path>`）。 */
   onExpandWorkspace?: (key: string) => void;
+  /**
+   * 某会话被删除：清掉它的跨端熔断计数（spec §6.4）。
+   *
+   * 会话没了，这一对端点的自动交互历史也就没有意义；留着只会让**同名 id 的
+   * 新会话**（服务端可能复用）一出生就带着旧计数。缺省（单测夹具）不做事。
+   */
+  onPeerRelayThreadReset?: (threadId: string, slot?: Slot) => void;
   /** 远端预热的前置：连接是否可用（生命周期 effect 维护的两个只读开关）。 */
   offline: boolean;
   /** 轻量激活（`useThreadSelection` 提供），预热只在判据全过时才调用。 */
@@ -227,6 +234,7 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
     focusSlot,
     onRemoteWorkspaceAdded,
     onExpandWorkspace,
+    onPeerRelayThreadReset,
     offline,
     listSyncedRef,
     ensureRuntimeActive,
@@ -821,6 +829,8 @@ export function useThreadMutations(deps: ThreadMutationsDeps): ThreadMutations {
       // 与 `newThread` 同理，这条路径不经过 `selectThread`。
       setKanbanProject(null);
     }
+    // 会话已删：与它相关的跨端熔断计数一并清掉（spec §6.4）。
+    onPeerRelayThreadReset?.(id, targetSlot);
     return { status: "deleted" };
   };
 

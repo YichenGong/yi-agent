@@ -16,6 +16,8 @@ import { useAppRpcSeams } from "./hooks/useAppServices";
 import { createNotificationRouter } from "./hooks/notificationRouter";
 import { createHandshakeRecovery } from "./hooks/handshakeRecovery";
 import { createConnectionLifecycle } from "./hooks/connectionLifecycle";
+import { PeerRelayHub } from "./lib/peerRelay";
+import { peerRelayConnectedSlots, peerRelaySlotLabel } from "./lib/peerRelayHost";
 import { useProcessState } from "./hooks/useProcessState";
 import { usePreviewState } from "./hooks/usePreviewState";
 import { useSessionState } from "./hooks/useSessionState";
@@ -280,6 +282,29 @@ export default function App() {
     [],
   );
 
+  /**
+   * 摘掉某槽位的跨端中继注册（由生命周期闭包在 effect 里赋值）。
+   *
+   * 槽位被摘掉（断开/删除远端服务器、关掉远端总闸）时必须先摘注册再销毁连接：
+   * 只 `registry.remove` 的话，中继表里会留下指向已销毁连接的闭包。
+   */
+  const detachPeerRelayRef = useRef<(slot: Slot) => void>(() => {});
+  /**
+   * 摘掉一个槽位的客户端（含跨端中继注册）。
+   *
+   * 「先摘中继注册、再销毁连接」这个顺序收在一处，免得各个断开入口各写一遍
+   * 而漏掉前一步。所有「用户主动断开/删除远端」的路径都走它。
+   */
+  const dropSlotClient = useCallback((slot: Slot) => {
+    detachPeerRelayRef.current(slot);
+    registryRef.current.remove(slot);
+  }, []);
+  /** 摘掉全部远端槽位的客户端（关掉远端总闸时用；本机槽位不动）。 */
+  const dropRemoteSlotClients = useCallback(() => {
+    for (const slot of registryRef.current.keys()) {
+      if (slot !== LOCAL_SLOT) dropSlotClient(slot);
+    }
+  }, [dropSlotClient]);
   const clientRef = useRef<RpcClient | null>(null);
   /** 当前活动槽位：本地是 `local`，切到某台 SSH 服务器时换成它的 server id。 */
   const activeSlotRef = useRef<Slot>(LOCAL_SLOT);
@@ -497,6 +522,7 @@ export default function App() {
     listSyncedRef.current = v;
     setListSynced(v);
   }, []);
+
   // 首屏先画快照。Desktop local 使用独立键，绝不读配对远端的列表。
   const initialListCache = useRef(
     isRemoteClient() ? readListCache() : readListCache(localStorage, DESKTOP_THREAD_LIST_CACHE_KEY),
@@ -754,6 +780,82 @@ export default function App() {
   // 手机端软键盘弹出时 `100dvh` 不收缩：把真实可视高度写进 `--mobile-vvh`
   // 供 `[data-mobile="true"] body` 跟随，避免底部输入区被键盘遮住。
   useMobileViewport(isMobile);
+  /**
+   * 已完成 `initialize` 的连接（按 client 身份，WeakMap 语义：连接被换掉即回收）。
+   *
+   * 跨端中继的「本机槽位算不算在线」必须看**本机自己那条连接**的握手结果。
+   * `status` 不能拿来当判据：它是活动槽位/最近一次失败的共享字符串，某个远端
+   * 槽位握手报错就会把它写成 `error: …`。本机槽位在线判错会直接让别的环境
+   * 往本机投递时报「目标环境 local 未连接」。
+   */
+  const initializedClients = useRef(new WeakSet<RpcClient>());
+  /**
+   * 跨环境会话互通的**唯一**中继枢纽（spec §6）。
+   *
+   * 整个 App 只有这一份实例：熔断计数活在它内部，而握手声明（`initialize` 的
+   * `peerRelay` / `slotId` / `slotLabel`）、各槽位 client 的反向请求注册
+   * （`attachSlot`）与用户介入后的重置（`resetThread`）**必须**打在同一个对象
+   * 上——各建一份会变成「重置清的不是真正在计数的那一份」。
+   *
+   * 三个依赖都用 ref 转发：它们读的是渲染态（本机握手状态、远端状态行、远端
+   * profile 清单），而枢纽只建一次。用闭包快照会把标签冻在建连那一刻，用户
+   * 重命名远端服务器后气泡与回帧里仍是旧名字。
+   */
+  const peerRelaySlotLabelRef = useRef<(slot: Slot) => string>(() => "");
+  peerRelaySlotLabelRef.current = (slot) => peerRelaySlotLabel(slot, environmentServers);
+  const peerRelayConnectedRef = useRef<Slot[]>([]);
+  const peerRelayLocalClient = registryRef.current.get(LOCAL_SLOT);
+  peerRelayConnectedRef.current = peerRelayConnectedSlots({
+    localConnected:
+      peerRelayLocalClient !== undefined &&
+      initializedClients.current.has(peerRelayLocalClient),
+    remoteStatuses: environmentStatuses,
+  });
+  const peerRelayHub = useMemo(
+    () =>
+      new PeerRelayHub({
+        getClient: (slot) => registryRef.current.get(slot),
+        listConnectedSlots: () => peerRelayConnectedRef.current,
+        labelOf: (slot) => peerRelaySlotLabelRef.current(slot),
+      }),
+    [],
+  );
+  /**
+   * 跨环境互通的 `initialize` 字段（常规握手与自愈重握手共用一份）。
+   *
+   * **只有桌面宿主**（`！isRemoteClient()`）声明：中继枢纽靠的是它手上的多条槽位
+   * 连接（本机 + 各远端服务器）。配对客户端（手机 / 桌面浏览器）只有一条通往
+   * 电脑的通道、没有第二个环境可中继，声明了反而会让服务端把 `peer/*` 反向请求
+   * 发到一个答不上来的客户端上（发起方要悬挂到 5 秒超时才降级）。不声明即退化为
+   * 仅同环境互聊（spec §7）。
+   *
+   * 判据必须是 `isRemoteClient()`（传输身份）而不是 `isMobile`（布局档位）：
+   * 后者在窄视口为真，会随窗口宽度变化把桌面端的中继能力误关掉；而宽屏的配对
+   * 浏览器明明没有中继能力却被算成桌面端。
+   */
+  const peerRelayInitializeParams = useCallback(
+    (slot: Slot): Record<string, unknown> =>
+      isRemoteClient()
+        ? {}
+        : {
+            peerRelay: true,
+            slotId: slot,
+            slotLabel: peerRelaySlotLabelRef.current(slot),
+          },
+    [],
+  );
+  /** 气泡来源环境徽标的标签解析（引用稳定，见 `seams.environmentLabelOf`）。 */
+  const peerRelayEnvironmentLabelOf = useCallback(
+    (env: string) => peerRelaySlotLabel(env, environmentServers),
+    [environmentServers],
+  );
+  /** 用户手工介入（发消息 / 删会话）后清掉该会话的跨端熔断计数（spec §6.4）。 */
+  const onPeerRelayThreadReset = useCallback(
+    (threadId: string, slot?: Slot) => {
+      peerRelayHub.resetThread(slot ?? activeSlotRef.current, threadId);
+    },
+    [peerRelayHub],
+  );
   // 自动更新：Tauri 桌面端静默检查（5s 后首次、此后每 4h），结果供侧栏右下角按钮消费。
   const appUpdater = useAppUpdater();
   // 桌面壳默认右键菜单（WebView2 的后退/刷新/打印/检查；WKWebView 亦无桌面应用
@@ -1690,8 +1792,9 @@ export default function App() {
             await switchSlotRef.current(LOCAL_SLOT);
           }
           // 其余远端槽位（含刚被切走的那个）的连接与 transport 监听一并摘掉：
-          // 进程已经被杀，留着的监听只会把死帧应用一遍。
-          registryRef.current.removeRemotes();
+          // 进程已经被杀，留着的监听只会把死帧应用一遍。走 `dropRemoteSlotClients`
+          // 而不是 `removeRemotes`：前者先把跨端中继注册摘掉再销毁连接。
+          dropRemoteSlotClients();
           // 远程槽位的会话列表 / 工作区 / ETag 一并清空（spec §7）。开关关掉后
           // 这些数据不再有任何来源，留着会在重新打开开关时闪出过期列表。
           sess.clearRemoteSlots();
@@ -1718,7 +1821,7 @@ export default function App() {
         return result;
       });
     },
-    [],
+    [dropRemoteSlotClients],
   );
 
   /**
@@ -2280,6 +2383,8 @@ export default function App() {
     maybePrewarmRuntime,
     ensureDraftCwd,
   } = useThreadMutations({
+    // 用户删会话 = 手工介入：清掉该会话的跨端熔断计数（spec §6.4）。
+    onPeerRelayThreadReset,
     // ConnectionContext 的窄切片
     activeSlotRef: connectionContext.activeSlotRef,
     clientRef: connectionContext.clientRef,
@@ -2340,6 +2445,8 @@ export default function App() {
     stopTurn,
     stopping,
   } = useComposerActions({
+    // 用户亲手发消息 = 手工介入：清掉该会话的跨端熔断计数（spec §6.4）。
+    onPeerRelayThreadReset,
     // ConnectionContext 的窄切片
     clientRef: connectionContext.clientRef,
     store: connectionContext.store,
@@ -2552,12 +2659,16 @@ export default function App() {
         attempt.current = 0;
       },
       setListSynced: updateListSynced,
+      // 跨环境互通握手声明（spec §2.2）：每个槽位连上都告诉服务端「我是谁」。
+      peerRelayHandshakeParams: (slot) =>
+        isRemoteClient() ? undefined : peerRelayInitializeParams(slot),
       sideCapability: sideCapabilityRef.current,
       // 按 client 的握手 epoch：同一条连接上后一轮握手会让前一轮的「就绪」失效。
       onTraceHandshakeStart: (client) => handshakeEpochFor(client),
       onTraceHandshakeReady: (client, epoch) => {
         // 只有该 client 的最新一轮可以宣布就绪：旧回包的 epoch 必然小于当前值。
         if (handshakeEpoch.current.get(client) !== epoch) return;
+        initializedClients.current.add(client);
         const source = trace.controller.connectionFor(client);
         if (source !== null) trace.controller.setConnectionReady(source, true);
       },
@@ -2576,6 +2687,12 @@ export default function App() {
       recoveryRef,
       handshake,
       wireClient,
+      // 跨端中继：每个槽位的连接建好就挂上 `peer/*` 反向请求处理器（spec §6.1），
+      // 换连接时由 `connectSlot` 先摘旧注册（见那里的注释）。同样只看传输身份：
+      // 只有桌面宿主才同时握有多条槽位连接、才答得上中继。
+      peerRelayAttach: isRemoteClient()
+        ? undefined
+        : (slot, client) => peerRelayHub.attachSlot(slot, client),
       sideCapability: sideCapabilityRef.current,
       onTraceConnection: (connection) => {
         // Preparation is a native promise, so disposing an RPC client cannot
@@ -2682,6 +2799,7 @@ export default function App() {
     // 握手、把 `clientRef` 指到当前活动槽位。
     connectSlotRef.current = (slot: Slot) => lifecycle.connectSlot(slot);
     syncActiveClientRef.current = () => lifecycle.syncActiveClient();
+    detachPeerRelayRef.current = lifecycle.detachPeerRelay;
     handshakeRef.current = (client: RpcClient) => handshake(client);
 
     // 经中继时的自愈钩子：服务端把本连接判为「未初始化」时，`RpcClient` 会调用
@@ -2701,7 +2819,9 @@ export default function App() {
       const epoch = handshakeEpochFor(client);
       let initialized: unknown;
       try {
-        initialized = await raw("initialize", {});
+        // 自愈重握手与常规握手同口径：新进程的 `PeerRelayState` 是空的，不重放
+        // 这三个字段的话，一次桥接重启就会让这条连接永久退化成仅同环境互聊。
+        initialized = await raw("initialize", peerRelayInitializeParams(slot));
         const win = subWindow.current.current();
         if (win.length > 0) await raw("thread/subscribe", { threadIds: win });
       } catch (e) {
@@ -2717,6 +2837,7 @@ export default function App() {
           ? (storedRemoteConfig(localStorage)?.scope ?? "control")
           : "admin";
         sideCapabilityRef.current.set(client, parseSideCapability(initialized, scope));
+        initializedClients.current.add(client);
         setSideCapTick((n) => n + 1);
         const source = trace.controller.connectionFor(client, slot);
         if (source !== null) trace.controller.setConnectionReady(source, true);
@@ -2730,6 +2851,9 @@ export default function App() {
       disposed = true;
       if (restartTimer.current !== null) window.clearTimeout(restartTimer.current);
       document.removeEventListener("visibilitychange", lifecycle.onForegroundWake);
+      // 这一轮生命周期的中继注册全部摘掉：重跑时是另一个闭包，留着旧注册会让
+      // 同一槽位上有两份处理器（若旧连接未被 dispose，一条反向请求会被回两帧）。
+      lifecycle.detachAllPeerRelay();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [prefs.pairingVersion, browserPairing.checking]);
@@ -3562,7 +3686,7 @@ export default function App() {
    */
   const onRemoteServerRemoved = useCallback(
     (serverId: Slot) => {
-      registryRef.current.remove(serverId);
+      dropSlotClient(serverId);
       sess.clearSlot(serverId);
       clearKanbanSlot(serverId);
       if (activeSlotRef.current === serverId) {
@@ -3570,7 +3694,7 @@ export default function App() {
       }
       void refreshRemoteEnvironments();
     },
-    [sess, refreshRemoteEnvironments, clearKanbanSlot],
+    [dropSlotClient, sess, refreshRemoteEnvironments, clearKanbanSlot],
   );
 
   /** 跳转 设置 → 远程；`autoOpenAddForm` 时自动展开新增服务器表单。 */
@@ -3595,7 +3719,7 @@ export default function App() {
         } catch (e) {
           setCurrentError(formatError(e));
         }
-        registryRef.current.remove(serverId);
+        dropSlotClient(serverId);
         clearKanbanSlot(serverId);
         if (activeSlotRef.current === serverId) {
           void switchSlotRef.current(LOCAL_SLOT);
@@ -3603,16 +3727,16 @@ export default function App() {
         void refreshRemoteEnvironments();
       })();
     },
-    [refreshRemoteEnvironments, setCurrentError, clearKanbanSlot],
+    [dropSlotClient, refreshRemoteEnvironments, setCurrentError, clearKanbanSlot],
   );
 
   /** 侧栏远程错误行「重试」：摘掉失败留下的死连接后重新建连。 */
   const retryRemoteConnect = useCallback(
     (serverId: Slot) => {
-      registryRef.current.remove(serverId);
+      dropSlotClient(serverId);
       void ensureSlotConnectedForIslandRef.current(serverId);
     },
-    [],
+    [dropSlotClient],
   );
 
   /** 侧栏远程错误行「信任主机」：信任后重连。 */
@@ -3627,14 +3751,14 @@ export default function App() {
             host: server.host,
             port: server.port ?? null,
           });
-          registryRef.current.remove(serverId);
+          dropSlotClient(serverId);
           await ensureSlotConnectedForIslandRef.current(serverId);
         } catch (e) {
           setCurrentError(formatError(e));
         }
       })();
     },
-    [environmentServers, setCurrentError],
+    [dropSlotClient, environmentServers, setCurrentError],
   );
 
   /**
@@ -3806,7 +3930,15 @@ export default function App() {
       changeThreadEffort,
       setThreadMode,
     },
-    seams: { rpcCall, loadFullToolItem },
+    seams: {
+      rpcCall,
+      loadFullToolItem,
+      // 气泡上的来源环境徽标：与握手/回帧共用同一份标签算法（见 peerRelayHost）。
+      // 必须是稳定引用：`ChatView` 把 `environmentLabelOf` 放进 `HistoryWindow`
+      // 与每条 `ChatItem` 的 memo 比较器，每轮渲染换个新 lambda 会把整段对话的
+      // memo 全部打穿（流式 delta 每帧一次）。依赖只有服务器清单——改名才换引用。
+      environmentLabelOf: peerRelayEnvironmentLabelOf,
+    },
     composer: {
       send,
       onSlashCommand,

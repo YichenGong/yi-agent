@@ -22,6 +22,7 @@ pub(crate) mod mcp;
 pub(crate) mod model;
 pub(crate) mod onboarding;
 pub(crate) mod pair;
+pub(crate) mod peer;
 pub(crate) mod preview;
 pub(crate) mod process;
 pub(crate) mod resident;
@@ -230,6 +231,8 @@ pub(crate) enum Domain {
     Fs,
     /// `preview/*`(实时预览台:读时间轴、检出倒带/LIVE、标记跳过;实验开关门控)。
     Preview,
+    /// `peer/*`(跨环境普通会话互聊:列本环境会话 / 投递他环境来信,spec §4.1)。
+    Peer,
     /// 未搬移者:只剩 `initialize` 与未识别前缀(全部域都已搬走)。
     Unknown,
 }
@@ -263,6 +266,7 @@ pub(crate) fn domain_for(method: &str) -> Domain {
         Some("agent") => Domain::Agent,
         Some("fs") => Domain::Fs,
         Some("preview") => Domain::Preview,
+        Some("peer") => Domain::Peer,
         _ => Domain::Unknown,
     }
 }
@@ -431,6 +435,11 @@ pub(crate) struct AppState<'a> {
     /// 当前值现读（与 `lead_inbox` / `lead_gate` 同一注入理由）。
     pub(crate) peer_inbox: &'a crate::peer_messaging::PeerInbox,
     pub(crate) peer_gate: &'a crate::feature_gates::FeatureGate,
+    /// 桌面端中继的反向请求桥（`initialize` 握手写入，进程级共享一份）。
+    /// `thread/start` / `thread/resume` 经 `start_thread_core` / 冷装配把它交给
+    /// 普通会话的互聊工具，使 `list_sessions` / `send_to_session` 能向桌面端发
+    /// `peer/listRemoteSessions` / `peer/forwardMessage` 反向请求（spec §4.2）。
+    pub(crate) peer_relay: &'a Arc<crate::peer_messaging::PeerRelayClient>,
     /// 主会话持久模式总开关（每请求现读）。`thread/setPersistentMode` 门控用它。
     /// 与 `peer_gate` 同形：宿主按 `&` 借用，测试可传 `constant(false)` 走关闭分支。
     pub(crate) persistent_gate: &'a crate::feature_gates::FeatureGate,

@@ -85,6 +85,8 @@ function harness(overrides: { transportThrows?: boolean } = {}) {
   const order: string[] = [];
   const registered: TraceConnection[] = [];
   const wiring: { client: unknown; slot: Slot }[] = [];
+  /** 跨端中继的挂载/摘除轨迹（`attach:<slot>` / `detach:<slot>`）。 */
+  const peerRelay: string[] = [];
   const registryRef = { current: new ClientRegistry<{ dispose(): void }>() };
   const lifecycle = createConnectionLifecycle({
     activeSlotRef: { current: LOCAL_SLOT },
@@ -113,8 +115,12 @@ function harness(overrides: { transportThrows?: boolean } = {}) {
     serverBindingGeneration: () => 3,
     nextTraceConnectionGeneration: () => registered.length + 1,
     setListSynced: () => {},
+    peerRelayAttach: (slot) => {
+      peerRelay.push(`attach:${slot}`);
+      return () => peerRelay.push(`detach:${slot}`);
+    },
   });
-  return { lifecycle, order, registered, wiring };
+  return { lifecycle, order, registered, wiring, peerRelay };
 }
 
 beforeEach(() => {
@@ -135,6 +141,57 @@ describe("connectionLifecycle 的轨迹来源登记", () => {
     });
     expect(registered[0].client).toBe(client);
     expect(wiring[0]).toEqual({ client, slot: LOCAL_SLOT });
+  });
+
+  it("每个槽位建连即挂跨端中继，重连前先摘掉上一次的注册", () => {
+    const { lifecycle, peerRelay } = harness();
+    lifecycle.connectSlot(LOCAL_SLOT);
+    expect(peerRelay).toEqual(["attach:local"]);
+
+    // 同槽位重连：旧注册必须先摘（否则两条 client 各回一次帧）。
+    lifecycle.connectSlot(LOCAL_SLOT);
+    expect(peerRelay).toEqual(["attach:local", "detach:local", "attach:local"]);
+
+    // 别的槽位互不影响：只挂不摘。
+    lifecycle.connectSlot("srv-gpu");
+    expect(peerRelay).toEqual([
+      "attach:local",
+      "detach:local",
+      "attach:local",
+      "attach:srv-gpu",
+    ]);
+  });
+
+  it("槽位被摘掉时按槽位摘中继注册，且幂等", () => {
+    const { lifecycle, peerRelay } = harness();
+    lifecycle.connectSlot(LOCAL_SLOT);
+    lifecycle.connectSlot("srv-gpu");
+    expect(peerRelay).toEqual(["attach:local", "attach:srv-gpu"]);
+
+    lifecycle.detachPeerRelay("srv-gpu");
+    expect(peerRelay).toEqual(["attach:local", "attach:srv-gpu", "detach:srv-gpu"]);
+
+    // 幂等：已经摘过的槽位再摘不会重复回调，本机那条也不受影响。
+    lifecycle.detachPeerRelay("srv-gpu");
+    lifecycle.detachPeerRelay("never-connected");
+    expect(peerRelay).toEqual(["attach:local", "attach:srv-gpu", "detach:srv-gpu"]);
+  });
+
+  it("detachAllPeerRelay 摘掉所有槽位的注册，且摘过的不会再摘一次", () => {
+    const { lifecycle, peerRelay } = harness();
+    lifecycle.connectSlot(LOCAL_SLOT);
+    lifecycle.connectSlot("srv-gpu");
+
+    lifecycle.detachAllPeerRelay();
+    expect(peerRelay).toEqual([
+      "attach:local",
+      "attach:srv-gpu",
+      "detach:local",
+      "detach:srv-gpu",
+    ]);
+
+    lifecycle.detachAllPeerRelay();
+    expect(peerRelay).toHaveLength(4);
   });
 
   it("只对活动槽位复位列表对账状态，副项目建连不动它", () => {

@@ -349,6 +349,9 @@ pub async fn serve_single_project_driver(
                         &lead_gate,
                         Some(&live_side_parents),
                         Some(&live_sessions),
+                        // 无头单项目宿主不接 `initialize` 握手：没有桌面端中继，
+                        // 互聊工具本来也不注册（`peer_gate` 恒关）。
+                        None,
                         &peer_inbox,
                         &peer_gate,
                         &persistent_gate,
@@ -405,6 +408,8 @@ pub async fn serve_single_project_driver(
                             workspaces: &workspaces,
                             live_side_parents: Some(&live_side_parents),
                             live_sessions: Some(&live_sessions),
+                            // 同上：无头宿主没有桌面端中继。
+                            peer_relay: None,
                             build_agent: &build_agent,
                             lead_inbox: &lead_inbox,
                             lead_action_inbox: &lead_action_inbox,

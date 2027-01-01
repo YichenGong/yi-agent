@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { RpcClient, type Transport } from "./rpc";
+import { RpcClient, type ReverseRequestFrame, type Transport } from "./rpc";
 
 function fakeTransport(opts: { failSend?: boolean } = {}) {
   const sent: any[] = [];
@@ -9,19 +9,30 @@ function fakeTransport(opts: { failSend?: boolean } = {}) {
   const messageListeners = new Set<(m: unknown) => void>();
   // 状态订阅者集合，与消息订阅同形：让用例能手动触发 transport 的状态。
   const statusListeners = new Set<(s: { state: string; code?: number | null }) => void>();
+  // 反向请求订阅者集合（`onRequest`）与 `respond` 的调用记录：跨环境会话互通
+  // 之后 transport 收的不只是审批，这两者都要能被用例驱动。
+  const requestListeners = new Set<(r: ReverseRequestFrame) => void>();
+  const responded: Array<{ id: string; result: unknown }> = [];
   const transport: Transport = {
     send: async (m) => {
       if (opts.failSend) throw new Error("sidecar down");
       sent.push(m);
     },
-    respond: async () => {},
+    respond: async (id, result) => {
+      responded.push({ id, result });
+    },
     onMessage: (cb) => {
       messageListeners.add(cb);
       return () => {
         messageListeners.delete(cb);
       };
     },
-    onRequest: () => () => {},
+    onRequest: (cb) => {
+      requestListeners.add(cb);
+      return () => {
+        requestListeners.delete(cb);
+      };
+    },
     onStatus: (cb) => {
       statusListeners.add(cb);
       return () => {
@@ -33,8 +44,12 @@ function fakeTransport(opts: { failSend?: boolean } = {}) {
   return {
     transport,
     sent,
+    responded,
     emit: (m: unknown) => {
       for (const cb of [...messageListeners]) cb(m);
+    },
+    emitRequest: (r: ReverseRequestFrame) => {
+      for (const cb of [...requestListeners]) cb(r);
     },
     emitStatus: (s: { state: string; code?: number | null }) => {
       for (const cb of [...statusListeners]) cb(s);
@@ -306,4 +321,85 @@ describe("RpcClient", () => {
     expect(statuses).toEqual([{ state: "exited", code: 1006 }]);
   });
 
+  // --- 反向请求的通用分发（跨环境会话互通，spec §6.1）------------------------
+  // 桌面端是轻量 JSON-RPC 中继枢纽：反向请求从此不只是一种（工具审批），还有
+  // `peer/*` 这类同协议帧。分发必须按 `method` 严格路由——审批 UI 只认
+  // `item/toolCall/requestApproval`，peer 帧绝不能混进审批队列，反之亦然。
+
+  it("routes only the approval method to onApproval", () => {
+    const { transport, emitRequest } = fakeTransport();
+    const client = new RpcClient(transport);
+    const approvals: Array<Record<string, unknown>> = [];
+    client.onApproval((r) => approvals.push(r as unknown as Record<string, unknown>));
+
+    emitRequest({
+      id: "perm-0",
+      method: "item/toolCall/requestApproval",
+      params: { tool_name: "bash" },
+    });
+    // 同协议的另一类反向请求：不得进审批队列。
+    emitRequest({ id: "peer-1", method: "peer/listRemoteSessions", params: {} });
+    emitRequest({ id: "peer-2", method: "peer/forwardMessage", params: { session_id: "s1" } });
+
+    expect(approvals).toHaveLength(1);
+    expect(approvals[0].id).toBe("perm-0");
+    expect(approvals[0].method).toBe("item/toolCall/requestApproval");
+  });
+
+  it("routes only the subscribed method to onReverseRequest and stops after unsubscribe", () => {
+    const { transport, emitRequest } = fakeTransport();
+    const client = new RpcClient(transport);
+    const seen: Array<Record<string, unknown>> = [];
+    const off = client.onReverseRequest("peer/listRemoteSessions", (r) =>
+      seen.push(r as unknown as Record<string, unknown>),
+    );
+
+    emitRequest({ id: "peer-1", method: "peer/listRemoteSessions", params: { cursor: null } });
+    // 其它方法（含审批）不投递给这个订阅者。
+    emitRequest({ id: "peer-3", method: "peer/forwardMessage", params: { session_id: "s1" } });
+    emitRequest({ id: "perm-0", method: "item/toolCall/requestApproval", params: {} });
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({
+      id: "peer-1",
+      method: "peer/listRemoteSessions",
+      params: { cursor: null },
+    });
+
+    off();
+    emitRequest({ id: "peer-4", method: "peer/listRemoteSessions", params: {} });
+    expect(seen).toHaveLength(1);
+  });
+
+  it("keeps two onReverseRequest subscriptions for different methods independent", () => {
+    const { transport, emitRequest } = fakeTransport();
+    const client = new RpcClient(transport);
+    const listed: string[] = [];
+    const forwarded: string[] = [];
+    client.onReverseRequest("peer/listRemoteSessions", (r) => listed.push(r.id));
+    client.onReverseRequest("peer/forwardMessage", (r) => forwarded.push(r.id));
+
+    emitRequest({ id: "peer-1", method: "peer/listRemoteSessions", params: {} });
+    emitRequest({ id: "peer-2", method: "peer/forwardMessage", params: {} });
+
+    expect(listed).toEqual(["peer-1"]);
+    expect(forwarded).toEqual(["peer-2"]);
+  });
+
+  it("respondRaw forwards arbitrary JSON to the transport's respond", async () => {
+    const { transport, responded } = fakeTransport();
+    const client = new RpcClient(transport);
+
+    const listPayload = { sessions: [{ session_id: "s1", title: "hello" }], next_cursor: null };
+    await client.respondRaw("peer-1", listPayload);
+    // 「任意 JSON」不止对象：数组/标量同样原样透传，不被审批的 Decision 类型框住。
+    await client.respondRaw("peer-2", ["a", 1]);
+    await client.respondRaw("peer-3", "ok");
+
+    expect(responded).toEqual([
+      { id: "peer-1", result: listPayload },
+      { id: "peer-2", result: ["a", 1] },
+      { id: "peer-3", result: "ok" },
+    ]);
+  });
 });

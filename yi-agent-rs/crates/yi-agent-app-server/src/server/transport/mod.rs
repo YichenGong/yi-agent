@@ -197,6 +197,9 @@ where
         // 重启自动续跑实验开关。每请求现读的闭包；运行期账本写盘与
         // `initialize` 能力位都经它。
         auto_resume_gate,
+        // 桌面端中继：注入优先（测试要在主循环外断言 `peer-req-*` 的路由），
+        // 否则下面按本循环的 `hub` 自建一份。
+        peer_relay,
         // 测试注入的看板唤醒钩子：`Some` 时后台拉起不 spawn 真实 daemon。
         kanban_wake_override,
     } = attachments;
@@ -272,6 +275,16 @@ where
             resolver,
             store,
         )
+    });
+
+    // 桌面端中继：一个进程一份，与 `hub` 同源（反向请求靠它广播给桌面端连接）。
+    // `initialize` 的 `peerRelay` 字段写进它；`peer-req-*` 的响应在本循环按 id
+    // 前缀路由回它；普通会话的互聊工具经它发 `peer/listRemoteSessions` /
+    // `peer/forwardMessage`。注入优先（测试在主循环之外断言路由），否则自建。
+    let peer_relay = peer_relay.unwrap_or_else(|| {
+        std::sync::Arc::new(crate::peer_messaging::PeerRelayClient::new(
+            std::sync::Arc::clone(&hub),
+        ))
     });
 
     // 「连接没了 → 它开的旁支也销毁」必须在**每一条**拆连路径上成立,而 ws 的
@@ -584,6 +597,7 @@ where
             workspaces: &workspaces,
             live_side_parents: Some(&live_parents),
             live_sessions: Some(&live_sessions),
+            peer_relay: Some(&peer_relay),
             build_agent: &build_agent,
             lead_inbox: &lead_inbox,
             lead_action_inbox: &lead_action_inbox,
@@ -717,6 +731,33 @@ where
                         // `result` 或 `error` 才算响应,否则视为畸形帧报错。
                         match serde_json::from_value::<ClientResponse>(value) {
                             Ok(resp) if resp.result.is_some() || resp.error.is_some() => {
+                                // 中继的反向请求（`peer-req-*`）先查自己的等待表：
+                                // 它的响应**不是**审批应答，不广播
+                                // `ToolCallApprovalResolved`，也不碰审批表（`perm-*`）
+                                // 的路径。前缀由 `PeerRelayClient::request` 铸造，
+                                // 故未开启中继的宿主永远进不到这里。
+                                // 中继反向请求的 id 由 `PeerRelayClient::request`
+                                // 铸成 `peer-req-<seq>` 字符串；数字 id 与其余字符串 id
+                                // 一律不属于它，逐字走下面的审批路径。
+                                if let RequestId::Str(req_id) = &resp.id
+                                    && req_id.starts_with(crate::peer_messaging::PEER_REQ_PREFIX)
+                                {
+                                    let outcome = match &resp.error {
+                                        Some(error) => Err(error
+                                            .get("message")
+                                            .and_then(|message| message.as_str())
+                                            .map(str::to_string)
+                                            .unwrap_or_else(|| error.to_string())),
+                                        None => Ok(resp
+                                            .result
+                                            .clone()
+                                            .unwrap_or(serde_json::Value::Null)),
+                                    };
+                                    // 未知 id（超时后的迟到响应）是 no-op：等待表里
+                                    // 已没有对应表项。
+                                    peer_relay.try_resolve(req_id, outcome).await;
+                                    continue;
+                                }
                                 // 首次命中才广播:第二次应答(另一台设备也点了
                                 // "允许")是 no-op 成功,不再产生广播,也就不会
                                 // 来回弹提示。
@@ -850,6 +891,7 @@ where
                             peer_exchange_guard: &mut peer_exchange_guard,
                             peer_inbox: &peer_inbox,
                             peer_gate: &peer_gate,
+                            peer_relay: &peer_relay,
                             persistent_gate: &persistent_gate,
                             active_ledger: &active_ledger,
                             side_gate: &side_gate,
@@ -896,6 +938,97 @@ where
                     crate::rpc::Domain::Thread => dispatch_domain!(crate::rpc::thread::handle),
                     crate::rpc::Domain::Side => dispatch_domain!(crate::rpc::side::handle),
                     crate::rpc::Domain::Preview => dispatch_domain!(crate::rpc::preview::handle),
+                    // `peer/*`：`peer/listSessions` 走域模块的共享片段；
+                    // `peer/deliverMessage` 不能在那个只拿 `state` 的 handler 里做
+                    // ——它要经 `PeerActionCtx` 在主循环上投递（读 `threads`、冷启动
+                    // 目标会话），若在那里把请求重新投进 `peer_rx` 再等回执，主循环
+                    // 就等自己消费那条分支＝死锁。故在本派发点直接构造同一份 ctx
+                    // 并 `await`，与下面 `peer_rx` 分支逐字同一条实现。
+                    crate::rpc::Domain::Peer => {
+                        if method == "peer/deliverMessage" {
+                            // 投递会把一条 `userMessage` 灌进任意普通会话（必要时冷
+                            // 启动并起一轮 agent），能力面等同 `turn/start`，因此必须
+                            // 与 `turn/*` 同门：只读配对客户端（`Scope::Observe`）不得
+                            // 借这条 RPC 绕过 `turn/start` 的 Control 门。
+                            if client_scope < Scope::Control {
+                                write_response(
+                                    &hub,
+                                    &client,
+                                    err_response(
+                                        id,
+                                        RpcError::insufficient_scope(Scope::Control),
+                                    ),
+                                )
+                                .await?;
+                                continue;
+                            }
+                            match crate::rpc::peer::parse_deliver_message(&req.params) {
+                                Err(error) => {
+                                    write_response(&hub, &client, err_response(id, error)).await?;
+                                }
+                                Ok(peer_req) => {
+                                    let build_agent_fn = |session, cwd: &Path, mode, ctx: &crate::server::SessionAssembleContext| build_agent(session, cwd, mode, ctx);
+                                    let mut ctx = PeerActionCtx {
+                                        threads: &mut threads,
+                                        pending_activation: &mut pending_activation,
+                                        process_watches: &mut process_watches,
+                                        children_watches: &mut children_watches,
+                                        uploads: &mut uploads,
+                                        runtimes: &runtimes,
+                                        thread_roots: &thread_roots,
+                                        models_path: &models_path,
+                                        live_settings: live_settings.as_ref(),
+                                        cfg: &cfg,
+                                        hub: &hub,
+                                        turn_tx: &turn_tx,
+                                        pending: &pending,
+                                        permission_timeout,
+                                        perm_seq: &perm_seq,
+                                        theme: &theme_handle,
+                                        workspaces: &workspaces,
+                                        live_side_parents: Some(&live_parents),
+                                        live_sessions: Some(&live_sessions),
+                                        peer_relay: Some(&peer_relay),
+                                        build_agent: &build_agent_fn,
+                                        lead_inbox: &lead_inbox,
+                                        lead_action_inbox: &lead_action_inbox,
+                                        lead_gate: &lead_gate,
+                                        peer_gate: &peer_gate,
+                                        persistent_gate: &persistent_gate,
+                                        active_ledger: Some(&active_ledger),
+                                        peer_exchange_guard: &mut peer_exchange_guard,
+                                        peer_inbox: &peer_inbox,
+                                    };
+                                    match ctx.handle_peer_message(&peer_req).await {
+                                        Ok(receipt) => {
+                                            write_response(
+                                                &hub,
+                                                &client,
+                                                ok_response(id, json!({ "receipt": receipt })),
+                                            )
+                                            .await?;
+                                        }
+                                        Err(message) => {
+                                            // 业务失败（目标不存在 / 组长 /
+                                            // 开关关闭 …）按 JSON-RPC error 回，
+                                            // 与 spec §4.1 的 Result 约定一致。
+                                            write_response(
+                                                &hub,
+                                                &client,
+                                                err_response(
+                                                    id,
+                                                    RpcError::invalid_params(message),
+                                                ),
+                                            )
+                                            .await?;
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        dispatch_domain!(crate::rpc::peer::handle)
+                    }
                     // 所有域都已有自己的模块:只有 `Domain::Unknown`(即 `initialize`
                     // 与未识别前缀)会落到这里,再走原始 dispatch。
                     // `Domain` 已是穷尽匹配,这里必须显式写出唯一剩下的变体 —— 用
@@ -905,6 +1038,38 @@ where
                 match method.as_str() {
                     "initialize" => {
                         initialized.lock().await.insert(client.clone(), true);
+                        // 桌面端中继握手（spec §2.2）：`peerRelay: true` 声明本连接
+                        // 能承接反向请求，`slotId` / `slotLabel` 是本槽位标识与
+                        // 显示名。三个字段**全部可选**——老客户端与无头宿主不带
+                        // 它们 ⇒ 保持 `false` / "local" / "local"（`PeerRelayConfig`
+                        // 的默认值），于是本进程永不发起反向请求，线上行为与改动
+                        // 前逐字一致。
+                        //
+                        // 只在**显式声明**且具备 Control 权限时才写：中继配置是
+                        // 进程级的（一个 app-server 同时服务桌面 + 配对手机/CLI），
+                        // 若把「没带字段」也当成声明去落定，后连上的手机端一次
+                        // `initialize {}` 就会把桌面端已开好的中继静默关掉，跨环境
+                        // 互聊当场失效；只读客户端也不该有权改它。
+                        if client_scope >= Scope::Control
+                            && req.params.get("peerRelay").is_some()
+                        {
+                            peer_relay.configure(
+                                req.params
+                                    .get("peerRelay")
+                                    .and_then(|value| value.as_bool())
+                                    .unwrap_or(false),
+                                req.params
+                                    .get("slotId")
+                                    .and_then(|value| value.as_str())
+                                    .unwrap_or("local")
+                                    .to_string(),
+                                req.params
+                                    .get("slotLabel")
+                                    .and_then(|value| value.as_str())
+                                    .unwrap_or("local")
+                                    .to_string(),
+                            );
+                        }
                         // 客户端在**第一帧**声明它手上有什么（spec §4.1）：这不需要
                         // 新增往返——initialize 是连上那一刻必发的帧。仅手机端会带
                         // `resumeHints`；桌面/老客户端不带 ⇒ 空 plan，零回归。
@@ -1138,6 +1303,7 @@ where
                             workspaces: &workspaces,
                             live_side_parents: Some(&live_parents),
                             live_sessions: Some(&live_sessions),
+                            peer_relay: Some(&peer_relay),
                             build_agent: &build_agent,
                             lead_inbox: &lead_inbox,
                             lead_action_inbox: &lead_action_inbox,
@@ -1210,6 +1376,7 @@ where
                     workspaces: &workspaces,
                     live_side_parents: Some(&live_parents),
                     live_sessions: Some(&live_sessions),
+                    peer_relay: Some(&peer_relay),
                     build_agent: &build_agent,
                     lead_inbox: &lead_inbox,
                     lead_action_inbox: &lead_action_inbox,
@@ -1325,6 +1492,7 @@ where
                     &lead_gate,
                     Some(&live_parents),
                     Some(&live_sessions),
+                    Some(&peer_relay),
                     &peer_inbox,
                     &peer_gate,
                     &persistent_gate,
@@ -1364,6 +1532,7 @@ where
                     workspaces: &workspaces,
                     live_side_parents: Some(&live_parents),
                     live_sessions: Some(&live_sessions),
+                    peer_relay: Some(&peer_relay),
                     build_agent: &build_agent_fn,
                     lead_inbox: &lead_inbox,
                     lead_action_inbox: &lead_action_inbox,
@@ -1414,6 +1583,7 @@ where
                     workspaces: &workspaces,
                     live_side_parents: Some(&live_parents),
                     live_sessions: Some(&live_sessions),
+                    peer_relay: Some(&peer_relay),
                     side_bridge: &side_bridge,
                     cfg: &cfg,
                     models_path: &models_path,
@@ -1513,6 +1683,7 @@ where
                     workspaces: &workspaces,
                     live_side_parents: Some(&live_parents),
                     live_sessions: Some(&live_sessions),
+                    peer_relay: Some(&peer_relay),
                     build_agent: &build_agent,
                     lead_inbox: &lead_inbox,
                     lead_action_inbox: &lead_action_inbox,
