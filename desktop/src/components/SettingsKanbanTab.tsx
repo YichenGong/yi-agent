@@ -738,6 +738,7 @@ export function SettingsKanbanTab({
 
       <SettingsSection
         dataSection="kanban-default"
+        dataSettingKey="kanban.default"
         title={tr("settings.kanban.default.title")}
         description={tr("settings.kanban.default.hint")}
         ariaBusy={defaultSaving}
@@ -772,6 +773,7 @@ export function SettingsKanbanTab({
 
       <SettingsSection
         dataSection="kanban-auto-merge"
+        dataSettingKey="kanban.autoMerge"
         title={tr("settings.kanban.autoMerge.title")}
         description={tr("settings.kanban.autoMerge.hint")}
         ariaBusy={autoMergeSaving}
@@ -795,6 +797,7 @@ export function SettingsKanbanTab({
 
       <SettingsSection
         dataSection="kanban-windows"
+        dataSettingKey="kanban.windows"
         title={tr("settings.kanban.windows.title")}
         description={tr("settings.kanban.windows.hint")}
         bodyClassName="divide-y divide-line"

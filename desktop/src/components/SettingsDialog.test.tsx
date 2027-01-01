@@ -1241,3 +1241,248 @@ describe("SettingsDialog redesigned shell", () => {
     expect(remoteTab.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
   });
 });
+
+describe("pull-down search & runtime two-level breadcrumb", () => {
+  /** Runtime 字段替身：compact 组齐全，够验证「搜索 → 跳转 → 高亮」整条链路。 */
+  const runtimeFields = [
+    {
+      key: "agent.max_turns",
+      group: "agent",
+      label: "最大轮次",
+      type: "number",
+      value: null,
+      default: "200",
+      description: "最多执行的轮数",
+      options: [],
+      min: 1,
+      max: null,
+    },
+    {
+      key: "compact.ratio",
+      group: "compact",
+      label: "压缩触发占比",
+      type: "number",
+      value: null,
+      default: "0.8",
+      description: "上下文占用达到这个百分比时触发自动压缩",
+      options: [],
+      min: 0,
+      max: 1,
+    },
+    {
+      key: "compact.max_context_length",
+      group: "compact",
+      label: "最大上下文长度",
+      type: "number",
+      value: null,
+      default: "200000",
+      description: "单次请求可用的上下文窗口上限",
+      options: [],
+      min: 1,
+      max: null,
+    },
+    {
+      key: "compact.user_budget_tokens",
+      group: "compact",
+      label: "压缩保留用户 token",
+      type: "number",
+      value: null,
+      default: "20000",
+      description: "压缩时保留的真实用户输入 token 数",
+      options: [],
+      min: 0,
+      max: null,
+    },
+    {
+      key: "compact.tool_budget_tokens",
+      group: "compact",
+      label: "压缩保留工具 token",
+      type: "number",
+      value: null,
+      default: "20000",
+      description: "压缩时保留的完整工具交互 token 数",
+      options: [],
+      min: 0,
+      max: null,
+    },
+  ];
+  const runtimeCall = async (method: string) =>
+    method === "settings/read"
+      ? { fields: runtimeFields, path: "/x/settings.json" }
+      : { ok: true };
+
+  /** 头部栏：面包屑与返回按钮都在这里，按它定位避免与面板里的同名文字撞车。 */
+  function header(): HTMLElement {
+    const node = document.querySelector(".settings-header");
+    expect(node).toBeTruthy();
+    return node as HTMLElement;
+  }
+
+  /** 面包屑的扁平文本（去掉 JSX 换行带来的空白）。 */
+  function breadcrumbText(): string {
+    return (header().textContent ?? "").replace(/\s+/g, "");
+  }
+
+  /** 用 Cmd+F 展开搜索并敲入查询串，返回输入框。 */
+  async function openSearchWith(query: string): Promise<HTMLInputElement> {
+    fireEvent.keyDown(document.body, { key: "f", metaKey: true });
+    const input = await screen.findByRole("searchbox", { name: "搜索设置" });
+    fireEvent.change(input, { target: { value: query } });
+    return input as HTMLInputElement;
+  }
+
+  it("Cmd+F reveals the search, and picking the compact result opens Runtime Level 2 with a three-part breadcrumb", async () => {
+    renderS(
+      <SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />,
+      { rpcCall: asRpc(runtimeCall) },
+    );
+    // 收起态下没有搜索框：不占 tab 停靠点，也不进无障碍树。
+    expect(screen.queryByRole("searchbox")).toBeNull();
+
+    const input = await openSearchWith("压缩");
+    // 展开即落焦，键盘用户可以直接打字。
+    expect(document.activeElement).toBe(input);
+
+    const listbox = screen.getByRole("listbox", { name: "设置搜索结果" });
+    // 组条目以「上下文压缩」开头（字段条目的标题是「压缩触发占比（%）」等）。
+    fireEvent.click(within(listbox).getByRole("option", { name: /^上下文压缩/ }));
+
+    // 面板切到「运行参数」。
+    await waitFor(() => expect(document.getElementById("settings-panel-runtime")).toBeTruthy());
+    // 且直接停在 compact 的二级页：分组标题是 h3，字段行已渲染。
+    expect(await screen.findByRole("heading", { name: "上下文压缩" })).toBeTruthy();
+    expect(document.querySelector('[data-setting-key="compact.ratio"]')).toBeTruthy();
+    // 头部面包屑变三段：设置 / 运行参数 / 上下文压缩。
+    expect(breadcrumbText()).toContain("设置/运行参数/上下文压缩");
+  });
+
+  it("Ctrl+F also opens the search (non-macOS hosts)", async () => {
+    renderS(
+      <SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />,
+      { rpcCall: asRpc(runtimeCall) },
+    );
+    fireEvent.keyDown(document.body, { key: "f", ctrlKey: true });
+    const input = await screen.findByRole("searchbox", { name: "搜索设置" });
+    // 没命中时给空态文案，而不是一张空列表。
+    fireEvent.change(input, { target: { value: "zzzz-没有这一项" } });
+    expect(screen.getByText("未找到匹配的设置项")).toBeTruthy();
+    expect(screen.queryByRole("listbox", { name: "设置搜索结果" })).toBeNull();
+  });
+
+  it("clicking 运行参数 in the desktop breadcrumb returns from Level 2 to the Runtime directory", async () => {
+    renderS(
+      <SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />,
+      { rpcCall: asRpc(runtimeCall) },
+    );
+    await openSearchWith("压缩");
+    fireEvent.click(
+      within(screen.getByRole("listbox", { name: "设置搜索结果" })).getByRole("option", {
+        name: /^上下文压缩/,
+      }),
+    );
+    expect(await screen.findByRole("heading", { name: "上下文压缩" })).toBeTruthy();
+
+    fireEvent.click(within(header()).getByRole("button", { name: "运行参数" }));
+
+    // 回到一级目录：分组行回来了，二级标题没了。
+    expect(document.querySelector('[data-runtime-group="compact"]')).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "上下文压缩" })).toBeNull();
+    expect(document.querySelector('[data-setting-key="compact.ratio"]')).toBeNull();
+    // 面包屑退回两段，「运行参数」不再是可点的按钮。
+    expect(within(header()).queryByRole("button", { name: "运行参数" })).toBeNull();
+    expect(breadcrumbText()).toBe("设置/运行参数");
+  });
+
+  it("on the phone, back ‹ steps Runtime Level 2 -> Level 1 -> category list", async () => {
+    renderS(
+      <SettingsDialog open isMobile theme="dark" onThemeChange={() => {}} onClose={() => {}} />,
+      { rpcCall: asRpc(runtimeCall) },
+    );
+    fireEvent.click(
+      document.querySelector('[data-settings-category="runtime"]') as HTMLElement,
+    );
+    // 一级目录 → 进 compact 二级页。
+    const compactRow = await waitFor(() => {
+      const row = document.querySelector('[data-runtime-group="compact"]');
+      expect(row).toBeTruthy();
+      return row as HTMLElement;
+    });
+    fireEvent.click(compactRow);
+    expect(await screen.findByRole("heading", { name: "上下文压缩" })).toBeTruthy();
+
+    // 第一次点 ‹：只把二级收成一级目录，不离开「运行参数」子页。
+    fireEvent.click(screen.getByRole("button", { name: "返回设置分类" }));
+    expect(document.querySelector('[data-runtime-group="compact"]')).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "上下文压缩" })).toBeNull();
+    expect(document.querySelector("[data-settings-category]")).toBeNull();
+
+    // 第二次点 ‹：退回手机端分类列表。
+    fireEvent.click(screen.getByRole("button", { name: "返回设置分类" }));
+    expect(document.querySelector('[data-settings-category="runtime"]')).toBeTruthy();
+  });
+
+  it("layers Escape: clear query -> close search -> close dialog", async () => {
+    const onClose = vi.fn();
+    renderS(
+      <SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={onClose} />,
+      { rpcCall: asRpc(runtimeCall) },
+    );
+    const input = await openSearchWith("压缩");
+
+    // 第一下：查询串非空 → 只清空查询，搜索框仍展开、对话框不关。
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect((screen.getByRole("searchbox", { name: "搜索设置" }) as HTMLInputElement).value).toBe(
+      "",
+    );
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // 第二下：查询串已空 → 收起搜索，对话框仍不关。
+    fireEvent.keyDown(screen.getByRole("searchbox", { name: "搜索设置" }), { key: "Escape" });
+    expect(screen.queryByRole("searchbox")).toBeNull();
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // 第三下：搜索已收 → 交回 Modal，关闭对话框。
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("Enter on a result jumps to the runtime field, scrolls it into view and pulses its row", async () => {
+    const originalScrollIntoView = Element.prototype.scrollIntoView;
+    const scrollSpy = vi.fn();
+    Element.prototype.scrollIntoView = scrollSpy;
+    try {
+      renderS(
+        <SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />,
+        { rpcCall: asRpc(runtimeCall) },
+      );
+      const input = await openSearchWith("压缩");
+      const listbox = screen.getByRole("listbox", { name: "设置搜索结果" });
+      const options = within(listbox).getAllByRole("option");
+      // 标题前缀命中排在标题子串命中之前：「压缩触发占比」是第一项。
+      expect(options[0].textContent).toContain("压缩触发占比");
+      expect(options[0].getAttribute("aria-selected")).toBe("true");
+      // 输入框指到当前高亮项。
+      expect(input.getAttribute("aria-activedescendant")).toBe(options[0].id);
+
+      // ↓ 把高亮移到第二项（「压缩保留用户 token」）。
+      fireEvent.keyDown(input, { key: "ArrowDown" });
+      const moved = within(listbox).getAllByRole("option");
+      expect(moved[1].textContent).toContain("压缩保留用户");
+      expect(moved[1].getAttribute("aria-selected")).toBe("true");
+      expect(input.getAttribute("aria-activedescendant")).toBe(moved[1].id);
+
+      // Enter 激活它：切到运行参数 compact 二级页并高亮对应字段行。
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(await screen.findByRole("heading", { name: "上下文压缩" })).toBeTruthy();
+      await waitFor(() => {
+        const row = document.querySelector('[data-setting-key="compact.user_budget_tokens"]');
+        expect(row?.classList.contains("settings-highlight-pulse")).toBe(true);
+      });
+      expect(scrollSpy).toHaveBeenCalledWith({ block: "center", behavior: "smooth" });
+    } finally {
+      Element.prototype.scrollIntoView = originalScrollIntoView;
+    }
+  });
+});

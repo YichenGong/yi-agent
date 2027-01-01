@@ -87,6 +87,7 @@ export function SettingsFeaturesTab({
         >
           {showIsland && (
             <SettingsRow
+              dataSettingKey="features.dynamicIsland"
               label={t("settings.features.dynamicIsland")}
               htmlFor="feature-dynamic-island"
               description={t("settings.features.dynamicIslandHint")}
@@ -101,6 +102,7 @@ export function SettingsFeaturesTab({
           )}
           {showInference && (
             <SettingsRow
+              dataSettingKey="features.inferenceTelemetry"
               label={t("settings.features.inferenceTelemetry")}
               htmlFor="feature-inference-telemetry"
               description={t("settings.features.inferenceTelemetryHint")}
@@ -115,6 +117,7 @@ export function SettingsFeaturesTab({
           )}
           {showLiveStage && (
             <SettingsRow
+              dataSettingKey="features.liveStage"
               label={t("settings.features.liveStage")}
               htmlFor="feature-live-stage"
               description={t("settings.features.liveStageHint")}
@@ -129,6 +132,7 @@ export function SettingsFeaturesTab({
           )}
           {showCesDemo && (
             <SettingsRow
+              dataSettingKey="features.cesDemo"
               label={t("settings.features.cesDemo")}
               htmlFor="feature-ces-demo"
               description={t("settings.features.cesDemoHint")}

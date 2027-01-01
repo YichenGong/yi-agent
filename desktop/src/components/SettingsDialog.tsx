@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Modal } from "../ui/Modal";
 import type { KeyboardEvent } from "react";
 import type { Theme } from "../lib/theme";
@@ -14,11 +14,20 @@ import {
 import { SettingsSkillsTab } from "./SettingsSkillsTab";
 import { SettingsMcpTab } from "./SettingsMcpTab";
 import { SettingsWebSearchTab } from "./SettingsWebSearchTab";
-import { SettingsRuntimeTab } from "./SettingsRuntimeTab";
+import { SettingsRuntimeTab, getGroupLabels } from "./SettingsRuntimeTab";
 import { SettingsKanbanTab } from "./SettingsKanbanTab";
 import { SettingsTagsTab } from "./SettingsTagsTab";
 import { SettingsFlagsTab } from "./SettingsFlagsTab";
 import { SettingsPageContainer } from "./settings/SettingsPrimitives";
+import {
+  SettingsSearchBar,
+  usePullDownSearch,
+} from "./settings/SettingsSearchBar";
+import {
+  buildSettingsSearchIndex,
+  searchSettingsEntries,
+  type SettingsSearchEntry,
+} from "../lib/settingsSearchIndex";
 import { CloseIcon, SettingsTabIcon } from "./settings/SettingsIcons";
 import { getDefaultTagNames, type TagId } from "../lib/threadTags";
 import { useAppServices } from "../contexts/AppServicesContext";
@@ -210,7 +219,8 @@ export function SettingsDialog({
   initialTab?: SettingsTabId;
 }) {
   // 译函数叫 `tr` 而非 `t`：Tab 循环里的局部变量也叫 `t`（Tab 项），同名会遮蔽。
-  const { t: tr } = useI18n();
+  // `locale` 供设置搜索索引使用：标题与面包屑必须按当前语言取。
+  const { t: tr, locale } = useI18n();
   /**
    * 宿主能力接缝全部取自 `AppServicesContext`——这里是它们唯一的来源。
    *
@@ -289,12 +299,49 @@ export function SettingsDialog({
   const activeAtOpen = useRef<TabId>("general");
   activeAtOpen.current = active;
 
+  /**
+   * 「运行参数」页当前所在的二级分组（`null` = 一级目录）。
+   *
+   * 放在 `SettingsDialog` 而不是 `SettingsRuntimeTab` 里：桌面头部栏的面包屑与
+   * 手机端的 `‹` 返回按钮都要读它，搜索结果激活时也只有这里能把「切到哪个 Tab」
+   * 与「进哪个分组」一次性写下去（两个 state 同批提交，界面不会闪一下一级目录）。
+   */
+  const [runtimeGroup, setRuntimeGroup] = useState<string | null>(null);
+  /** 下拉搜索框是否展开（收起时整条为零高度且不渲染输入框）。 */
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  /** 结果列表里高亮的项（下标；结果集变了由渲染期 clamp 兜底）。 */
+  const [searchCursor, setSearchCursor] = useState(0);
+  /**
+   * 待高亮的目标锚点。`seq` 让「同一个 key 连点两次」也能重新触发滚动与脉冲
+   * ——只比 key 的话第二次点击 state 不变，effect 不会重跑。
+   */
+  const [highlightTarget, setHighlightTarget] = useState<{
+    key: string;
+    seq: number;
+  } | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  /** 当前面板的容器，跳转高亮在里面按 `[data-setting-key]` 找落点。 */
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  // 键盘监听挂在 `window` 的 effect 里，闭包读 ref 才不会每次按键都重订一次监听。
+  const searchOpenRef = useRef(searchOpen);
+  searchOpenRef.current = searchOpen;
+  const searchQueryRef = useRef(searchQuery);
+  searchQueryRef.current = searchQuery;
+
   useEffect(() => {
     if (!open) {
       // 关闭时清掉本次打开期间的选择：否则下次正常打开「模型」/「看板」页仍停在
       // 上次看过的远端服务器上（`initialTargetSlot` 为 null 时尤其明显）。
       setModelsSlot(null);
       setKanbanSlot(null);
+      // 两级导航与搜索同属「本次打开」的临时位置：关闭后一并归零，下次打开才
+      // 是设置页该有的默认面貌（不会一进来就停在某个分组或带着上次的搜索词）。
+      setRuntimeGroup(null);
+      setSearchOpen(false);
+      setSearchQuery("");
+      setSearchCursor(0);
+      setHighlightTarget(null);
       return;
     }
     setModelsSlot(initialModelsSlot ?? null);
@@ -336,7 +383,258 @@ export function SettingsDialog({
     setPendingFocus(null);
   }, [pendingFocus]);
 
+  /** 当前语言下的搜索索引（顶层分类 + 具体设置项 + Runtime 分组与字段）。 */
+  const searchEntries = useMemo(() => buildSettingsSearchIndex(locale), [locale]);
+  /**
+   * `visibleTabs` 由 props 推导、每次渲染都是新数组；用 id 拼成串当稳定依赖，
+   * 免得结果集 memo 每次都重算。
+   */
+  const visibleTabKey = visibleTabs.map((tab) => tab.id).join(",");
+  const searchResults = useMemo(() => {
+    const visibleTabIds = new Set(
+      visibleTabKey.split(",").filter(Boolean) as SettingsTabId[],
+    );
+    return searchSettingsEntries(searchEntries, searchQuery, {
+      visibleTabIds,
+      isMobile,
+      buildKind,
+    });
+  }, [searchEntries, searchQuery, visibleTabKey, isMobile, buildKind]);
+  /** Runtime 分组标题（按当前 locale）；未知分组回落原始 group 名。 */
+  const groupLabels = useMemo(() => getGroupLabels(locale), [locale]);
+
+  /**
+   * `Cmd/Ctrl+F` 展开搜索；`Escape` 按「清查询 → 收搜索 → 关弹窗」三层退。
+   *
+   * 必须挂在 **capture** 阶段：`Modal` 的 `useEscapeKey` 在 `document` 的冒泡
+   * 阶段直接 `onClose()`，晚一步拦就来不及了。且只有真的吃下这次 Escape 才
+   * `stopPropagation`，搜索已收起时什么都不做，让事件照常传到 `Modal`。
+   */
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        setSearchOpen(true);
+        // 手机端的搜索框只长在分类列表上：从子页按快捷键时先把人送过去。
+        if (isMobile) setPhonePane("list");
+        // 已展开时 `SettingsSearchBar` 的自动落焦不会再跑，这里补一下（幂等）。
+        searchInputRef.current?.focus();
+        return;
+      }
+      if (e.key !== "Escape" || !searchOpenRef.current) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (searchQueryRef.current !== "") {
+        setSearchQuery("");
+        setSearchCursor(0);
+        return;
+      }
+      setSearchOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [open, isMobile]);
+
+  /**
+   * 跳转高亮：在面板里找 `[data-setting-key="<key>"]`，滚到视口中央并闪一下。
+   *
+   * 目标 Tab 可能是异步加载的（运行参数页要等 `settings/read`，KPI 卡片要等
+   * `kanban/settingsRead`），激活那一刻锚点还不存在，故按帧重试直到找到或超过
+   * 1.5s 放弃。找到后 1.3s 摘掉脉冲类，清理时把重试、定时器与残留的类一并收掉。
+   */
+  useEffect(() => {
+    const target = highlightTarget;
+    if (target === null) return;
+    // jsdom 不提供 `CSS.escape`；key 来自本仓库的索引表（不含引号），兜底转义够用。
+    const escaped =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(target.key)
+        : target.key.replace(/["\\]/g, "\\$&");
+    const selector = `[data-setting-key="${escaped}"]`;
+    const deadline = Date.now() + 1500;
+    let frameId: number | null = null;
+    let removeTimer: number | null = null;
+    let found: HTMLElement | null = null;
+    let stopped = false;
+
+    const nextFrame = (fn: () => void) => {
+      if (typeof window.requestAnimationFrame === "function") {
+        return window.requestAnimationFrame(fn);
+      }
+      return window.setTimeout(fn, 16);
+    };
+    const cancelFrame = (id: number) => {
+      if (typeof window.cancelAnimationFrame === "function") {
+        window.cancelAnimationFrame(id);
+      } else {
+        window.clearTimeout(id);
+      }
+    };
+
+    const tick = () => {
+      if (stopped) return;
+      const el =
+        panelRef.current?.querySelector<HTMLElement>(selector) ?? null;
+      if (el !== null) {
+        found = el;
+        if (typeof el.scrollIntoView === "function") {
+          el.scrollIntoView({ block: "center", behavior: "smooth" });
+        }
+        el.classList.add("settings-highlight-pulse");
+        removeTimer = window.setTimeout(() => {
+          removeTimer = null;
+          el.classList.remove("settings-highlight-pulse");
+        }, 1300);
+        return;
+      }
+      if (Date.now() >= deadline) return;
+      frameId = nextFrame(tick);
+    };
+    tick();
+
+    return () => {
+      stopped = true;
+      if (frameId !== null) cancelFrame(frameId);
+      if (removeTimer !== null) window.clearTimeout(removeTimer);
+      found?.classList.remove("settings-highlight-pulse");
+    };
+  }, [highlightTarget]);
+
+  /** 下拉手势（桌面左栏滚动 / 手机分类列表手指下拉）展开与收起搜索框。 */
+  const pullDownHandlers = usePullDownSearch({
+    open: searchOpen,
+    query: searchQuery,
+    onOpenChange: setSearchOpen,
+  });
+
   if (!open) return null;
+
+  /**
+   * 搜索结果是否顶掉分类导航。查询串为空白时不算搜索——空列表既没内容也没意义，
+   * 还会把 tablist 从无障碍树里顶掉。
+   */
+  const showSearchResults = searchOpen && searchQuery.trim().length > 0;
+  /** 高亮下标：查询串变短导致结果集缩水时 clamp 回最后一项。 */
+  const activeResultIndex =
+    searchResults.length === 0
+      ? -1
+      : Math.min(Math.max(searchCursor, 0), searchResults.length - 1);
+  const searchOptionId = (index: number) => `settings-search-option-${index}`;
+  /** 输入框的 `aria-activedescendant`：指向当前高亮的那个 option。 */
+  const activeDescendantId =
+    showSearchResults && activeResultIndex >= 0
+      ? searchOptionId(activeResultIndex)
+      : undefined;
+  /** `active === "runtime"` 且已进二级分组时的分组名，否则 `null`。 */
+  const runtimeLevel2Group = active === "runtime" ? runtimeGroup : null;
+
+  const closeSearch = () => {
+    setSearchOpen(false);
+    setSearchCursor(0);
+  };
+
+  const onSearchQueryChange = (next: string) => {
+    setSearchQuery(next);
+    // 结果集换了，光标回到第一项；不重置会留在上一次的高亮上。
+    setSearchCursor(0);
+  };
+
+  /**
+   * 激活一条搜索结果：切 Tab、进对应 Runtime 分组、手机端钻进子页，并记下要高亮
+   * 的锚点。查询串**不清空**——用户常常是「搜一个词，连点几条结果比对」，清掉就得
+   * 重新打字。
+   */
+  const activateSearchResult = (entry: SettingsSearchEntry) => {
+    setActive(entry.tabId);
+    setRuntimeGroup(
+      entry.tabId === "runtime" ? (entry.runtimeGroup ?? null) : null,
+    );
+    if (isMobile) setPhonePane("panel");
+    if (entry.settingKey !== undefined) {
+      const key = entry.settingKey;
+      setHighlightTarget((prev) => ({ key, seq: (prev?.seq ?? 0) + 1 }));
+    }
+  };
+
+  /** 搜索框里的键盘导航：↑↓ 移高亮（循环），Enter 激活高亮项。 */
+  const onSearchKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (searchResults.length === 0) return;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const step = e.key === "ArrowDown" ? 1 : -1;
+      const from = Math.max(activeResultIndex, 0);
+      setSearchCursor((from + step + searchResults.length) % searchResults.length);
+      return;
+    }
+    if (e.key === "Enter") {
+      e.preventDefault();
+      const entry = searchResults[activeResultIndex];
+      if (entry) activateSearchResult(entry);
+    }
+  };
+
+  /**
+   * 搜索条：桌面左栏与手机分类列表共用同一份状态与键盘行为。
+   *
+   * 外面这层 `shrink-0` 不能省：nav 是带 `overflow-y-auto` 的 flex 列，结果列表
+   * 变长时 `flex-shrink` 默认值是 1，搜索条会被压成零高（它自己 `overflow-hidden`，
+   * flex 的自动最小尺寸会退化成 0）。
+   */
+  const searchBar = (
+    <div className="shrink-0">
+      <SettingsSearchBar
+        open={searchOpen}
+        query={searchQuery}
+        onQueryChange={onSearchQueryChange}
+        onClose={closeSearch}
+        inputRef={searchInputRef}
+        onKeyDown={onSearchKeyDown}
+        activeDescendantId={activeDescendantId}
+        isMobile={isMobile}
+      />
+    </div>
+  );
+
+  /**
+   * 结果列表：顶掉分类导航时的全部内容（空查询不渲染，走不到这里）。
+   *
+   * 空态放在 listbox **外面**：`role="listbox"` 的子节点只该是 option，塞一段
+   * 提示文字进去读屏会把它当成一个不可选中的选项。
+   */
+  const searchResultList =
+    searchResults.length === 0 ? (
+      <p className="px-3 py-6 text-center text-xs text-fg-subtle">
+        {tr("settings.search.empty")}
+      </p>
+    ) : (
+      <div
+        role="listbox"
+        aria-label={tr("settings.search.resultsAria")}
+        className="flex flex-col"
+      >
+        {searchResults.map((entry, index) => (
+          <button
+            key={entry.id}
+            id={searchOptionId(index)}
+            type="button"
+            role="option"
+            aria-selected={index === activeResultIndex}
+            onClick={() => activateSearchResult(entry)}
+            className={`flex w-full shrink-0 flex-col items-start gap-0.5 text-left transition-colors hover:bg-raised/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-fg-muted/40 ${
+              isMobile
+                ? "min-h-11 justify-center border-b border-line px-4 py-2"
+                : "rounded-lg px-2.5 py-1.5"
+            } ${index === activeResultIndex ? "bg-raised" : ""}`}
+          >
+            <span className="w-full truncate text-[13px] text-fg">{entry.title}</span>
+            <span className="w-full truncate text-[11px] text-fg-subtle">
+              {entry.breadcrumb}
+            </span>
+          </button>
+        ))}
+      </div>
+    );
 
   /** 表内箭头/Home/End 导航：移动选区并同步把焦点带过去。 */
   const onTablistKeyDown = (e: KeyboardEvent) => {
@@ -387,29 +685,39 @@ export function SettingsDialog({
       */}
       {!isMobile && (
         <nav
-          role="tablist"
-          aria-orientation="vertical"
-          onKeyDown={onTablistKeyDown}
+          // 搜索结果顶掉 Tab 列表时不能再自称 tablist：里面已经没有 tab 了，
+          // 留着只会让读屏在空表里乱撞。无结果/未搜索时属性原样保留。
+          role={showSearchResults ? undefined : "tablist"}
+          aria-orientation={showSearchResults ? undefined : "vertical"}
+          onKeyDown={showSearchResults ? undefined : onTablistKeyDown}
+          {...pullDownHandlers}
           className="settings-nav flex w-52 shrink-0 flex-col overflow-y-auto border-r border-line bg-panel-top/35 p-2.5"
         >
-          {visibleTabs.map((t) => (
-            <button
-              key={t.id}
-              id={tabId(t.id)}
-              ref={(el) => {
-                tabRefs.current[t.id] = el;
-              }}
-              role="tab"
-              aria-selected={t.id === active}
-              aria-controls={panelId(t.id)}
-              tabIndex={t.id === active ? 0 : -1}
-              onClick={() => setActive(t.id)}
-              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] text-fg-muted transition-colors hover:bg-raised/60 hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-fg-muted/40 aria-selected:bg-raised aria-selected:font-medium aria-selected:text-fg aria-selected:shadow-xs"
-            >
-              <SettingsTabIcon tabId={t.id} className="h-4 w-4 shrink-0" />
-              <span className="truncate">{tr(t.label)}</span>
-            </button>
-          ))}
+          {searchBar}
+          {showSearchResults
+            ? searchResultList
+            : visibleTabs.map((t) => (
+                <button
+                  key={t.id}
+                  id={tabId(t.id)}
+                  ref={(el) => {
+                    tabRefs.current[t.id] = el;
+                  }}
+                  role="tab"
+                  aria-selected={t.id === active}
+                  aria-controls={panelId(t.id)}
+                  tabIndex={t.id === active ? 0 : -1}
+                  onClick={() => {
+                    setActive(t.id);
+                    // 直接点分类是「重新开始」：二级分组状态一并归零。
+                    setRuntimeGroup(null);
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] text-fg-muted transition-colors hover:bg-raised/60 hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-fg-muted/40 aria-selected:bg-raised aria-selected:font-medium aria-selected:text-fg aria-selected:shadow-xs"
+                >
+                  <SettingsTabIcon tabId={t.id} className="h-4 w-4 shrink-0" />
+                  <span className="truncate">{tr(t.label)}</span>
+                </button>
+              ))}
         </nav>
       )}
       {/*
@@ -428,6 +736,12 @@ export function SettingsDialog({
                 type="button"
                 aria-label={tr("settings.dialog.back")}
                 onClick={() => {
+                  // 「运行参数」二级页先退到一级目录：手机上没有桌面那条可点的
+                  // 面包屑，`‹` 是唯一的退路，一步退到分类列表会让人找不到那一组。
+                  if (runtimeLevel2Group !== null) {
+                    setRuntimeGroup(null);
+                    return;
+                  }
                   // 记下来源分类，等列表挂载后由上面的 effect 落焦。
                   setPendingFocus(active);
                   setPhonePane("list");
@@ -455,9 +769,28 @@ export function SettingsDialog({
                     <span aria-hidden="true" className="text-fg-faint">
                       /
                     </span>
-                    <span className="truncate text-sm font-semibold text-fg">
-                      {tr(activeTab.label)}
-                    </span>
+                    {runtimeLevel2Group !== null ? (
+                      // 二级分组时补一段：设置 / 运行参数（可点，回一级目录）/ 分组名。
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setRuntimeGroup(null)}
+                          className="shrink-0 rounded text-sm font-medium text-fg-muted transition-colors hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-fg-muted/40"
+                        >
+                          {tr(activeTab.label)}
+                        </button>
+                        <span aria-hidden="true" className="text-fg-faint">
+                          /
+                        </span>
+                        <span className="truncate text-sm font-semibold text-fg">
+                          {groupLabels[runtimeLevel2Group] ?? runtimeLevel2Group}
+                        </span>
+                      </>
+                    ) : (
+                      <span className="truncate text-sm font-semibold text-fg">
+                        {tr(activeTab.label)}
+                      </span>
+                    )}
                   </>
                 )}
               </>
@@ -479,32 +812,40 @@ export function SettingsDialog({
         </div>
         {isMobile && phonePane === "list" ? (
           // 分类列表：每行一个分类，点进去才渲染面板。
-          <nav className="settings-categories flex min-h-0 flex-1 flex-col">
-            {visibleTabs.map((t) => (
-              <button
-                key={t.id}
-                ref={(el) => {
-                  categoryRefs.current[t.id] = el;
-                }}
-                type="button"
-                data-settings-category={t.id}
-                onClick={() => {
-                  setActive(t.id);
-                  setPhonePane("panel");
-                }}
-                className="flex items-center justify-between border-b border-line px-4 text-left text-sm text-fg"
-              >
-                {tr(t.label)}
-                <span aria-hidden="true" className="text-fg-subtle">
-                  ›
-                </span>
-              </button>
-            ))}
+          <nav
+            className="settings-categories flex min-h-0 flex-1 flex-col overflow-y-auto"
+            {...pullDownHandlers}
+          >
+            {searchBar}
+            {showSearchResults
+              ? searchResultList
+              : visibleTabs.map((t) => (
+                  <button
+                    key={t.id}
+                    ref={(el) => {
+                      categoryRefs.current[t.id] = el;
+                    }}
+                    type="button"
+                    data-settings-category={t.id}
+                    onClick={() => {
+                      setActive(t.id);
+                      setRuntimeGroup(null);
+                      setPhonePane("panel");
+                    }}
+                    className="flex items-center justify-between border-b border-line px-4 text-left text-sm text-fg"
+                  >
+                    {tr(t.label)}
+                    <span aria-hidden="true" className="text-fg-subtle">
+                      ›
+                    </span>
+                  </button>
+                ))}
           </nav>
         ) : (
           // 一次只渲染选中的面板；id/aria-labelledby 在桌面端与 tablist 成对，
           // 手机端没有 tablist，故那对属性不再有匹配目标（无害，保留以免两端分叉）。
           <div
+            ref={panelRef}
             role="tabpanel"
             id={panelId(active)}
             aria-labelledby={isMobile ? undefined : tabId(active)}
@@ -602,10 +943,14 @@ export function SettingsDialog({
                 threadProject={mcpThreadProject}
               />
             ) : active === "runtime" ? (
+              // 受控：二级分组由 `SettingsDialog` 持有，头部面包屑与手机端的
+              // `‹` 返回按钮才看得见它（见 `runtimeGroup`）。
               <SettingsRuntimeTab
                 call={rpcCall}
                 isMobile={isMobile}
                 subscribe={runtimeSettingsSubscribe}
+                activeGroup={runtimeGroup}
+                onActiveGroupChange={setRuntimeGroup}
               />
             ) : active === "websearch" ? (
               <SettingsWebSearchTab call={rpcCall} />
