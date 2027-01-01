@@ -368,6 +368,17 @@ pub(crate) fn spawn_worker_thread(
                 // handle must be captured per pass too: a handle from an
                 // earlier run would feed a dead inbox.
                 let inbox = agent.inbox_handle();
+                // A pending wind-down survives a session-replay retry: the
+                // merge above is skipped on purpose, because
+                // `retry_current_session` never takes `prompt`. Without this
+                // flush the notice would sit unread for the whole retried
+                // session, so hand it to the fresh inbox now. On a fresh turn
+                // the merge already consumed the slot, making this a no-op.
+                if let Some(notice) = pending_wind_down.take()
+                    && let Err(kept) = interject_wind_down(inbox.as_ref(), &notice)
+                {
+                    pending_wind_down = Some(kept);
+                }
                 let mut stream = Box::pin(stream);
                 let mut cancellation_forwarded = false;
                 let mut pause_forwarded = false;
@@ -1082,6 +1093,200 @@ mod tests {
             "the returned wind-down must not be dropped when a direct message owns the prompt slot: {second_prompt}"
         );
         drop(requests);
+        handle.cancel();
+    }
+
+    /// A tool that parks until the test releases it and reports that it was
+    /// entered. It holds a real turn open at a point where the agent loop
+    /// cannot drain its inbox, which is what lets a test fill that inbox
+    /// deterministically.
+    #[derive(Default)]
+    struct GatedTool {
+        started: std::sync::atomic::AtomicBool,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for GatedTool {
+        fn name(&self) -> &str {
+            "gated_wind_down_tool"
+        }
+
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false})
+        }
+
+        fn description(&self) -> &str {
+            "Parks until the test releases it."
+        }
+
+        async fn call(&self, _args: serde_json::Value) -> yi_agent_core::ToolResult {
+            self.started
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.release.notified().await;
+            yi_agent_core::ToolResult::text("released")
+        }
+    }
+
+    /// A provider whose second request fails with the one provider failure the
+    /// outer launcher owns (`ProviderError::Stream`, never retried by the inner
+    /// agent loop), and which then asks for one tool round trip so the retried
+    /// run always crosses an inbox drain before its final request.
+    #[derive(Default)]
+    struct OuterRetryStreamFailureProvider {
+        requests: std::sync::Mutex<Vec<yi_agent_core::ProviderRequest>>,
+    }
+
+    fn tool_use_events(id: &str, name: &str) -> Vec<yi_agent_core::ProviderEvent> {
+        vec![
+            yi_agent_core::ProviderEvent::ToolUseStart {
+                id: id.into(),
+                name: name.into(),
+            },
+            yi_agent_core::ProviderEvent::ToolUseDelta {
+                id: id.into(),
+                partial_json: "{}".into(),
+            },
+            yi_agent_core::ProviderEvent::ToolUseEnd { id: id.into() },
+            yi_agent_core::ProviderEvent::Stop {
+                reason: yi_agent_core::StopReason::EndTurn,
+            },
+        ]
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for OuterRetryStreamFailureProvider {
+        async fn call_stream(
+            &self,
+            request: yi_agent_core::ProviderRequest,
+        ) -> Result<
+            futures::stream::BoxStream<'static, yi_agent_core::ProviderEvent>,
+            yi_agent_core::ProviderError,
+        > {
+            let index = {
+                let mut requests = self.requests.lock().unwrap();
+                requests.push(request);
+                requests.len()
+            };
+            match index {
+                1 => Ok(
+                    futures::stream::iter(tool_use_events("call_1", "gated_wind_down_tool"))
+                        .boxed(),
+                ),
+                2 => Err(yi_agent_core::ProviderError::Stream(
+                    "malformed stream payload".into(),
+                )),
+                3 => Ok(
+                    futures::stream::iter(tool_use_events("call_2", "missing_probe_tool")).boxed(),
+                ),
+                _ => Ok(futures::stream::iter([
+                    yi_agent_core::ProviderEvent::TextDelta("done".into()),
+                    yi_agent_core::ProviderEvent::Stop {
+                        reason: yi_agent_core::StopReason::EndTurn,
+                    },
+                ])
+                .boxed()),
+            }
+        }
+    }
+
+    /// A wind-down that could not be interjected (the live inbox was full) must
+    /// survive the outer provider retry: `retry_current_session` replays the
+    /// session without taking the prompt, so the notice has to be flushed into
+    /// the retried run's fresh inbox or it stays unread for the whole retried
+    /// session. It still never cancels the worker.
+    #[tokio::test]
+    async fn pending_wind_down_is_flushed_into_a_retried_run_inbox() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let gated_tool = Arc::new(GatedTool::default());
+        let mut tools = ToolRegistry::new();
+        tools.register(gated_tool.clone());
+        let provider = Arc::new(OuterRetryStreamFailureProvider::default());
+        let factory = DaemonAgentWorkerFactory::new(
+            provider.clone(),
+            Arc::new(tools),
+            AgentConfig::default(),
+            directory.path().join("runtime.sock"),
+        )
+        // Short heartbeat while a tool is outstanding: it is the only worker
+        // fact that proves the worker polled its mailbox after the deliveries.
+        .with_tool_heartbeat_interval(Duration::from_millis(25));
+        let request = request()
+            .with_workspace(workspace())
+            .with_workspace_mode(ChildWriteMode::ReadOnly);
+        let cancellation = request.cancellation.clone();
+        let handle = factory.start(request).await.unwrap();
+
+        crate::tests::wait_until(
+            || gated_tool.started.load(std::sync::atomic::Ordering::SeqCst),
+            "the worker to enter the gated tool call",
+        )
+        .await;
+
+        // The agent is parked inside the tool call, so it cannot drain its
+        // inbox: sixteen wind-downs fill it and the seventeenth cannot be
+        // interjected, which makes it pending for the next pass.
+        for index in 0..16 {
+            handle
+                .deliver_wind_down(90, format!("WIND_DOWN_FILLER_{index}: wrap up now"))
+                .unwrap();
+        }
+        handle
+            .deliver_wind_down(90, "WIND_DOWN_RETRY_MARKER: wrap up now".into())
+            .unwrap();
+
+        // A heartbeat fact reported after the deliveries can only come from a
+        // poll that already drained the mailbox: the worker processes a
+        // non-empty queue without yielding inside that poll. Releasing the tool
+        // afterwards therefore guarantees the seventeenth notice was refused by
+        // the full inbox rather than left queued on the mailbox.
+        handle.take_watchdog_events();
+        crate::tests::wait_until(
+            || {
+                handle.take_watchdog_events().iter().any(|event| {
+                    matches!(
+                        event,
+                        yi_agent_core::subagent::worker::WorkerWatchdogEvent::MeaningfulProgress
+                    )
+                })
+            },
+            "the worker to poll its mailbox while the tool call is parked",
+        )
+        .await;
+        gated_tool.release.notify_one();
+
+        // request 1: tool call, request 2: the retryable stream failure,
+        // request 3: the retried run, request 4: after the retried run's tool
+        // round trip, where the restored notice must be in the transcript.
+        crate::tests::wait_until(
+            || provider.requests.lock().unwrap().len() >= 4,
+            "the retried run to finish a tool round trip after its first request",
+        )
+        .await;
+
+        let requests = provider.requests.lock().unwrap();
+        let retried_prompt = prompt_texts(&requests[3]).join("\n");
+        assert!(
+            retried_prompt.contains("WIND_DOWN_RETRY_MARKER"),
+            "the pending wind-down must reach the retried run's model, got: {retried_prompt}"
+        );
+        assert!(
+            !retried_prompt.contains("Direct task message received"),
+            "a wind-down is not agent mail: {retried_prompt}"
+        );
+        drop(requests);
+        assert!(
+            !cancellation.is_cancelled(),
+            "a wind-down must never cancel the worker"
+        );
+        let events = handle.take_events();
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                yi_agent_core::subagent::worker::WorkerEvent::Cancelled
+            )),
+            "a wind-down must not report cancellation: {events:?}"
+        );
         handle.cancel();
     }
 
