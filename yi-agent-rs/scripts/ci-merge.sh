@@ -141,6 +141,10 @@ if [ "$DRY_RUN" -eq 1 ]; then
     exit 0
 fi
 
+# 合并门禁本身就是「持锁的那份」，所以默认按合并角色发配额（大口径）。
+# 已有值时不覆盖：外层显式指定优先。
+export YI_TEST_ROLE="${YI_TEST_ROLE:-merge}"
+
 ran_ci=0
 for step in "${PLAN[@]}"; do
     echo "=== ci-merge: running 'just $step' ==="

@@ -1305,53 +1305,262 @@ fn whole_machine_budget_is_table_driven() {
     }
 }
 
-/// 合并回合也吃全机额度：余量为 0 时队首留在队列里，不进 `running`。
+/// 合并有自己的名额（`merge-slot.lock`）：开发余量为 0、开发池一个空位都没有，
+/// 已 `merge_queued` 的队首照样开局。
 ///
-/// 合并要跑一次真实的模型回合，和实现会话抢的是同一份额度。不设这道闸，
-/// 峰值 4 的机器上会出现「4 个实现会话 + 1 个合并」= 5 个在跑。
-/// 队首必须原地等（仍在队列），而不是被改成 `running` 白占合并名额。
+/// 旧行为把合并塞进开发池（`slot-0..slot-(limit-1).lock`）并要求 `budget > 0`，
+/// 于是「开发名额全被占满」时已经完工的卡永远排不上队——正是本需求要修的饥饿。
+/// 合并在自己的名额里跑，只保留「全机至多一次合并」这一条不变式。
 #[test]
-fn the_merge_queue_waits_when_the_whole_machine_has_no_room() {
+fn the_merge_queue_promotes_even_when_dev_budget_is_full() {
     let dir = tempfile::tempdir().unwrap();
     let project = project_with_worktree(dir.path());
     let (service, _source) = service_with_merge_bound_card(&project);
-    peak_of(&service, 4);
+    let peak = 2u16;
+    peak_of(&service, peak);
+    // 峰值个开发名额全被占满（模拟两张实现卡正在跑）。
+    let leases_dir = service.leases_dir.clone().expect("tests inject a home");
+    let _dev_slots: Vec<_> = (0..peak)
+        .map(|_| lease::acquire_in(&leases_dir, peak as usize).expect("a dev slot"))
+        .collect();
+    assert!(
+        lease::acquire_in(&leases_dir, peak as usize).is_none(),
+        "the dev pool is full"
+    );
     service.merge_request("card-1").unwrap();
     assert_eq!(state_of(&service, "card-1"), "merge_queued");
 
-    // 全机 4 个会话在跑 → 余量 0：本拍不动队。
-    assert!(
-        service
-            .driver_step(
-                &[facts("thread-1", true, true)],
-                &[],
-                Some(4),
-                &caps(&["resume_append"])
-            )
-            .unwrap()
-            .is_none(),
-        "no room on the whole machine means no merge turn"
-    );
-    assert_eq!(
-        state_of(&service, "card-1"),
-        "merge_queued",
-        "the head stays queued instead of grabbing the gate for nothing"
-    );
-    assert!(
-        crate::merge_lock::read_holder(&service.state_dir).is_none(),
-        "no gate may be taken while the turn cannot run"
-    );
-
-    // 余量回来（全机 3 个在跑）→ 队首照常开局。
+    // 全机 `peak` 个会话在跑（开发余量 0）+ 开发池满员：队首照样开局。
     let action = service
         .driver_step(
             &[facts("thread-1", true, true)],
             &[],
-            Some(3),
+            Some(peak as u32),
             &caps(&["resume_append"]),
         )
         .unwrap()
-        .expect("room is back: the queue head starts");
+        .expect("the queue head starts even when the dev budget is full");
+    assert!(
+        matches!(action, DriverAction::ResumeAppend { ref card_id, .. } if card_id == "card-1"),
+        "{action:?}"
+    );
+    assert_eq!(state_of(&service, "card-1"), "running");
+    let holder = crate::merge_lock::read_holder(&service.state_dir).expect("holder");
+    assert_eq!(holder.card_id, "card-1");
+    assert!(
+        lease::acquire_merge_slot_in(&leases_dir).is_none(),
+        "the merge slot is taken while the merge runs"
+    );
+}
+
+/// 全局不变式：一个项目同时至多一次合并。
+///
+/// 两张都在 `merge_queued`，第一张拿到合并锁 + 唯一的合并名额后，第二张必须原地等。
+#[test]
+fn only_one_merge_runs_at_a_time_even_with_multiple_merge_queued_cards() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_with_worktree(dir.path());
+    let (service, _source) = service_with_merge_bound_card(&project);
+    let leases_dir = service.leases_dir.clone().expect("tests inject a home");
+    // 两张都排进合并队列（card-1 来自夹具，card-2 现造）。
+    service.enqueue_card_for_test("card-2");
+    bind_merge_card(&service, &project, "card-2", "thread-2");
+    service
+        .set_state("card-2", CardState::AwaitingMerge, None)
+        .unwrap();
+    service.merge_request("card-1").unwrap();
+    service.merge_request("card-2").unwrap();
+    assert_eq!(state_of(&service, "card-1"), "merge_queued");
+    assert_eq!(state_of(&service, "card-2"), "merge_queued");
+
+    // 第一张开局：拿到合并锁与唯一的合并名额。
+    let idle = [facts("thread-1", true, true), facts("thread-2", true, true)];
+    let action = resume_action(&service, &idle).expect("the queue head starts");
+    assert!(
+        matches!(action, DriverAction::ResumeAppend { ref card_id, .. } if card_id == "card-1"),
+        "{action:?}"
+    );
+    assert_eq!(state_of(&service, "card-1"), "running");
+    assert_eq!(state_of(&service, "card-2"), "merge_queued");
+    assert!(
+        lease::acquire_merge_slot_in(&leases_dir).is_none(),
+        "the only merge slot is taken"
+    );
+
+    // 下一拍：第二张绝不许同时开跑。
+    let action = resume_action(
+        &service,
+        &[
+            facts("thread-1", false, true),
+            facts("thread-2", true, true),
+        ],
+    );
+    assert!(action.is_none(), "a second merge must wait: {action:?}");
+    assert_eq!(
+        state_of(&service, "card-2"),
+        "merge_queued",
+        "the second merge card must stay queued"
+    );
+    assert_eq!(state_of(&service, "card-1"), "running");
+    let holder = crate::merge_lock::read_holder(&service.state_dir).expect("holder");
+    assert_eq!(
+        holder.card_id, "card-1",
+        "only one holder may exist per project"
+    );
+}
+
+/// 正在跑的合并回合也计在宿主上报的全机会话数里，但**不再吃开发名额**：
+/// 不减掉它，一次在跑的合并就会顶掉一张本该能起的新卡。
+#[test]
+fn active_merge_card_does_not_steal_dev_launch_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_with_worktree(dir.path());
+    let (service, _source) = service_with_merge_bound_card(&project);
+    let peak = 2u16;
+    peak_of(&service, peak);
+    service.merge_request("card-1").unwrap();
+    // 第一拍：合并开局。
+    let action = service
+        .driver_step(
+            &[facts("thread-1", true, true)],
+            &[],
+            Some(0),
+            &caps(&["resume_append"]),
+        )
+        .unwrap()
+        .expect("the merge turn starts");
+    assert!(
+        matches!(action, DriverAction::ResumeAppend { ref card_id, .. } if card_id == "card-1"),
+        "{action:?}"
+    );
+
+    // 第二拍：全机满员（峰值 2），其中一个正是这次合并回合（观测说它活着且正忙）。
+    // 开发名额应当是「峰值 − 1」：另一张排队卡必须照常起。
+    service.enqueue_card_for_test("card-2");
+    let action = service
+        .driver_step(
+            &busy(&["thread-1"]),
+            &[],
+            Some(peak as u32),
+            &caps(&["resume_append"]),
+        )
+        .unwrap();
+    assert!(
+        matches!(action, Some(DriverAction::Launch { ref card_id, .. }) if card_id == "card-2"),
+        "the running merge turn must not eat the dev budget: {action:?}"
+    );
+    assert_eq!(state_of(&service, "card-2"), "running");
+}
+
+/// `reconcile_leases` 不得把「正在合并的那张卡」当成活着的开发卡往开发池里补领
+/// 一份名额：合并占用的是自己的名额（`merge-slot.lock`），再占一个开发位就是双扣。
+#[test]
+fn reconcile_leases_does_not_pull_active_merge_card_into_dev_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_with_worktree(dir.path());
+    let (service, _source) = service_with_merge_bound_card(&project);
+    one_slot_only(&service);
+    let leases_dir = service.leases_dir.clone().expect("tests inject a home");
+    service.merge_request("card-1").unwrap();
+    let action = service
+        .driver_step(
+            &[facts("thread-1", true, true)],
+            &[],
+            Some(0),
+            &caps(&["resume_append"]),
+        )
+        .unwrap()
+        .expect("the merge turn starts");
+    assert!(
+        matches!(action, DriverAction::ResumeAppend { ref card_id, .. } if card_id == "card-1"),
+        "{action:?}"
+    );
+    assert!(
+        service.lock().leases.is_empty(),
+        "the merge turn holds no dev slot"
+    );
+    assert!(
+        lease::acquire_merge_slot_in(&leases_dir).is_none(),
+        "the merge slot is held"
+    );
+
+    // 下一拍：观测说这张合并卡的会话活着且正忙。补领逻辑对这一张必须视而不见。
+    let action = service
+        .driver_step(
+            &busy(&["thread-1"]),
+            &[],
+            Some(2),
+            &caps(&["resume_append"]),
+        )
+        .unwrap();
+    assert!(action.is_none(), "nothing else to dispatch: {action:?}");
+    assert!(
+        service.lock().leases.is_empty(),
+        "reconcile_leases must not re-adopt a merging card into the dev slot pool"
+    );
+    assert!(
+        wait_until(|| lease::acquire_in(&leases_dir, 1).is_some()),
+        "the only dev slot stays free for development"
+    );
+    assert!(
+        lease::acquire_merge_slot_in(&leases_dir).is_none(),
+        "the merge slot stays held while the merge is in flight"
+    );
+}
+
+/// 看板被暂停（`yi-agent kanban off` ↔ 项目层 `superpowers_kanban:false`）时，
+/// 合并队列也一起停：不派动作、不占合并锁、不占合并名额、不动队列。
+#[test]
+fn paused_board_still_blocks_merge_promotion() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_with_worktree(dir.path());
+    let (service, _source) = service_with_merge_bound_card(&project);
+    service.merge_request("card-1").unwrap();
+    let prefs = yi_agent_kanban_core::layout::project_preferences_path(&service.state_dir);
+    std::fs::create_dir_all(prefs.parent().unwrap()).unwrap();
+    std::fs::write(&prefs, r#"{"superpowers_kanban":false}"#).unwrap();
+
+    let action = service
+        .driver_step(
+            &[facts("thread-1", true, true)],
+            &[],
+            Some(0),
+            &caps(&["resume_append"]),
+        )
+        .unwrap();
+    assert!(
+        action.is_none(),
+        "a paused board dispatches nothing: {action:?}"
+    );
+    assert_eq!(
+        state_of(&service, "card-1"),
+        "merge_queued",
+        "the queue head stays queued while the board is paused"
+    );
+    assert!(
+        crate::merge_lock::read_holder(&service.state_dir).is_none(),
+        "no merge lock may be taken while the board is paused"
+    );
+    assert!(
+        matches!(crate::merge_attempt::read(&service.state_dir), Ok(None)),
+        "no merge attempt record may be written while the board is paused"
+    );
+    assert!(
+        service.lock().merge_lease.is_none(),
+        "no merge slot may be taken while the board is paused"
+    );
+
+    // 恢复看板：队首照常开局（暂停只拦派发，不丢队列）。
+    std::fs::write(&prefs, r#"{"superpowers_kanban":true}"#).unwrap();
+    let action = service
+        .driver_step(
+            &[facts("thread-1", true, true)],
+            &[],
+            Some(0),
+            &caps(&["resume_append"]),
+        )
+        .unwrap()
+        .expect("the queue head starts once the board is unpaused");
     assert!(
         matches!(action, DriverAction::ResumeAppend { ref card_id, .. } if card_id == "card-1"),
         "{action:?}"
@@ -4620,15 +4829,27 @@ fn kanban_observation_merge_attempt_keeps_its_lease() {
         )
         .unwrap();
         // 卡自己的会话这一拍没被完整快照命中。
-        let before = service.lock().leases.len();
-        assert_eq!(before, 1, "派发时就该拿到那份 lease");
+        let before = service
+            .lock()
+            .merge_lease
+            .as_ref()
+            .map(|(id, _)| id.clone());
+        assert_eq!(
+            before,
+            Some(CardId::new("card-1")),
+            "派发时就该拿到那份合并名额"
+        );
         service
             .driver_step_with_loaded(&loaded_input(&[]), &[], Some(0), &no_caps())
             .unwrap();
         assert_eq!(
-            service.lock().leases.len(),
-            1,
-            "{phase:?} 期间不得因一次未加载就把 lease 放走"
+            service
+                .lock()
+                .merge_lease
+                .as_ref()
+                .map(|(id, _)| id.clone()),
+            Some(CardId::new("card-1")),
+            "{phase:?} 期间不得因一次未加载就把合并名额放走"
         );
         assert!(
             crate::merge_attempt::read(&service.state_dir)
@@ -6675,9 +6896,13 @@ fn unacknowledged_merge_transitions_attempt_to_uncertain_and_preserves_gate() {
         .clone();
     assert_eq!(card.state, CardState::Running);
     assert_eq!(card.detail, attempt.reason);
-    assert!(service.lock().merge_gate.is_some());
-    assert!(service.lock().pending_actions.is_empty());
-    assert!(service.lock().leases.contains_key(&CardId::new("card-1")));
+    let inner = service.lock();
+    assert!(inner.merge_gate.is_some());
+    assert!(inner.pending_actions.is_empty());
+    assert!(
+        matches!(&inner.merge_lease, Some((id, _)) if *id == CardId::new("card-1")),
+        "合并名额必须留在 merge_lease 里"
+    );
 }
 
 #[test]
@@ -8549,5 +8774,365 @@ fn cancel_card_keeps_merge_gate_until_the_session_is_idle() {
             Ok(crate::merge_lock::MergeAttempt::Granted(_))
         )),
         "the next merge must be able to take the gate once released"
+    );
+}
+
+// ---- Task 4: `done` 之后异步回收 `<card.workdir>/yi-agent-rs/target` ----
+
+/// 造一张只供 [`super::merge_queue::resolve_safe_card_target_dir`] 校验的卡。
+///
+/// 该函数是纯函数（不落盘、不删任何东西），所以卡片可以直接构造，不必走
+/// 一整条状态迁移。
+fn cleanup_card(
+    workdir: Option<PathBuf>,
+    state: CardState,
+    kind: CardKind,
+) -> yi_agent_kanban_core::card::Card {
+    yi_agent_kanban_core::card::Card {
+        id: CardId::new("card-1"),
+        spec_path: PathBuf::from("a.spec.md"),
+        plan_path: PathBuf::from("a.plan.md"),
+        state,
+        enqueued_at: at(),
+        order: 0,
+        workdir,
+        task_id: None,
+        thread_id: None,
+        origin_thread_id: None,
+        kind,
+        source_ref: None,
+        base_ref: None,
+        origin_card: None,
+        archived: false,
+        terminal_at: None,
+        detail: None,
+        title: None,
+        merge_queued_at: None,
+        merge_priority: None,
+        depends_on: Vec::new(),
+        auto_merge_opt_out: false,
+    }
+}
+
+/// 建一条真实存在的 kanban worktree 目录骨架：`<project>/.worktrees/kanban/<slug>`，
+/// 内含真实的 `yi-agent-rs/target`（带一个编译产物占位文件）。
+fn kanban_worktree_with_target(dir: &std::path::Path, slug: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let project = dir.to_path_buf();
+    let workdir = project.join(".worktrees").join("kanban").join(slug);
+    let target = workdir.join("yi-agent-rs").join("target");
+    std::fs::create_dir_all(target.join("debug")).unwrap();
+    std::fs::write(target.join("debug").join("artifact"), "built\n").unwrap();
+    (project, workdir, target)
+}
+
+#[test]
+fn resolve_safe_card_target_dir_accepts_done_implementation_card_in_kanban_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    let (project, workdir, target) = kanban_worktree_with_target(dir.path(), "card-1");
+    // 主仓库的 target 也真实存在：解析结果绝不能落到它上面。
+    let main_target = project.join("yi-agent-rs").join("target");
+    std::fs::create_dir_all(&main_target).unwrap();
+
+    let card = cleanup_card(
+        Some(workdir.clone()),
+        CardState::Done,
+        CardKind::Implementation,
+    );
+    let resolved = super::merge_queue::resolve_safe_card_target_dir(&project, &card)
+        .expect("a done implementation card in a kanban worktree resolves its target dir");
+    assert_eq!(
+        resolved,
+        std::fs::canonicalize(&target).unwrap(),
+        "the resolved dir must be the card worktree's own canonical target"
+    );
+    assert_ne!(
+        resolved,
+        std::fs::canonicalize(&main_target).unwrap(),
+        "the main checkout's target is never the cleanup target"
+    );
+    assert!(
+        target.join("debug").join("artifact").is_file(),
+        "validation is pure: nothing may be deleted while resolving"
+    );
+
+    // 没有 target 的 worktree（从没编译过）⇒ 无事可做。
+    std::fs::remove_dir_all(&target).unwrap();
+    assert_eq!(
+        super::merge_queue::resolve_safe_card_target_dir(&project, &card),
+        None,
+        "a worktree without yi-agent-rs/target resolves to nothing"
+    );
+}
+
+#[test]
+fn resolve_safe_card_target_dir_rejects_non_done_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let (project, workdir, target) = kanban_worktree_with_target(dir.path(), "card-1");
+
+    for state in [
+        CardState::PreQueued,
+        CardState::Queued,
+        CardState::Running,
+        CardState::NeedsYou,
+        CardState::AwaitingMerge,
+        CardState::MergeQueued,
+        CardState::Failed,
+        CardState::Cancelled,
+    ] {
+        let card = cleanup_card(Some(workdir.clone()), state, CardKind::Implementation);
+        assert_eq!(
+            super::merge_queue::resolve_safe_card_target_dir(&project, &card),
+            None,
+            "a {state:?} card must never have its build tree cleaned"
+        );
+    }
+
+    // 已 `done` 但没绑 worktree 的卡：无从谈起。
+    let unbound = cleanup_card(None, CardState::Done, CardKind::Implementation);
+    assert_eq!(
+        super::merge_queue::resolve_safe_card_target_dir(&project, &unbound),
+        None,
+        "a done card without a workdir must be rejected"
+    );
+    assert!(
+        target.join("debug").join("artifact").is_file(),
+        "a rejected card must leave its build tree untouched"
+    );
+}
+
+#[test]
+fn resolve_safe_card_target_dir_rejects_main_repo_and_merge_kind_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let (project, workdir, _target) = kanban_worktree_with_target(dir.path(), "card-1");
+    let main_target = project.join("yi-agent-rs").join("target");
+    std::fs::create_dir_all(main_target.join("debug")).unwrap();
+    std::fs::write(main_target.join("debug").join("precious"), "keep\n").unwrap();
+
+    // 实现卡但 workdir 指向主仓库：主检出不是任何一张卡的开发树。
+    let main_card = cleanup_card(
+        Some(project.clone()),
+        CardState::Done,
+        CardKind::Implementation,
+    );
+    assert_eq!(
+        super::merge_queue::resolve_safe_card_target_dir(&project, &main_card),
+        None,
+        "a card whose workdir is the main checkout must be rejected"
+    );
+
+    // 合并卡即使落在 kanban worktree 里也不清：它从不拥有编译产物。
+    let merge_card = cleanup_card(Some(workdir.clone()), CardState::Done, CardKind::Merge);
+    assert_eq!(
+        super::merge_queue::resolve_safe_card_target_dir(&project, &merge_card),
+        None,
+        "a merge card must never trigger target cleanup"
+    );
+
+    assert!(
+        main_target.join("debug").join("precious").is_file(),
+        "the main checkout's target must survive"
+    );
+    assert!(
+        workdir.join("yi-agent-rs").join("target").is_dir(),
+        "a rejected merge card must leave its tree untouched"
+    );
+}
+
+#[test]
+fn resolve_safe_card_target_dir_rejects_outside_kanban_worktrees() {
+    let dir = tempfile::tempdir().unwrap();
+    let (project, _workdir, _target) = kanban_worktree_with_target(dir.path(), "card-1");
+
+    // 1) kanban 根自己（不是某张卡的 worktree）。
+    let kanban_root = project.join(".worktrees").join("kanban");
+    std::fs::create_dir_all(kanban_root.join("yi-agent-rs").join("target")).unwrap();
+    let root_card = cleanup_card(
+        Some(kanban_root.clone()),
+        CardState::Done,
+        CardKind::Implementation,
+    );
+    assert_eq!(
+        super::merge_queue::resolve_safe_card_target_dir(&project, &root_card),
+        None,
+        "the kanban root itself is not a card worktree"
+    );
+
+    // 2) 同项目另一层 worktree（`.worktrees/wt-1`，不在 kanban 下）。
+    let sibling = project.join(".worktrees").join("wt-1");
+    std::fs::create_dir_all(sibling.join("yi-agent-rs").join("target")).unwrap();
+    let sibling_card = cleanup_card(Some(sibling), CardState::Done, CardKind::Implementation);
+    assert_eq!(
+        super::merge_queue::resolve_safe_card_target_dir(&project, &sibling_card),
+        None,
+        "worktrees outside .worktrees/kanban are not card worktrees"
+    );
+
+    // 3) 项目之外的目录（哪怕它长得像一棵 worktree）。
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(outside.path().join("yi-agent-rs").join("target")).unwrap();
+    let outside_card = cleanup_card(
+        Some(outside.path().to_path_buf()),
+        CardState::Done,
+        CardKind::Implementation,
+    );
+    assert_eq!(
+        super::merge_queue::resolve_safe_card_target_dir(&project, &outside_card),
+        None,
+        "a directory outside the project must be rejected"
+    );
+
+    // 4) workdir 根本不存在。
+    let missing_card = cleanup_card(
+        Some(kanban_root.join("does-not-exist")),
+        CardState::Done,
+        CardKind::Implementation,
+    );
+    assert_eq!(
+        super::merge_queue::resolve_safe_card_target_dir(&project, &missing_card),
+        None,
+        "a missing workdir must be rejected"
+    );
+
+    assert!(
+        outside.path().join("yi-agent-rs").join("target").is_dir(),
+        "a rejected directory must stay intact"
+    );
+}
+
+#[test]
+fn resolve_safe_card_target_dir_rejects_symlink_target_or_symlink_escape() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().to_path_buf();
+    let main_target = project.join("yi-agent-rs").join("target");
+    std::fs::create_dir_all(main_target.join("debug")).unwrap();
+    std::fs::write(main_target.join("debug").join("precious"), "keep\n").unwrap();
+
+    // (a) `yi-agent-rs/target` 自己是指向主仓库 target 的符号链接：跟着它删就是
+    //     把主检出的编译缓存清空。
+    let workdir = project.join(".worktrees").join("kanban").join("card-1");
+    std::fs::create_dir_all(workdir.join("yi-agent-rs")).unwrap();
+    symlink(&main_target, workdir.join("yi-agent-rs").join("target")).unwrap();
+    let card = cleanup_card(
+        Some(workdir.clone()),
+        CardState::Done,
+        CardKind::Implementation,
+    );
+    assert_eq!(
+        super::merge_queue::resolve_safe_card_target_dir(&project, &card),
+        None,
+        "a symlinked target must be rejected"
+    );
+
+    // (b) 中间目录 `yi-agent-rs` 是指向 worktree 之外的符号链接：终点 `target` 本身
+    //     是个真目录，但规范路径已经逃出 worktree。
+    let escaped = tempfile::tempdir().unwrap();
+    let escape_root = escaped.path().join("shared");
+    std::fs::create_dir_all(escape_root.join("target").join("debug")).unwrap();
+    std::fs::write(
+        escape_root.join("target").join("debug").join("keep"),
+        "keep\n",
+    )
+    .unwrap();
+    let workdir_b = project.join(".worktrees").join("kanban").join("card-2");
+    std::fs::create_dir_all(&workdir_b).unwrap();
+    symlink(&escape_root, workdir_b.join("yi-agent-rs")).unwrap();
+    let card_b = cleanup_card(
+        Some(workdir_b.clone()),
+        CardState::Done,
+        CardKind::Implementation,
+    );
+    assert_eq!(
+        super::merge_queue::resolve_safe_card_target_dir(&project, &card_b),
+        None,
+        "an intermediate symlink escaping the worktree must be rejected"
+    );
+
+    assert!(
+        main_target.join("debug").join("precious").is_file(),
+        "the symlink's real destination must survive"
+    );
+    assert!(
+        escape_root
+            .join("target")
+            .join("debug")
+            .join("keep")
+            .is_file(),
+        "the escaped destination must survive"
+    );
+}
+
+#[test]
+fn release_settled_merge_gate_triggers_async_target_cleanup_on_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_with_worktree(dir.path());
+    let (service, _source) = service_with_merge_bound_card(&project);
+    let workdir = stored_card(&service, "card-1")
+        .workdir
+        .expect("the merge-bound card is bound to a real worktree");
+
+    // 卡片开发树的编译产物，以及两样**绝不能**被带走的东西：源码与线程库。
+    let target = workdir.join("yi-agent-rs").join("target");
+    std::fs::create_dir_all(target.join("debug")).unwrap();
+    std::fs::write(target.join("debug").join("artifact"), "built\n").unwrap();
+    let readme = workdir.join("README.md");
+    let threads_db = workdir.join(".yi-agent").join("threads").join("threads.db");
+    std::fs::create_dir_all(threads_db.parent().unwrap()).unwrap();
+    std::fs::write(&threads_db, "sqlite\n").unwrap();
+    assert!(readme.is_file(), "the worktree fixture ships a README.md");
+    // 主检出的 target 一并放好：清理绝不能碰到它。
+    let main_target = project.join("yi-agent-rs").join("target");
+    std::fs::create_dir_all(main_target.join("debug")).unwrap();
+    std::fs::write(main_target.join("debug").join("precious"), "keep\n").unwrap();
+
+    let resume_caps = caps(&["resume_append"]);
+    service.merge_request("card-1").unwrap();
+    service
+        .driver_step(&[], &[], None, &resume_caps)
+        .unwrap()
+        .expect("a merge turn");
+    let action_id = crate::merge_attempt::read(&service.state_dir)
+        .unwrap()
+        .expect("the attempt on record")
+        .action_id;
+    service
+        .driver_step(
+            &[facts("thread-1", false, true)],
+            &[DriverResult {
+                action_id,
+                ok: true,
+                thread_id: Some("thread-1".to_string()),
+                error: None,
+                error_code: None,
+            }],
+            Some(1),
+            &resume_caps,
+        )
+        .unwrap();
+    // 模型判定合并成功并落 `done`。
+    service.set_state("card-1", CardState::Done, None).unwrap();
+    // 清理只放门之后才跑：这一拍之前 target 必须还在（工具在跑，不该提前删）。
+    assert!(
+        target.is_dir(),
+        "the build tree must still exist until the merge gate is released"
+    );
+
+    // 匹配会话明确 idle → 放门 → 异步清理在后台线程里发生。
+    service
+        .driver_step(&[facts("thread-1", true, true)], &[], None, &resume_caps)
+        .unwrap();
+    assert!(
+        wait_until(|| !target.exists()),
+        "the card's yi-agent-rs/target must be deleted asynchronously after the done gate release"
+    );
+    assert!(readme.is_file(), "source files must survive the cleanup");
+    assert!(
+        threads_db.is_file(),
+        "the thread database must survive the cleanup"
+    );
+    assert!(
+        main_target.join("debug").join("precious").is_file(),
+        "the main checkout's target must survive the cleanup"
     );
 }

@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
-# 分级测试入口的实现。四个子命令：
+# 分级测试入口的实现。七个子命令：
 #   map          路径列表(stdin) → MAPPED/UNMAPPED/DOCS 三行
 #   crate <名>   校验 crate 名并输出 nextest 参数
 #   affected [ref]  git diff → crate 名 → rdeps 表达式
-#   concurrency  检测本机其它 cargo 进程（只警告，不阻断）
+#   concurrency  检测本机其它 cargo 进程（只警告，不阻断）+ 打印当前角色/配额
+#   role         当前并发角色（ci / merge / dev-idle / dev-yield）
+#   nextest-threads  本角色下的 nextest 线程数（CI 下为空 = 不干预）
+#   vitest-workers   本角色下的 vitest worker 数（CI 下为空 = 不干预）
 #
 # 为什么这些逻辑不写在 justfile 里：justfile 里的多行 bash 无法单测，
 # 而「路径 → crate」这一步判据写宽/写窄都不报错，只能靠自测钉住。
@@ -216,11 +219,200 @@ cmd_affected() {
     return 0
 }
 
+# === 并发协调（Phase 2：本地测试并发 / 合并让路） ===
+#
+# 背景：合并锁（`.yi-agent/superpowers-kanban/merge.lock.holder`）被某个会话持有时，
+# 它会把整个 workspace 跑一遍（几分钟、吃满所有核）；同时其它卡片的开发会话也在跑
+# `just test-crate` / `just affected-check`，两拨一起把 CPU 打满，于是 nextest 超时
+# 变成假红。配置层解决不了「谁该多拿核」，只能在这里按角色发配额：
+#   merge      持有合并锁的那份（在主仓库跑）→ 大口径
+#   dev-yield  锁被占时的普通开发会话（worktree）→ 压到最低，让路
+#   dev-idle   没人合并的普通开发会话 → 中等
+#   ci         远端 CI → 完全不干预（返回空串，配方不设该变量）
+#
+# 远端 CI 必须永远不被限流：GitLab/GitHub runner 核数是买的，压到 3 线程等于把
+# 门禁拖成几倍时长，且没有任何 CPU 争抢要避让。
+#
+# 判据只认两个来源：环境变量 CI 与 merge.lock.holder 里的 pid 是否活着。
+# 残留 holder（pid 已死）绝不能限流——否则一次崩溃会让本机此后所有开发都跑在最慢档。
+
+# 主仓库根（worktree 里也能拿到）。`--git-common-dir` 在 worktree 下指向主仓库
+# 的 .git，所以 dirname 就是主仓库根；拿不到（不在 git 里）时返回 1 交给调用方降级。
+resolve_main_repo_root() {
+    if [ -n "${YI_TEST_MAIN_ROOT:-}" ]; then
+        printf '%s\n' "$YI_TEST_MAIN_ROOT"
+        return 0
+    fi
+    local common_dir common_abs
+    common_dir="$(git rev-parse --git-common-dir 2>/dev/null || true)"
+    if [ -z "$common_dir" ]; then
+        return 1
+    fi
+    common_abs="$(cd "$common_dir" && pwd -P)"
+    dirname "$common_abs"
+}
+
+# 当前 cwd 是不是主仓库本身（而不是 worktree）。合并只能发生在主仓库，
+# 所以「锁被占 + 人在主仓库」= 本人正在合并；其余情况都是要给合并让路的开发会话。
+is_in_main_repo() {
+    local main_root="$1"
+    if [ "${YI_TEST_IS_WORKTREE:-}" = "1" ]; then
+        return 1
+    elif [ "${YI_TEST_IS_WORKTREE:-}" = "0" ]; then
+        return 0
+    fi
+    local top top_abs
+    top="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+    [ -n "$top" ] || return 1
+    top_abs="$(cd "$top" && pwd -P)"
+    [ "$top_abs" = "$main_root" ]
+}
+
+# 合并锁是否真的被一个活着的进程持有。holder 的 pid 已死（会话崩了）就不算占用：
+# 残留文件会把本机永久钉在 dev-yield 上，比不限流更糟。
+is_merge_lock_active() {
+    local main_root="$1"
+    local holder="$main_root/.yi-agent/superpowers-kanban/merge.lock.holder"
+    [ -s "$holder" ] || return 1
+    local pid
+    pid="$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$holder" | head -n 1)"
+    [ -n "$pid" ] && [ "$pid" -gt 0 ] 2>/dev/null || return 1
+    # 钩子与 is_in_main_repo 的 YI_TEST_IS_WORKTREE 对称：1/0 两个值都要认。
+    # 只认 "1" 而让 "0" 落到 kill -0 上时，注入「pid 已死」会被真实进程表推翻，
+    # 钩子就变成了只能加限流、不能减限流的单向开关。
+    if [ "${YI_TEST_PID_ALIVE:-}" = "1" ]; then
+        return 0
+    elif [ "${YI_TEST_PID_ALIVE:-}" = "0" ]; then
+        return 1
+    fi
+    kill -0 "$pid" 2>/dev/null
+}
+
+# 核数。Linux 没有 sysctl，macOS 没有 nproc，两边的失败都要落到 4 而不是空串
+# （空串会让后面的算术全部出错 → 配额变成错误值）。
+detect_nproc() {
+    if [ -n "${YI_TEST_NPROC:-}" ] && [ "$YI_TEST_NPROC" -gt 0 ] 2>/dev/null; then
+        printf '%s\n' "$YI_TEST_NPROC"
+        return 0
+    fi
+    local n
+    n="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
+    if [ "$n" -gt 0 ] 2>/dev/null; then
+        printf '%s\n' "$n"
+    else
+        echo 4
+    fi
+}
+
+# 夹到 [lo, hi]。绝不返回 <= 0：nextest 的线程数为 0 会直接报错，
+# 小核机器上 `nproc - 4` 就是负数。
+clamp_int() {
+    local val="$1" lo="$2" hi="$3"
+    if [ "$val" -lt "$lo" ]; then
+        echo "$lo"
+    elif [ "$val" -gt "$hi" ]; then
+        echo "$hi"
+    else
+        echo "$val"
+    fi
+}
+
+cmd_role() {
+    # 远端 CI 第一优先：不管 holder 写着什么，都不参与本地让路。
+    case "${CI:-}" in
+        ""|0|false|FALSE) ;;
+        *) echo "ci"; return 0 ;;
+    esac
+
+    local main_root=""
+    main_root="$(resolve_main_repo_root 2>/dev/null || true)"
+    local lock_active=0
+    if [ -n "$main_root" ] && is_merge_lock_active "$main_root"; then
+        lock_active=1
+    fi
+
+    case "${YI_TEST_ROLE:-auto}" in
+        merge) echo "merge" ;;
+        dev)
+            if [ "$lock_active" -eq 1 ]; then echo "dev-yield"; else echo "dev-idle"; fi
+            ;;
+        *)
+            if [ "$lock_active" -eq 1 ]; then
+                if [ -n "$main_root" ] && is_in_main_repo "$main_root"; then
+                    echo "merge"
+                else
+                    echo "dev-yield"
+                fi
+            else
+                echo "dev-idle"
+            fi
+            ;;
+    esac
+}
+
+cmd_nextest_threads() {
+    # 显式设了就用它：调用方（人 / 脚本 / 下一层配方）要的就是覆盖。
+    if [ -n "${NEXTEST_TEST_THREADS:-}" ]; then
+        printf '%s\n' "$NEXTEST_TEST_THREADS"
+        return 0
+    fi
+    local role nproc_val
+    role="$(cmd_role)"
+    nproc_val="$(detect_nproc)"
+    case "$role" in
+        # 空串 = 不设该变量，nextest 用自己按核数的默认值。
+        ci) printf '' ;;
+        # 合并留 4 个核给别的进程（编辑器 / 上一个会话的残留编译）。
+        merge) clamp_int $((nproc_val - 4)) 2 14 ;;
+        dev-idle)
+            local hi=$((nproc_val - 2))
+            [ "$hi" -lt 2 ] && hi=2
+            clamp_int 6 2 "$hi"
+            ;;
+        dev-yield)
+            local q=$((nproc_val / 4))
+            [ "$q" -lt 1 ] && q=1
+            clamp_int "$q" 1 3
+            ;;
+    esac
+}
+
+cmd_vitest_workers() {
+    if [ -n "${YI_VITEST_MAX_WORKERS:-}" ]; then
+        printf '%s\n' "$YI_VITEST_MAX_WORKERS"
+        return 0
+    fi
+    local role nproc_val
+    role="$(cmd_role)"
+    nproc_val="$(detect_nproc)"
+    case "$role" in
+        ci) printf '' ;;
+        merge) clamp_int $((nproc_val / 3)) 2 6 ;;
+        dev-idle)
+            local q=$((nproc_val / 4))
+            [ "$q" -lt 1 ] && q=1
+            clamp_int "$q" 1 3
+            ;;
+        dev-yield)
+            if [ "$nproc_val" -le 2 ]; then echo 1; else echo 2; fi
+            ;;
+    esac
+}
+
 # 只警告，不阻断。跨会话并发是假红的根因（spec D3），但在配置层修不掉，
 # 所以让它在发生时可见。阻断会让 CI 失效、并让人养成绕过习惯。
 # 注意 pgrep -x 匹配整机进程，无法判断对方是否用同一个 CARGO_TARGET_DIR，
 # 所以文案说的是「本机上」，不是「同一个 target」。
 cmd_concurrency() {
+    # 先把角色与配额打出来：配额是「静默生效」的，不打出来就没法解释
+    # 「为什么这次 nextest 只有 3 个线程」。
+    local role nt vw
+    role="$(cmd_role)"
+    nt="$(cmd_nextest_threads)"
+    vw="$(cmd_vitest_workers)"
+    printf '并发角色 %s：nextest 线程 %s / vitest worker %s\n' \
+        "$role" "${nt:-默认}" "${vw:-默认}"
+
     local name pid list
     local -a pids=()
     for name in cargo cargo-nextest rustc; do
@@ -245,9 +437,19 @@ cmd_check() {
 # nextest 在「0 个用例匹配」时返回 4（实测），不是 0。原样透传会让人以为是
 # 崩溃；改写成 0 又会让「其实一个测试都没跑」变成绿灯。所以透传 4，
 # 但补一句说明，把注意力引向映射而不是被测代码。
+#
+# 线程数按角色发：CI 下 cmd_nextest_threads 返回空串 → 不设变量，让 nextest
+# 用默认值（远端 CI 绝不被限流）；本地则按 merge / dev-idle / dev-yield 分档。
 cmd_run() {
     local expr="$1"
-    cargo nextest run --all-features --profile ci -E "$expr"
+    local threads
+    threads="$(cmd_nextest_threads)"
+    if [ -n "$threads" ]; then
+        NEXTEST_TEST_THREADS="$threads" \
+            cargo nextest run --all-features --profile ci -E "$expr"
+    else
+        cargo nextest run --all-features --profile ci -E "$expr"
+    fi
     local rc=$?
     if [ "$rc" -eq 4 ]; then
         printf '\nnote: nextest exited 4 = no tests matched the filter.\n' >&2
@@ -259,10 +461,13 @@ cmd_run() {
 usage() {
     cat >&2 <<'EOF'
 usage: test-tiers.sh <command> [args]
-  map            路径列表从 stdin 读入，输出 MAPPED/UNMAPPED/DOCS
-  crate <name>   校验 crate 名
-  affected [ref] 推断受影响的 crate
-  concurrency    检测本机其它 cargo 进程
+  map                  路径列表从 stdin 读入，输出 MAPPED/UNMAPPED/DOCS
+  crate <name>         校验 crate 名
+  affected [ref]       推断受影响的 crate
+  concurrency          检测本机其它 cargo 进程，并打印当前并发角色/配额
+  role                 当前并发角色（ci / merge / dev-idle / dev-yield）
+  nextest-threads      本角色下的 nextest 线程数（CI 下为空）
+  vitest-workers       本角色下的 vitest worker 数（CI 下为空）
 EOF
     exit 2
 }
@@ -274,6 +479,9 @@ main() {
         crate) shift; cmd_crate "$@" ;;
         affected) shift; cmd_affected "$@" ;;
         concurrency) cmd_concurrency ;;
+        role) cmd_role ;;
+        nextest-threads) cmd_nextest_threads ;;
+        vitest-workers) cmd_vitest_workers ;;
         check) cmd_check ;;
         run) shift; cmd_run "$@" ;;
         *) usage ;;

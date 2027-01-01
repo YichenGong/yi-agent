@@ -11,7 +11,8 @@ use std::path::Path;
 ///
 /// 文案是跨进程契约（宿主不复刻，spec §4.3），三段措辞不能删：
 /// `Never merge yourself`（合并要单独走名额，见 [`merge_objective`]）、
-/// 并行偏好（`Prefer parallelism`，否则模型会把本来互不依赖的任务串成一串）
+/// 并行偏好（`Prefer parallelism` 只给只读子代理；代码改动留在同一条 worktree 里，
+/// 否则模型会为每个子任务造一份嵌套 worktree，把一次构建放大成 N 次）
 /// 与「你负责这张卡的状态」。最后一段是本次改造的核心——看板不再猜，模型不写
 /// 状态卡片就停在原处。
 pub fn engagement_objective(card: &yi_agent_kanban_core::card::Card) -> String {
@@ -46,10 +47,11 @@ pub fn engagement_objective_for_paths(plan_path: &str, spec_path: &str) -> Strin
 /// 实现轮 objective 的完整形态：`card_id`/`state_dir` 非空时附上显式兜底命令。
 ///
 /// 文案是跨进程契约（宿主不复刻，spec §4.3），三段措辞不能删：`Never merge
-/// yourself`（合并要单独走名额）、并行偏好（`Prefer parallelism`，否则模型会把
-/// 互相独立的任务串成一串）、以及「你负责这张卡的状态」。第二段是本次改造的
-/// 核心——看板**不会**自动检测 `awaiting_merge`，必须由本会话在结束回合前主动
-/// 写，且给出 `--self` 与显式 `--state-dir` 双保险。
+/// yourself`（合并要单独走名额）、并行偏好（`Prefer parallelism`，只给只读子代理：
+/// 嵌套编译 worktree 会把一次构建放大成 N 次，所以代码改动必须留在这一条
+/// worktree 里）、以及「你负责这张卡的状态」。第二段是本次改造的核心——看板
+/// **不会**自动检测 `awaiting_merge`，必须由本会话在结束回合前主动写，且给出
+/// `--self` 与显式 `--state-dir` 双保险。
 pub fn engagement_objective_for_paths_in(
     plan_path: &str,
     spec_path: &str,
@@ -68,13 +70,18 @@ pub fn engagement_objective_for_paths_in(
     };
     format!(
         "Implement the plan at {plan_path} following its spec at {spec_path}. \
-         Work only in this worktree. Use superpowers:subagent-driven-development \
-         (or superpowers:executing-plans) to execute it, then \
-         superpowers:finishing-a-development-branch to present the integration \
-         options to the user. Prefer parallelism: when tasks can be developed by \
-         subagents independently, dispatch them in parallel unless a real \
-         dependency or shared mutable state forces serial order. \
-         Never merge yourself. If you are blocked, report BLOCKED.\n\n\
+         Work only in this worktree. When you need changes in another crate or file, edit them \
+         here rather than touching the main checkout. Use \
+         superpowers:subagent-driven-development (or superpowers:executing-plans) to execute \
+         it, then superpowers:finishing-a-development-branch to present the integration \
+         options to the user. Follow the plan strictly and verify before reporting done. \
+         Never create nested git worktrees with separate build directories (such as \
+         `.worktrees/sdd/*` or any nested worktree that triggers an independent `cargo` \
+         build) inside this card's worktree. Prefer parallelism for read-only research and \
+         exploration via read-only subagents; for code changes, work inside this single \
+         worktree sequentially or across conflict-free modules unless a real dependency or \
+         shared mutable state forces serial order. Never merge yourself — the board owns \
+         the merge gate. If you are blocked, report BLOCKED.\n\n\
          You own this card's kanban state. The board cannot detect `awaiting_merge` \
          or any other state on its own, and never guesses it. Before ending your \
          turn, you MUST update the card state via CLI: run \
@@ -318,13 +325,18 @@ mod tests {
         assert_eq!(
             engagement_objective(&card),
             "Implement the plan at a.plan.md following its spec at a.spec.md. \
-             Work only in this worktree. Use superpowers:subagent-driven-development \
-             (or superpowers:executing-plans) to execute it, then \
-             superpowers:finishing-a-development-branch to present the integration \
-             options to the user. Prefer parallelism: when tasks can be developed by \
-             subagents independently, dispatch them in parallel unless a real \
-             dependency or shared mutable state forces serial order. \
-             Never merge yourself. If you are blocked, report BLOCKED.\n\n\
+             Work only in this worktree. When you need changes in another crate or file, edit them \
+             here rather than touching the main checkout. Use \
+             superpowers:subagent-driven-development (or superpowers:executing-plans) to execute \
+             it, then superpowers:finishing-a-development-branch to present the integration \
+             options to the user. Follow the plan strictly and verify before reporting done. \
+             Never create nested git worktrees with separate build directories (such as \
+             `.worktrees/sdd/*` or any nested worktree that triggers an independent `cargo` \
+             build) inside this card's worktree. Prefer parallelism for read-only research and \
+             exploration via read-only subagents; for code changes, work inside this single \
+             worktree sequentially or across conflict-free modules unless a real dependency or \
+             shared mutable state forces serial order. Never merge yourself — the board owns \
+             the merge gate. If you are blocked, report BLOCKED.\n\n\
              You own this card's kanban state. The board cannot detect `awaiting_merge` \
              or any other state on its own, and never guesses it. Before ending your \
              turn, you MUST update the card state via CLI: run \
@@ -342,6 +354,24 @@ mod tests {
         );
     }
 
+    /// 嵌套编译 worktree 会把一次构建变成 N 次：模型照着「dispatch subagents in
+    /// parallel」在卡片 worktree 里再造 `.worktrees/sdd/t1..t5`，每个都触发一份
+    /// 独立的 `cargo` 构建，磁盘与 CPU 一起被放大。文案必须显式禁止，并把并行
+    /// 限定在只读子代理上（spec §3.3）。
+    #[test]
+    fn the_engagement_objective_forbids_nested_compiling_worktrees() {
+        let msg = engagement_objective_for_paths_in(
+            "docs/superpowers/specs/x.md",
+            "docs/superpowers/plans/x.md",
+            "card-1",
+            Path::new("/p/.yi-agent/superpowers-kanban"),
+        );
+        assert!(msg.contains("Never create nested git worktrees"));
+        assert!(msg.contains(".worktrees/sdd/*"));
+        assert!(msg.contains("read-only subagents"));
+        assert!(msg.contains("inside this single worktree"));
+    }
+
     /// 模型必须知道「状态归你管」这件事，且知道**怎么**管（动词名 + 环境变量）。
     /// 只写「请维护状态」而不给命令，等于没写。
     #[test]
@@ -356,8 +386,10 @@ mod tests {
         assert!(objective.contains("BLOCKED"), "{objective}");
     }
 
-    /// 并行偏好不能变成「无条件并行」：文案必须同时给出例外（真依赖 / 共享可
-    /// 变状态），否则模型可能把有依赖的任务也拆开并行，产出一堆互相踩的实现。
+    /// 并行偏好不能变成「无条件并行」：文案必须把并行限定在只读子代理（研究/探索），
+    /// 代码改动留在同一条 worktree 里，并给出串行的例外（真依赖 / 共享可变状态）。
+    /// 否则模型会把有依赖的任务也拆开并行，甚至为每个子任务造一份嵌套 worktree
+    /// （每份都要独立 `cargo` 构建，代价被放大 N 倍）。
     /// 也不许与「别自己合并」冲突——并行是开发阶段的事，合并仍走名额。
     #[test]
     fn the_parallel_preference_keeps_its_exceptions() {
@@ -366,8 +398,12 @@ mod tests {
         let objective = engagement_objective(&card);
         assert!(objective.contains("Prefer parallelism"), "{objective}");
         assert!(
-            objective.contains("developed by subagents independently"),
-            "只有互相独立才并行: {objective}"
+            objective.contains("for read-only research and exploration via read-only subagents"),
+            "并行只给只读子代理: {objective}"
+        );
+        assert!(
+            objective.contains("inside this single worktree sequentially"),
+            "代码改动不许另开 worktree: {objective}"
         );
         assert!(
             objective.contains("dependency or shared mutable state"),

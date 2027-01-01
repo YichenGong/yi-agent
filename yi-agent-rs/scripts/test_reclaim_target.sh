@@ -625,4 +625,50 @@ out="$(env -u CI -u GITHUB_ACTIONS -u GITLAB_CI -u YI_SKIP_AUTO_RECLAIM \
 grep -q "skipped" <<<"$out" || fail "auto-reclaim did not report skip on underlying failure"
 n=$((n + 1)); pass "auto-reclaim-main never fails CI when reclaim exits non-zero"
 
+# ---- msrv 子 target：check-msrv.sh 把 MSRV 构建隔离到 <target>/msrv-check ----
+# 子目录不跟着主 target 一起扫就会永久残留（它装的是另一个 rustc 的产物，
+# 主工具链永远不会覆盖它）。
+t17="$tmp/t17"
+msrv17="$t17/target/msrv-check/debug"
+mkdir -p "$msrv17/deps" "$msrv17/incremental/acme-1111/s-old" "$msrv17/incremental/acme-1111/s-new"
+printf 'o%.0s' {1..1000} >"$msrv17/deps/gone-aaaaaaaaaaaaaaaa.mid0.0.rcgu.o"
+printf 'x%.0s' {1..1000} >"$msrv17/incremental/acme-1111/s-old/obj.o"
+printf 'y%.0s' {1..1000} >"$msrv17/incremental/acme-1111/s-new/obj.o"
+touch -t 202501010000 "$msrv17/incremental/acme-1111/s-old"
+touch -t 202601020000 "$msrv17/incremental/acme-1111/s-new"
+
+bash "$SCRIPT" --apply --target "$t17/target" --min-age 0 >/dev/null 2>&1 \
+  || fail "msrv sub-target apply failed"
+[ -e "$msrv17/deps/gone-aaaaaaaaaaaaaaaa.mid0.0.rcgu.o" ] \
+  && fail "kept an orphan .o inside the msrv-check sub-target"
+n=$((n + 1)); pass "msrv-check sub-target is reclaimed along with the main target"
+[ -d "$msrv17/incremental/acme-1111/s-old" ] \
+  && fail "kept a stale incremental session inside the msrv-check sub-target"
+n=$((n + 1)); pass "msrv-check sub-target incremental sessions are reclaimed"
+[ -d "$msrv17/incremental/acme-1111/s-new" ] \
+  || fail "removed the newest session in the msrv-check sub-target"
+n=$((n + 1)); pass "msrv-check sub-target still keeps its newest session"
+
+# ---- --include-worktrees 必须发现 `.worktrees/kanban/<card>/` 这种两层嵌套 ----
+# 分支名带 `/`（kanban/...）时 worktree 路径比分支多一层，原来的
+# `.worktrees/*/yi-agent-rs/target` 一条都匹配不到 —— 这些 target 从来没被回收过。
+# repo_root 由脚本自身位置推出，所以把脚本复制进一个临时仓库布局里跑。
+t18="$tmp/t18"
+mkdir -p "$t18/yi-agent-rs/scripts"
+cp "$HERE/reclaim_target.py" "$HERE/reclaim-target.sh" "$t18/yi-agent-rs/scripts/"
+k18="$t18/.worktrees/kanban/card-x/yi-agent-rs/target/debug/deps"
+f18="$t18/.worktrees/flat-branch/yi-agent-rs/target/debug/deps"
+mkdir -p "$k18" "$f18"
+printf 'o%.0s' {1..1000} >"$k18/orphan-aaaaaaaaaaaaaaaa.mid0.0.rcgu.o"
+printf 'o%.0s' {1..1000} >"$f18/orphan-bbbbbbbbbbbbbbbb.mid0.0.rcgu.o"
+
+bash "$t18/yi-agent-rs/scripts/reclaim-target.sh" --apply --include-worktrees --min-age 0 \
+  >/dev/null 2>&1 || fail "nested-worktree apply failed"
+[ -e "$k18/orphan-aaaaaaaaaaaaaaaa.mid0.0.rcgu.o" ] \
+  && fail "kept an orphan .o in a nested kanban worktree target"
+n=$((n + 1)); pass "--include-worktrees discovers nested kanban worktree targets"
+[ -e "$f18/orphan-bbbbbbbbbbbbbbbb.mid0.0.rcgu.o" ] \
+  && fail "kept an orphan .o in a directly-nested worktree target"
+n=$((n + 1)); pass "--include-worktrees still discovers directly-nested worktree targets"
+
 printf '\n%d passed\n' "$n"

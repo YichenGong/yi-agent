@@ -138,6 +138,30 @@ impl BoardService {
         Ok(relevant)
     }
 
+    /// 本拍宿主上报的全机运行数里，属于**合并回合**的那一份（0 或 1）。
+    ///
+    /// 合并有自己的名额（`merge-slot.lock`），不再占开发池的 `slot-*.lock`；但宿主
+    /// 上报的 `sessions_running` 是**全机真实的模型回合数**，里面照样算着这一次
+    /// 合并。不减掉它，一次正在跑的合并就会顶掉一张本该能起的新卡——那是旧 bug
+    /// （开发满员时合并排不上）的镜像。
+    ///
+    /// 判据只有一条：安全记录指向的那个会话本拍是否**活着且正忙**（`alive && !idle`）。
+    /// 记录读不懂、没有记录、记录还没有 thread（独立合并卡的首次回报尚未回来）、
+    /// 或者本拍没有它的观测：一律算 0——宁可少减一个开发名额，也绝不凭猜测
+    /// 多放一个（超发并发位是更贵的那种错）。
+    pub(super) fn active_merge_busy_count(&self, threads: &[ThreadFacts]) -> usize {
+        let Ok(Some(record)) = self.merge_journal().read_attempt() else {
+            return 0;
+        };
+        let Some(thread_id) = record.thread_id.as_deref() else {
+            return 0;
+        };
+        match super::merge_queue::thread_fact(threads, thread_id) {
+            Some(fact) if fact.alive && !fact.idle => 1,
+            _ => 0,
+        }
+    }
+
     /// 本插件**唯一**的推进入口（spec D1 / §4.6）。
     ///
     /// 宿主每 tick 调一次。这里只做三件事：
@@ -240,12 +264,14 @@ impl BoardService {
         let settled_merge = self.consume_results(results);
         // 合并回合一结束就还名额：这一步只能由持有 flock 的本进程做。
         self.release_gate_when_the_merge_is_over(threads, tick_seq);
-        // 本拍的**全机余量**：峰值 − 全机运行会话数。合并队列与启动共用这一份——
-        // 两者都是真实的模型回合，吃的是同一份额度。
+        // 本拍的**开发余量**：峰值 − 全机运行会话数，再减掉属于合并回合的那一份。
         //
         // 扣减基准是宿主下发的全机计数，不是本看板自己的卡片状态：看板内那几张卡
         // 也在全机计数里，再减一次就是双重扣减；反过来，一张标了 `done` 但会话
         // 仍在跑回合的卡在租约里照样占着一个名额——状态只描述进展，不描述流量。
+        //
+        // 合并回合现在走自己的名额（`merge-slot.lock`），但它在宿主账上仍是一个
+        // 真实的模型回合。不减掉它，一次在跑的合并就要顶掉一张本该能起的开发卡。
         let calendar = self.calendar();
         let limit = calendar.limit_at(chrono::Local::now());
         // 整机活动行由宿主进程发布（每个宿主 1 行，内容是本宿主看到的全机会话数），
@@ -257,9 +283,11 @@ impl BoardService {
         // 先把租约池与本拍观测对齐：已空闲/已退出的旧会话立即还槽（即便开关关闭或
         // 余量为 0 也不把槽位留给僵尸记录；重启后正在跑的会话也能在 budget=0 时
         // 补领）。必须早于 `promote_merge_queue` 与 `next_launch`——否则旧卡占着
-        // 名额时，合并队列连 `acquire_in` 都拿不到刚该被释放的槽位。
+        // 名额时，下一张卡连 `acquire_in` 都拿不到刚该被释放的槽位。
         self.reconcile_leases(limit);
-        let budget = self.launch_budget(sessions_running);
+        let dev_sessions_running = sessions_running
+            .map(|running| running.saturating_sub(self.active_merge_busy_count(threads) as u32));
+        let budget = self.launch_budget(dev_sessions_running);
         // 开关关闭：观测与回报已经落完账（上面几步），到此为止——不派发、不合并。
         // 这不是"失败"，宿主会拿到 `{"action": null}`，正是契约里"正常空闲"的形状。
         if !enabled {
@@ -270,11 +298,10 @@ impl BoardService {
         }
         // 3) 合并队列：用户确认过的卡在这里排到队。放在启动之前——合并优先，
         //    且它一拍最多开一个、开完即返回，本拍不会再起新会话。
-        //    余量为 0 时不动队：合并回合一样要跑一次真实的模型回合。
-        if budget > 0
-            && !settled_merge
-            && let Some(action) = self.promote_merge_queue(limit, capabilities, threads)
-        {
+        //    合并有**自己**的名额（`merge-slot.lock`），所以这里不看开发余量：
+        //    开发名额被占满正是「已经完工的卡永远排不上队」的根因。全机至多一次
+        //    合并由这把名额 + 项目内 `merge.lock` 共同保证。
+        if !settled_merge && let Some(action) = self.promote_merge_queue(capabilities, threads) {
             return Ok(Some(action));
         }
         // 3b) 手动恢复失联实现卡：排在合并之后、起新卡之前。同样是真实模型
