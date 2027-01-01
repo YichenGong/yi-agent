@@ -154,7 +154,10 @@ export function SettingsWebSearchTab({ call }: { call: WebSearchCall }) {
 
   return (
     <SettingsPageContainer dataPage="websearch">
-      <label className="flex cursor-pointer select-none items-center gap-3 text-sm">
+      <label
+        data-setting-key="websearch.enable"
+        className="flex cursor-pointer select-none items-center gap-3 text-sm"
+      >
         <Checkbox
           aria-label={t("settings.webSearch.enable")}
           checked={enabled}
@@ -163,7 +166,11 @@ export function SettingsWebSearchTab({ call }: { call: WebSearchCall }) {
         <span>{t("settings.webSearch.enable")}</span>
       </label>
 
-      <SettingsSection title={t("settings.webSearch.engineTitle")} dataSection="websearch-engine">
+      <SettingsSection
+        title={t("settings.webSearch.engineTitle")}
+        dataSection="websearch-engine"
+        dataSettingKey="websearch.engine"
+      >
         <div className="p-4">
           <div className="flex items-center justify-between">
             <span className="text-sm font-medium text-fg">Bocha</span>

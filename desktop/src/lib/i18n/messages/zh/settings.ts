@@ -164,6 +164,15 @@ export const zhSettings = {
   "settings.runtime.control.unsetOption": "未设置（默认 {value}）",
   "settings.runtime.control.defaultPlaceholder": "默认 {value}",
   "settings.runtime.control.systemPromptPlaceholder": "留空表示使用默认系统提示词",
+  "settings.runtime.backToGroups": "运行参数",
+
+  // ─── 搜索 ────────────────────────────────────────────────────────────────
+  "settings.search.placeholder": "搜索设置…",
+  "settings.search.ariaLabel": "搜索设置",
+  "settings.search.clear": "清除搜索",
+  "settings.search.cancel": "收起搜索",
+  "settings.search.empty": "未找到匹配的设置项",
+  "settings.search.resultsAria": "设置搜索结果",
 
   // ─── 远程访问（配对 / 中继）────────────────────────────────────────────
   "settings.remote.title": "远程访问",

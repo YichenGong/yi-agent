@@ -162,6 +162,15 @@ export const enSettings: Record<keyof typeof zhSettings, string> = {
   "settings.runtime.control.unsetOption": "Not set (default {value})",
   "settings.runtime.control.defaultPlaceholder": "Default {value}",
   "settings.runtime.control.systemPromptPlaceholder": "Leave empty to use the default system prompt",
+  "settings.runtime.backToGroups": "Runtime",
+
+  // ─── Search ──────────────────────────────────────────────────────────────
+  "settings.search.placeholder": "Search settings…",
+  "settings.search.ariaLabel": "Search settings",
+  "settings.search.clear": "Clear search",
+  "settings.search.cancel": "Close search",
+  "settings.search.empty": "No matching settings",
+  "settings.search.resultsAria": "Settings search results",
 
   // ─── Remote access (pairing / relay) ────────────────────────────────────
   "settings.remote.title": "Remote Access",

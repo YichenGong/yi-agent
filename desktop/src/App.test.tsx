@@ -2953,6 +2953,8 @@ describe("App settings & theme wiring", () => {
     await settle();
     fireEvent.click(screen.getByRole("button", { name: "设置" }));
     fireEvent.click(screen.getByRole("tab", { name: "运行参数" }));
+    // 运行参数页是两级目录：「最大轮次」在 Agent 组的 Level-2 明细页里。
+    fireEvent.click(await screen.findByRole("button", { name: /Agent/ }));
 
     // 订阅发生在挂载那一刻，故先确认面板已读到值（挂载完成的信号）。
     const input = (await screen.findByLabelText("最大轮次")) as HTMLInputElement;
@@ -2975,6 +2977,7 @@ describe("App settings & theme wiring", () => {
     await settle();
     fireEvent.click(screen.getByRole("button", { name: "设置" }));
     fireEvent.click(screen.getByRole("tab", { name: "运行参数" }));
+    fireEvent.click(await screen.findByRole("button", { name: /Agent/ }));
     await screen.findByLabelText("最大轮次");
     const readsBefore = clients[0].requests.filter((r) => r.method === "settings/read").length;
 

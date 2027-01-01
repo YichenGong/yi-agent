@@ -698,11 +698,13 @@ export function SettingsKanbanTab({
             {tr("settings.kanban.refresh")}
           </button>
         }
-        bodyClassName="space-y-3 px-4 py-3.5"
+        bodyClassName=""
       >
-        {/* 两个 KPI 排成等宽双列：数字本身是这一页唯一要「一眼读出」的信息。 */}
-        <div className="grid grid-cols-2 gap-3">
-          <div className="rounded-lg border border-line bg-panel/60 px-3 py-2.5">
+        <div
+          data-setting-key="kanban.live"
+          className="grid grid-cols-2 divide-x divide-line"
+        >
+          <div className="px-4 py-3.5">
             <div className="text-xs text-fg-muted">
               {tr("settings.kanban.live.effective")}
             </div>
@@ -713,7 +715,7 @@ export function SettingsKanbanTab({
               {live.effective_limit}
             </div>
           </div>
-          <div className="rounded-lg border border-line bg-panel/60 px-3 py-2.5">
+          <div className="px-4 py-3.5">
             <div className="text-xs text-fg-muted">
               {tr("settings.kanban.live.running")}
             </div>
@@ -726,14 +728,17 @@ export function SettingsKanbanTab({
           </div>
         </div>
         {refreshError && (
-          <SettingsBanner tone="danger" role="alert">
-            {refreshError}
-          </SettingsBanner>
+          <div className="border-t border-line px-4 py-3">
+            <SettingsBanner tone="danger" role="alert">
+              {refreshError}
+            </SettingsBanner>
+          </div>
         )}
       </SettingsSection>
 
       <SettingsSection
         dataSection="kanban-default"
+        dataSettingKey="kanban.default"
         title={tr("settings.kanban.default.title")}
         description={tr("settings.kanban.default.hint")}
         ariaBusy={defaultSaving}
@@ -768,6 +773,7 @@ export function SettingsKanbanTab({
 
       <SettingsSection
         dataSection="kanban-auto-merge"
+        dataSettingKey="kanban.autoMerge"
         title={tr("settings.kanban.autoMerge.title")}
         description={tr("settings.kanban.autoMerge.hint")}
         ariaBusy={autoMergeSaving}
@@ -791,6 +797,7 @@ export function SettingsKanbanTab({
 
       <SettingsSection
         dataSection="kanban-windows"
+        dataSettingKey="kanban.windows"
         title={tr("settings.kanban.windows.title")}
         description={tr("settings.kanban.windows.hint")}
         bodyClassName="divide-y divide-line"

@@ -709,7 +709,7 @@ function ServerRow({
        * `workspace/remove` + 刷新列表），这里只负责展示与触发。
        */}
       {(server.workspaces ?? []).length > 0 ? (
-        <div className="mt-3 rounded-lg border border-line bg-panel/45 p-2.5">
+        <div className="mt-3 border-t border-line/60 pt-2.5">
           <p className="text-xs text-fg-subtle">
             {t("settings.remoteServer.workspaces")}
           </p>
