@@ -162,6 +162,7 @@ mod tests {
     use base64::Engine;
     use image::{ImageFormat, Rgb, RgbImage};
     use std::path::Path;
+    use std::sync::OnceLock;
     use tempfile::TempDir;
 
     // 管线已抽到 `crate::image_prep`（见该模块文档）。这里把这些等价名字带进
@@ -186,20 +187,51 @@ mod tests {
         img.save_with_format(path, ImageFormat::Jpeg).unwrap();
     }
 
-    /// 确定性伪随机噪声 PNG：不可压缩，确保能触发预算。
-    fn write_noisy_png(path: &Path, w: u32, h: u32) {
+    /// 确定性伪随机噪声的 RGB 原始字节：不可压缩，确保能触发预算。
+    ///
+    /// 直接填充连续缓冲区再交给 `RgbImage::from_raw`，省掉 `from_fn` 的
+    /// 逐像素回调开销（夹具动辄百万像素，这里是最热的一段）。
+    fn noisy_rgb(w: u32, h: u32) -> Vec<u8> {
         let mut state: u32 = 0x1234_5678;
-        let img = RgbImage::from_fn(w, h, |_, _| {
+        let mut buf = Vec::with_capacity(w as usize * h as usize * 3);
+        for _ in 0..(w as usize * h as usize) {
             state ^= state << 13;
             state ^= state >> 17;
             state ^= state << 5;
-            Rgb([
+            buf.extend_from_slice(&[
                 (state & 0xff) as u8,
                 (state >> 8 & 0xff) as u8,
                 (state >> 16 & 0xff) as u8,
-            ])
-        });
-        img.save_with_format(path, ImageFormat::Png).unwrap();
+            ]);
+        }
+        buf
+    }
+
+    /// 确定性伪随机噪声 PNG 字节：不可压缩，确保能触发预算。
+    fn noisy_png_bytes(w: u32, h: u32) -> Vec<u8> {
+        let img =
+            RgbImage::from_raw(w, h, noisy_rgb(w, h)).expect("noisy buffer must match dimensions");
+        let mut out = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut out), ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    /// 共享 `1024×768` 噪声 PNG 夹具：只编码一次，多测试复用。
+    ///
+    /// 长边 1024 仍超 `256 KiB` 预算（噪声不可压缩），故照样走
+    /// 重编码 / 降分辨率路径；只是不再为百万像素以上的尺寸买单。
+    fn noisy_png_1024x768() -> &'static [u8] {
+        static FIXTURE: OnceLock<Vec<u8>> = OnceLock::new();
+        FIXTURE.get_or_init(|| noisy_png_bytes(1024, 768))
+    }
+
+    /// 共享 `128×96` 噪声 PNG 夹具：只编码一次，多测试复用。
+    ///
+    /// `budget = 1` 的用例只要「非空且超预算」即可走到占位分支，尺寸无关。
+    fn noisy_png_128x96() -> &'static [u8] {
+        static FIXTURE: OnceLock<Vec<u8>> = OnceLock::new();
+        FIXTURE.get_or_init(|| noisy_png_bytes(128, 96))
     }
 
     fn image_block(result: &ToolResult) -> &ContentBlock {
@@ -442,7 +474,7 @@ mod tests {
         let bytes = {
             let tmp = TempDir::new().unwrap();
             let path = tmp.path().join("photo.png");
-            write_noisy_png(&path, 3000, 2000);
+            std::fs::write(&path, noisy_png_1024x768()).unwrap();
             std::fs::read(&path).unwrap()
         };
         let decoded = image::load_from_memory(&bytes).unwrap();
@@ -511,8 +543,9 @@ mod tests {
     #[test]
     fn encode_within_budget_keeps_png_for_screenshots() {
         // 大片纯色 + 少量线条：PNG 极小，转 JPEG 反而更大。
-        let mut img = RgbImage::from_pixel(4000, 3000, Rgb([250, 250, 250]));
-        for x in 0..4000 {
+        // 长边 2100 仍 > HIGH_MAX_DIMENSION = 2048，故照样跳过直通、走重编码。
+        let mut img = RgbImage::from_pixel(2100, 400, Rgb([250, 250, 250]));
+        for x in 0..2100 {
             img.put_pixel(x, 10, Rgb([0, 0, 0]));
         }
         let bytes = {
@@ -538,18 +571,8 @@ mod tests {
 
     #[test]
     fn encode_within_budget_jpeg_source_never_becomes_png() {
-        let mut img = RgbImage::new(1200, 900);
-        let mut state: u32 = 99;
-        for (_, _, p) in img.enumerate_pixels_mut() {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            *p = Rgb([
-                (state & 0xff) as u8,
-                (state >> 8 & 0xff) as u8,
-                (state >> 16 & 0xff) as u8,
-            ]);
-        }
+        let img = RgbImage::from_raw(800, 600, noisy_rgb(800, 600))
+            .expect("noisy buffer matches 800x600");
         let bytes = {
             let tmp = TempDir::new().unwrap();
             let path = tmp.path().join("pic.jpg");
@@ -557,6 +580,8 @@ mod tests {
             std::fs::read(&path).unwrap()
         };
         let decoded = image::load_from_memory(&bytes).unwrap();
+        // 预算保持 256 KiB：噪声 JPEG 在 512px 下限仍是 190184 字节 base64，
+        // 64 KiB 根本不可达（会把用例翻成 Omitted 分支）。
         let loaded = encode_within_budget(
             &decoded,
             ImageFormat::Jpeg,
@@ -581,7 +606,7 @@ mod tests {
         let bytes = {
             let tmp = TempDir::new().unwrap();
             let path = tmp.path().join("photo.png");
-            write_noisy_png(&path, 2000, 1500);
+            std::fs::write(&path, noisy_png_128x96()).unwrap();
             std::fs::read(&path).unwrap()
         };
         let decoded = image::load_from_memory(&bytes).unwrap();
@@ -599,7 +624,7 @@ mod tests {
     #[tokio::test]
     async fn view_image_label_notes_degradation() {
         let tmp = TempDir::new().unwrap();
-        write_noisy_png(&tmp.path().join("photo.png"), 3000, 2000);
+        std::fs::write(tmp.path().join("photo.png"), noisy_png_1024x768()).unwrap();
         let tool = ViewImageTool {
             ctx: Arc::new(ToolsContext::new(tmp.path().to_path_buf())),
             budget: 256 * 1024,
@@ -677,7 +702,7 @@ mod tests {
     #[tokio::test]
     async fn view_image_omits_image_with_note_when_budget_unreachable() {
         let tmp = TempDir::new().unwrap();
-        write_noisy_png(&tmp.path().join("photo.png"), 3000, 2000);
+        std::fs::write(tmp.path().join("photo.png"), noisy_png_128x96()).unwrap();
         let tool = ViewImageTool {
             ctx: Arc::new(ToolsContext::new(tmp.path().to_path_buf())),
             budget: 1,

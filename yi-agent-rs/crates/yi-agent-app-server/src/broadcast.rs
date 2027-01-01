@@ -133,6 +133,9 @@ pub struct Broadcaster {
     /// 钩子由 [`Broadcaster::on_unregister`] 装入,必须以 `Weak` 持有桥接:
     /// 强引用会让「hub → 钩子 → 桥接 → hub」成环,进程退出也释放不掉旁支。
     disconnect: StdMutex<Option<DisconnectHook>>,
+    /// 历史/关键帧等待 WS 出口腾出空位的上限。生产恒为 [`WS_SEND_TIMEOUT`],
+    /// 测试可注入更短的值。
+    ws_send_timeout: std::time::Duration,
 }
 
 impl Default for Broadcaster {
@@ -146,6 +149,17 @@ impl Broadcaster {
         Self {
             clients: StdMutex::new(HashMap::new()),
             disconnect: StdMutex::new(None),
+            ws_send_timeout: WS_SEND_TIMEOUT,
+        }
+    }
+
+    /// 测试注入:用比生产更短的 WS 发送期限构造扇出中心,免得用例等满
+    /// [`WS_SEND_TIMEOUT`]。
+    #[cfg(test)]
+    fn with_ws_send_timeout(timeout: std::time::Duration) -> Self {
+        Self {
+            ws_send_timeout: timeout,
+            ..Self::new()
         }
     }
 
@@ -421,12 +435,13 @@ impl Broadcaster {
         };
         let results = futures::future::join_all(targets.into_iter().map(|(id, reliable, tx)| {
             let frame = frame.clone();
+            let ws_send_timeout = self.ws_send_timeout;
             async move {
                 let delivered = if reliable {
                     tx.send(frame).await.is_ok()
                 } else {
                     matches!(
-                        tokio::time::timeout(WS_SEND_TIMEOUT, tx.send(frame)).await,
+                        tokio::time::timeout(ws_send_timeout, tx.send(frame)).await,
                         Ok(Ok(()))
                     )
                 };
@@ -475,7 +490,7 @@ impl Broadcaster {
             tx.send(frame).await.is_ok()
         } else {
             matches!(
-                tokio::time::timeout(WS_SEND_TIMEOUT, tx.send(frame)).await,
+                tokio::time::timeout(self.ws_send_timeout, tx.send(frame)).await,
                 Ok(Ok(()))
             )
         };
@@ -825,7 +840,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_stalled_ws_is_removed_after_fast_clients_receive_the_critical_frame() {
-        let hub = Arc::new(Broadcaster::new());
+        // 注入的期限只缩短这个用例的等待；生产默认值必须是 10s。
+        assert_eq!(WS_SEND_TIMEOUT, Duration::from_secs(10));
+        let hub = Arc::new(Broadcaster::with_ws_send_timeout(Duration::from_millis(50)));
         let slow = ClientId::ws(uuid::Uuid::new_v4());
         let _slow_rx = hub.register(slow.clone());
         for i in 0..CLIENT_QUEUE {
@@ -906,7 +923,9 @@ mod tests {
     }
     #[tokio::test]
     async fn directed_reply_evicts_only_a_stalled_ws() {
-        let hub = Broadcaster::new();
+        // 注入的期限只缩短这个用例的等待；生产默认值必须是 10s。
+        assert_eq!(WS_SEND_TIMEOUT, Duration::from_secs(10));
+        let hub = Broadcaster::with_ws_send_timeout(Duration::from_millis(50));
         let slow = ClientId::ws(uuid::Uuid::new_v4());
         let _slow_rx = hub.register(slow.clone());
         for n in 0..CLIENT_QUEUE {

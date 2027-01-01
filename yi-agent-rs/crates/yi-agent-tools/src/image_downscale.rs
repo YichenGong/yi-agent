@@ -99,7 +99,8 @@ mod tests {
 
     #[test]
     fn downscales_a_large_image_within_the_edge_cap() {
-        let source = png_base64(3000, 3000);
+        // 1100 仍在 1024 长边上限之上，故照样触发整条解码/缩放/重编码路径。
+        let source = png_base64(1100, 1100);
         let downscaler = ImagePrepDownscaler::new();
 
         let (data, media_type) = downscaler
@@ -124,7 +125,7 @@ mod tests {
 
     #[test]
     fn repeated_calls_hit_the_cache() {
-        let source = png_base64(2000, 2000);
+        let source = png_base64(1100, 1100);
         let downscaler = ImagePrepDownscaler::new();
 
         let first = downscaler.downscale(&source, "image/png", 1024).unwrap();

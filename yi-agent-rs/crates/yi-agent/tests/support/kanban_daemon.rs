@@ -99,9 +99,21 @@ impl ChildGuard {
         let handle = log.reopen().expect("reopen log");
 
         // 看板 CLI 已并入主二进制：真实进程走 `yi-agent kanban run`。
+        //
+        // 用隐藏的毫秒开关把 tick 间隔与探活预算压到毫秒级：`--interval-secs 1`
+        // 加 2 秒探活预算会让每条用例白等十几秒，而这个串行组有 8 条用例。
+        // 生产缺省不变（`--interval-secs` 语义 + 2 秒探活预算，见
+        // `BoardDaemon::DEFAULT_PROBE_TIMEOUT`）。
         let mut command = Command::new(env!("CARGO_BIN_EXE_yi-agent"));
         command
-            .args(["kanban", "run", "--interval-secs", "1"])
+            .args([
+                "kanban",
+                "run",
+                "--interval-ms",
+                "100",
+                "--probe-timeout-ms",
+                "250",
+            ])
             .arg("--runtime-dir")
             .arg(&layout.runtime)
             .arg("--state-dir")

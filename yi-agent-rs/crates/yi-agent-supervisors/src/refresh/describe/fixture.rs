@@ -4,14 +4,25 @@
 //! 通过 `#[path]` 直接复用同一份文件，而不必给 supervisors 开一个生产测试 API。
 //!
 //! 每个项目一个临时目录：目录消失就是所有 helper 进程的回收 backstop。
+//!
+//! 两条 verb 分工：`manifest` / `hold` 由 `/bin/sh` 外壳直接做完（见
+//! [`SHELL_TEMPLATE`]，自述是热路径，不该每次冷启动 `python3`），只有 `run`
+//! 仍然落到 [`HELPER`] 去监听 query socket。
 
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-/// 假插件的行为脚本。`run`（无 verb）走正常运行分支并监听 query socket；
-/// `manifest` verb 只自述，不写 run marker——两条路径必须能分开观测。
+/// 假插件的行为脚本（**只剩 `run` 走这里**）。
+///
+/// `manifest` 与 `hold` 两个 verb 由下面 [`SHELL_TEMPLATE`] 生成的纯 POSIX `sh`
+/// 脚本直接实现：每次自述都 `exec python3` 的冷启动，在 76 条用例里累积成
+/// 227 秒。这里的同名分支**不会被走到**，留着是 shell 实现逐字对照的语义参考；
+/// 改动任何一边都必须同步另一边。
+///
+/// `run`（无 verb）走正常运行分支并监听 query socket；`manifest` verb 只自述，
+/// 不写 run marker——两条路径必须能分开观测。
 const HELPER: &str = r#"# coding: utf-8
 import json, os, pathlib, socket, subprocess, sys, time
 cfg = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
@@ -92,6 +103,110 @@ finally:
     s.close()
 "#;
 
+/// 假插件的 `/bin/sh` 外壳：`manifest` / `hold` 两个 verb 的纯 POSIX 实现。
+///
+/// 逐字复刻 [`HELPER`] 的同名分支（顺序、字节、退出码都不能改），只是不再
+/// 冷启动 `python3`；`run` 仍然是最后一条分支的 `exec python3`。
+///
+/// 占位符用 `@NAME@` 而不是 `format!` 的花括号：脚本里满是 `${1:-run}`，
+/// 花括号转义只会让模板读不懂。所有路径都由 [`shell_quote`] 单引号包裹。
+const SHELL_TEMPLATE: &str = r#"#!/bin/sh
+# 假插件：`manifest` / `hold` 走纯 POSIX sh，只有 `run` 交给 python3。
+# 行为逐字对齐 HELPER 里的同名分支；改一处必须对照另一处。
+ROOT=@ROOT@
+SELF=@SELF@
+BODY=@BODY@
+NOISY=@NOISY@
+CHUNK=@CHUNK@
+MANIFEST_MARKER=@MANIFEST_MARKER@
+DESCENDANT_MARKER=@DESCENDANT_MARKER@
+HELPER=@HELPER@
+CONFIG=@CONFIG@
+MODE=@MODE@
+EXIT_CODE=@EXIT_CODE@
+
+# 原子落 marker：临时文件 + rename，读者只会看到「不存在」或「完整 pid」。
+mark() {
+    printf '%s' "$$" > "${1}.tmp" && mv "${1}.tmp" "${1}"
+}
+
+# 目录消失是回收 backstop；0.05s x 1200 拍 ≈ 60s 上限，对齐 HELPER 的 60s 单调钟，
+# 免得漏清理的夹具在原地空转。
+hold() {
+    n=0
+    while [ -d "$ROOT" ] && [ "$n" -lt 1200 ]; do
+        n=$((n + 1))
+        sleep 0.05
+    done
+}
+
+case "${1:-run}" in
+hold)
+    mark "$DESCENDANT_MARKER"
+    hold
+    exit 0
+    ;;
+manifest)
+    mark "$MANIFEST_MARKER"
+    case "$MODE" in
+    hang)
+        hold
+        exit 0
+        ;;
+    inherited)
+        # 后代继承 stdout/stderr：父进程退出后写端仍开着。
+        "$SELF" hold &
+        n=0
+        while [ ! -e "$DESCENDANT_MARKER" ]; do
+            if [ ! -d "$ROOT" ] || [ "$n" -ge 2000 ]; then exit 72; fi
+            n=$((n + 1))
+            sleep 0.01
+        done
+        ;;
+    inherited_closed)
+        "$SELF" hold >/dev/null 2>&1 &
+        n=0
+        while [ ! -e "$DESCENDANT_MARKER" ]; do
+            if [ ! -d "$ROOT" ] || [ "$n" -ge 2000 ]; then exit 72; fi
+            n=$((n + 1))
+            sleep 0.01
+        done
+        ;;
+    eof_live)
+        exec 1>&- 2>&-
+        hold
+        exit 0
+        ;;
+    noisy)
+        cat "$NOISY" >&2
+        ;;
+    continuous)
+        n=0
+        while [ -d "$ROOT" ] && [ "$n" -lt 1200 ]; do
+            n=$((n + 1))
+            cat "$CHUNK" >&2
+        done
+        exit 0
+        ;;
+    nonzero)
+        printf 'cancelled is only plugin text\nsecond line\n' >&2
+        exit "$EXIT_CODE"
+        ;;
+    invalid_utf8)
+        printf '\377'
+        exit 0
+        ;;
+    esac
+    cat "$BODY"
+    printf '\n'
+    exit "$EXIT_CODE"
+    ;;
+*)
+    exec python3 "$HELPER" "$CONFIG" "$@"
+    ;;
+esac
+"#;
+
 /// 一个假项目：临时目录 + 若干可安装的插件。
 pub(crate) struct PluginFixture {
     root: tempfile::TempDir,
@@ -101,21 +216,25 @@ pub(crate) struct PluginFixture {
 pub(crate) struct FakePlugin {
     pub command: PathBuf,
     pub stored: PathBuf,
+    /// 伪插件自述正文的原始字节（未补空白）。
     pub body: PathBuf,
+    /// `manifest` verb 真正 `cat` 出来的字节，等于 [`Self::body`] 去掉末尾换行。
+    /// [`PluginFixture::set_manifest_stdout_bytes`] 补空白补在这里。
+    pub payload: PathBuf,
     pub manifest_marker: PathBuf,
     pub descendant_marker: PathBuf,
     pub run_marker: PathBuf,
     pub query_socket: PathBuf,
 }
 
+/// 把任意文本安全地塞进 `sh` 的单引号里。
+fn sh_str(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
 /// 把路径安全地塞进 `sh` 的单引号里。
 fn shell_quote(path: &Path) -> String {
-    format!(
-        "'{}'",
-        path.to_str()
-            .expect("fixture path is UTF-8")
-            .replace('\'', "'\\''")
-    )
+    sh_str(path.to_str().expect("fixture path is UTF-8"))
 }
 
 impl PluginFixture {
@@ -160,6 +279,7 @@ impl PluginFixture {
             command: root.join(format!("{name}.sh")),
             stored: manifests.join(format!("{name}.json")),
             body: root.join(format!("{name}.fresh.json")),
+            payload: root.join(format!("{name}.fresh.payload")),
             manifest_marker: root.join(format!("{name}.manifest.pid")),
             descendant_marker: root.join(format!("{name}.descendant.pid")),
             run_marker: root.join(format!("{name}.run.pid")),
@@ -184,14 +304,30 @@ impl PluginFixture {
         let mut stored = fresh.clone();
         stored["stop_when_disabled"] = serde_json::json!(false);
         std::fs::write(&plugin.stored, serde_json::to_vec(&stored).unwrap()).unwrap();
-        std::fs::write(&plugin.body, serde_json::to_vec(&fresh).unwrap()).unwrap();
+        // `body` 是**未补空白**的原稿，也是 `set_manifest_stdout_bytes` 的补齐源；
+        // `payload` 是脚本真正 `cat` 的字节（原先由 python 的 `print(cfg["fresh"])`
+        // 打出来），末尾换行由脚本自己补。
+        let fresh_json = serde_json::to_vec(&fresh).unwrap();
+        std::fs::write(&plugin.body, &fresh_json).unwrap();
+        std::fs::write(&plugin.payload, &fresh_json).unwrap();
+
+        // 大载荷共享：同一个 fixture 目录里只落一份，且只为真正会读它的模式落盘
+        // （免得每条用例都白写 2 MiB）。
+        let noisy = root.join("noisy.bin");
+        let chunk = root.join("chunk4k.bin");
+        if mode == "noisy" && !noisy.exists() {
+            std::fs::write(&noisy, vec![b'x'; 2 * 1024 * 1024]).unwrap();
+        }
+        if mode == "continuous" && !chunk.exists() {
+            std::fs::write(&chunk, vec![b'x'; 4096]).unwrap();
+        }
 
         let helper = root.join(format!("{name}.py"));
         let config = root.join(format!("{name}.config.json"));
         std::fs::write(&helper, HELPER).unwrap();
         let cfg = serde_json::json!({
             "root": root,
-            // 完整 JSON **字符串**：helper 直接 print 它，得到原清单正文。
+            // 完整 JSON **字符串**：python 直接 print 它，得到原清单正文。
             "fresh": serde_json::to_string(&fresh).unwrap(),
             "mode": mode,
             "exit_code": exit_code,
@@ -201,25 +337,34 @@ impl PluginFixture {
             "query_socket": plugin.query_socket,
         });
         std::fs::write(&config, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        // `manifest` / `hold` 由脚本自己做完；只有 `run` 落到最后的 `exec python3`，
         // exec 之后 python 就是直接 child，中间不留 `sh`。
-        std::fs::write(
-            &plugin.command,
-            format!(
-                "#!/bin/sh\nexec python3 {} {} \"$@\"\n",
-                shell_quote(&helper),
-                shell_quote(&config)
-            ),
-        )
-        .unwrap();
+        let script = SHELL_TEMPLATE
+            .replace("@ROOT@", &shell_quote(root))
+            .replace("@SELF@", &shell_quote(&plugin.command))
+            .replace("@BODY@", &shell_quote(&plugin.payload))
+            .replace("@NOISY@", &shell_quote(&noisy))
+            .replace("@CHUNK@", &shell_quote(&chunk))
+            .replace("@MANIFEST_MARKER@", &shell_quote(&plugin.manifest_marker))
+            .replace(
+                "@DESCENDANT_MARKER@",
+                &shell_quote(&plugin.descendant_marker),
+            )
+            .replace("@HELPER@", &shell_quote(&helper))
+            .replace("@CONFIG@", &shell_quote(&config))
+            .replace("@MODE@", &sh_str(mode))
+            .replace("@EXIT_CODE@", &exit_code.to_string());
+        std::fs::write(&plugin.command, script).unwrap();
         std::fs::set_permissions(&plugin.command, std::fs::Permissions::from_mode(0o755)).unwrap();
         plugin
     }
 
-    /// 把自述正文补空白到精确的 stdout 字节数，再改回 config。
+    /// 把自述正文补空白到精确的 stdout 字节数。
     ///
     /// JSON 尾部空白合法；这样能精确控制「恰好等于上限」与「超一字节」。
-    /// helper 的 `print` 还会追加一个换行，所以补齐到 `stdout_bytes - 1` 才是
-    /// 恰好 `stdout_bytes`。
+    /// 脚本（原先的 `print`）还会追加一个换行，所以补齐到 `stdout_bytes - 1`
+    /// 才是恰好 `stdout_bytes`。补好的一份同时写进脚本真正 `cat` 的 payload 文件
+    /// 与 config 的 `fresh`，两条路径保持同一份字节。
     pub(crate) fn set_manifest_stdout_bytes(&self, plugin: &FakePlugin, stdout_bytes: usize) {
         let fresh = std::fs::read(&plugin.body).expect("fixture body");
         let mut text = String::from_utf8(fresh).expect("fixture body is UTF-8");
@@ -233,6 +378,7 @@ impl PluginFixture {
             target,
             "padding must hit the byte target exactly"
         );
+        std::fs::write(&plugin.payload, text.as_bytes()).expect("fixture payload");
         let config = plugin.command.parent().unwrap().join(format!(
             "{}.config.json",
             plugin.command.file_stem().unwrap().to_str().unwrap()

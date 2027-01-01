@@ -595,20 +595,39 @@ mod tests {
         let a_before = std::fs::read(&a.stored).unwrap();
         let b_before = std::fs::read(&b.stored).unwrap();
         let scope = scope_of(fixture.workdir());
-        // A budget that outlives machine noise but still expires: the slow plugin
-        // has to run out of it before the second one starts. The production 15 s
-        // made this test also grade how fast `sh` cold-starts here -- under a full
-        // parallel run the *second* plugin's description was the one that went over,
-        // and the failure said nothing about the ordering being checked.
+        // The shipped number is a separate fact from this test's budget: pin it so
+        // tightening the clock below can never quietly move the production default.
+        assert_eq!(
+            yi_agent_supervisors::refresh::PRODUCTION_DESCRIBE_TIMEOUT,
+            Duration::from_secs(15),
+            "the production describe budget must stay 15s"
+        );
+        // A budget that is short enough to keep this test quick, but still expires:
+        // the slow plugin has to run out of it before the second one starts. The
+        // production 15 s made this test also grade how fast a plugin cold-starts
+        // here -- under a full parallel run the *second* plugin's description was the
+        // one that went over, and the failure said nothing about the ordering being
+        // checked.
+        //
+        // 5 s, not less: this budget also pays for describing *b*, and the two
+        // plugins share it. Measured on a loaded machine with the whole crate running
+        // concurrently (2027-01-02, `cargo nextest run -p yi-agent-runtime`):
+        // describing the `sh`-only second plugin took over 1 s, so a 1 s budget
+        // failed this test 3/3 runs and 2 s failed it 1/2 -- both times with `b`'s
+        // description timing out, not with the ordering being wrong. 5 s passes 2/2
+        // full-suite runs and keeps the test at ~6 s (was ~30 s, the old budget spent
+        // in full). Under *external* load (sibling cargo builds on the same box) a
+        // 5 s budget was exceeded once in 12 runs, the same way the production 15 s
+        // is calibrated -- see `PRODUCTION_DESCRIBE_TIMEOUT`.
         let handle = serve_with_manifest_budget(
             fixture.workdir(),
             &scope,
             Some(flags),
             Some("dev"),
-            Duration::from_secs(30),
+            Duration::from_secs(5),
         );
 
-        // Outer ceiling: the slow description must run out of its 30 s, plus room
+        // Outer ceiling: the slow description must run out of its 5 s, plus room
         // for the second plugin's description and a reconcile pass.
         let outer = Instant::now() + Duration::from_secs(90);
         assert!(
@@ -642,7 +661,20 @@ mod tests {
     fn probe_plugin(socket: &Path) -> serde_json::Value {
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixStream;
-        let mut stream = UnixStream::connect(socket).expect("connect to the plugin socket");
+        // 先等 socket 出现再连：`run` verb 是「先写 run marker、再 bind」，两步之间
+        // 有真实窗口，机器被压满时 connect 会先撞上 ENOENT（2027-01-02 全量并发下
+        // 复现过一次）。这里只是宽 backstop，不改变断言——连上之后照样要真的答一句
+        // `{"ok":true}`。
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut stream = loop {
+            match UnixStream::connect(socket) {
+                Ok(stream) => break stream,
+                Err(error) if Instant::now() >= deadline => {
+                    panic!("connect to the plugin socket {socket:?}: {error}")
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();

@@ -22,7 +22,8 @@ use yi_agent_core::subagent::worker::{
 use yi_agent_core::{AttemptId, ChildWriteMode, RootSessionId, TaskId};
 use yi_agent_store::ipc::{
     Daemon, IpcErrorCode, IpcRequest, IpcResponse, PROTOCOL_VERSION, SubscriptionFilters,
-    send_request, send_request_with_version, subscribe, subscribe_with_filters,
+    reply_budget, send_request, send_request_with_budget_policy, send_request_with_version,
+    subscribe, subscribe_with_filters,
 };
 use yi_agent_store::repository::{
     RepositoryError, RuntimeCursorState, RuntimeEvent, RuntimeRepository,
@@ -4024,7 +4025,7 @@ fn daemon_wait_agent_keeps_completed_child_reports_after_restart() {
     );
 }
 
-/// A wait that outlives the shared 30s client deadline must still succeed.
+/// A wait that outlives the client's *default* deadline must still succeed.
 ///
 /// This is the regression for the observed failure:
 ///
@@ -4034,13 +4035,19 @@ fn daemon_wait_agent_keeps_completed_child_reports_after_restart() {
 /// ```
 ///
 /// `wait_agent` asks the daemon to block for up to two minutes, but the client
-/// read deadline was the flat 30s liveness bound. The wait below blocks for
-/// ~31s and then reports, so it crosses the old deadline while the daemon is
+/// read deadline was the flat liveness bound. The wait below blocks for 450ms
+/// and then reports, so it crosses the *default* deadline while the daemon is
 /// doing exactly what it was asked to do. Before the fix this returned an
 /// `EAGAIN` from the read side on macOS (and `TimedOut`/a timeout elsewhere);
 /// after it, the completion must come through intact.
+///
+/// The policy numbers are injected (default 200ms, slack 150ms) so the same
+/// contract is proved in well under a second instead of spending 30s of wall
+/// clock; the production policy they stand in for is asserted at the end.
 #[test]
 fn a_wait_longer_than_the_client_deadline_still_completes() {
+    let default_timeout = std::time::Duration::from_millis(200);
+    let slack = std::time::Duration::from_millis(150);
     let directory = TempDir::new().unwrap();
     let database = directory.path().join("runtime.sqlite");
     let factory = Arc::new(TextCompletionFactory::default());
@@ -4085,30 +4092,33 @@ fn a_wait_longer_than_the_client_deadline_still_completes() {
         panic!("expected a spawned child task");
     };
 
-    // The child finishes only after the old 30s bound has passed.
+    // The child finishes only after the default deadline has passed.
     let handles = Arc::clone(&factory.handles);
     let reporter = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(31_000));
-        handles.lock().unwrap()[0].report_completed("finished after the old deadline");
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        handles.lock().unwrap()[0].report_completed("finished after the default deadline");
     });
 
     let started = std::time::Instant::now();
-    let response = send_request(
+    let response = send_request_with_budget_policy(
         daemon.socket_path(),
+        PROTOCOL_VERSION,
         IpcRequest::WaitAgent {
             session_id,
             caller_task_id: root_task_id,
             capability: message_capability,
             mode: "all".into(),
-            timeout_ms: Some(120_000),
+            timeout_ms: Some(2_000),
         },
+        default_timeout,
+        slack,
     );
     let elapsed = started.elapsed();
     reporter.join().unwrap();
 
     assert!(
-        elapsed > std::time::Duration::from_secs(30),
-        "this test only proves anything if the wait crossed the old bound: {elapsed:?}"
+        elapsed > default_timeout,
+        "this test only proves anything if the wait crossed the default deadline: {elapsed:?}"
     );
     let response = response.expect("the wait must not fail while the child is still working");
     match &response {
@@ -4120,6 +4130,24 @@ fn a_wait_longer_than_the_client_deadline_still_completes() {
         }
         other => panic!("expected the completed child, got {other:?}"),
     }
+
+    // The injected numbers stand in for the production policy, which must stay
+    // exactly what it was: a 30s default and a 15s slack on top of the window.
+    assert_eq!(
+        reply_budget(&IpcRequest::Status),
+        std::time::Duration::from_secs(30)
+    );
+    let wait_120s = IpcRequest::WaitAgent {
+        session_id: "s".into(),
+        caller_task_id: "t".into(),
+        capability: "c".into(),
+        mode: "any".into(),
+        timeout_ms: Some(120_000),
+    };
+    assert_eq!(
+        reply_budget(&wait_120s),
+        std::time::Duration::from_secs(135)
+    );
 }
 
 #[test]

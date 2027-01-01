@@ -134,6 +134,24 @@ done
   - 已知 live 失败:`real_openai_*`(硬连 `api.openai.com`)、`e2e_auto_compact_triggers`(依赖 token 计数假设)。
   - 端到端测试载体为 `yi-agent run`(支持 `--json` 输出 JSONL)。
 
+## 链接器：`rust-lld` A/B 基准与采纳决策
+
+- 脚本：`yi-agent-rs/scripts/bench-linker.sh`；自测 `yi-agent-rs/scripts/test_bench_linker.sh`（68 断言，假 rustc 驱动，秒级）。
+- 设计依据：`docs/superpowers/specs/2027-01-01-slow-test-speedup-and-linker-ab-design.md` §3.4；门槛写死在脚本常量 `THRESHOLD_PCT=15` / `REGRESSION_PCT=3`，改这两个数就等于偷偷放宽门禁。
+- 三个 workload（每个 variant 先 1 次预热，再 N 次计时取中位数，`--iterations` 默认 3）：增量 debug 构建（`cargo build -p yi-agent`）、增量测试二进制链接（`cargo test --no-run --lib -p yi-agent-app-server`）、release 构建（`cargo build --release -p yi-agent`）+ 平台产物完整性检查（macOS：`file` / ad-hoc `codesign --verify --strict` / `strip -x` / `dsymutil --verify` / `--version`；Linux：`file` / `ldd` / `--version`）。
+- 隔离与可逆：`CARGO_TARGET_DIR=target/bench-linker/{default,lld}`（退出即删，`--keep-target` 保留）；每次计时前在**已核验 git 干净**的叶子模块里切一行注释强制重新链接（改 crate root 会淹没在重编时间里），`trap EXIT` 原样还原；脏文件直接拒跑（退 2），否则还原会连人的改动一起覆盖。
+- 退出码：`0` 测量完成（verdict 可能是 PASS/FAIL）、`1` 构建或检查本身失败、`2` 用法或环境不具备。
+
+### 结论：本机（macOS / stable）**不启用** `rust-lld`
+
+原因不是数字没到门槛，而是**工具链不给用**：
+
+- `yi-agent-rs/rust-toolchain.toml` 固定 stable；本机 `rustc 1.98.1 (48a229cea 2026-09-01)`。`rustc -C help` 里**列着** `linker-features=val`、sysroot 里也有 `rust-lld`（`~/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/rust-lld`），但真编译立刻失败：`error: -C linker-features=+lld is unstable, and also requires the -Z unstable-options flag to be used`；而 `-Z` 只在 nightly 可用（stable 上报 `the option Z is only accepted on the nightly compiler`）。即 stable 上没有任何办法用 `-Clinker-features=+lld` 打开 rust-lld。
+- 因此 pre-flight 改成**实编一个 `fn main() {}` 验证该 flag 真的可用**，不可用即退 2 并直接说明原因。旧版只看 `-C help`（2027-01-02 本机实测的失败形态：default 变体跑完 40 分钟、在 lld 变体第一次构建上才撞墙）。判据：`cd yi-agent-rs && bash scripts/bench-linker.sh --dry-run; echo $?` 得 **2**，stderr 里有 `unstable` 与 `nightly` 两条关键词。
+- 未得到可比数字：default 变体跑完一轮（debug 16.3 / 37.9 / 40.4s；test 231.3 / 10.2 / 166.6s；release 262.5 / 274.3 / 228.9s；产物检查 ok），同一 workload 三次计时相差 20 倍——本机 load average 25~56（同机多个 worktree 在编译），噪声远大于要测的链接器差异，**不能当基线**；lld 变体在计时前就被 pre-flight 拒掉，A/B 无对照。
+- 落地：`yi-agent-rs/.cargo/config.toml` **不改**（保持系统默认 linker），脚本保留作 opt-in 与未来复评入口。复评时机：① `linker-features` 在 stable 稳定（或项目接受 nightly），② 换平台对照（Linux `x86_64-unknown-linux-gnu`）。重跑命令：`cd yi-agent-rs && bash scripts/bench-linker.sh --iterations 3`。
+- 跑之前先看 `uptime`：脚本会真实编译整棵 workspace 两遍（default / lld 各一份隔离 target，单个 dev target 可达十余 GB），在吃满核的机器上测出来的只是别人的编译噪声。
+
 ## 跨 worktree 共享编译缓存（可选 kache）
 
 多个 `.worktrees/kanban/*` 目录各自保留独立的 `target/` 以避免 `.cargo-lock` 争用，代价是**每个新 worktree 都要冷编译第三方 crate**。宿主机装 `kache`（本地编译缓存；本机 2027-01-01 实测 v2.6.1：24h 命中率 76.7%、寿命内累计省 ~42h 编译）可跨 worktree 复用编译产物。这份配置属于宿主机，**不要**提交进仓库。

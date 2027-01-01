@@ -23,12 +23,25 @@ const REPLY_BUDGET_SLACK: Duration = Duration::from_secs(15);
 /// only a request that declares a longer window gets a longer deadline. An
 /// unbounded wait keeps the default, because no finite budget could cover it.
 pub fn reply_budget(request: &IpcRequest) -> Duration {
+    reply_budget_with(request, CLIENT_REQUEST_TIMEOUT, REPLY_BUDGET_SLACK)
+}
+
+/// [`reply_budget`] with the two policy numbers as arguments.
+///
+/// Production always passes [`CLIENT_REQUEST_TIMEOUT`] and `REPLY_BUDGET_SLACK`;
+/// the arguments exist so a test can pin the policy without waiting out the
+/// production deadline (a wait longer than 30s costs 30s of wall clock).
+pub fn reply_budget_with(
+    request: &IpcRequest,
+    default_timeout: Duration,
+    slack: Duration,
+) -> Duration {
     match request {
         IpcRequest::WaitAgent {
             timeout_ms: Some(window_ms),
             ..
-        } => Duration::from_millis(*window_ms).saturating_add(REPLY_BUDGET_SLACK),
-        _ => CLIENT_REQUEST_TIMEOUT,
+        } => Duration::from_millis(*window_ms).saturating_add(slack),
+        _ => default_timeout,
     }
 }
 
@@ -112,12 +125,34 @@ pub fn send_request_with_version(
     protocol_version: u32,
     request: IpcRequest,
 ) -> Result<IpcResponse, IpcError> {
-    // The deadline follows the request: a plain query keeps the tight liveness
-    // bound, while a request that asks the daemon to block gets a budget that
-    // outlives its own window. Taking the default unconditionally here is what
-    // turned every `wait_agent` longer than 30s into a transport failure while
-    // the child was still running.
-    let reply_timeout = reply_budget(&request);
+    send_request_with_budget_policy(
+        socket_path,
+        protocol_version,
+        request,
+        CLIENT_REQUEST_TIMEOUT,
+        REPLY_BUDGET_SLACK,
+    )
+}
+
+/// [`send_request_with_version`] with the reply-budget policy as arguments.
+///
+/// The deadline follows the request: a plain query keeps the tight liveness
+/// bound, while a request that asks the daemon to block gets a budget that
+/// outlives its own window. Taking the default unconditionally here is what
+/// turned every `wait_agent` longer than 30s into a transport failure while
+/// the child was still running.
+///
+/// Production passes [`CLIENT_REQUEST_TIMEOUT`] and `REPLY_BUDGET_SLACK`. The
+/// arguments exist so a test can shrink both and prove the same policy without
+/// spending 30s of wall clock doing it.
+pub fn send_request_with_budget_policy(
+    socket_path: impl AsRef<Path>,
+    protocol_version: u32,
+    request: IpcRequest,
+    default_timeout: Duration,
+    slack: Duration,
+) -> Result<IpcResponse, IpcError> {
+    let reply_timeout = reply_budget_with(&request, default_timeout, slack);
     send_request_with_version_timeout(socket_path, protocol_version, request, reply_timeout)
 }
 
