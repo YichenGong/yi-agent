@@ -112,10 +112,10 @@ pub struct AgentSettings {
     #[serde(default, deserialize_with = "de_optional_u64")]
     pub subagent_wind_down_secs: Option<u64>,
     /// 按 `ChildWriteMode`（`coding` / `read_only`）覆盖墙钟预算。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lenient_u64_map")]
     pub subagent_max_wall_time_by_mode: BTreeMap<yi_agent_core::ChildWriteMode, u64>,
     /// 按 `SubagentRole` 覆盖墙钟预算；比 `by_mode` 更窄。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_lenient_u64_map")]
     pub subagent_max_wall_time_by_role: BTreeMap<yi_agent_core::SubagentRole, u64>,
 }
 
@@ -541,6 +541,33 @@ where
 {
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
     Ok(value.and_then(|v| v.as_str().map(str::to_string)))
+}
+
+/// `BTreeMap<K, u64>` 的宽容反序列化：非对象（含 `null`）按空表处理；逐项
+/// 尝试把键解析成 `K`、把值取成非负整数（`as_u64` 拒绝负数、浮点、字符串），
+/// 坏项直接跳过而不让整份 `settings.json` 反序列化失败。
+///
+/// 为什么需要：这两张表只在 `settings.json` 里手改（不进 `FIELDS`，桌面端
+/// 没有控件）。`#[serde(default)]` 不救坏值：一个 `"read-only"` 拼写错误或
+/// `"coding": -1` 会让 `load_from` 整份回默认，也会让 `validate_document`
+/// 报 `Corrupt` 挡住无关设置保存。逐项降级，只丢坏项。
+fn de_lenient_u64_map<'de, D, K>(deserializer: D) -> Result<BTreeMap<K, u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    K: serde::de::DeserializeOwned + Ord,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(serde_json::Value::Object(entries)) = value else {
+        return Ok(BTreeMap::new());
+    };
+    Ok(entries
+        .into_iter()
+        .filter_map(|(key, raw)| {
+            let key = serde_json::from_value::<K>(serde_json::Value::String(key)).ok()?;
+            let secs = raw.as_u64()?;
+            Some((key, secs))
+        })
+        .collect())
 }
 
 /// 按点路径键查元数据。
@@ -2504,5 +2531,81 @@ mod vision_settings_tests {
         .unwrap();
         assert_eq!(bad.agent.subagent_max_wall_time_secs, None);
         assert_eq!(bad.agent.subagent_wind_down_secs, Some(120));
+    }
+
+    /// 两张覆盖表里手改错的键/值只丢坏项：有效项与其它 `AgentSettings`
+    /// 字段照常保留，绝不让整份 settings 回默认。
+    #[test]
+    fn subagent_timeout_map_fields_tolerate_malformed_entries() {
+        let parsed: Settings = serde_json::from_str(
+            r#"{"agent":{
+                "max_turns":1234,
+                "subagent_max_wall_time_by_mode":{
+                    "coding":7200,
+                    "read-only":600,
+                    "read_only":"600",
+                    "ghost":-1
+                },
+                "subagent_max_wall_time_by_role":{
+                    "coding":9000,
+                    "ghost":600,
+                    "explore":-1
+                }
+            }}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.agent.max_turns, Some(1_234));
+        assert_eq!(
+            parsed.agent.subagent_max_wall_time_by_mode,
+            BTreeMap::from([(yi_agent_core::ChildWriteMode::Coding, 7_200)])
+        );
+        assert_eq!(
+            parsed.agent.subagent_max_wall_time_by_role,
+            BTreeMap::from([(yi_agent_core::SubagentRole::Coding, 9_000)])
+        );
+
+        // 非对象 / null 按空表处理，不应报错。
+        let odd: Settings = serde_json::from_str(
+            r#"{"agent":{
+                "max_turns":1234,
+                "subagent_max_wall_time_by_mode":null,
+                "subagent_max_wall_time_by_role":"oops"
+            }}"#,
+        )
+        .unwrap();
+        assert_eq!(odd.agent.max_turns, Some(1_234));
+        assert!(odd.agent.subagent_max_wall_time_by_mode.is_empty());
+        assert!(odd.agent.subagent_max_wall_time_by_role.is_empty());
+    }
+
+    /// 带坏项的覆盖表不再让严格文档校验报 `Corrupt`：无关的设置保存不被挡住。
+    #[test]
+    fn validate_document_tolerates_malformed_subagent_timeout_map_entries() {
+        let raw = serde_json::json!({
+            "agent": {
+                "max_turns": 1234,
+                "subagent_max_wall_time_by_mode": {"coding": 7200, "read-only": 600, "ghost": -1},
+                "subagent_max_wall_time_by_role": {"coding": 9000, "explore": "600"}
+            }
+        });
+        let validated = document::validate_document(raw)
+            .expect("malformed map entries must not turn the document Corrupt");
+        assert_eq!(validated.settings.agent.max_turns, Some(1_234));
+        assert_eq!(
+            validated
+                .settings
+                .agent
+                .subagent_max_wall_time_by_mode
+                .get(&yi_agent_core::ChildWriteMode::Coding),
+            Some(&7_200)
+        );
+        assert_eq!(
+            validated
+                .settings
+                .agent
+                .subagent_max_wall_time_by_role
+                .get(&yi_agent_core::SubagentRole::Coding),
+            Some(&9_000)
+        );
     }
 }

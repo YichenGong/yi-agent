@@ -2497,6 +2497,33 @@ mod vision_config_tests {
         assert_eq!(config.subagent_timeout_policy.wind_down_secs, 60);
     }
 
+    /// 环境变量里的 `0` 同样压过 settings.json 的非零值：`0` 是合法含义
+    /// （不限时 / 关闭收尾），不能被当成「未设置」丢掉。
+    #[test]
+    fn subagent_timeout_policy_environment_zero_overrides_non_zero_settings() {
+        let _lock = ENV_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut env = EnvGuard::new();
+        let fixture = fixture();
+        std::fs::write(
+            &fixture.settings_path,
+            r#"{"agent":{"subagent_max_wall_time_secs":5400,"subagent_wind_down_secs":120}}"#,
+        )
+        .unwrap();
+        env.set("YI_SUBAGENT_MAX_WALL_TIME_SECS", "0");
+        env.set("YI_SUBAGENT_WIND_DOWN_SECS", "0");
+
+        let config = load(&fixture, with_workdir(&fixture));
+        let policy = &config.subagent_timeout_policy;
+        assert_eq!(policy.default_max_wall_time_secs, 0);
+        assert_eq!(policy.wind_down_secs, 0);
+        assert_eq!(
+            policy.resolve(yi_agent_core::ChildWriteMode::Coding, None),
+            (None, None)
+        );
+    }
+
     /// 空串或无法解析为 u64 的环境变量被忽略，回落到 settings.json。
     #[test]
     fn subagent_timeout_policy_ignores_unusable_environment_values() {
