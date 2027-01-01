@@ -970,18 +970,20 @@ pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
                                 let heal_handle = app.clone();
                                 let heal_key = key.clone();
                                 let heal_outcome = tauri::async_runtime::spawn_blocking(
-                                    move || -> Result<(), String> {
+                                    move || -> Result<(), EnsureInstallError> {
                                         let home = instance_home().ok_or_else(|| {
-                                            "home directory is unavailable".to_string()
+                                            EnsureInstallError::Other(
+                                                "home directory is unavailable".to_string(),
+                                            )
                                         })?;
                                         let config_path = remote_config_path();
                                         let config = crate::remote::config::load(&config_path);
                                         let server_id = match &heal_key {
                                             ProfileKey::Remote(id) => id.clone(),
                                             ProfileKey::Local => {
-                                                return Err(
-                                                    "only remote slots can self-heal".to_string()
-                                                )
+                                                return Err(EnsureInstallError::Other(
+                                                    "only remote slots can self-heal".to_string(),
+                                                ))
                                             }
                                         };
                                         let server = config
@@ -989,7 +991,9 @@ pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
                                             .iter()
                                             .find(|server| server.id == server_id)
                                             .ok_or_else(|| {
-                                                format!("unknown remote server `{server_id}`")
+                                                EnsureInstallError::Other(format!(
+                                                    "unknown remote server `{server_id}`"
+                                                ))
                                             })?;
                                         let channel = resolve_server_channel(
                                             server.binary_version.as_deref(),
@@ -1013,11 +1017,15 @@ pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
                                                 );
                                             }
                                         }
-                                        outcome.map(|_| ()).map_err(|e| e.message().to_string())
+                                        outcome.map(|_| ())
                                     },
                                 )
                                 .await
-                                .map_err(|error| format!("self-heal task failed: {error}"))
+                                .map_err(|error| {
+                                    EnsureInstallError::Other(format!(
+                                        "self-heal task failed: {error}"
+                                    ))
+                                })
                                 .and_then(|inner| inner);
                                 // 回到 async 后先核对自己是否仍是当前监督循环、用户是否
                                 // 仍然希望连着：期间用户点了「断开」就不该再拉起进程。
@@ -1040,14 +1048,15 @@ pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
                                         // 直接重来：不计入退避次数，也不睡眠。
                                         continue;
                                     }
-                                    Err(reason) => {
+                                    Err(error) => {
                                         let state = app.state::<Sidecar>();
+                                        let code = Some(self_heal_error_code(&error));
                                         state.set_state(
                                             &app,
                                             &key,
                                             SlotState::Disconnected,
-                                            Some(reason),
-                                            Some("remote_binary_missing".to_string()),
+                                            Some(error.message().to_string()),
+                                            code,
                                         );
                                         state.unmark_desired(&key);
                                         eprintln!(
@@ -2063,6 +2072,13 @@ fn install_error_code(err: &EnsureInstallError) -> Option<String> {
     } else {
         None
     }
+}
+
+/// 自愈失败的 `errorCode`：先把 `host_key_untrusted` /
+/// `remote_dev_binary_unavailable` 透传给设置页，其余失败沿用既有的
+/// `remote_binary_missing`（远端二进制确实仍不可用）。
+fn self_heal_error_code(err: &EnsureInstallError) -> String {
+    install_error_code(err).unwrap_or_else(|| "remote_binary_missing".to_string())
 }
 
 /// dev 通道专用的「绝不允许下载」fetcher。
@@ -4864,6 +4880,27 @@ mod tests {
         assert_eq!(
             install_error_code(&EnsureInstallError::Other("network timeout".to_string())),
             None
+        );
+    }
+
+    /// 自愈失败也要把 dev / host-key 的码透传出去，其余沿用 `remote_binary_missing`。
+    #[test]
+    fn self_heal_error_code_surfaces_dev_and_host_key_and_falls_back_to_binary_missing() {
+        assert_eq!(
+            self_heal_error_code(&EnsureInstallError::DevUnavailable(
+                "local repo has uncommitted tracked changes".to_string()
+            )),
+            "remote_dev_binary_unavailable"
+        );
+        assert_eq!(
+            self_heal_error_code(&EnsureInstallError::Other(
+                "Host key verification failed.".to_string()
+            )),
+            "host_key_untrusted"
+        );
+        assert_eq!(
+            self_heal_error_code(&EnsureInstallError::Other("network timeout".to_string())),
+            "remote_binary_missing"
         );
     }
 

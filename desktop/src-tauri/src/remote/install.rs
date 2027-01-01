@@ -513,9 +513,21 @@ pub fn install_for_server(
         },
     )?;
 
-    // 装完只留当前版本 + 最近 1 个旧版本缓存，避免每次升级多留十几 MB。
-    let _ = crate::remote::cache::prune_keeping_recent(home, version, 2);
+    prune_download_cache(home, version, is_raw_source);
     Ok(())
+}
+
+/// 装完只留当前版本 + 最近 1 个旧版本缓存，避免每次升级多留十几 MB。
+///
+/// **只在走了下载缓存时清理**（`!is_raw_source`）。从本机原始二进制（`--from`
+/// 手动上传或同架构 sidecar）安装时根本没读 `remote-cache`：尤其是 dev 通道
+/// （`version` 是 `dir_key`），进去清理会动到 release 通道的下载缓存，
+/// 违反「dev 绝不碰 `remote-cache`」的通道隔离约束。
+fn prune_download_cache(home: &Path, version: &str, is_raw_source: bool) {
+    if is_raw_source {
+        return;
+    }
+    let _ = crate::remote::cache::prune_keeping_recent(home, version, 2);
 }
 
 /// 跑一条远端命令，失败时带上 stderr。
@@ -1749,6 +1761,62 @@ mod tests {
         assert!(
             ensure_ssh_client_available_for(missing, false).is_err(),
             "a failed check must never be cached as available"
+        );
+    }
+
+    /// 造几个「像版本号」的 release 下载缓存目录（`<home>/remote-cache/<version>/…`）。
+    fn seed_download_cache(home: &Path, versions: &[&str]) {
+        for version in versions {
+            let path = crate::remote::cache::cache_path(home, version, "x86_64-unknown-linux-gnu");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"tarball").unwrap();
+        }
+    }
+
+    fn cached_versions(home: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(home.join("remote-cache"))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    /// dev 通道（`version` 是 `dir_key`、来源是本机原始二进制）装完绝不能去动
+    /// `~/.yi-agent/remote-cache`——那是 release 通道的下载缓存。
+    #[test]
+    fn a_raw_source_install_never_prunes_the_release_download_cache() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        seed_download_cache(home, &["0.1.28", "0.1.29", "0.1.30"]);
+
+        prune_download_cache(home, "0.1.31-dev-797f59856", true);
+
+        assert_eq!(
+            cached_versions(home),
+            vec!["0.1.28", "0.1.29", "0.1.30"],
+            "a raw-source (dev) install must leave the release download cache alone"
+        );
+    }
+
+    /// 走下载缓存的安装仍然要清理旧 tarball，否则每次升级都会多留十几 MB。
+    #[test]
+    fn a_cached_tar_install_still_prunes_old_downloads() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        seed_download_cache(home, &["0.1.28", "0.1.29", "0.1.30"]);
+
+        prune_download_cache(home, "0.1.30", false);
+
+        let remaining = cached_versions(home);
+        assert_eq!(remaining.len(), 2, "keeps current + 1 old: {remaining:?}");
+        assert!(
+            remaining.contains(&"0.1.30".to_string()),
+            "the installed version must survive: {remaining:?}"
         );
     }
 }
