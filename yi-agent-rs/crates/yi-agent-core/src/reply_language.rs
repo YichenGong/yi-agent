@@ -7,16 +7,24 @@
 //! O(1)-bounded work, then tail-anchors a one-line directive on the ephemeral
 //! request copy.
 //!
-//! Spec: `docs/superpowers/specs/2027-01-01-ces-demo-reply-language-detector-design.md`
-//! (sections 4 and 5). Pipeline:
+//! Specs:
+//! - `docs/superpowers/specs/2027-01-01-ces-demo-reply-language-detector-design.md`
+//! - `docs/superpowers/specs/2027-01-01-ces-demo-reply-language-detector-v2-design.md`
+//!
+//! Pipeline:
 //! 1. Bound the scan: the full input when `<= 1024` bytes, otherwise the head
 //!    `<= 512`-byte and tail `<= 512`-byte windows (char-boundary safe).
 //! 2. Denoise each window: cut the `\n\nAttached files` manifest, drop fenced
-//!    and inline code, drop URL and path-like tokens.
-//! 3. Explicit intent (English, Chinese, light JA/KO/FR/DE/ES/RU coverage).
-//!    A bilingual request short-circuits to `None`; otherwise the last match
-//!    wins and the tail window outranks the head window.
-//! 4. Fallback: Unicode script counting with a mixed ZH/EN heuristic.
+//!    and inline code, drop URL and path-like tokens, then scrub quoted
+//!    material (Markdown quote lines and long quoted spans) while keeping the
+//!    input intact when scrubbing would empty the prompt.
+//! 3. Explicit intent (English, Chinese, light JA/KO/FR/DE/ES/RU coverage)
+//!    behind negation guards so `Don't reply in Chinese` never inverts the
+//!    target. A bilingual request short-circuits to `None`; otherwise the last
+//!    match wins and the tail window outranks the head window.
+//! 4. Fallback: Unicode script counting with a mixed ZH/EN heuristic, a
+//!    Simplified/Traditional Chinese split, and an accent-free European
+//!    stopword path.
 
 use std::borrow::Cow;
 
@@ -29,6 +37,9 @@ const FULL_SCAN_MAX_BYTES: usize = 1024;
 const WINDOW_BYTES: usize = 512;
 /// Cap on effective script characters counted by the Step 2 fallback.
 const MAX_SCRIPT_CHARS: u32 = 512;
+/// How many `Role::User` messages the multi-turn carryover inspects at most
+/// (the current turn plus up to three earlier ones, Spec v2 §2.4).
+const MAX_USER_LOOKBACK: usize = 4;
 
 /// Deterministic boundary of `prompt_with_attachments`'s manifest.
 const ATTACHED_FILES_MARKER: &str = "\n\nAttached files";
@@ -60,9 +71,10 @@ pub(crate) enum ReplyLanguage {
 macro_rules! language_directive {
     ($language:literal) => {
         concat!(
-            "[Language rule: You MUST reply in ",
+            "[Language rule: You MUST write your reply in ",
             $language,
-            " only, regardless of the language of any attached files, documents, or tool outputs above.]"
+            " (keep code, identifiers, and file paths verbatim), regardless of \
+             the language of any attached files, documents, or tool outputs above.]"
         )
     };
 }
@@ -83,7 +95,7 @@ pub(crate) fn format_language_directive(lang: ReplyLanguage) -> &'static str {
     }
 }
 
-/// Detects the language the reply should be written in (Spec §5).
+/// Detects the language the reply should be written in (Spec v1 §5, v2 §2).
 ///
 /// Returns `None` when the input is bilingual, empty, or too ambiguous to
 /// lock a single language.
@@ -95,17 +107,44 @@ pub(crate) fn detect_reply_language(input: &str) -> Option<ReplyLanguage> {
     detect_explicit_language(&windows).or_else(|| detect_by_script(&windows))
 }
 
+/// Outcome of one detection pass (Spec v2 §2.4).
+///
+/// The multi-turn carryover needs to tell "the user explicitly asked for a
+/// bilingual reply" (stop the lookback) apart from "this turn says nothing"
+/// (keep looking back).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetectOutcome {
+    Detected(ReplyLanguage),
+    Bilingual,
+    Unknown,
+}
+
+fn detect_reply_language_outcome(input: &str) -> DetectOutcome {
+    match detect_reply_language(input) {
+        Some(lang) => DetectOutcome::Detected(lang),
+        // `detect_reply_language` collapses "bilingual opt-out" and "no signal"
+        // to `None`; only this branch needs to tell them apart, and the extra
+        // probe is an O(1)-bounded window scan that runs only when detection
+        // found nothing.
+        None if scan_windows(input).iter().any(wants_bilingual) => DetectOutcome::Bilingual,
+        None => DetectOutcome::Unknown,
+    }
+}
+
 /// Appends the reply-language directive to the tail of the last request
-/// message (`Role::User` or `Role::Tool`) when the most recent user turn
-/// yields a reliable language.
+/// message (`Role::User` or `Role::Tool`) when a recent user turn yields a
+/// reliable language.
+///
+/// Up to `MAX_USER_LOOKBACK` user messages are inspected so a short follow-up
+/// (`ok`, `continue`, or a bare attachment manifest) inherits the language the
+/// user locked in earlier (Spec v2 §2.4).
 ///
 /// Callers must pass the ephemeral request copy: this mutates `Message`
 /// contents in place and the session history must stay untouched.
 pub(crate) fn inject_reply_language_reminder(
     request_messages: &mut [Message],
 ) -> Option<ReplyLanguage> {
-    let user_text = last_user_text(request_messages)?;
-    let lang = detect_reply_language(&user_text)?;
+    let lang = resolve_reply_language(request_messages)?;
     let directive = format_language_directive(lang);
     let tail = request_messages.last_mut()?;
     let target = match tail.role {
@@ -134,22 +173,51 @@ pub(crate) fn inject_reply_language_reminder(
     Some(lang)
 }
 
-/// Text of the most recent `Role::User` message, ignoring non-text blocks.
-fn last_user_text(request_messages: &[Message]) -> Option<String> {
-    let user = request_messages
+/// Reply language resolved from the most recent user turns (Spec v2 §2.4).
+///
+/// Walks the `Role::User` messages backwards at most `MAX_USER_LOOKBACK`
+/// times: the first detection wins, an explicit bilingual request stops the
+/// walk with no language (so `请用中英双语回复` never inherits an earlier
+/// single-language lock), and an uninformative turn keeps looking back.
+fn resolve_reply_language(request_messages: &[Message]) -> Option<ReplyLanguage> {
+    let mut resolved = None;
+    let mut inspected_users = 0usize;
+    for msg in request_messages.iter().rev() {
+        if msg.role != Role::User {
+            continue;
+        }
+        inspected_users += 1;
+        let user_text = collect_message_text(msg);
+        match detect_reply_language_outcome(&user_text) {
+            DetectOutcome::Detected(lang) => {
+                resolved = Some(lang);
+                break;
+            }
+            DetectOutcome::Bilingual => {
+                resolved = None;
+                break;
+            }
+            DetectOutcome::Unknown => {
+                if inspected_users >= MAX_USER_LOOKBACK {
+                    break;
+                }
+            }
+        }
+    }
+    resolved
+}
+
+/// Text of one message, ignoring non-text blocks.
+fn collect_message_text(message: &Message) -> String {
+    message
+        .content
         .iter()
-        .rev()
-        .find(|m| m.role == Role::User)?;
-    Some(
-        user.content
-            .iter()
-            .filter_map(|block| match block {
-                ContentBlock::Text(text) => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
+        .filter_map(|block| match block {
+            ContentBlock::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Bounded, denoised scan window.
@@ -281,12 +349,22 @@ fn ceil_char_boundary(text: &str, mut idx: usize) -> usize {
     idx
 }
 
-/// Step 0: drop code/URL/path noise (Spec §5.1). Skipped regions collapse to a
-/// single space so tokens on either side never merge.
+/// Step 0: drop code/URL/path noise and quoted material (Spec v1 §5.1, v2
+/// §2.1). Skipped regions collapse to a single space so tokens on either side
+/// never merge.
 ///
 /// The attachment manifest is already cut by [`truncate_attachment_manifest`]
 /// before windowing, so it never reaches this function.
 fn strip_noise(text: &str) -> String {
+    let base = strip_base_noise(text);
+    if !has_quoted_material(&base) {
+        return base;
+    }
+    strip_quoted_material(base)
+}
+
+/// Base cleaner: fenced/inline code, URL and path tokens (Spec v1 §5.1).
+fn strip_base_noise(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut idx = 0;
@@ -342,6 +420,121 @@ fn is_noise_token(token: &[u8]) -> bool {
     has_separator && has_dot && token.iter().all(u8::is_ascii)
 }
 
+/// Spans with more inner characters than this are treated as quoted material.
+const QUOTE_STRIP_MIN_INNER_CHARS: usize = 12;
+/// Below this many non-whitespace characters the scrub is reverted.
+const QUOTE_STRIP_MIN_BODY_CHARS: usize = 2;
+
+/// Second denoise pass: drop Markdown quote lines and long quoted spans
+/// (Spec v2 §2.1).
+///
+/// A prompt whose every meaningful character sits inside a quote or a quote
+/// block would scrub down to nothing, so the scrub is reverted in that case
+/// and the caller keeps the base-cleaned text.
+fn strip_quoted_material(base: String) -> String {
+    let mut out = String::with_capacity(base.len());
+    for line in base.split_inclusive('\n') {
+        if line.trim_start().starts_with('>') {
+            // Keep the line break so the surrounding clauses stay separate.
+            out.push('\n');
+            continue;
+        }
+        strip_long_quotes(line, &mut out);
+    }
+    let body_chars = out
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .take(QUOTE_STRIP_MIN_BODY_CHARS)
+        .count();
+    if body_chars < QUOTE_STRIP_MIN_BODY_CHARS {
+        return base;
+    }
+    out
+}
+
+/// Byte pre-scan for [`strip_quoted_material`]'s inputs: a Markdown quote line
+/// (`>`) or a quote opener. Prompts without either skip the scrub pass
+/// entirely, which keeps the common case cheap.
+fn has_quoted_material(base: &str) -> bool {
+    let bytes = base.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b'>' | b'"' => return true,
+            0xE2 | 0xE3 if quote_opener_at(bytes, idx).is_some() => return true,
+            _ => {}
+        }
+        idx += 1;
+    }
+    false
+}
+
+/// Quote opener at `bytes[idx]` with its closer, or `None`.
+///
+/// `“` = `E2 80 9C`, `「` = `E3 80 8C`, `『` = `E3 80 8E`. Closers are never
+/// treated as openers, so a stray `”`/`」` stays literal text.
+fn quote_opener_at(bytes: &[u8], idx: usize) -> Option<(char, char)> {
+    match bytes[idx] {
+        b'"' => Some(('"', '"')),
+        0xE2 if bytes.get(idx + 1) == Some(&0x80) && bytes.get(idx + 2) == Some(&0x9C) => {
+            Some(('“', '”'))
+        }
+        0xE3 if bytes.get(idx + 1) == Some(&0x80) && bytes.get(idx + 2) == Some(&0x8C) => {
+            Some(('「', '」'))
+        }
+        0xE3 if bytes.get(idx + 1) == Some(&0x80) && bytes.get(idx + 2) == Some(&0x8E) => {
+            Some(('『', '』'))
+        }
+        _ => None,
+    }
+}
+
+/// Copies `line` into `out`, collapsing each paired quoted span longer than
+/// [`QUOTE_STRIP_MIN_INNER_CHARS`] to a single space.
+fn strip_long_quotes(line: &str, out: &mut String) {
+    let mut rest = line;
+    loop {
+        let Some((open_idx, (_, close))) = next_quote_opener(rest) else {
+            out.push_str(rest);
+            return;
+        };
+        out.push_str(&rest[..open_idx]);
+        let inner_start = open_idx + rest[open_idx..].chars().next().map_or(1, char::len_utf8);
+        match rest[inner_start..].find(close) {
+            Some(rel) => {
+                let inner_end = inner_start + rel;
+                let span_end = inner_end + close.len_utf8();
+                if rest[inner_start..inner_end].chars().count() > QUOTE_STRIP_MIN_INNER_CHARS {
+                    out.push(' ');
+                } else {
+                    out.push_str(&rest[open_idx..span_end]);
+                }
+                rest = &rest[span_end..];
+            }
+            // Unpaired opener: keep it as literal text and move past it.
+            None => {
+                out.push_str(&rest[..inner_start]);
+                rest = &rest[inner_start..];
+            }
+        }
+    }
+}
+
+/// Byte offset of the first quote opener in `text` with its closer.
+fn next_quote_opener(text: &str) -> Option<(usize, (char, char))> {
+    let bytes = text.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if matches!(bytes[idx], b'"' | 0xE2 | 0xE3)
+            && let Some(pair) = quote_opener_at(bytes, idx)
+        {
+            return Some((idx, pair));
+        }
+        idx += 1;
+    }
+    None
+}
+
 // ---------------------------------------------------------------------------
 // Step 1: explicit reply-language intent
 // ---------------------------------------------------------------------------
@@ -379,8 +572,10 @@ fn wants_bilingual(window: &ScanWindow) -> bool {
 fn detect_explicit_language(windows: &[ScanWindow]) -> Option<ReplyLanguage> {
     let mut found = None;
     for window in windows {
+        let words = scan_words(&window.lower);
         let mut best = BestMatch::default();
-        detect_english_explicit(window, &mut best);
+        detect_english_explicit(window, &words, &mut best);
+        detect_trailing_tag_explicit(window, &words, &mut best);
         detect_chinese_explicit(window, &mut best);
         detect_other_explicit(window, &mut best);
         if let Some(lang) = best.lang {
@@ -464,8 +659,13 @@ fn is_action_verb(word: &str) -> bool {
             | "talk"
             | "communicate"
             | "chat"
+            | "give"
     )
 }
+
+/// Filler tokens allowed between an action verb and `in` / `using`
+/// (Spec v2 §2.2 B widened this from 3 to 4).
+const MAX_FILLERS: usize = 4;
 
 fn is_filler(word: &str) -> bool {
     matches!(
@@ -480,12 +680,70 @@ fn is_filler(word: &str) -> bool {
             | "purely"
             | "strictly"
             | "please"
+            | "give"
+            | "answer"
+            | "summary"
+            | "response"
+            | "explanation"
+            | "the"
+            | "a"
+            | "your"
     )
 }
 
-/// Spec §5.2 A: English explicit rules over the lowercased word stream.
-fn detect_english_explicit(window: &ScanWindow, best: &mut BestMatch) {
-    let words = scan_words(&window.lower);
+/// English negation tokens that invert a reply-language directive when they
+/// lead the action verb (Spec v2 §2.2 A).
+const EN_NEGATIONS: &[&str] = &["dont", "never", "avoid", "not", "stop", "no", "without"];
+/// How many tokens before the anchor the negation guard inspects.
+const EN_NEGATION_WINDOW_TOKENS: usize = 3;
+
+/// True when an English negation token sits 1..=3 words before
+/// `anchor_offset` without a clause break in between (Spec v2 §2.2 A).
+///
+/// `scan_words` splits on non-alphanumerics, so `don't` reaches us as the
+/// token pair `don` + `t`; both halves are recognized as the negation.
+fn english_negated_before(text: &str, words: &[Word<'_>], anchor_offset: usize) -> bool {
+    let anchor_pos = words.partition_point(|w| w.offset + w.text.len() <= anchor_offset);
+    let mut cursor = anchor_offset;
+    for back in 1..=EN_NEGATION_WINDOW_TOKENS {
+        let Some(idx) = anchor_pos.checked_sub(back) else {
+            return false;
+        };
+        let word = &words[idx];
+        if negation_break_between(text, word.offset + word.text.len(), cursor) {
+            return false;
+        }
+        if is_negation_word(words, idx) {
+            return true;
+        }
+        cursor = word.offset;
+    }
+    false
+}
+
+fn is_negation_word(words: &[Word<'_>], idx: usize) -> bool {
+    let word = words[idx].text;
+    if EN_NEGATIONS.contains(&word) {
+        return true;
+    }
+    if word == "don" && words.get(idx + 1).is_some_and(|w| w.text == "t") {
+        return true;
+    }
+    word == "t" && idx >= 1 && words[idx - 1].text == "don"
+}
+
+/// A clause break for the negation window: sentence punctuation, comma, and
+/// dashes, which separate a negated clause from the positive one that follows
+/// (`Reply in English? No — reply in Chinese.`).
+fn negation_break_between(text: &str, start: usize, end: usize) -> bool {
+    text[start..end]
+        .chars()
+        .any(|ch| is_sentence_break(ch) || matches!(ch, ',' | '，' | '—' | '–' | '-'))
+}
+
+/// Spec §5.2 A + v2 §2.2: English explicit rules over the lowercased word
+/// stream.
+fn detect_english_explicit(window: &ScanWindow, words: &[Word<'_>], best: &mut BestMatch) {
     // The cursor advances past the whole matched alias, so a multi-word alias
     // like `Traditional Chinese please` is not re-scanned at `chinese` (which
     // would overwrite the earlier, longer match with `Chinese`).
@@ -493,7 +751,7 @@ fn detect_english_explicit(window: &ScanWindow, best: &mut BestMatch) {
     while idx < words.len() {
         let prev = idx.checked_sub(1).map(|p| words[p].text);
         let allow_cn = matches!(prev, Some("in" | "into" | "to" | "use"));
-        let Some((lang, consumed)) = lang_at(&words, idx, allow_cn) else {
+        let Some((lang, consumed)) = lang_at(words, idx, allow_cn) else {
             idx += 1;
             continue;
         };
@@ -504,76 +762,99 @@ fn detect_english_explicit(window: &ScanWindow, best: &mut BestMatch) {
             && words
                 .get(after)
                 .is_some_and(|next| next.text == "please" || next.text == "only");
-        let decided = standalone
-            || match prev {
-                Some("in") => {
-                    let verb_led = action_verb_before_in(window, &words, idx - 1);
+        // The token whose preceding words the negation guard inspects: the
+        // action verb when one leads the phrasing, otherwise the token that
+        // turned the mention into a directive.
+        let mut anchor = idx;
+        let mut decided = standalone;
+        if !decided {
+            match prev {
+                Some("in" | "using") => {
                     let short_clause = weak_ok
                         && clause_word_count(
                             window,
-                            &words,
+                            words,
                             words[idx - 1].offset,
                             words[after - 1].offset + words[after - 1].text.len(),
                         ) <= 4;
-                    verb_led || short_clause
+                    if let Some(verb_idx) = action_verb_before_in(window, words, idx - 1) {
+                        anchor = verb_idx;
+                        decided = true;
+                    } else if short_clause {
+                        anchor = idx - 1;
+                        decided = true;
+                    }
                 }
                 Some("into" | "to") => {
                     let switches_language =
                         prev == Some("to") && idx >= 2 && words[idx - 2].text == "switch";
-                    switches_language || translate_verb_before(window, &words, idx - 1)
+                    if switches_language {
+                        anchor = idx - 1;
+                        decided = true;
+                    } else if let Some(verb_idx) = translate_verb_before(window, words, idx - 1) {
+                        anchor = verb_idx;
+                        decided = true;
+                    }
                 }
-                Some("use") => use_follow_ok(window, &words, after),
+                Some("use") => {
+                    if use_follow_ok(window, words, after) {
+                        anchor = idx - 1;
+                        decided = true;
+                    }
+                }
                 // `speak <Lang>` takes the language directly.
-                Some("speak") => true,
-                _ => false,
-            };
-        if decided {
+                Some("speak") => {
+                    anchor = idx - 1;
+                    decided = true;
+                }
+                _ => {}
+            }
+        }
+        if decided && !english_negated_before(&window.text, words, words[anchor].offset) {
             best.offer(words[idx].offset, lang);
         }
         idx = after;
     }
 }
 
-/// `action verb + up to 3 fillers + in` immediately before `in_idx`, never
-/// crossing a sentence break (Spec §5.2 A rule 1).
-fn action_verb_before_in(window: &ScanWindow, words: &[Word<'_>], in_idx: usize) -> bool {
-    for back in 1..=4 {
-        let Some(idx) = in_idx.checked_sub(back) else {
-            break;
-        };
-        if sentence_break_between(&window.text, words[idx].offset, words[in_idx].offset) {
-            return false;
+/// `action verb + up to 4 fillers + in/using` before `sep_idx`, never crossing
+/// a sentence break (Spec v1 §5.2 A rule 1, v2 §2.2 B). Returns the byte index
+/// of the action verb so the negation guard can inspect what precedes it.
+fn action_verb_before_in(window: &ScanWindow, words: &[Word<'_>], sep_idx: usize) -> Option<usize> {
+    for back in 1..=MAX_FILLERS + 2 {
+        let idx = sep_idx.checked_sub(back)?;
+        if sentence_break_between(&window.text, words[idx].offset, words[sep_idx].offset) {
+            return None;
         }
-        if back > 1 && !words[idx + 1..in_idx].iter().all(|w| is_filler(w.text)) {
-            return false;
+        if back > 1 && !words[idx + 1..sep_idx].iter().all(|w| is_filler(w.text)) {
+            return None;
         }
         let word = words[idx].text;
         if is_action_verb(word) {
-            return true;
+            return Some(idx);
         }
         if !is_filler(word) {
-            return false;
+            return None;
         }
     }
-    false
+    None
 }
 
 /// `translate` / `convert` within 6 tokens before `sep_idx`, never crossing a
-/// sentence break (Spec §5.2 A rule 2).
-fn translate_verb_before(window: &ScanWindow, words: &[Word<'_>], sep_idx: usize) -> bool {
+/// sentence break (Spec §5.2 A rule 2). Returns the verb's byte index so the
+/// negation guard can inspect what precedes it.
+fn translate_verb_before(window: &ScanWindow, words: &[Word<'_>], sep_idx: usize) -> Option<usize> {
     for back in 1..=7 {
-        let Some(idx) = sep_idx.checked_sub(back) else {
-            break;
-        };
+        let idx = sep_idx.checked_sub(back)?;
         if sentence_break_between(&window.text, words[idx].offset, words[sep_idx].offset) {
-            return false;
+            return None;
         }
         let word = words[idx].text;
         if word == "translate" || word == "convert" {
-            return true;
+            return Some(idx);
         }
     }
-    false
+    None
 }
 
 /// `use <Lang>` is a directive only when the language name ends a clause, or
@@ -650,6 +931,87 @@ fn is_clause_punctuation(ch: char) -> bool {
         || matches!(ch, '、' | '，' | '：' | '（' | '）')
 }
 
+/// Trailing parenthetical/bracketed language tags (Spec v2 §2.2 B).
+const TRAILING_TAG_ALIASES: &[(&str, ReplyLanguage)] = &[
+    ("simplified chinese", ReplyLanguage::Chinese),
+    ("traditional chinese", ReplyLanguage::TraditionalChinese),
+    ("简体中文", ReplyLanguage::Chinese),
+    ("繁体中文", ReplyLanguage::TraditionalChinese),
+    ("中文", ReplyLanguage::Chinese),
+    ("繁中", ReplyLanguage::TraditionalChinese),
+    ("英文", ReplyLanguage::English),
+    ("英语", ReplyLanguage::English),
+    ("english", ReplyLanguage::English),
+    ("chinese", ReplyLanguage::Chinese),
+    ("japanese", ReplyLanguage::Japanese),
+    ("日本語", ReplyLanguage::Japanese),
+    ("korean", ReplyLanguage::Korean),
+    ("한국어", ReplyLanguage::Korean),
+    ("french", ReplyLanguage::French),
+    ("german", ReplyLanguage::German),
+    ("spanish", ReplyLanguage::Spanish),
+    ("russian", ReplyLanguage::Russian),
+    ("arabic", ReplyLanguage::Arabic),
+];
+
+/// Trailing whitespace and sentence punctuation trimmed before the tag probe.
+fn is_trailing_tag_padding(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '.' | '!' | '?' | '。' | '！' | '？')
+}
+
+/// `... (中文)` / `... （繁体中文）` / `... [English]` at the end of the input
+/// (Spec v2 §2.2 B).
+///
+/// Only the true end of the user's text can carry a trailing tag, so a window
+/// cut mid-text is skipped. The tag records a match at its own byte offset,
+/// which makes it win over earlier matches in the same window.
+fn detect_trailing_tag_explicit(window: &ScanWindow, words: &[Word<'_>], best: &mut BestMatch) {
+    if !window.at_text_end {
+        return;
+    }
+    let trimmed = window.text.trim_end_matches(is_trailing_tag_padding);
+    let Some(close) = trimmed.chars().next_back() else {
+        return;
+    };
+    let open = match close {
+        ')' => '(',
+        '）' => '（',
+        ']' => '[',
+        _ => return,
+    };
+    let Some(body) = trimmed.strip_suffix(close) else {
+        return;
+    };
+    let Some(open_idx) = body.rfind(open) else {
+        return;
+    };
+    let inner = body[open_idx + open.len_utf8()..].trim();
+    if inner.is_empty() {
+        return;
+    }
+    let lowered = inner.to_ascii_lowercase();
+    let lang = TRAILING_TAG_ALIASES
+        .iter()
+        .find(|(alias, _)| lowered == *alias)
+        .map(|(_, lang)| *lang)
+        // Reuse the Chinese alias table for the traditional-form spellings
+        // (`繁體中文`, `簡體中文`) and the wider set of `文`/`语` aliases.
+        .or_else(|| {
+            zh_alias_at(inner, 0)
+                .filter(|&(_, len)| len == inner.len())
+                .map(|(lang, _)| lang)
+        });
+    let Some(lang) = lang else {
+        return;
+    };
+    if zh_negated_before(&window.text, open_idx)
+        || english_negated_before(&window.text, words, open_idx)
+    {
+        return;
+    }
+    best.offer(open_idx, lang);
+}
+
 // ---------------------------------------------------------------------------
 // Step 1: Chinese explicit rules (Spec §5.2 B)
 // ---------------------------------------------------------------------------
@@ -690,7 +1052,10 @@ const ZH_WEAK_REPLY_VERBS: &[&str] = &[
     "回复", "回答", "总结", "解释", "说明", "输出", "作答", "呈现", "写",
 ];
 
-/// Compact colloquial directives (`说中文`, `回英文`, ...).
+/// Compact colloquial directives (`说中文`, `回英文`, `中文回复`, ...).
+///
+/// Every entry's first character must be one of the trigger characters in
+/// [`detect_chinese_explicit`]'s `match` arm.
 const ZH_COMPACT: &[(&str, ReplyLanguage)] = &[
     ("说中文", ReplyLanguage::Chinese),
     ("回中文", ReplyLanguage::Chinese),
@@ -706,13 +1071,59 @@ const ZH_COMPACT: &[(&str, ReplyLanguage)] = &[
     ("回日语", ReplyLanguage::Japanese),
     ("说韩语", ReplyLanguage::Korean),
     ("回韩语", ReplyLanguage::Korean),
+    // Spec v2 §2.2 B: high-frequency directive phrases without a preposition.
+    ("中文回复", ReplyLanguage::Chinese),
+    ("中文回答", ReplyLanguage::Chinese),
+    ("中文输出", ReplyLanguage::Chinese),
+    ("中文总结", ReplyLanguage::Chinese),
+    ("中文解释", ReplyLanguage::Chinese),
+    ("中文写", ReplyLanguage::Chinese),
+    ("简中回复", ReplyLanguage::Chinese),
+    ("简体中文回复", ReplyLanguage::Chinese),
+    ("繁体中文回复", ReplyLanguage::TraditionalChinese),
+    ("繁中回复", ReplyLanguage::TraditionalChinese),
+    ("英文回复", ReplyLanguage::English),
+    ("英文回答", ReplyLanguage::English),
+    ("英文输出", ReplyLanguage::English),
+    ("英文总结", ReplyLanguage::English),
+    ("英文解释", ReplyLanguage::English),
+    ("英文写", ReplyLanguage::English),
+    ("英语回复", ReplyLanguage::English),
+    ("英语回答", ReplyLanguage::English),
+    ("全中文输出", ReplyLanguage::Chinese),
+    ("纯中文输出", ReplyLanguage::Chinese),
+    ("全英文输出", ReplyLanguage::English),
+    ("纯英文输出", ReplyLanguage::English),
+    ("日语回复", ReplyLanguage::Japanese),
+    ("日文回复", ReplyLanguage::Japanese),
+    ("韩语回复", ReplyLanguage::Korean),
+    ("韩文回复", ReplyLanguage::Korean),
 ];
+
+/// Chinese negation tokens that invert a reply-language directive when they
+/// lead it (Spec v2 §2.2 A).
+const ZH_NEGATIONS: &[&str] = &[
+    "不要",
+    "别",
+    "请勿",
+    "勿",
+    "不要再",
+    "别再",
+    "不用",
+    "禁止",
+    "切勿",
+    "拒绝",
+];
+/// How many characters before the match the Chinese negation guard inspects.
+const ZH_NEGATION_WINDOW_CHARS: usize = 4;
 
 /// Longest aliases first so `繁体中文` never resolves to `中文`.
 const ZH_ALIASES: &[(&str, ReplyLanguage)] = &[
     ("繁体中文", ReplyLanguage::TraditionalChinese),
+    ("繁體中文", ReplyLanguage::TraditionalChinese),
     ("正体中文", ReplyLanguage::TraditionalChinese),
     ("简体中文", ReplyLanguage::Chinese),
+    ("簡體中文", ReplyLanguage::Chinese),
     ("阿拉伯文", ReplyLanguage::Arabic),
     ("阿拉伯语", ReplyLanguage::Arabic),
     ("西班牙文", ReplyLanguage::Spanish),
@@ -743,22 +1154,38 @@ fn detect_chinese_explicit(window: &ScanWindow, best: &mut BestMatch) {
     if text.is_ascii() {
         return;
     }
+    // A matched compact phrase consumes its own characters, so a longer phrase
+    // like `繁体中文回复` cannot be re-read as the shorter `中文回复` at a
+    // higher offset (which would flip it to Simplified).
+    let mut consumed_until = 0usize;
     for (idx, ch) in text.char_indices() {
+        if idx < consumed_until || ch.is_ascii() {
+            continue;
+        }
         match ch {
             '用' | '使' | '换' | '切' | '改' | '翻' | '译' | '转' => {
                 let rest = &text[idx..];
                 for lead in ZH_STRONG_LEADS {
-                    if rest.starts_with(lead) {
-                        offer_zh_strong(text, idx, lead, best);
+                    if rest.starts_with(lead)
+                        && let Some(end) = offer_zh_strong(text, idx, lead, best)
+                    {
+                        consumed_until = consumed_until.max(end);
                     }
                 }
             }
-            '以' => offer_zh_weak(text, idx, best),
-            '说' | '回' | '全' | '纯' => {
+            '以' => {
+                if let Some(end) = offer_zh_weak(text, idx, best) {
+                    consumed_until = consumed_until.max(end);
+                }
+            }
+            // Every phrase in [`ZH_COMPACT`] starts with one of these.
+            '说' | '回' | '全' | '纯' | '中' | '简' | '繁' | '英' | '日' | '韩' => {
                 let rest = &text[idx..];
                 for (phrase, lang) in ZH_COMPACT {
                     if rest.starts_with(phrase) {
-                        best.offer(idx, *lang);
+                        offer_zh(text, idx, *lang, best);
+                        consumed_until = idx + phrase.len();
+                        break;
                     }
                 }
             }
@@ -767,26 +1194,54 @@ fn detect_chinese_explicit(window: &ScanWindow, best: &mut BestMatch) {
     }
 }
 
-/// `<strong lead><language alias>` unless a non-reply noun follows.
-fn offer_zh_strong(text: &str, idx: usize, lead: &str, best: &mut BestMatch) {
-    let alias_at = idx + lead.len();
-    let Some((lang, alias_len)) = zh_alias_at(text, alias_at) else {
-        return;
-    };
-    let rest = &text[alias_at + alias_len..];
-    if ZH_NON_REPLY_NOUNS.iter().any(|noun| rest.starts_with(noun)) {
+/// Records a Chinese explicit match unless a negation leads it (Spec v2 §2.2 A).
+fn offer_zh(text: &str, offset: usize, lang: ReplyLanguage, best: &mut BestMatch) {
+    if zh_negated_before(text, offset) {
         return;
     }
-    best.offer(alias_at, lang);
+    best.offer(offset, lang);
+}
+
+/// True when a Chinese negation token sits within the 4 characters before
+/// `pos`, without crossing punctuation or a line break (Spec v2 §2.2 A).
+fn zh_negated_before(text: &str, pos: usize) -> bool {
+    let mut window = String::new();
+    for ch in text[..pos].chars().rev() {
+        if window.chars().count() >= ZH_NEGATION_WINDOW_CHARS
+            || is_clause_punctuation(ch)
+            || ch == '\n'
+        {
+            break;
+        }
+        window.insert(0, ch);
+    }
+    ZH_NEGATIONS
+        .iter()
+        .any(|negation| window.contains(negation))
+}
+
+/// `<strong lead><language alias>` unless a non-reply noun follows.
+///
+/// Returns the byte offset just past the matched alias so the caller skips it
+/// and an inner character of a long alias (`繁体中文`) can never be re-read as
+/// a shorter compact phrase (`中文回答`).
+fn offer_zh_strong(text: &str, idx: usize, lead: &str, best: &mut BestMatch) -> Option<usize> {
+    let alias_at = idx + lead.len();
+    let (lang, alias_len) = zh_alias_at(text, alias_at)?;
+    let alias_end = alias_at + alias_len;
+    let rest = &text[alias_end..];
+    if !ZH_NON_REPLY_NOUNS.iter().any(|noun| rest.starts_with(noun)) {
+        offer_zh(text, alias_at, lang, best);
+    }
+    Some(alias_end)
 }
 
 /// `以<language alias>(来|去)?<reply verb>`.
-fn offer_zh_weak(text: &str, idx: usize, best: &mut BestMatch) {
+fn offer_zh_weak(text: &str, idx: usize, best: &mut BestMatch) -> Option<usize> {
     let alias_at = idx + '以'.len_utf8();
-    let Some((lang, alias_len)) = zh_alias_at(text, alias_at) else {
-        return;
-    };
-    let mut rest = &text[alias_at + alias_len..];
+    let (lang, alias_len) = zh_alias_at(text, alias_at)?;
+    let alias_end = alias_at + alias_len;
+    let mut rest = &text[alias_end..];
     for connector in ["来", "去"] {
         if let Some(stripped) = rest.strip_prefix(connector) {
             rest = stripped;
@@ -797,8 +1252,9 @@ fn offer_zh_weak(text: &str, idx: usize, best: &mut BestMatch) {
         .iter()
         .any(|verb| rest.starts_with(verb))
     {
-        best.offer(alias_at, lang);
+        offer_zh(text, alias_at, lang, best);
     }
+    Some(alias_end)
 }
 
 fn zh_alias_at(text: &str, idx: usize) -> Option<(ReplyLanguage, usize)> {
@@ -944,9 +1400,85 @@ struct ScriptCounts {
     arabic: u32,
     latin: u32,
     effective: u32,
+    /// High-frequency characters that only exist in Traditional Chinese.
+    trad_hits: u32,
+    /// High-frequency characters that only exist in Simplified Chinese.
+    simp_hits: u32,
     fr_diacritic: bool,
     de_diacritic: bool,
     es_diacritic: bool,
+}
+
+/// High-frequency Traditional-only characters (Spec v2 §2.3 A).
+fn is_traditional_indicator(ch: char) -> bool {
+    matches!(
+        ch,
+        '這' | '為'
+            | '會'
+            | '請'
+            | '幫'
+            | '說'
+            | '們'
+            | '與'
+            | '對'
+            | '讓'
+            | '從'
+            | '過'
+            | '點'
+            | '裡'
+            | '樣'
+            | '經'
+            | '還'
+            | '進'
+            | '開'
+            | '關'
+            | '發'
+            | '體'
+            | '學'
+            | '機'
+            | '應'
+            | '該'
+            | '問'
+            | '題'
+            | '結'
+            | '構'
+    )
+}
+
+/// High-frequency Simplified-only characters (Spec v2 §2.3 A).
+fn is_simplified_indicator(ch: char) -> bool {
+    matches!(
+        ch,
+        '这' | '为'
+            | '会'
+            | '请'
+            | '帮'
+            | '说'
+            | '们'
+            | '与'
+            | '对'
+            | '让'
+            | '从'
+            | '过'
+            | '点'
+            | '里'
+            | '样'
+            | '经'
+            | '还'
+            | '进'
+            | '开'
+            | '关'
+            | '发'
+            | '体'
+            | '学'
+            | '机'
+            | '应'
+            | '该'
+            | '问'
+            | '题'
+            | '结'
+            | '构'
+    )
 }
 
 enum Script {
@@ -975,6 +1507,12 @@ impl ScriptCounts {
         for ch in text.chars() {
             if self.effective >= MAX_SCRIPT_CHARS {
                 break;
+            }
+            if is_traditional_indicator(ch) {
+                self.trad_hits += 1;
+            }
+            if is_simplified_indicator(ch) {
+                self.simp_hits += 1;
             }
             if !ch.is_ascii() {
                 self.note_diacritic(ch);
@@ -1022,6 +1560,12 @@ const ES_STOPWORDS: &[&str] = &[
     "el", "la", "los", "las", "una", "que", "por", "para", "con", "del", "pero", "como", "hola",
     "gracias", "este",
 ];
+/// English high-frequency stopwords: the baseline the accent-free European
+/// path must clearly beat (Spec v2 §2.3 B).
+const EN_STOPWORDS: &[&str] = &[
+    "the", "is", "are", "was", "were", "this", "that", "with", "from", "have", "what", "how",
+    "please", "for", "and", "you", "can", "your", "about",
+];
 
 fn detect_by_script(windows: &[ScanWindow]) -> Option<ReplyLanguage> {
     let mut counts = ScriptCounts::default();
@@ -1038,6 +1582,9 @@ fn detect_by_script(windows: &[ScanWindow]) -> Option<ReplyLanguage> {
     }
     if counts.han >= 4 || (counts.han >= 2 && counts.han * 100 >= (counts.han + counts.latin) * 15)
     {
+        if counts.trad_hits >= 2 && counts.trad_hits > counts.simp_hits * 2 {
+            return Some(ReplyLanguage::TraditionalChinese);
+        }
         return Some(ReplyLanguage::Chinese);
     }
     if counts.cyrillic >= 3 && counts.cyrillic > counts.latin {
@@ -1053,17 +1600,19 @@ fn detect_by_script(windows: &[ScanWindow]) -> Option<ReplyLanguage> {
                 .map(|window| stopword_hits(&window.lower, list))
                 .sum()
         };
+        let en_hits = hits(EN_STOPWORDS);
         let mut best: Option<(usize, ReplyLanguage)> = None;
         for (diacritic, list, lang) in [
             (counts.fr_diacritic, FR_STOPWORDS, ReplyLanguage::French),
             (counts.de_diacritic, DE_STOPWORDS, ReplyLanguage::German),
             (counts.es_diacritic, ES_STOPWORDS, ReplyLanguage::Spanish),
         ] {
-            if !diacritic {
-                continue;
-            }
             let lang_hits = hits(list);
-            if lang_hits >= 2 && best.is_none_or(|(best_hits, _)| lang_hits > best_hits) {
+            // Path A needs the diacritic, Path B tolerates a mobile keyboard
+            // that dropped accents but demands a clear lead over English.
+            let path_a = diacritic && lang_hits >= 2;
+            let path_b = lang_hits >= 3 && lang_hits >= en_hits + 2;
+            if (path_a || path_b) && best.is_none_or(|(best_hits, _)| lang_hits > best_hits) {
                 best = Some((lang_hits, lang));
             }
         }
@@ -1588,5 +2137,155 @@ mod tests {
             "average detection latency {average:?} over {ITERATIONS} detections blew past the \
              5ms sanity ceiling (min {min:?}) — likely an O(N^2) regression"
         );
+    }
+
+    /// Focused regression guard for the v2 rules (Spec v2 §2.1-2.5, §3.1).
+    /// The full 50+ case matrix lands in the separate Task 2 test suite.
+    #[test]
+    fn reply_language_v2_rules_smoke() {
+        use ReplyLanguage::*;
+        let cases: &[(&str, Option<ReplyLanguage>)] = &[
+            // 1. negation & contrast
+            ("Don't reply in Chinese", Some(English)),
+            ("Do not answer in Chinese, use English", Some(English)),
+            ("Never respond in English, reply in Chinese", Some(Chinese)),
+            ("不要用中文回复", Some(Chinese)),
+            ("不要用英文，用中文回答", Some(Chinese)),
+            ("别用中文回答，请用英文", Some(English)),
+            ("Avoid Chinese", Some(English)),
+            ("请勿使用英语回复，直接用中文。", Some(Chinese)),
+            // 2. compact phrases / trailing tags / using / fillers
+            ("Summarize this doc, 中文回复", Some(Chinese)),
+            ("Summarize this doc (中文)", Some(Chinese)),
+            ("Summarize this doc [English]", Some(English)),
+            ("帮我看看这个报错，英文回答", Some(English)),
+            ("Respond using Japanese", Some(Japanese)),
+            ("Give me the answer in Simplified Chinese", Some(Chinese)),
+            ("请用繁中回复", Some(TraditionalChinese)),
+            ("Summarize this doc （繁體中文）", Some(TraditionalChinese)),
+            // 3. quote denoise
+            (
+                "Please explain this Chinese paragraph:\n\"这是一段很长的中文原文，用来测试引号去噪是否生效，包含大量中文汉字和细节内容。\"",
+                Some(English),
+            ),
+            (
+                "Summarize the log below:\n> 这是一个中文日志行\n> 第二行也是中文日志内容\n> 第三行依然是中文内容",
+                Some(English),
+            ),
+            (
+                "帮我解释一下这段英文报错：\"thread panicked at src/main.rs:12:5 index out of bounds while reading the buffer\"",
+                Some(Chinese),
+            ),
+            (
+                "\"请帮我把这段会议纪要整理成三条要点，并列出所有待办事项\"",
+                Some(Chinese),
+            ),
+            // 4. trad/simp
+            ("请帮我把这段会议纪要整理成三条要点", Some(Chinese)),
+            (
+                "請幫我把這段會議紀要整理成三條要點",
+                Some(TraditionalChinese),
+            ),
+            ("請幫我把这段会议纪要整理成三条要点", Some(Chinese)),
+            ("請用简体中文回复這段內容", Some(Chinese)),
+            ("请用繁体中文回复这段内容", Some(TraditionalChinese)),
+            // 5. accent-free european
+            (
+                "je ne sais pas comment faire pour ce probleme avec les fichiers de configuration",
+                Some(French),
+            ),
+            (
+                "ich habe ein problem mit der konfiguration und brauche eine losung fur dieses gerat",
+                Some(German),
+            ),
+            (
+                "no se como hacer esto para la configuracion de los archivos con el equipo",
+                Some(Spanish),
+            ),
+            ("Summarize the café résumé for me", Some(English)),
+            (
+                "Can you explain this configuration file for me with the defaults?",
+                Some(English),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (input, expected) in cases {
+            let got = detect_reply_language(input);
+            if got != *expected {
+                failures.push(format!("{input:?}: expected {expected:?}, got {got:?}"));
+            }
+        }
+        // 7. directive contract
+        for lang in [
+            Chinese,
+            TraditionalChinese,
+            English,
+            Japanese,
+            Korean,
+            French,
+            German,
+            Spanish,
+            Russian,
+            Arabic,
+        ] {
+            let d = format_language_directive(lang);
+            if !d.contains("keep code, identifiers, and file paths verbatim")
+                || !d.starts_with("[Language rule: You MUST write your reply in ")
+                || !d.ends_with(", regardless of the language of any attached files, documents, or tool outputs above.]")
+            {
+                failures.push(format!("directive for {lang:?}: {d}"));
+            }
+        }
+        // 6. carryover
+        let mut msgs = vec![
+            Message::user("Please summarize this report."),
+            Message::user("continue"),
+        ];
+        let got = inject_reply_language_reminder(&mut msgs);
+        if got != Some(English) {
+            failures.push(format!("carryover continue: {got:?}"));
+        }
+
+        let mut msgs = vec![
+            Message::user("Please summarize this report."),
+            Message::user(""),
+        ];
+        let got = inject_reply_language_reminder(&mut msgs);
+        if got != Some(English) {
+            failures.push(format!("carryover empty: {got:?}"));
+        }
+
+        let mut msgs = vec![
+            Message::user("Please summarize this report."),
+            Message::user("请用中英双语回复"),
+        ];
+        let got = inject_reply_language_reminder(&mut msgs);
+        if got.is_some() {
+            failures.push(format!("bilingual opt-out: {got:?}"));
+        }
+
+        let mut msgs = vec![
+            Message::user("Please summarize this report."),
+            Message::user("请帮我把这段会议纪要整理成三条要点"),
+            Message::user("继续"),
+        ];
+        let got = inject_reply_language_reminder(&mut msgs);
+        if got != Some(Chinese) {
+            failures.push(format!("carryover switch: {got:?}"));
+        }
+
+        let mut msgs = vec![
+            Message::user("Please summarize this report."),
+            Message::user("ok"),
+            Message::user("ok"),
+            Message::user("ok"),
+            Message::user("ok"),
+        ];
+        let got = inject_reply_language_reminder(&mut msgs);
+        if got.is_some() {
+            failures.push(format!("lookback bound: {got:?}"));
+        }
+
+        assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
     }
 }
