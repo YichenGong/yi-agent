@@ -303,6 +303,12 @@ pub struct WatchdogEvidence {
     pub last_meaningful_at: DateTime<Utc>,
     pub elapsed_secs: u64,
     pub current_wait: Option<WatchdogResourceWait>,
+    /// The provider error that exhausted the retry budget, when the terminal verdict
+    /// is `BudgetExhausted(ProviderRetries)` and the worker reported one.
+    ///
+    /// `serde(default)` keeps pre-existing rows without the key readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -421,10 +427,27 @@ impl WatchdogTerminal {
                 "kind": "timed_out",
                 "timeout_kind": kind,
             }),
-            Self::BudgetExhausted(kind) => serde_json::json!({
-                "kind": "budget_exhausted",
-                "budget_kind": kind,
-            }),
+            Self::BudgetExhausted(kind) => {
+                let mut outcome = serde_json::json!({
+                    "kind": "budget_exhausted",
+                    "budget_kind": kind,
+                });
+                // 重试预算耗尽时把 provider 的最后一条错误带进终态记录：否则运维只能看到
+                // "budget_exhausted"，看不出到底是限流、超时还是别的。只有这一种预算拿它，
+                // 其它终态（以及没有错误摘要的耗尽）不写这个键。
+                if matches!(kind, BudgetKind::ProviderRetries)
+                    && let Some(last_error) = evidence.last_error.as_deref()
+                    && let Some(object) = outcome.as_object_mut()
+                {
+                    object.insert(
+                        "summary".into(),
+                        serde_json::Value::String(format!(
+                            "provider retry budget exhausted: {last_error}"
+                        )),
+                    );
+                }
+                outcome
+            }
         };
         serde_json::to_string(&serde_json::json!({
             "watchdog": evidence,
@@ -1058,6 +1081,7 @@ mod tests {
                     output_tokens: 10,
                     cache_read_tokens: 900,
                 },
+                None,
             )
             .unwrap();
         // 重试：走生产的 successor 路径建第二个 attempt，带自己的记账。
@@ -1086,6 +1110,7 @@ mod tests {
                     output_tokens: 5,
                     cache_read_tokens: 100,
                 },
+                None,
             )
             .unwrap();
 
@@ -1127,6 +1152,106 @@ mod tests {
         assert_eq!(usage.cache_read_tokens, 0);
     }
 
+    /// 老行的 `terminal_json` 里 `watchdog` 对象是终态证据的序列化，没有 `last_error`
+    /// 这个键：`serde(default)` 必须让它照样能读，且未设置时不回写这个键。
+    #[test]
+    fn legacy_watchdog_evidence_json_reads_without_last_error_or_last_provider_error() {
+        let legacy = r#"{"last_meaningful_event_id":7,"last_meaningful_at":"2026-08-09T00:00:00Z","elapsed_secs":301,"current_wait":null}"#;
+        let evidence: WatchdogEvidence = serde_json::from_str(legacy).unwrap();
+        assert_eq!(evidence.last_meaningful_event_id, Some(7));
+        assert_eq!(evidence.elapsed_secs, 301);
+        assert_eq!(evidence.last_error, None);
+        assert!(
+            !serde_json::to_string(&evidence)
+                .unwrap()
+                .contains("last_error"),
+            "an unset last_error must not appear in the serialized evidence"
+        );
+    }
+
+    /// 只有「provider 重试预算耗尽」且真的带错误摘要的终态才写 `outcome.summary`：
+    /// 别的预算终态、以及没有摘要的耗尽都不能带上这个键。
+    #[test]
+    fn provider_retries_budget_terminal_json_carries_the_last_error_summary() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut repository =
+            RuntimeRepository::open(directory.path().join("runtime.sqlite")).unwrap();
+        let (_session, task, attempt) = seed_running_task(&mut repository);
+        let evidence = WatchdogEvidence {
+            last_meaningful_event_id: None,
+            last_meaningful_at: Utc::now(),
+            elapsed_secs: 1,
+            current_wait: None,
+            last_error: Some("429 too many requests".into()),
+        };
+        repository
+            .record_watchdog_terminal(
+                &task,
+                &attempt,
+                WatchdogTerminal::BudgetExhausted(BudgetKind::ProviderRetries),
+                &evidence,
+            )
+            .unwrap();
+        let terminal: serde_json::Value = serde_json::from_str(
+            &repository
+                .attempt_terminal_json_for_task(&task)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(terminal["outcome"]["budget_kind"], "ProviderRetries");
+        assert_eq!(
+            terminal["outcome"]["summary"],
+            "provider retry budget exhausted: 429 too many requests"
+        );
+        assert_eq!(terminal["watchdog"]["last_error"], "429 too many requests");
+
+        // 同一份带摘要的证据落到别的预算上，不能出现 summary。
+        let (_session, task, attempt) = seed_running_task(&mut repository);
+        repository
+            .record_watchdog_terminal(
+                &task,
+                &attempt,
+                WatchdogTerminal::BudgetExhausted(BudgetKind::Turns),
+                &evidence,
+            )
+            .unwrap();
+        let terminal: serde_json::Value = serde_json::from_str(
+            &repository
+                .attempt_terminal_json_for_task(&task)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            terminal["outcome"].get("summary").is_none(),
+            "only a provider-retry exhaustion explains itself with a summary: {terminal}"
+        );
+
+        // 重试预算耗尽但没有错误摘要时同样不写 summary。
+        let (_session, task, attempt) = seed_running_task(&mut repository);
+        let mut silent = evidence.clone();
+        silent.last_error = None;
+        repository
+            .record_watchdog_terminal(
+                &task,
+                &attempt,
+                WatchdogTerminal::BudgetExhausted(BudgetKind::ProviderRetries),
+                &silent,
+            )
+            .unwrap();
+        let terminal: serde_json::Value = serde_json::from_str(
+            &repository
+                .attempt_terminal_json_for_task(&task)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(terminal["outcome"]["budget_kind"], "ProviderRetries");
+        assert!(terminal["outcome"].get("summary").is_none());
+        assert!(terminal["watchdog"].get("last_error").is_none());
+    }
+
     /// `record_watchdog_progress` 累加三个分项，同时**不改变** `tokens` 语义：
     /// 后者仍是 input+output 之和，watchdog 的预算判断依赖它。
     #[test]
@@ -1152,6 +1277,7 @@ mod tests {
                     output_tokens: 10,
                     cache_read_tokens: 900,
                 },
+                None,
             )
             .unwrap();
         // 第二次：再累加一次，验证是"累加"而不是"覆盖"。
@@ -1170,6 +1296,7 @@ mod tests {
                     output_tokens: 5,
                     cache_read_tokens: 100,
                 },
+                None,
             )
             .unwrap();
 

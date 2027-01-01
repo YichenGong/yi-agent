@@ -158,6 +158,7 @@ mod provider_turn_admission_tests {
                 .with_timezone(&Utc),
             elapsed_secs: 601,
             current_wait: None,
+            last_error: None,
         };
         assert!(
             coordinator

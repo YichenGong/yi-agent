@@ -708,6 +708,7 @@ impl RuntimeCoordinator {
                 tool_retry_delta,
                 meaningful,
                 usage_delta,
+                last_provider_error,
             ) = match update {
                 WorkerWatchdogEvent::ProviderUsage {
                     input_tokens,
@@ -727,15 +728,16 @@ impl RuntimeCoordinator {
                         output_tokens,
                         cache_read_tokens,
                     },
+                    None,
                 ),
-                WorkerWatchdogEvent::ProviderRetry { .. } => {
-                    (0, 0, 1, 0, false, WatchdogTokenDelta::default())
+                WorkerWatchdogEvent::ProviderRetry { last_error } => {
+                    (0, 0, 1, 0, false, WatchdogTokenDelta::default(), last_error)
                 }
                 WorkerWatchdogEvent::ToolRetry => {
-                    (0, 0, 0, 1, false, WatchdogTokenDelta::default())
+                    (0, 0, 0, 1, false, WatchdogTokenDelta::default(), None)
                 }
                 WorkerWatchdogEvent::MeaningfulProgress => {
-                    (0, 0, 0, 0, true, WatchdogTokenDelta::default())
+                    (0, 0, 0, 0, true, WatchdogTokenDelta::default(), None)
                 }
             };
             repository.record_watchdog_progress(
@@ -748,6 +750,7 @@ impl RuntimeCoordinator {
                 meaningful,
                 Utc::now(),
                 usage_delta,
+                last_provider_error,
             )?;
         }
         for (task_id, message_id) in &consumed_overrides {

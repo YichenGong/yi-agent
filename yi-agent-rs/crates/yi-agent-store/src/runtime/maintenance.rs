@@ -106,11 +106,25 @@ impl RuntimeCoordinator {
                 .signed_duration_since(watchdog.snapshot.observation.last_meaningful_at)
                 .num_seconds()
                 .max(0) as u64;
+            // 只有「provider 重试预算耗尽」这一种判决带最后一条 provider 错误：别的
+            // 终态（stalled / timed-out / 其它预算）拿它没有意义，也可能是过期的。
+            let last_error = match &terminal {
+                WatchdogTerminal::BudgetExhausted(BudgetKind::ProviderRetries) => watchdog
+                    .snapshot
+                    .observation
+                    .usage
+                    .last_provider_error
+                    .clone(),
+                WatchdogTerminal::Stalled
+                | WatchdogTerminal::TimedOut(_)
+                | WatchdogTerminal::BudgetExhausted(_) => None,
+            };
             let evidence = WatchdogEvidence {
                 last_meaningful_event_id: watchdog.snapshot.last_meaningful_event_id,
                 last_meaningful_at: watchdog.snapshot.observation.last_meaningful_at,
                 elapsed_secs,
                 current_wait: watchdog.snapshot.current_wait.clone(),
+                last_error,
             };
             match self
                 .record_watchdog_terminal(

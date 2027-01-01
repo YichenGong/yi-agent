@@ -2416,6 +2416,7 @@ fn watchdog_terminal_is_durable_once_and_releases_every_lease() {
             resource_key: "llm:test".into(),
             queued_at: timestamp,
         }),
+        last_error: None,
     };
     let event_id = repository
         .record_watchdog_terminal(&task, &attempt, WatchdogTerminal::Stalled, &evidence)
@@ -2482,6 +2483,7 @@ async fn runtime_watchdog_stalls_a_running_worker_once() {
         last_meaningful_at: timestamp,
         elapsed_secs: 301,
         current_wait: None,
+        last_error: None,
     };
     assert!(
         coordinator
@@ -2541,6 +2543,7 @@ async fn runtime_watchdog_can_timeout_a_queued_resource_wait() {
                         resource_key: "resident:global".into(),
                         queued_at: timestamp,
                     }),
+                    last_error: None,
                 },
             )
             .await
@@ -2586,6 +2589,7 @@ async fn a_watchdog_timed_out_parent_cascades_and_releases_its_childs_lease() {
                     last_meaningful_at: timestamp,
                     elapsed_secs: 301,
                     current_wait: None,
+                    last_error: None,
                 },
             )
             .await
@@ -2763,6 +2767,7 @@ fn watchdog_terminal_variants_emit_their_distinct_event_kinds() {
                     last_meaningful_at: timestamp,
                     elapsed_secs: 1,
                     current_wait: None,
+                    last_error: None,
                 },
             )
             .unwrap();
@@ -2817,6 +2822,7 @@ fn attempt_watchdog_snapshot_survives_a_repository_reopen() {
         input_tokens: 0,
         output_tokens: 0,
         cache_read_tokens: 0,
+        last_provider_error: None,
     };
     let mut repository = RuntimeRepository::open(&database).unwrap();
     repository
@@ -2937,7 +2943,7 @@ async fn coordinator_seeds_watchdog_snapshots_for_root_and_child_attempts() {
         assert_eq!(snapshot.limits.max_turns, Some(5000));
         assert_eq!(snapshot.limits.max_wall_time_secs, Some(2_700));
         assert_eq!(snapshot.limits.max_idle_time_secs, Some(300));
-        assert_eq!(snapshot.limits.max_provider_retries, Some(3));
+        assert_eq!(snapshot.limits.max_provider_retries, Some(15));
         assert_eq!(snapshot.limits.max_tool_retries, Some(2));
         assert_eq!(snapshot.limits.max_rework_cycles, Some(2));
         assert_eq!(snapshot.observation.usage, WatchdogUsage::default());
@@ -2989,6 +2995,72 @@ async fn coordinator_persists_worker_usage_and_meaningful_progress() {
             .into_iter()
             .any(|event| event.event == RuntimeEvent::TaskProgress)
     );
+}
+
+/// Reaching the provider-retry budget must persist the last reported provider error,
+/// so the terminal record says *why* the attempt was killed and not just that a
+/// counter ran out. Driven end to end: worker reports -> reconcile -> watchdog scan.
+#[tokio::test]
+async fn exhausting_provider_retries_budget_persists_last_provider_error_summary() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let factory = Arc::new(MessageRecordingFactory::default());
+    let coordinator = RuntimeCoordinator::open(&database, factory.clone()).unwrap();
+    let session = coordinator.create_session().unwrap();
+    let task = coordinator.root_task_id(&session).unwrap();
+    coordinator.start_worker(&session, &task).await.unwrap();
+
+    let last_error = "429 too many requests: retry after 30s";
+    {
+        let handles = factory.handles.lock().unwrap();
+        let handle = &handles[0];
+        // 14 reports carry the error summary; the 15th has none. A summary-less retry
+        // must not erase the error already on record.
+        for _ in 0..14 {
+            handle.report_provider_retry(Some(last_error.to_string()));
+        }
+        handle.report_provider_retry(None);
+    }
+    coordinator.reconcile_worker_events().await.unwrap();
+
+    let repository = RuntimeRepository::open(&database).unwrap();
+    let attempt = repository.active_attempt_id(&task).unwrap();
+    let usage = repository.watchdog_usage(&task, &attempt).unwrap();
+    assert_eq!(
+        usage.provider_retries, 15,
+        "one provider retry per reported event"
+    );
+    assert_eq!(
+        usage.last_provider_error.as_deref(),
+        Some(last_error),
+        "the summary-less 15th retry must keep the recorded provider error"
+    );
+
+    assert_eq!(coordinator.evaluate_watchdogs(Utc::now()).await.unwrap(), 1);
+    assert_eq!(coordinator.task_state(&task).unwrap(), "budget_exhausted");
+
+    let terminal: serde_json::Value = serde_json::from_str(
+        &repository
+            .attempt_terminal_json_for_task(&task)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(terminal["watchdog"]["last_error"], last_error);
+    assert_eq!(terminal["outcome"]["kind"], "budget_exhausted");
+    assert_eq!(terminal["outcome"]["budget_kind"], "ProviderRetries");
+    assert_eq!(
+        terminal["outcome"]["summary"],
+        format!("provider retry budget exhausted: {last_error}")
+    );
+    let audited: String = repository
+        .event_records_after(0)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.event == RuntimeEvent::TaskBudgetExhausted)
+        .expect("the budget terminal must be audited")
+        .payload_json;
+    assert_eq!(audited, terminal.to_string());
 }
 
 #[tokio::test]

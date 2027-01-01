@@ -118,8 +118,18 @@ pub fn evaluate_retry(
         RetryFailure::Tool {
             explicitly_retryable: false,
         } => RetryDecision::Failed,
+        // A 429 is throttled by the provider's rate window rather than by a transient
+        // fault, so it backs off from a 5s base, caps at 60s, and adds at most 1s of
+        // jitter on top. Everything else keeps the 1s base / 30s cap formula, whose
+        // jitter is clamped into the headroom under the cap.
+        RetryFailure::ProviderRateLimited if retries_used < retry_limit => {
+            let base_millis = 5_000_u64.saturating_mul(1_u64 << retries_used.min(5));
+            let capped_base_millis = base_millis.min(60_000);
+            let delay_millis =
+                capped_base_millis.saturating_add(u64::from(jitter_millis).min(1_000));
+            RetryDecision::RetryAfter(std::time::Duration::from_millis(delay_millis))
+        }
         RetryFailure::ProviderNetwork
-        | RetryFailure::ProviderRateLimited
         | RetryFailure::ProviderServer
         | RetryFailure::ProviderStream
         | RetryFailure::Tool {
@@ -159,7 +169,7 @@ impl Default for WatchdogLimits {
             max_wall_time_secs: Some(2_700),
             max_idle_time_secs: Some(300),
             max_resource_wait_secs: None,
-            max_provider_retries: Some(3),
+            max_provider_retries: Some(15),
             max_tool_retries: Some(2),
             max_rework_cycles: Some(2),
         }
@@ -190,6 +200,12 @@ pub struct WatchdogUsage {
     /// 只记 cache read：用户口径明确只关注缓存**读取**量，cache write 不统计。
     #[serde(default)]
     pub cache_read_tokens: u64,
+    /// The most recent provider error that caused a retry, as reported by the worker.
+    ///
+    /// 只在收到带错误摘要的 `ProviderRetry` 时更新；后来的无摘要重试不会把它清掉。
+    /// `serde(default)` 让本次改造前落盘的 `usage_json`（没有这个键）照样能读。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_provider_error: Option<String>,
 }
 
 /// 一次 watchdog 进度上报里携带的 token 分项增量。
@@ -521,6 +537,155 @@ mod tests {
             evaluate_watchdog(&limits, &observation, now),
             None,
             "an in-budget running task must survive the scan",
+        );
+    }
+
+    fn retry_delay_millis(
+        failure: RetryFailure,
+        retries_used: u16,
+        retry_limit: u16,
+        jitter_millis: u16,
+    ) -> u128 {
+        match evaluate_retry(failure, retries_used, retry_limit, jitter_millis) {
+            RetryDecision::RetryAfter(delay) => delay.as_millis(),
+            other => panic!("expected a retry decision, got {other:?}"),
+        }
+    }
+
+    /// 429s are throttled by the provider's own rate window, so their backoff starts
+    /// at 5s, doubles, caps at 60s, and adds at most 1s of jitter on top.
+    #[test]
+    fn rate_limited_retries_use_a_five_second_base_sixty_second_cap_and_bounded_jitter() {
+        assert_eq!(
+            retry_delay_millis(RetryFailure::ProviderRateLimited, 0, 15, 0),
+            5_000
+        );
+        assert_eq!(
+            retry_delay_millis(RetryFailure::ProviderRateLimited, 1, 15, 0),
+            10_000
+        );
+        assert_eq!(
+            retry_delay_millis(RetryFailure::ProviderRateLimited, 2, 15, 0),
+            20_000
+        );
+        assert_eq!(
+            retry_delay_millis(RetryFailure::ProviderRateLimited, 3, 15, 0),
+            40_000
+        );
+        assert_eq!(
+            retry_delay_millis(RetryFailure::ProviderRateLimited, 4, 15, 0),
+            60_000,
+            "the 80s base must be capped at 60s"
+        );
+        assert_eq!(
+            retry_delay_millis(RetryFailure::ProviderRateLimited, 5, 15, 0),
+            60_000
+        );
+        assert_eq!(
+            retry_delay_millis(RetryFailure::ProviderRateLimited, 2, 15, 999),
+            20_999,
+            "jitter is added on top of the exponential base"
+        );
+        assert_eq!(
+            retry_delay_millis(RetryFailure::ProviderRateLimited, 4, 15, 1_000),
+            61_000
+        );
+        assert_eq!(
+            retry_delay_millis(RetryFailure::ProviderRateLimited, 4, 15, u16::MAX),
+            61_000,
+            "jitter is clamped to 1s, so the delay never exceeds cap + 1s"
+        );
+        assert_eq!(
+            evaluate_retry(RetryFailure::ProviderRateLimited, 15, 15, 0),
+            RetryDecision::Failed,
+            "an exhausted 429 budget is not retried again"
+        );
+    }
+
+    /// Non-429 transient failures keep the pre-existing 1s base / 30s cap formula
+    /// byte-for-byte: jitter is clamped into the headroom under the cap.
+    #[test]
+    fn non_rate_limited_transient_failures_keep_their_one_second_base_and_thirty_second_cap() {
+        assert_eq!(
+            retry_delay_millis(RetryFailure::ProviderServer, 0, 15, 137),
+            1_137
+        );
+        assert_eq!(
+            retry_delay_millis(RetryFailure::ProviderNetwork, 2, 15, 0),
+            4_000
+        );
+        assert_eq!(
+            retry_delay_millis(RetryFailure::ProviderStream, 5, 15, 999),
+            30_000,
+            "the 32s base caps at 30s and the jitter has no headroom left"
+        );
+    }
+
+    /// 本次改造前落盘的 `usage_json` 没有 `last_provider_error` 这个键：`serde(default)`
+    /// 让它照样能读（读到 `None`），未设置时也不回写这个键。
+    #[test]
+    fn legacy_watchdog_usage_json_without_last_provider_error_reads_as_none() {
+        let legacy = r#"{"turns":2,"tokens":300,"cost_micros":5,"provider_retries":1,"tool_retries":0,"rework_cycles":0}"#;
+        let usage: WatchdogUsage = serde_json::from_str(legacy).unwrap();
+        assert_eq!(usage.provider_retries, 1);
+        assert_eq!(usage.last_provider_error, None);
+        assert!(
+            !serde_json::to_string(&usage)
+                .unwrap()
+                .contains("last_provider_error"),
+            "an unset last_provider_error must not appear in the serialized usage"
+        );
+
+        let with_error = WatchdogUsage {
+            last_provider_error: Some("429 too many requests".into()),
+            ..WatchdogUsage::default()
+        };
+        let round_tripped: WatchdogUsage =
+            serde_json::from_str(&serde_json::to_string(&with_error).unwrap()).unwrap();
+        assert_eq!(
+            round_tripped.last_provider_error.as_deref(),
+            Some("429 too many requests")
+        );
+    }
+
+    #[test]
+    fn watchdog_default_provider_retries_budget_is_fifteen() {
+        assert_eq!(WatchdogLimits::default().max_provider_retries, Some(15));
+    }
+
+    #[test]
+    fn evaluate_watchdog_reports_provider_retries_budget_exhausted_at_the_limit() {
+        let now = Utc::now();
+        let mut observation = WatchdogObservation {
+            attempt_started_at: now,
+            last_meaningful_at: now,
+            resource_wait_started_at: None,
+            usage: WatchdogUsage {
+                provider_retries: 2,
+                ..WatchdogUsage::default()
+            },
+            task_state: TaskState::Running,
+        };
+        let limits = limits();
+        assert_eq!(evaluate_watchdog(&limits, &observation, now), None);
+        observation.usage.provider_retries = 3;
+        assert_eq!(
+            evaluate_watchdog(&limits, &observation, now),
+            Some(WatchdogOutcome::BudgetExhausted(
+                BudgetKind::ProviderRetries
+            )),
+        );
+
+        // The default limits must reach the same verdict at the raised budget.
+        let defaults = WatchdogLimits::default();
+        observation.usage.provider_retries = 14;
+        assert_eq!(evaluate_watchdog(&defaults, &observation, now), None);
+        observation.usage.provider_retries = 15;
+        assert_eq!(
+            evaluate_watchdog(&defaults, &observation, now),
+            Some(WatchdogOutcome::BudgetExhausted(
+                BudgetKind::ProviderRetries
+            )),
         );
     }
 }

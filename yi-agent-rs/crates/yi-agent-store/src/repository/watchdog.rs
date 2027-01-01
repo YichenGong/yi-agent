@@ -163,6 +163,9 @@ impl RuntimeRepository {
 
     /// Atomically adds durable worker usage and, for a non-generated progress
     /// point, records the event ID used by the idle watchdog.
+    ///
+    /// `last_provider_error` carries the provider error summary of a retry event;
+    /// a report without one (`None`) never erases the error already on record.
     #[allow(clippy::too_many_arguments)]
     pub fn record_watchdog_progress(
         &mut self,
@@ -175,6 +178,7 @@ impl RuntimeRepository {
         meaningful: bool,
         now: DateTime<Utc>,
         usage_delta: WatchdogTokenDelta,
+        last_provider_error: Option<String>,
     ) -> Result<(), RepositoryError> {
         let transaction = self
             .connection
@@ -209,6 +213,9 @@ impl RuntimeRepository {
             .saturating_add(usage_delta.cache_read_tokens);
         usage.provider_retries = usage.provider_retries.saturating_add(provider_retry_delta);
         usage.tool_retries = usage.tool_retries.saturating_add(tool_retry_delta);
+        // 只在这条上报真的带了错误摘要时覆盖：后来的一次无摘要重试不得抹掉已记录的
+        // provider 错误。截断在 worker 侧做，store 原样保存。
+        usage.last_provider_error = last_provider_error.or(usage.last_provider_error);
         let progress_event_id = meaningful
             .then(|| append_event(&transaction, task, RuntimeEvent::TaskProgress))
             .transpose()?;

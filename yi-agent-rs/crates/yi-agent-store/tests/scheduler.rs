@@ -87,7 +87,7 @@ fn retry_policy_only_retries_explicit_transient_failures_with_bounded_backoff() 
     );
     assert_eq!(
         evaluate_retry(RetryFailure::ProviderRateLimited, 2, 3, 999),
-        RetryDecision::RetryAfter(std::time::Duration::from_millis(4_999))
+        RetryDecision::RetryAfter(std::time::Duration::from_millis(20_999))
     );
     assert_eq!(
         evaluate_retry(RetryFailure::ProviderServer, 3, 3, 1),
@@ -159,6 +159,7 @@ fn watchdog_uses_persisted_progress_and_resource_queue_time() {
             input_tokens: 0,
             output_tokens: 0,
             cache_read_tokens: 0,
+            last_provider_error: None,
         },
         task_state: TaskState::Running,
     };
@@ -197,6 +198,7 @@ fn watchdog_classifies_turn_and_token_budgets_without_waiting_for_wall_clock() {
             input_tokens: 0,
             output_tokens: 0,
             cache_read_tokens: 0,
+            last_provider_error: None,
         },
         task_state: TaskState::Running,
     };
