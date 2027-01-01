@@ -29,6 +29,10 @@ impl BoardService {
     /// 之前完成；`Inner` 只在两段短临界区里被持有——第一段算出「要放谁、要补
     /// 谁」，第二段把新租约入库。`flock`（`lease::acquire_in`）与 drop 租约都在
     /// 锁外，因此持 `self.lock()` 时不做任何 I/O、不碰 `FileLock`。
+    ///
+    /// **合并专用名额（`merge-slot.lock`）另记**：它不在 `leases` 里，所以本函数
+    /// 既不补领它，也不把合并卡补领进开发池；它只在「安全记录不再保护、会话
+    /// 也不活」时归还（见 `protected` 与 `missing` 两处）。
     pub(super) fn reconcile_leases(&self, limit: u16) {
         let Some(dir) = self.leases_dir.as_deref() else {
             return;
@@ -57,7 +61,7 @@ impl BoardService {
         };
 
         // 短锁：计算活会话集合、抽离过期租约（留到锁外 drop）、并列出待补领卡号。
-        let (stale, missing) = {
+        let (stale, stale_merge, missing) = {
             let mut inner = self.lock();
             let awaiting_thread: std::collections::HashSet<CardId> = inner
                 .pending_actions
@@ -133,25 +137,41 @@ impl BoardService {
                 }
             }
 
+            // 合并专用名额（`merge-slot.lock`）：安全记录已经不再保护它、会话也已
+            // 不活，说明这次合并无论怎么结束都不再需要这把名额，立刻归还。留着
+            // 它，本项目此后再也派不出合并（名额只有一把）。
+            let stale_merge = match inner.merge_lease.as_ref() {
+                Some((card_id, _)) if !protected.contains(card_id) && !live.contains(card_id) => {
+                    inner.merge_lease.take().map(|(_, lease)| lease)
+                }
+                _ => None,
+            };
+
             // 领：只给「活着的」卡补租约。受保护但这一拍看起来不活的卡不在
             // `live` 里，所以也不会被领第二份——同卡永远只持一份 lease。在飞的
             // 失联恢复同样不在这里补领：名额在派发那一刻已拿好，这里只负责不
             // 把它放掉。
+            //
+            // **受合并保护的卡一律不补领**：合并回合占的是它自己的名额
+            // （`merge_lease`），再往开发池里补一份就是双扣——开发名额凭空少一个，
+            // 而开发满员正是这次要修的饥饿的来源。
             let missing: Vec<CardId> = cards
                 .iter()
                 .filter(|card| {
                     live.contains(&card.id)
+                        && !protected.contains(&card.id)
                         && !resuming_stale.contains(&card.id)
                         && !inner.leases.contains_key(&card.id)
                 })
                 .map(|card| card.id.clone())
                 .collect();
-            (stale, missing)
+            (stale, stale_merge, missing)
         };
 
         // 先在锁外归还过期槽位，确保本轮补领可立即复用：`acquire_in` 扫的是
         // 文件锁，过期槽位还开着的话这一拍就补不回来（下一条卡会白等一拍）。
         drop(stale);
+        drop(stale_merge);
 
         let mut acquired = Vec::new();
         for card_id in missing {

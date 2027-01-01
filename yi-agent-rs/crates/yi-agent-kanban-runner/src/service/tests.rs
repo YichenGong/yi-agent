@@ -1305,53 +1305,262 @@ fn whole_machine_budget_is_table_driven() {
     }
 }
 
-/// 合并回合也吃全机额度：余量为 0 时队首留在队列里，不进 `running`。
+/// 合并有自己的名额（`merge-slot.lock`）：开发余量为 0、开发池一个空位都没有，
+/// 已 `merge_queued` 的队首照样开局。
 ///
-/// 合并要跑一次真实的模型回合，和实现会话抢的是同一份额度。不设这道闸，
-/// 峰值 4 的机器上会出现「4 个实现会话 + 1 个合并」= 5 个在跑。
-/// 队首必须原地等（仍在队列），而不是被改成 `running` 白占合并名额。
+/// 旧行为把合并塞进开发池（`slot-0..slot-(limit-1).lock`）并要求 `budget > 0`，
+/// 于是「开发名额全被占满」时已经完工的卡永远排不上队——正是本需求要修的饥饿。
+/// 合并在自己的名额里跑，只保留「全机至多一次合并」这一条不变式。
 #[test]
-fn the_merge_queue_waits_when_the_whole_machine_has_no_room() {
+fn the_merge_queue_promotes_even_when_dev_budget_is_full() {
     let dir = tempfile::tempdir().unwrap();
     let project = project_with_worktree(dir.path());
     let (service, _source) = service_with_merge_bound_card(&project);
-    peak_of(&service, 4);
+    let peak = 2u16;
+    peak_of(&service, peak);
+    // 峰值个开发名额全被占满（模拟两张实现卡正在跑）。
+    let leases_dir = service.leases_dir.clone().expect("tests inject a home");
+    let _dev_slots: Vec<_> = (0..peak)
+        .map(|_| lease::acquire_in(&leases_dir, peak as usize).expect("a dev slot"))
+        .collect();
+    assert!(
+        lease::acquire_in(&leases_dir, peak as usize).is_none(),
+        "the dev pool is full"
+    );
     service.merge_request("card-1").unwrap();
     assert_eq!(state_of(&service, "card-1"), "merge_queued");
 
-    // 全机 4 个会话在跑 → 余量 0：本拍不动队。
-    assert!(
-        service
-            .driver_step(
-                &[facts("thread-1", true, true)],
-                &[],
-                Some(4),
-                &caps(&["resume_append"])
-            )
-            .unwrap()
-            .is_none(),
-        "no room on the whole machine means no merge turn"
-    );
-    assert_eq!(
-        state_of(&service, "card-1"),
-        "merge_queued",
-        "the head stays queued instead of grabbing the gate for nothing"
-    );
-    assert!(
-        crate::merge_lock::read_holder(&service.state_dir).is_none(),
-        "no gate may be taken while the turn cannot run"
-    );
-
-    // 余量回来（全机 3 个在跑）→ 队首照常开局。
+    // 全机 `peak` 个会话在跑（开发余量 0）+ 开发池满员：队首照样开局。
     let action = service
         .driver_step(
             &[facts("thread-1", true, true)],
             &[],
-            Some(3),
+            Some(peak as u32),
             &caps(&["resume_append"]),
         )
         .unwrap()
-        .expect("room is back: the queue head starts");
+        .expect("the queue head starts even when the dev budget is full");
+    assert!(
+        matches!(action, DriverAction::ResumeAppend { ref card_id, .. } if card_id == "card-1"),
+        "{action:?}"
+    );
+    assert_eq!(state_of(&service, "card-1"), "running");
+    let holder = crate::merge_lock::read_holder(&service.state_dir).expect("holder");
+    assert_eq!(holder.card_id, "card-1");
+    assert!(
+        lease::acquire_merge_slot_in(&leases_dir).is_none(),
+        "the merge slot is taken while the merge runs"
+    );
+}
+
+/// 全局不变式：一个项目同时至多一次合并。
+///
+/// 两张都在 `merge_queued`，第一张拿到合并锁 + 唯一的合并名额后，第二张必须原地等。
+#[test]
+fn only_one_merge_runs_at_a_time_even_with_multiple_merge_queued_cards() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_with_worktree(dir.path());
+    let (service, _source) = service_with_merge_bound_card(&project);
+    let leases_dir = service.leases_dir.clone().expect("tests inject a home");
+    // 两张都排进合并队列（card-1 来自夹具，card-2 现造）。
+    service.enqueue_card_for_test("card-2");
+    bind_merge_card(&service, &project, "card-2", "thread-2");
+    service
+        .set_state("card-2", CardState::AwaitingMerge, None)
+        .unwrap();
+    service.merge_request("card-1").unwrap();
+    service.merge_request("card-2").unwrap();
+    assert_eq!(state_of(&service, "card-1"), "merge_queued");
+    assert_eq!(state_of(&service, "card-2"), "merge_queued");
+
+    // 第一张开局：拿到合并锁与唯一的合并名额。
+    let idle = [facts("thread-1", true, true), facts("thread-2", true, true)];
+    let action = resume_action(&service, &idle).expect("the queue head starts");
+    assert!(
+        matches!(action, DriverAction::ResumeAppend { ref card_id, .. } if card_id == "card-1"),
+        "{action:?}"
+    );
+    assert_eq!(state_of(&service, "card-1"), "running");
+    assert_eq!(state_of(&service, "card-2"), "merge_queued");
+    assert!(
+        lease::acquire_merge_slot_in(&leases_dir).is_none(),
+        "the only merge slot is taken"
+    );
+
+    // 下一拍：第二张绝不许同时开跑。
+    let action = resume_action(
+        &service,
+        &[
+            facts("thread-1", false, true),
+            facts("thread-2", true, true),
+        ],
+    );
+    assert!(action.is_none(), "a second merge must wait: {action:?}");
+    assert_eq!(
+        state_of(&service, "card-2"),
+        "merge_queued",
+        "the second merge card must stay queued"
+    );
+    assert_eq!(state_of(&service, "card-1"), "running");
+    let holder = crate::merge_lock::read_holder(&service.state_dir).expect("holder");
+    assert_eq!(
+        holder.card_id, "card-1",
+        "only one holder may exist per project"
+    );
+}
+
+/// 正在跑的合并回合也计在宿主上报的全机会话数里，但**不再吃开发名额**：
+/// 不减掉它，一次在跑的合并就会顶掉一张本该能起的新卡。
+#[test]
+fn active_merge_card_does_not_steal_dev_launch_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_with_worktree(dir.path());
+    let (service, _source) = service_with_merge_bound_card(&project);
+    let peak = 2u16;
+    peak_of(&service, peak);
+    service.merge_request("card-1").unwrap();
+    // 第一拍：合并开局。
+    let action = service
+        .driver_step(
+            &[facts("thread-1", true, true)],
+            &[],
+            Some(0),
+            &caps(&["resume_append"]),
+        )
+        .unwrap()
+        .expect("the merge turn starts");
+    assert!(
+        matches!(action, DriverAction::ResumeAppend { ref card_id, .. } if card_id == "card-1"),
+        "{action:?}"
+    );
+
+    // 第二拍：全机满员（峰值 2），其中一个正是这次合并回合（观测说它活着且正忙）。
+    // 开发名额应当是「峰值 − 1」：另一张排队卡必须照常起。
+    service.enqueue_card_for_test("card-2");
+    let action = service
+        .driver_step(
+            &busy(&["thread-1"]),
+            &[],
+            Some(peak as u32),
+            &caps(&["resume_append"]),
+        )
+        .unwrap();
+    assert!(
+        matches!(action, Some(DriverAction::Launch { ref card_id, .. }) if card_id == "card-2"),
+        "the running merge turn must not eat the dev budget: {action:?}"
+    );
+    assert_eq!(state_of(&service, "card-2"), "running");
+}
+
+/// `reconcile_leases` 不得把「正在合并的那张卡」当成活着的开发卡往开发池里补领
+/// 一份名额：合并占用的是自己的名额（`merge-slot.lock`），再占一个开发位就是双扣。
+#[test]
+fn reconcile_leases_does_not_pull_active_merge_card_into_dev_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_with_worktree(dir.path());
+    let (service, _source) = service_with_merge_bound_card(&project);
+    one_slot_only(&service);
+    let leases_dir = service.leases_dir.clone().expect("tests inject a home");
+    service.merge_request("card-1").unwrap();
+    let action = service
+        .driver_step(
+            &[facts("thread-1", true, true)],
+            &[],
+            Some(0),
+            &caps(&["resume_append"]),
+        )
+        .unwrap()
+        .expect("the merge turn starts");
+    assert!(
+        matches!(action, DriverAction::ResumeAppend { ref card_id, .. } if card_id == "card-1"),
+        "{action:?}"
+    );
+    assert!(
+        service.lock().leases.is_empty(),
+        "the merge turn holds no dev slot"
+    );
+    assert!(
+        lease::acquire_merge_slot_in(&leases_dir).is_none(),
+        "the merge slot is held"
+    );
+
+    // 下一拍：观测说这张合并卡的会话活着且正忙。补领逻辑对这一张必须视而不见。
+    let action = service
+        .driver_step(
+            &busy(&["thread-1"]),
+            &[],
+            Some(2),
+            &caps(&["resume_append"]),
+        )
+        .unwrap();
+    assert!(action.is_none(), "nothing else to dispatch: {action:?}");
+    assert!(
+        service.lock().leases.is_empty(),
+        "reconcile_leases must not re-adopt a merging card into the dev slot pool"
+    );
+    assert!(
+        wait_until(|| lease::acquire_in(&leases_dir, 1).is_some()),
+        "the only dev slot stays free for development"
+    );
+    assert!(
+        lease::acquire_merge_slot_in(&leases_dir).is_none(),
+        "the merge slot stays held while the merge is in flight"
+    );
+}
+
+/// 看板被暂停（`yi-agent kanban off` ↔ 项目层 `superpowers_kanban:false`）时，
+/// 合并队列也一起停：不派动作、不占合并锁、不占合并名额、不动队列。
+#[test]
+fn paused_board_still_blocks_merge_promotion() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = project_with_worktree(dir.path());
+    let (service, _source) = service_with_merge_bound_card(&project);
+    service.merge_request("card-1").unwrap();
+    let prefs = yi_agent_kanban_core::layout::project_preferences_path(&service.state_dir);
+    std::fs::create_dir_all(prefs.parent().unwrap()).unwrap();
+    std::fs::write(&prefs, r#"{"superpowers_kanban":false}"#).unwrap();
+
+    let action = service
+        .driver_step(
+            &[facts("thread-1", true, true)],
+            &[],
+            Some(0),
+            &caps(&["resume_append"]),
+        )
+        .unwrap();
+    assert!(
+        action.is_none(),
+        "a paused board dispatches nothing: {action:?}"
+    );
+    assert_eq!(
+        state_of(&service, "card-1"),
+        "merge_queued",
+        "the queue head stays queued while the board is paused"
+    );
+    assert!(
+        crate::merge_lock::read_holder(&service.state_dir).is_none(),
+        "no merge lock may be taken while the board is paused"
+    );
+    assert!(
+        matches!(crate::merge_attempt::read(&service.state_dir), Ok(None)),
+        "no merge attempt record may be written while the board is paused"
+    );
+    assert!(
+        service.lock().merge_lease.is_none(),
+        "no merge slot may be taken while the board is paused"
+    );
+
+    // 恢复看板：队首照常开局（暂停只拦派发，不丢队列）。
+    std::fs::write(&prefs, r#"{"superpowers_kanban":true}"#).unwrap();
+    let action = service
+        .driver_step(
+            &[facts("thread-1", true, true)],
+            &[],
+            Some(0),
+            &caps(&["resume_append"]),
+        )
+        .unwrap()
+        .expect("the queue head starts once the board is unpaused");
     assert!(
         matches!(action, DriverAction::ResumeAppend { ref card_id, .. } if card_id == "card-1"),
         "{action:?}"
@@ -4620,15 +4829,27 @@ fn kanban_observation_merge_attempt_keeps_its_lease() {
         )
         .unwrap();
         // 卡自己的会话这一拍没被完整快照命中。
-        let before = service.lock().leases.len();
-        assert_eq!(before, 1, "派发时就该拿到那份 lease");
+        let before = service
+            .lock()
+            .merge_lease
+            .as_ref()
+            .map(|(id, _)| id.clone());
+        assert_eq!(
+            before,
+            Some(CardId::new("card-1")),
+            "派发时就该拿到那份合并名额"
+        );
         service
             .driver_step_with_loaded(&loaded_input(&[]), &[], Some(0), &no_caps())
             .unwrap();
         assert_eq!(
-            service.lock().leases.len(),
-            1,
-            "{phase:?} 期间不得因一次未加载就把 lease 放走"
+            service
+                .lock()
+                .merge_lease
+                .as_ref()
+                .map(|(id, _)| id.clone()),
+            Some(CardId::new("card-1")),
+            "{phase:?} 期间不得因一次未加载就把合并名额放走"
         );
         assert!(
             crate::merge_attempt::read(&service.state_dir)
@@ -6675,9 +6896,13 @@ fn unacknowledged_merge_transitions_attempt_to_uncertain_and_preserves_gate() {
         .clone();
     assert_eq!(card.state, CardState::Running);
     assert_eq!(card.detail, attempt.reason);
-    assert!(service.lock().merge_gate.is_some());
-    assert!(service.lock().pending_actions.is_empty());
-    assert!(service.lock().leases.contains_key(&CardId::new("card-1")));
+    let inner = service.lock();
+    assert!(inner.merge_gate.is_some());
+    assert!(inner.pending_actions.is_empty());
+    assert!(
+        matches!(&inner.merge_lease, Some((id, _)) if *id == CardId::new("card-1")),
+        "合并名额必须留在 merge_lease 里"
+    );
 }
 
 #[test]

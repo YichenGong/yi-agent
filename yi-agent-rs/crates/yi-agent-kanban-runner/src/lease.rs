@@ -84,6 +84,29 @@ pub fn acquire_in(dir: &Path, limit: usize) -> Option<Lease> {
     None
 }
 
+/// Dedicated merge-channel lease (`merge-slot.lock`), independent of the dev
+/// concurrency pool `slot-0..slot-(limit-1).lock`.
+///
+/// 合并回合有自己的名额，不跟开发会话抢同一批 `slot-*.lock`：开发名额被占满时，
+/// 已经 `merge_queued` 的卡照样得能开跑，否则「开发满员 → 合并永远排不上」的
+/// 饥饿就是必然的。`flock` 语义与 [`acquire_in`] 逐字一致（drop 或进程退出即释放），
+/// 且同一目录下只有一把，因此全机同时至多一次合并派发。
+///
+/// 它**不**替代 `merge.lock`（项目内的合并门）：那把锁保证「一个项目同时只有一次
+/// 合并」，这把名额保证「同一批 `leases` 目录只有一次合并」，两者都得拿。
+pub fn acquire_merge_slot_in(dir: &Path) -> Option<Lease> {
+    std::fs::create_dir_all(dir).ok()?;
+    let path = dir.join("merge-slot.lock");
+    match yi_agent_paths::flock::try_lock(&path) {
+        Ok(yi_agent_paths::flock::TryLockOutcome::Acquired(lock)) => {
+            Some(Lease { _lock: lock, path })
+        }
+        // `Contended`（别人正占着）与真 I/O 错误在这里同归 `None`：合并没有名额
+        // 就不派发，下一拍再说——绝不无账地交出去。
+        Ok(yi_agent_paths::flock::TryLockOutcome::Contended) | Err(_) => None,
+    }
+}
+
 /// Convenience: lease from the global pool. `None` means either "no slot free"
 /// or "no global pool resolvable" — callers use [`global_leases_dir`] to tell
 /// those apart when the distinction matters.
@@ -127,6 +150,26 @@ mod tests {
     fn a_zero_limit_grants_nothing() {
         let dir = tempfile::tempdir().unwrap();
         assert!(acquire_in(dir.path(), 0).is_none());
+    }
+
+    #[test]
+    fn merge_slot_is_independent_of_dev_slot_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let _dev = acquire_in(dir.path(), 1).expect("dev slot 0 acquired");
+        assert!(acquire_in(dir.path(), 1).is_none(), "dev pool is full");
+
+        let merge =
+            acquire_merge_slot_in(dir.path()).expect("merge slot acquired even when dev pool full");
+        assert!(
+            acquire_merge_slot_in(dir.path()).is_none(),
+            "only one merge slot allowed"
+        );
+        drop(merge);
+
+        assert!(
+            acquire_merge_slot_in(dir.path()).is_some(),
+            "merge slot reusable after drop"
+        );
     }
 
     #[test]

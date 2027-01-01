@@ -281,6 +281,13 @@ struct Inner {
     /// 本进程持有的合并名额。`flock` 的 fd 必须活到 `merge_finish`，所以它
     /// 存进 `Inner` 而不是随函数返回——合并跨会话数分钟，无人持有就等于没锁。
     merge_gate: Option<MergeLock>,
+    /// 本进程持有的**合并专用**名额（`merge-slot.lock`）及其归属的卡。
+    ///
+    /// 与 `leases` 里的开发名额（`slot-0..slot-(limit-1).lock`）分开记：合并回合
+    /// 不再吃开发额度，开发满员时已完工的卡照样能开跑；反过来，对账
+    /// （`reconcile_leases`）也不会把正在合并的卡当成开发卡往开发池里再补一份。
+    /// 只在「安全记录还在保护期、或卡的会话仍然活着」时保留，其余一律归还。
+    merge_lease: Option<(CardId, Lease)>,
     /// 动作 id 序号，配合 `action_nonce` 保证跨进程不撞名：重启后序号从 1 再来，
     /// 若 id 只有序号，上一进程遗留的回报会被误认成本进程的动作。
     next_action_seq: u64,
@@ -529,6 +536,7 @@ impl BoardService {
                 leases: Default::default(),
                 pending_actions: Default::default(),
                 merge_gate: None,
+                merge_lease: None,
                 next_action_seq: 0,
                 driver_tick_seq: 0,
                 merge_accepted_on_tick: None,

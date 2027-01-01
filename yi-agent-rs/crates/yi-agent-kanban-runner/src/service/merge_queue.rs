@@ -43,7 +43,10 @@ fn merge_source(card: &yi_agent_kanban_core::card::Card) -> String {
 }
 
 /// 本拍宿主上报的会话事实里有没有这一个。
-fn thread_fact<'a>(threads: &'a [ThreadFacts], thread_id: &str) -> Option<&'a ThreadFacts> {
+pub(super) fn thread_fact<'a>(
+    threads: &'a [ThreadFacts],
+    thread_id: &str,
+) -> Option<&'a ThreadFacts> {
     threads.iter().find(|fact| fact.thread_id == thread_id)
 }
 
@@ -590,18 +593,43 @@ impl BoardService {
     /// 取那把锁。当前所有调用点都在 `with_board` 已经返回之后。
     pub(super) fn release_dispatch_resources(&self, card_id: &str, action_id: &str) {
         let journal = self.merge_journal();
+        // journal 只收一对 `(gate, lease)`，而本进程可能同时握着「合并专用名额」与
+        // 这张卡早先的开发名额两份：多出来的那一份收进 `excess`，等 `take()` 返回
+        // （已在 `Inner` 锁外）再 drop，绝不在持锁时放 OS 锁。
+        let mut excess: Vec<Lease> = Vec::new();
         let released = journal.release_dispatch_resources(card_id, action_id, || {
             // 短 `Inner` 锁：只摘内存态句柄与受理拍；drop 由 journal 在锁外做。
             let mut inner = self.lock();
             inner.merge_accepted_on_tick = None;
-            (
-                inner.merge_gate.take(),
-                inner.leases.remove(&CardId::new(card_id)),
-            )
+            let gate = inner.merge_gate.take();
+            let dev = inner.leases.remove(&CardId::new(card_id));
+            let lease = match Self::take_merge_lease(&mut inner, card_id) {
+                Some(merge_lease) => {
+                    excess.extend(dev);
+                    Some(merge_lease)
+                }
+                None => dev,
+            };
+            (gate, lease)
         });
+        drop(excess);
         if let Err(error) = released {
             // 清不掉：安全门仍在，这是**正确**的保守结局，但必须让人看见。
             eprintln!("yi-agent kanban: {error}");
+        }
+    }
+
+    /// 从 `Inner` 里摘出**属于 `card_id`** 的合并专用名额（`merge-slot.lock`）。
+    ///
+    /// 只清写着这张卡的那一把：`merge_lease` 若指向别的卡，一次迟到的清理绝不能
+    /// 拆掉别人的名额（同 `release_dispatch_resources` 的归属纪律）。返回的
+    /// `Lease` 必须由调用方在 `Inner` 锁外 drop——`flock` 释放是慢操作。
+    fn take_merge_lease(inner: &mut Inner, card_id: &str) -> Option<Lease> {
+        match inner.merge_lease.as_ref() {
+            Some((held, _)) if held.0 == card_id => {
+                inner.merge_lease.take().map(|(_, lease)| lease)
+            }
+            _ => None,
         }
     }
 
@@ -660,11 +688,14 @@ impl BoardService {
     /// - **独立合并卡**(`kind == Merge`,没有实现计划):沿用 `Launch`。它的会话
     ///   只做合并,本来就没有"原会话"可回。
     ///
-    /// **顺序**是"先会话名额、后 merge.lock"（spec §6.4）。反过来会占着合并锁
+    /// **顺序**是"先名额、后 merge.lock"（spec §6.4）。反过来会占着合并锁
     /// 等额度,期间本项目所有合并都被堵住,而它们本可以排在后面等着。
+    ///
+    /// 这里拿的是**合并专用**名额（`merge-slot.lock`），不是开发池的
+    /// `slot-*.lock`：两者互相独立，所以开发名额被占满时已经 `merge_queued` 的卡
+    /// 照样能开跑（`driver_step` 也因此不再用 `budget > 0` 挡合并队列）。
     pub(super) fn promote_merge_queue(
         &self,
-        limit: u16,
         capabilities: &DriverCapabilities,
         threads: &[ThreadFacts],
     ) -> Option<DriverAction> {
@@ -738,28 +769,15 @@ impl BoardService {
                     continue;
                 }
             };
-            // a) 会话名额。拿不到就整拍不推进——名额是全机共享的,换一张卡也
-            //    一样拿不到,继续试只是白烧 CPU。
-            //
-            // 已经在跑的卡（绑定变了、或模型早写了一轮）不该再领第二份:
-            //    `reconcile_leases` 已经按活会话给它记过一份。
-            let already_leased = {
-                let inner = self.lock();
-                inner.leases.contains_key(&card.id)
-            };
-            // 名额拿不到就整拍不推进（换一张卡也一样拿不到）。
-            let lease = if already_leased {
-                None
-            } else {
-                Some(lease::acquire_in(&leases_dir, limit as usize)?)
-            };
+            // a) 合并名额。与开发池（`slot-*.lock`）分开：一张卡早先握着开发名额
+            //    也不妨碍它这次拿合并名额，反之亦然。拿不到就整拍不推进——名额只有
+            //    一把，换一张卡也一样拿不到，继续试只是白烧 CPU。
+            let lease = lease::acquire_merge_slot_in(&leases_dir)?;
             // b) 合并锁。拿不到说明别的进程刚抢到:把本次新领的名额放回,换下一张。
             let gate = match journal.acquire_gate(&card.id.0) {
                 Ok(MergeAttempt::Granted(lock)) | Ok(MergeAttempt::Reclaimed(lock)) => lock,
                 Ok(MergeAttempt::Busy { .. }) => {
-                    if let Some(lease) = lease {
-                        drop(lease);
-                    }
+                    drop(lease);
                     continue;
                 }
                 Err(error) => {
@@ -1041,7 +1059,7 @@ impl BoardService {
         action_id: &str,
         mode: MergeMode,
         gate: MergeLock,
-        lease: Option<Lease>,
+        lease: Lease,
     ) -> Option<DriverAction> {
         let journal = self.merge_journal();
         // 目标树要在写记录**之前**准备好：准备失败就不该留下任何安全记录。
@@ -1169,9 +1187,11 @@ impl BoardService {
                 Err((gate, lease))
             } else {
                 inner.merge_gate = Some(gate);
-                // 被替换的旧租约留到锁外 drop：`Lease` 的 drop 会走 `flock`
-                // 释放，持 `Inner` 做这件事正是本分支要消灭的违约。
-                let replaced = lease.and_then(|lease| inner.leases.insert(card_id.clone(), lease));
+                // 合并名额进 `merge_lease`（**不是** `leases`）：`leases` 是开发池的
+                // 账，`reconcile_leases` 按它收放。被替换的旧名额留到锁外 drop——
+                // `Lease` 的 drop 会走 `flock` 释放，持 `Inner` 做这件事正是本分支
+                // 要消灭的违约。
+                let replaced = inner.merge_lease.replace((card_id.clone(), lease));
                 let dispatched_at_tick = inner.driver_tick_seq;
                 inner.pending_actions.insert(
                     action_id.to_string(),
@@ -1592,16 +1612,20 @@ impl BoardService {
             Ok(next_state)
         })?;
         // 短锁只摘内存态：`MergeLock` / `Lease` 是 OS 锁句柄，drop 即 `flock`
-        // 释放，必须留到锁外。
-        let (gate, lease) = {
+        // 释放，必须留到锁外。合并专用名额与这张卡早先的开发名额一并归还：
+        // 只还其中一个，另一个就永远留在本进程手里。
+        let (gate, leases) = {
             let mut inner = self.lock();
             inner.merge_accepted_on_tick = None;
-            (inner.merge_gate.take(), inner.leases.remove(&id))
+            let gate = inner.merge_gate.take();
+            let dev = inner.leases.remove(&id);
+            let merge = Self::take_merge_lease(&mut inner, card_id);
+            (gate, [merge, dev])
         };
         // 记录已经清了，holder 才能清；只清写着这张卡的那条（别人的门不碰）。
         journal.clear_holder_if_card_matches(card_id);
         drop(gate);
-        drop(lease);
+        drop(leases);
         Ok(MergeRecoverOutcome {
             card_id: card_id.to_string(),
             action_id: action_id.to_string(),
@@ -1625,15 +1649,18 @@ impl BoardService {
             // 在飞（无论是不是这张卡的账）：零副作用，不碰 holder、不碰 gate。
             return Ok(MergeFinish::Waiting);
         }
-        // 短锁：只把 gate 交出来，随即放锁。
-        let gate = {
+        // 短锁：只把 gate 与合并专用名额交出来，随即放锁。
+        let (gate, lease) = {
             let mut inner = self.lock();
-            inner.merge_gate.take()
+            let gate = inner.merge_gate.take();
+            let lease = Self::take_merge_lease(&mut inner, card_id);
+            (gate, lease)
         };
         let Some(gate) = gate else {
             // 本进程没有名额。但记录的持有者可能已经死了（崩溃、或被换掉了）：
             // 那是条无从释放的残留，留着只会让 `list` 永远显示 `[merging]`、
             // 让用户以为还有人在合。`flock` 本身由内核释放，清记录是安全的。
+            drop(lease);
             journal.clear_stale_holder(card_id);
             return Ok(MergeFinish::Cleared);
         };
@@ -1641,6 +1668,7 @@ impl BoardService {
         journal.clear_holder_if_card_matches(card_id);
         // 锁外放 OS 锁：`drop` 会走 `flock` 释放，不能让 `inner` 等它。
         drop(gate);
+        drop(lease);
         Ok(MergeFinish::Released)
     }
 
@@ -1765,8 +1793,14 @@ impl BoardService {
     /// 抽出来是因为有两条入口（`alive && idle` 与「会话卸载 + 仓库干净」）必须
     /// **逐字一致**：任何一处少清一样，下一次合并就会带着别人的残留往下走。
     /// 先清记录是关键顺序——清不掉说明记录已经换了归属，绝不能继续清后面的东西。
+    ///
+    /// 合并专用名额（`merge_lease`）与这张卡早先的开发名额一并在锁外归还：合并不
+    /// 再从 `leases` 里取名额，漏清 `merge_lease` 就等于把合并通道永久堵死。
     fn release_settled_merge_gate(&self, record: &MergeAttemptRecord) {
         let journal = self.merge_journal();
+        // 交给 journal 的只有一对 `(gate, lease)`；这张卡若同时握着开发名额，
+        // 多出来的那份收进 `excess`，等 `take()` 返回（`Inner` 锁外）再 drop。
+        let mut excess: Vec<Lease> = Vec::new();
         // `release_if_matches` 内化全部放门顺序：`board.lock` 内 CAS 删记录 →
         // 仅当确实删掉自己的记录才在短 `Inner` 锁里取出 gate/lease → 仍持 gate 时
         // 按 `(card, 本进程 pid)` CAS 清 holder → 锁外 drop。CAS 未命中时什么都不碰。
@@ -1778,10 +1812,18 @@ impl BoardService {
                 let mut inner = self.lock();
                 let gate = inner.merge_gate.take();
                 inner.merge_accepted_on_tick = None;
-                let lease = inner.leases.remove(&CardId::new(record.card_id.clone()));
+                let dev = inner.leases.remove(&CardId::new(record.card_id.clone()));
+                let lease = match Self::take_merge_lease(&mut inner, &record.card_id) {
+                    Some(merge_lease) => {
+                        excess.extend(dev);
+                        Some(merge_lease)
+                    }
+                    None => dev,
+                };
                 (gate, lease)
             },
         );
+        drop(excess);
         match released {
             Ok(true) => {
                 if let Err(error) = persist::with_board(&self.state_dir, |board| {
