@@ -253,6 +253,102 @@ describe("RemoteSettings", () => {
   });
 
   /**
+   * 「断开」与「停止服务」是两件事（spec §5.3）：断开只掐本地 SSH 链路，远端常驻
+   * app-server 继续把在途任务跑完；停止服务才是真的把那个常驻进程停掉（`remote_stop_server`）。
+   * 两者必须并排且各有说明，否则用户会以为「断开」会杀掉远端任务。
+   */
+  it("stops the remote daemon through remote_stop_server", async () => {
+    const { invoke, calls } = fakeInvoke({
+      remote_enabled: true,
+      remote_list: { enabled: true, servers: [FOO] },
+      remote_status: { slots: { "build-box": { status: "connected" } } },
+    });
+    render(<RemoteSettings invoke={invoke} />);
+    const stop = await screen.findByRole("button", { name: "停止服务" });
+    // 两个动作各自把话说明白：断开只掐本地链路，停止服务才停远端常驻进程。
+    expect(screen.getByRole("button", { name: "断开" }).getAttribute("title")).toBe(
+      "仅断开本地连接，远端任务继续运行",
+    );
+    expect(stop.getAttribute("title")).toBe("停止远端常驻 app-server 进程");
+
+    fireEvent.click(stop);
+    await waitFor(() =>
+      expect(calls.some((call) => call.command === "remote_stop_server")).toBe(true),
+    );
+    expect(calls.find((call) => call.command === "remote_stop_server")?.args).toEqual({
+      serverId: "build-box",
+    });
+  });
+
+  it("offers stop-server for a configured server even when the link is down", async () => {
+    // 本地链路断了，远端常驻进程仍在跑：已配置的服务器都得能把它停掉。
+    const { invoke } = fakeInvoke({
+      remote_enabled: true,
+      remote_list: { enabled: true, servers: [FOO] },
+      remote_status: { slots: {} },
+    });
+    render(<RemoteSettings invoke={invoke} />);
+    expect(await screen.findByRole("button", { name: "停止服务" })).toBeTruthy();
+  });
+
+  it("disables the stop button while installing and while a stop is in flight", async () => {
+    const installing = fakeInvoke({
+      remote_enabled: true,
+      remote_list: { enabled: true, servers: [FOO] },
+      remote_status: { slots: { "build-box": { status: "installing" } } },
+    });
+    render(<RemoteSettings invoke={installing.invoke} />);
+    const installBtn = (await screen.findByRole("button", {
+      name: "停止服务",
+    })) as HTMLButtonElement;
+    expect(installBtn.disabled).toBe(true);
+    cleanup();
+
+    // 在途：按钮换文案并禁用，避免连点发出多条 ssh。
+    let resolveStop: (() => void) | null = null;
+    const invoke: RemoteInvoke = async <T,>(command: string) => {
+      if (command === "remote_enabled") return true as T;
+      if (command === "remote_list") return { enabled: true, servers: [FOO] } as T;
+      if (command === "remote_status")
+        return { slots: { "build-box": { status: "connected" } } } as T;
+      if (command === "remote_stop_server") {
+        await new Promise<void>((resolve) => {
+          resolveStop = resolve;
+        });
+      }
+      return null as T;
+    };
+    render(<RemoteSettings invoke={invoke} />);
+    fireEvent.click(await screen.findByRole("button", { name: "停止服务" }));
+    const stopping = (await screen.findByRole("button", {
+      name: "停止中...",
+    })) as HTMLButtonElement;
+    expect(stopping.disabled).toBe(true);
+
+    resolveStop!();
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "停止中..." })).toBeNull(),
+    );
+  });
+
+  it("surfaces a stop-server failure instead of failing silently", async () => {
+    const invoke: RemoteInvoke = async <T,>(command: string) => {
+      if (command === "remote_enabled") return true as T;
+      if (command === "remote_list") return { enabled: true, servers: [FOO] } as T;
+      if (command === "remote_status")
+        return { slots: { "build-box": { status: "connected" } } } as T;
+      if (command === "remote_stop_server") throw new Error("ssh timed out");
+      return null as T;
+    };
+    render(<RemoteSettings invoke={invoke} />);
+    fireEvent.click(await screen.findByRole("button", { name: "停止服务" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveProperty("textContent", expect.stringContaining("ssh timed out"));
+    expect(alert.textContent).toContain("停止服务失败");
+  });
+
+  /**
    * 主机指纹第一次见到时 ssh 直接失败。这不是「连接坏了」而是一次需要用户
    * 确认的信任决定，所以要给明确的按钮与说明，而不是让他自己去敲 ssh-keyscan。
    */

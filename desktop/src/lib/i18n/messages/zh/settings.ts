@@ -226,6 +226,13 @@ export const zhSettings = {
   "settings.remoteServer.cancel": "取消",
   "settings.remoteServer.connect": "连接",
   "settings.remoteServer.disconnect": "断开",
+  // 「断开」只掐本地 SSH 链路（远端常驻进程继续跑完在途任务）；「停止服务」才是
+  // 真的停掉那个远端常驻 app-server。两者必须把区别写在脸上（spec §5.3）。
+  "settings.remoteServer.disconnectHint": "仅断开本地连接，远端任务继续运行",
+  "settings.remoteServer.stopServer": "停止服务",
+  "settings.remoteServer.stoppingServer": "停止中...",
+  "settings.remoteServer.stopServerConfirmTitle": "停止远端常驻 app-server 进程",
+  "settings.remoteServer.stopServerTooltip": "停止远端常驻 app-server 进程",
   "settings.remoteServer.addFolder": "添加文件夹",
   "settings.remoteServer.configureModels": "配置模型",
   "settings.remoteServer.edit": "编辑",
@@ -234,6 +241,7 @@ export const zhSettings = {
   "settings.remoteServer.action.remove": "删除",
   "settings.remoteServer.action.connect": "连接",
   "settings.remoteServer.action.disconnect": "断开",
+  "settings.remoteServer.action.stopServer": "停止服务",
   "settings.remoteServer.action.removeWorkspace": "移除工作区",
   "settings.remoteServer.action.trust": "信任主机",
   "settings.remoteServer.action.reinstall": "重新安装",

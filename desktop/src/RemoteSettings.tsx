@@ -264,6 +264,13 @@ export function RemoteSettings({
   const [draft, setDraft] = useState<RemoteServerDraft | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  /**
+   * 正在停止远端常驻服务的服务器 id。
+   *
+   * 做成**按行的**局部态（而不是复用全局 `busy`）只为一件事：被点的那一行要自己
+   * 换成「停止中…」并禁用，否则用户看不出这次要等的是哪台机器。
+   */
+  const [stoppingId, setStoppingId] = useState<string | null>(null);
   // 路径 3 的本地文件：按服务器 id 记。只在安装失败后由用户点选填进来，
   // 所以正常情况下这个表是空的——它是兜底，不是配置项。
   const [fromPaths, setFromPaths] = useState<Record<string, string>>({});
@@ -441,6 +448,7 @@ export function RemoteSettings({
               slot={slots[server.id]}
               defaultBinaryVersion={defaultBinaryVersion}
               busy={busy}
+              stopping={stoppingId === server.id}
               fromPath={fromPaths[server.id] ?? null}
               onPickFrom={(path) => setFromPath(server.id, path)}
               onEdit={() =>
@@ -473,6 +481,19 @@ export function RemoteSettings({
               onDisconnect={() =>
                 act(t("settings.remoteServer.action.disconnect"), async () => {
                   await invoke("remote_disconnect", { serverId: server.id });
+                })
+              }
+              onStopServer={() =>
+                // 「停止服务」：宿主先做与「断开」相同的本地拆除，再执行一次 ssh 跑
+                // `app-server stop` 停掉远端常驻进程（Task 4 的 `remote_stop_server`）。
+                // 失败要冒出来——用户以为停了、远端其实还在跑是最坏的结果。
+                act(t("settings.remoteServer.action.stopServer"), async () => {
+                  setStoppingId(server.id);
+                  try {
+                    await invoke("remote_stop_server", { serverId: server.id });
+                  } finally {
+                    setStoppingId(null);
+                  }
                 })
               }
               onReinstall={() =>
@@ -531,12 +552,14 @@ function ServerRow({
   slot,
   defaultBinaryVersion,
   busy,
+  stopping,
   fromPath,
   onPickFrom,
   onEdit,
   onRemove,
   onConnect,
   onDisconnect,
+  onStopServer,
   onReinstall,
   onTrustAndRetry,
   onAddFolder,
@@ -548,12 +571,15 @@ function ServerRow({
   /** 本机 App 强绑定的默认版本：服务器没配 `binary_version` 时的目标版本。 */
   defaultBinaryVersion: string | null;
   busy: boolean;
+  /** 这台服务器的「停止远端常驻服务」是否已在途。 */
+  stopping: boolean;
   fromPath: string | null;
   onPickFrom: (path: string | null) => void;
   onEdit: () => void;
   onRemove: () => void;
   onConnect: () => void;
   onDisconnect: () => void;
+  onStopServer: () => void;
   onReinstall: () => void;
   onTrustAndRetry: () => void;
   onAddFolder: () => void;
@@ -744,6 +770,9 @@ function ServerRow({
               type="button"
               className={SETTINGS_BTN_SECONDARY}
               disabled={busy}
+              // 「断开」只掐本地 SSH 链路：把这句话挂在 tooltip 上，免得用户以为
+              // 断开会顺带杀掉远端还在跑的 turn（spec §5.3）。
+              title={t("settings.remoteServer.disconnectHint")}
               onClick={onDisconnect}
             >
               {t("settings.remoteServer.disconnect")}
@@ -758,6 +787,27 @@ function ServerRow({
               {t("settings.remoteServer.connect")}
             </button>
           )}
+          {/*
+           * 与「断开」并排的第二个动作：真的停掉远端常驻 app-server。
+           * 已配置的服务器**都**给这个入口——本地链路断了以后远端进程照样在跑，
+           * 用户恰恰是这时候最需要把它停掉（spec §5.3）。安装中不给点：那会跟
+           * 正在上行的安装抢同一份远端文件。
+           */}
+          <button
+            type="button"
+            className={SETTINGS_BTN_GHOST}
+            disabled={busy || stopping || status === "installing"}
+            title={
+              stopping
+                ? t("settings.remoteServer.stopServerConfirmTitle")
+                : t("settings.remoteServer.stopServerTooltip")
+            }
+            onClick={onStopServer}
+          >
+            {stopping
+              ? t("settings.remoteServer.stoppingServer")
+              : t("settings.remoteServer.stopServer")}
+          </button>
           <button
             type="button"
             className={SETTINGS_BTN_SECONDARY}
