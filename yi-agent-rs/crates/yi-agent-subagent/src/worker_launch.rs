@@ -333,7 +333,24 @@ pub(crate) fn spawn_worker_thread(
             let mut provider_retries = 0;
             let mut requested_delivery_commit = false;
             let mut retrying_provider = false;
+            // One-shot watchdog notice that could not be folded into a live
+            // run (no inbox, inbox full, or returned unconsumed when the turn
+            // was interrupted). Declared OUTSIDE `'run` on purpose: an outer
+            // provider retry restarts `'run`, while a direct message owns
+            // `message_prompt`, and neither may drop or overwrite a notice the
+            // watchdog will not send again. Cleared on a forwarded cancel or
+            // pause: an advisory notice must never resurrect a terminal run.
+            let mut pending_wind_down: Option<String> = None;
             'run: loop {
+                // A fresh turn (not a session-replay retry) carries any pending
+                // wind-down into its prompt so the model always sees it. A
+                // forwarded cancel or pause cleared the slot, so a terminal
+                // run can never be resurrected by an advisory notice.
+                if !retrying_provider
+                    && let Some(notice) = pending_wind_down.take()
+                {
+                    prompt = merge_wind_down_prompt(&prompt, &notice);
+                }
                 let stream = match if retrying_provider {
                     agent.retry_current_session().await
                 } else {
@@ -404,28 +421,31 @@ pub(crate) fn spawn_worker_thread(
                                     // is exactly the work the notice asks the agent to
                                     // finish. Interjecting lets the running turn fold it
                                     // in at its next model step; anything that cannot be
-                                    // interjected now is kept for the next turn's prompt
-                                    // so the notice is never dropped.
-                                    // A run that is already being cancelled or
-                                    // paused is terminal: the notice is
-                                    // advisory and must not resurrect it.
-                                    if let Err(kept) =
-                                        interject_wind_down(inbox.as_ref(), &message)
-                                        && !cancellation_forwarded
-                                        && !pause_forwarded
-                                    {
-                                        message_prompt = Some(kept);
-                                    }
+                                    // interjected now goes to `pending_wind_down`, never
+                                    // `message_prompt`: a direct message owns that slot,
+                                    // and an outer provider retry resets it. A run that
+                                    // is already being cancelled or paused is terminal,
+                                    // so the notice is dropped instead of kept.
+                                    keep_wind_down_unless_terminal(
+                                        &mut pending_wind_down,
+                                        interject_wind_down(inbox.as_ref(), &message).err(),
+                                        cancellation_forwarded,
+                                        pause_forwarded,
+                                    );
                                 }
                             }
                         },
                         _ = cancellation.cancelled(), if !cancellation_forwarded => {
                             agent_cancellation.cancel();
                             cancellation_forwarded = true;
+                            // A cancelled run is terminal: an advisory notice
+                            // must not restart it.
+                            pending_wind_down = None;
                         },
                         _ = pause.requested(), if !pause_forwarded => {
                             agent_cancellation.cancel();
                             pause_forwarded = true;
+                            pending_wind_down = None;
                         },
                         // Armed only while a tool is outstanding: a long
                         // healthy call must refresh the idle clock, but
@@ -499,6 +519,15 @@ pub(crate) fn spawn_worker_thread(
                                 if pause_forwarded {
                                     end_trace(&mut aggregator, "paused");
                                     reporter.report_paused();
+                                    break 'run;
+                                }
+                                // A cancellation we forwarded (worker stop or
+                                // hard watchdog timeout) is terminal: never
+                                // take `message_prompt` or a pending wind-down
+                                // into another run after it.
+                                if cancellation_forwarded {
+                                    end_trace(&mut aggregator, "cancelled");
+                                    reporter.report_cancelled();
                                     break 'run;
                                 }
                                 if matches!(
@@ -585,6 +614,11 @@ pub(crate) fn spawn_worker_thread(
                                     reporter.report_paused();
                                     break 'run;
                                 }
+                                if cancellation_forwarded {
+                                    end_trace(&mut aggregator, "cancelled");
+                                    reporter.report_cancelled();
+                                    break 'run;
+                                }
                                 if let Some(next_prompt) = message_prompt.take() {
                                     prompt = next_prompt;
                                     retrying_provider = false;
@@ -650,19 +684,23 @@ pub(crate) fn spawn_worker_thread(
                             Some(AgentEvent::InterjectionsReturned { items }) => {
                                 // The run ended before it could fold the
                                 // interjection into the transcript. A
-                                // wind-down must not be dropped with it: carry
-                                // it into the next turn's prompt. A forwarded
-                                // cancel or pause is terminal for this run, so
-                                // it must NOT be resurrected by a notice.
-                                if !cancellation_forwarded
-                                    && !pause_forwarded
-                                    && message_prompt.is_none()
-                                    && let Some(item) = items
-                                        .into_iter()
-                                        .find(|item| item.tag.as_deref() == Some(WIND_DOWN_TAG))
-                                {
-                                    message_prompt = Some(item.text);
-                                }
+                                // wind-down must not be dropped with it: move
+                                // it to `pending_wind_down` (never
+                                // `message_prompt`, which a direct message may
+                                // already own) so the next fresh prompt carries
+                                // it. A forwarded cancel or pause is terminal
+                                // for this run, so the notice must NOT
+                                // resurrect it.
+                                let returned = items
+                                    .into_iter()
+                                    .find(|item| item.tag.as_deref() == Some(WIND_DOWN_TAG))
+                                    .map(|item| item.text);
+                                keep_wind_down_unless_terminal(
+                                    &mut pending_wind_down,
+                                    returned,
+                                    cancellation_forwarded,
+                                    pause_forwarded,
+                                );
                             }
                             Some(_) => {}
                         }
@@ -708,6 +746,39 @@ fn interject_wind_down(
         .interject(message.to_string(), Some(WIND_DOWN_TAG.to_string()))
         .map(|_| ())
         .map_err(|_| message.to_string())
+}
+
+/// Keeps a wind-down notice for the next fresh prompt unless this run is
+/// already terminal.
+///
+/// `notice` is `Some` when a notice could not be handed to the live run (no
+/// inbox, full inbox, or returned unconsumed by the agent loop) and `None` when
+/// the running turn already accepted it. A forwarded cancellation or pause is
+/// terminal: any pending notice is dropped so an advisory message can never
+/// start another run after a stop or a hard watchdog timeout.
+fn keep_wind_down_unless_terminal(
+    pending: &mut Option<String>,
+    notice: Option<String>,
+    cancellation_forwarded: bool,
+    pause_forwarded: bool,
+) {
+    if cancellation_forwarded || pause_forwarded {
+        *pending = None;
+        return;
+    }
+    if let Some(notice) = notice {
+        *pending = Some(notice);
+    }
+}
+
+/// Merges a pending wind-down notice into a fresh turn's prompt. The notice is
+/// appended (never replaces the prompt) so the turn keeps its objective and
+/// still sees the advisory instruction.
+fn merge_wind_down_prompt(prompt: &str, notice: &str) -> String {
+    if prompt.trim().is_empty() {
+        return notice.to_string();
+    }
+    format!("{prompt}\n\n{notice}")
 }
 
 #[cfg(test)]
@@ -914,6 +985,104 @@ mod tests {
         assert_eq!(drained.len(), 1);
         assert_eq!(drained[0].text, "wrap up now");
         assert_eq!(drained[0].tag.as_deref(), Some(WIND_DOWN_TAG));
+    }
+
+    /// A pending notice (one that could not be interjected) survives into the
+    /// next fresh prompt with the objective intact, and a forwarded cancel or
+    /// pause drops it so a terminal run is never resurrected by the advisory
+    /// notice.
+    #[test]
+    fn pending_wind_down_reaches_the_next_turn_and_never_resurrects_terminal_runs() {
+        let notice = "WIND_DOWN_MARKER: wrap up now";
+
+        let mut pending = None;
+        keep_wind_down_unless_terminal(&mut pending, Some(notice.to_string()), false, false);
+        assert_eq!(pending.as_deref(), Some(notice));
+        let kept = pending
+            .take()
+            .expect("a live turn keeps the pending notice");
+        let merged = merge_wind_down_prompt("do the thing", &kept);
+        assert_eq!(merged, format!("do the thing\n\n{notice}"));
+        assert_eq!(
+            merge_wind_down_prompt("   ", notice),
+            notice,
+            "an empty prompt is the notice itself"
+        );
+
+        // An interjection the running turn already accepted leaves the pending
+        // slot untouched.
+        let mut pending = None;
+        keep_wind_down_unless_terminal(&mut pending, None, false, false);
+        assert!(pending.is_none());
+
+        // A forwarded cancellation is terminal: the notice is dropped.
+        let mut pending = Some("older notice".to_string());
+        keep_wind_down_unless_terminal(&mut pending, Some(notice.to_string()), true, false);
+        assert!(
+            pending.is_none(),
+            "a cancelled run must never be restarted by a wind-down"
+        );
+
+        // A forwarded pause is terminal too.
+        let mut pending = Some("older notice".to_string());
+        keep_wind_down_unless_terminal(&mut pending, Some(notice.to_string()), false, true);
+        assert!(
+            pending.is_none(),
+            "a paused run must never be restarted by a wind-down"
+        );
+    }
+
+    /// A wind-down interjected into a live turn that a `DirectMessage`
+    /// interrupts is returned by the agent loop (`InterjectionsReturned`) and
+    /// must still reach the next turn's prompt: the one-shot watchdog notice is
+    /// never dropped because the direct message owned `message_prompt`.
+    #[tokio::test]
+    async fn wind_down_returned_by_an_interrupted_turn_reaches_the_next_turn_prompt() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(GatedProvider::default());
+        let factory = DaemonAgentWorkerFactory::new(
+            provider.clone(),
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            directory.path().join("runtime.sock"),
+        );
+        let request = request()
+            .with_workspace(workspace())
+            .with_workspace_mode(ChildWriteMode::ReadOnly);
+        let handle = factory.start(request).await.unwrap();
+
+        crate::tests::wait_until(
+            || provider.requests.lock().unwrap().len() == 1,
+            "the worker to enter its first provider call",
+        )
+        .await;
+
+        // Both items queue in the worker mailbox in order: the wind-down is
+        // interjected into the live inbox, then the direct message interrupts
+        // the turn before that inbox is ever drained into the transcript.
+        handle
+            .deliver_wind_down(90, "WIND_DOWN_MARKER: wrap up now".into())
+            .unwrap();
+        handle.deliver_message("DIRECT_MARKER: change of plan");
+
+        crate::tests::wait_until(
+            || provider.requests.lock().unwrap().len() == 2,
+            "the interrupted turn to resume with the direct message",
+        )
+        .await;
+
+        let requests = provider.requests.lock().unwrap();
+        let second_prompt = prompt_texts(&requests[1]).join("\n");
+        assert!(
+            second_prompt.contains("DIRECT_MARKER"),
+            "the direct message must still drive the next turn: {second_prompt}"
+        );
+        assert!(
+            second_prompt.contains("WIND_DOWN_MARKER"),
+            "the returned wind-down must not be dropped when a direct message owns the prompt slot: {second_prompt}"
+        );
+        drop(requests);
+        handle.cancel();
     }
 
     #[test]

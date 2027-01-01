@@ -6254,6 +6254,10 @@ async fn evaluate_watchdogs_sends_a_wind_down_once_inside_the_window() {
                 message.contains("Wrap up") && message.contains("40s"),
                 "the notice must say how long is left and what to do: {message}"
             );
+            assert!(
+                !message.contains("  "),
+                "the notice must be single-spaced: {message:?}"
+            );
         }
         other => panic!("expected a wind-down, got {other:?}"),
     }

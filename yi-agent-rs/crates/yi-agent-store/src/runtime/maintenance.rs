@@ -197,7 +197,7 @@ impl RuntimeCoordinator {
         let minutes = remaining_secs / 60;
         let seconds = remaining_secs % 60;
         let notice = format!(
-            "Watchdog wind-down: about {minutes}m {seconds}s of wall-clock time remain for this task.              Wrap up now: finish the current step, commit any verified coding work, and return a              concise status summary. If the wall-clock limit is reached the task is terminated."
+            "Watchdog wind-down: about {minutes}m {seconds}s of wall-clock time remain for this task. Wrap up now: finish the current step, commit any verified coding work, and return a concise status summary. If the wall-clock limit is reached the task is terminated."
         );
         let supervisor = match self.supervisor(&watchdog.session_id) {
             Ok(supervisor) => supervisor,
