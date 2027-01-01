@@ -23,9 +23,6 @@ pub const REMOTE_SSH_FLAG: &str = "remote_ssh";
 /// 长跑持久模式（`/persistent`）的总开关。dev-only，默认关闭。
 pub const PERSISTENT_MODE_FLAG: &str = "persistent_mode";
 
-/// app-server 意外关闭重启后自动续跑运行中会话的总开关。dev-only，默认关闭。
-pub const AUTO_RESUME_ON_RESTART_FLAG: &str = "auto_resume_on_restart";
-
 /// ChatGPT 订阅 OAuth 登录与推理的总开关。dev-only，默认关闭。
 pub const CHATGPT_SUBSCRIPTION_OAUTH_FLAG: &str = "chatgpt_subscription_oauth";
 
@@ -47,13 +44,6 @@ pub const REGISTRY: &[FlagDef] = &[
     FlagDef {
         name: PERSISTENT_MODE_FLAG,
         summary: "长跑持久模式：允许在主会话中通过 /persistent 临时开启滚动时间预算与 sleep 工具",
-        owner: "yichen",
-        expires_on: "2027-06-30",
-        default: false,
-    },
-    FlagDef {
-        name: AUTO_RESUME_ON_RESTART_FLAG,
-        summary: "重启自动续跑：app-server 意外关闭并重启时，自动恢复并续跑关闭前仍在运行的普通、组长与看板会话（不含等待审批中的会话）",
         owner: "yichen",
         expires_on: "2027-06-30",
         default: false,
@@ -98,7 +88,11 @@ mod tests {
     #[test]
     fn graduated_flags_are_not_re_registered() {
         // (毕业的 flag 名, 为什么不能再登记)
-        let graduated: [(&str, &str); 8] = [
+        let graduated: [(&str, &str); 9] = [
+            (
+                "auto_resume_on_restart",
+                "graduated on 2027-01-02 to a default feature (always on in release and dev)",
+            ),
             (
                 "collapsible_turn_process",
                 "graduated on 2026-12-30 to a default feature (always on in desktop main chat in release and dev)",
@@ -149,7 +143,6 @@ mod tests {
             ("lead_agent", LEAD_AGENT_FLAG),
             ("remote_ssh", REMOTE_SSH_FLAG),
             ("persistent_mode", PERSISTENT_MODE_FLAG),
-            ("auto_resume_on_restart", AUTO_RESUME_ON_RESTART_FLAG),
             (
                 "chatgpt_subscription_oauth",
                 CHATGPT_SUBSCRIPTION_OAUTH_FLAG,
@@ -233,13 +226,5 @@ mod tests {
                 def.name
             );
         }
-    }
-
-    #[test]
-    fn auto_resume_on_restart_flag_is_registered_and_default_off() {
-        let def = find(AUTO_RESUME_ON_RESTART_FLAG)
-            .expect("auto_resume_on_restart flag must be registered");
-        assert!(!def.default, "auto_resume_on_restart must default to false");
-        assert_eq!(def.owner, "yichen");
     }
 }
