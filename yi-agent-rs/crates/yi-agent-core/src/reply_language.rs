@@ -512,8 +512,11 @@ fn strip_long_quotes(line: &str, out: &mut String) {
                 rest = &rest[span_end..];
             }
             // Unpaired opener: keep it as literal text and move past it.
+            // Only the opener itself is emitted — the prefix up to `open_idx`
+            // was already copied above, so copying from `..inner_start` here
+            // would duplicate it.
             None => {
-                out.push_str(&rest[..inner_start]);
+                out.push_str(&rest[open_idx..inner_start]);
                 rest = &rest[inner_start..];
             }
         }
@@ -766,50 +769,52 @@ fn detect_english_explicit(window: &ScanWindow, words: &[Word<'_>], best: &mut B
         // action verb when one leads the phrasing, otherwise the token that
         // turned the mention into a directive.
         let mut anchor = idx;
-        let mut decided = standalone;
-        if !decided {
-            match prev {
-                Some("in" | "using") => {
-                    let short_clause = weak_ok
-                        && clause_word_count(
-                            window,
-                            words,
-                            words[idx - 1].offset,
-                            words[after - 1].offset + words[after - 1].text.len(),
-                        ) <= 4;
-                    if let Some(verb_idx) = action_verb_before_in(window, words, idx - 1) {
-                        anchor = verb_idx;
-                        decided = true;
-                    } else if short_clause {
-                        anchor = idx - 1;
-                        decided = true;
-                    }
-                }
-                Some("into" | "to") => {
-                    let switches_language =
-                        prev == Some("to") && idx >= 2 && words[idx - 2].text == "switch";
-                    if switches_language {
-                        anchor = idx - 1;
-                        decided = true;
-                    } else if let Some(verb_idx) = translate_verb_before(window, words, idx - 1) {
-                        anchor = verb_idx;
-                        decided = true;
-                    }
-                }
-                Some("use") => {
-                    if use_follow_ok(window, words, after) {
-                        anchor = idx - 1;
-                        decided = true;
-                    }
-                }
-                // `speak <Lang>` takes the language directly.
-                Some("speak") => {
+        let mut arm_decided = false;
+        match prev {
+            Some("in" | "using") => {
+                let short_clause = weak_ok
+                    && clause_word_count(
+                        window,
+                        words,
+                        words[idx - 1].offset,
+                        words[after - 1].offset + words[after - 1].text.len(),
+                    ) <= 4;
+                if let Some(verb_idx) = action_verb_before_in(window, words, idx - 1) {
+                    anchor = verb_idx;
+                    arm_decided = true;
+                } else if short_clause {
                     anchor = idx - 1;
-                    decided = true;
+                    arm_decided = true;
                 }
-                _ => {}
             }
+            Some("into" | "to") => {
+                let switches_language =
+                    prev == Some("to") && idx >= 2 && words[idx - 2].text == "switch";
+                if switches_language {
+                    anchor = idx - 1;
+                    arm_decided = true;
+                } else if let Some(verb_idx) = translate_verb_before(window, words, idx - 1) {
+                    anchor = verb_idx;
+                    arm_decided = true;
+                }
+            }
+            Some("use") => {
+                if use_follow_ok(window, words, after) {
+                    anchor = idx - 1;
+                    arm_decided = true;
+                }
+            }
+            // `speak <Lang>` takes the language directly.
+            Some("speak") => {
+                anchor = idx - 1;
+                arm_decided = true;
+            }
+            _ => {}
         }
+        // Standalone `<Lang> please` / `<Lang> only` is a directive on its own,
+        // but a governing verb found above still sets the negation anchor, so
+        // `Never reply to me in Chinese please` stays negated.
+        let decided = standalone || arm_decided;
         if decided && !english_negated_before(&window.text, words, words[anchor].offset) {
             best.offer(words[idx].offset, lang);
         }
@@ -821,7 +826,7 @@ fn detect_english_explicit(window: &ScanWindow, words: &[Word<'_>], best: &mut B
 /// a sentence break (Spec v1 §5.2 A rule 1, v2 §2.2 B). Returns the byte index
 /// of the action verb so the negation guard can inspect what precedes it.
 fn action_verb_before_in(window: &ScanWindow, words: &[Word<'_>], sep_idx: usize) -> Option<usize> {
-    for back in 1..=MAX_FILLERS + 2 {
+    for back in 1..=MAX_FILLERS + 1 {
         let idx = sep_idx.checked_sub(back)?;
         if sentence_break_between(&window.text, words[idx].offset, words[sep_idx].offset) {
             return None;
@@ -1230,8 +1235,13 @@ fn offer_zh_strong(text: &str, idx: usize, lead: &str, best: &mut BestMatch) -> 
     let (lang, alias_len) = zh_alias_at(text, alias_at)?;
     let alias_end = alias_at + alias_len;
     let rest = &text[alias_end..];
-    if !ZH_NON_REPLY_NOUNS.iter().any(|noun| rest.starts_with(noun)) {
-        offer_zh(text, alias_at, lang, best);
+    // A 2-3 char lead (`翻译成`, `使用`) eats most of the 4-char negation
+    // window, so a negation in front of the lead is checked at the lead start
+    // too (`不要翻译成英文`); checking `alias_at` as well keeps `不用<Lang>`
+    // (where `用` is the lead itself) negated.
+    let negated = zh_negated_before(text, idx) || zh_negated_before(text, alias_at);
+    if !negated && !ZH_NON_REPLY_NOUNS.iter().any(|noun| rest.starts_with(noun)) {
+        best.offer(alias_at, lang);
     }
     Some(alias_end)
 }
@@ -2286,6 +2296,63 @@ mod tests {
             failures.push(format!("lookback bound: {got:?}"));
         }
 
+        assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
+    }
+
+    /// Pins the four fix-round-1 regressions: unpaired-quote prefix
+    /// duplication, negations ahead of multi-char Chinese leads, the exact
+    /// 4-filler limit, and `<Lang> please` bypassing verb-anchored negation.
+    #[test]
+    fn reply_language_v2_fix_round_1_regressions() {
+        let cases: &[(&str, Option<ReplyLanguage>)] = &[
+            // 1. An unpaired quote opener must not duplicate the text before
+            // it: the duplicated `报错` would lift the Han count to 4 and flip
+            // this English sentence to Chinese.
+            (
+                "报错 \"the gateway keeps timing out while connecting to upstream and retrying",
+                Some(ReplyLanguage::English),
+            ),
+            // 2. Negations ahead of 2-3 char strong leads (the lead itself eats
+            // most of the 4-char negation window).
+            ("不要翻译成英文", Some(ReplyLanguage::Chinese)),
+            ("禁止翻译成英文", Some(ReplyLanguage::Chinese)),
+            ("不要再使用英文", Some(ReplyLanguage::Chinese)),
+            // 3. Exactly four fillers still qualify; five do not.
+            (
+                "reply please to me back in Chinese",
+                Some(ReplyLanguage::Chinese),
+            ),
+            (
+                "reply please to me back all in Chinese",
+                Some(ReplyLanguage::English),
+            ),
+            // 4. `please`/`only` must not bypass the verb-anchored negation.
+            (
+                "Never reply to me in Chinese please",
+                Some(ReplyLanguage::English),
+            ),
+            (
+                "Don't reply in Chinese please",
+                Some(ReplyLanguage::English),
+            ),
+            // Positive controls for the same shapes.
+            (
+                "Never reply to me in Chinese, reply in Japanese please",
+                Some(ReplyLanguage::Japanese),
+            ),
+            (
+                "reply to me back in Chinese please",
+                Some(ReplyLanguage::Chinese),
+            ),
+            ("禁止翻译成英文，请用中文回答", Some(ReplyLanguage::Chinese)),
+        ];
+        let mut failures = Vec::new();
+        for (input, expected) in cases {
+            let got = detect_reply_language(input);
+            if got != *expected {
+                failures.push(format!("{input:?}: expected {expected:?}, got {got:?}"));
+            }
+        }
         assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
     }
 }
