@@ -15,6 +15,10 @@ DEFAULT_CHECKS=(
   tauri-sidecar-dest-check
   audit-deps-check
   affected-check
+  ci-merge-check
+  fmt-check-test
+  npm-ci-stamp-check
+  run-ci-check
 )
 
 checks=()

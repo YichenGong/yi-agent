@@ -17,7 +17,11 @@ fmt:
 
 # 检查格式但不修改
 fmt-check:
-    cargo fmt --all -- --check
+    bash scripts/fmt-check-parallel.sh
+
+# fmt-check-parallel.sh 的判据自测（假 cargo metadata + 假 rustfmt 驱动，不编译、秒级）。
+fmt-check-test:
+    bash scripts/test_fmt_check_parallel.sh
 
 # 跑 clippy（警告当错误）
 lint:
@@ -275,14 +279,33 @@ ci-fast-check:
 ci-fast since="":
     bash scripts/ci-fast.sh "{{since}}"
 
-# 合并前/合并后/远端 CI 统一入口（已去重 build/bindings/eval-baseline，并并行化只读脚本）。
-ci: fmt-check lint test build bindings-diff-check fast-checks dep-gates
-    @echo "CI passed"
-    bash scripts/auto-reclaim-main.sh
+# 合并前/合并后/远端 CI 统一入口。编排逻辑在 scripts/run-ci.sh：
+# 先 fmt-check 快速失败，再把只读的 fast-checks 与 Cargo 的
+# lint -> test -> bindings-diff-check 重叠执行，全绿后才跑 dep-gates，
+# 最后打印 CI passed（auto-reclaim 可用 YI_SKIP_AUTO_RECLAIM=1 跳过）。
+ci:
+    bash scripts/run-ci.sh
+
+# run-ci.sh 的编排判据自测（假 just 驱动，不跑真实门禁、秒级）。
+run-ci-check:
+    bash scripts/test_run_ci.sh
 
 # 无条件强制跑完整门禁（含 msrv-check 与 audit），供发版前或手动全检使用。
 ci-full:
     YI_FORCE_DEP_GATES=1 just ci
+
+# 路径感知合并门禁（在 main 的合并树上跑）：文档/桌面/看板改动只跑对应轻量门禁。
+# 用法：just ci-merge <合并前提交>，例如 just ci-merge "$(git merge-base main HEAD)"
+# 编排在 scripts/ci-merge.sh：按 diff 路径路由（文档 / 桌面 web / 桌面 Tauri / 看板 UI），
+# 叠加跨边界覆盖（protocol.rs 与生成物必带 desktop-check）。无法识别的路径、空 diff
+# 与非法入参一律保守回落到完整 just ci；加 --dry-run 只打印 PLAN 不执行。
+ci-merge pre_merge_rev *flags:
+    bash scripts/ci-merge.sh "{{pre_merge_rev}}" {{flags}}
+
+# ci-merge.sh 路由判据自测（假 just + FAKE_DIFF 驱动，不跑真实门禁、秒级）。
+# 进 fast-checks：判据写宽会放过真回归、写窄会拖慢每次合并，两种都不报错，只能靠断言发现。
+ci-merge-check:
+    bash scripts/test_ci_merge.sh
 
 # Magpie agent 插件检查（需 Node）。刻意不进 `ci`：GitLab MR 的 `rust:latest`
 # 镜像没有 Node，塞进去会把整条流水线拖垮；由 `.github/workflows/magpie-agent-yi-agent.yml`
@@ -298,7 +321,7 @@ magpie-agent-yi-agent-check:
 # 是发布步骤。用 `npx vitest run` 而不是 `npm test`：避免以后 test 脚本被改成
 # watch 模式后门禁挂死。用 `npm ci` 而不是 `npm install`：严格按 lock 安装且不改它。
 desktop-check:
-    cd ../desktop && npm ci
+    bash scripts/npm-ci-if-needed.sh ../desktop
     cd ../desktop && npx tsc --noEmit
     cd ../desktop && npx vitest run
 
@@ -331,9 +354,9 @@ kanban-workspace-check:
 #
 # `sdk/` 与 `ui/` 随看板资产在 `kanban/{sdk,ui}`，与三个 crate 同属内建看板。
 kanban-ui-check:
-    cd kanban/sdk && npm ci
+    bash scripts/npm-ci-if-needed.sh kanban/sdk
     cd kanban/sdk && npm run build
-    cd kanban/ui && npm ci
+    bash scripts/npm-ci-if-needed.sh kanban/ui
     cd kanban/ui && npx tsc --noEmit
     cd kanban/ui && npx vitest run
 
@@ -714,3 +737,6 @@ reclaim-check:
 # 写窄会静默少测——两种都不报错，只能靠断言发现。
 affected-check:
     bash scripts/test_test_tiers.sh
+
+npm-ci-stamp-check:
+    bash scripts/test_npm_ci_if_needed.sh

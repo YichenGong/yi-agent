@@ -24,10 +24,10 @@
 ## Commit 与 CI 规范
 
 - Commit message 用 conventional commits（首行 <= 72 字符），**不要**写 `Co-Authored-By: Claude ...`。
-- 分支内 / 任务提交前（在 `yi-agent-rs/` 下）跑 `cargo fmt --all` 和 `just ci-fast` 全绿（增量 fmt + 定向 clippy + `test-affected` + `secret-check`）。
-- 合并到 `main` 前（worktree 内的最终验证）与合并到 `main` 后各跑一次 `just ci` 全绿（唯一 CI 入口，清单以 `yi-agent-rs/justfile` 的 `ci:` 行为准；`msrv-check` 与 `audit` 在 `Cargo.toml`/`Cargo.lock` 有改动时自动触发，远端 CI 无条件执行，要一次强制跑全部门禁用 `just ci-full`）。
+- **开发轮（worktree 内提交前）**：在 `yi-agent-rs/` 下跑 `cargo fmt --all` 和 `just ci-fast` 全绿（增量 fmt + 定向 clippy + `test-affected` + `secret-check`）；若改动了桌面前端 / Tauri Rust / 看板 UI，同步跑对应的局部检查（`just desktop-check` / `just desktop-rust-check` / `just kanban-ui-check`）。**不再要求**在合并锁外预先空跑全量 `just ci`。
+- **合并轮（`main` 合并树上）**：合并前记录 `PRE_MERGE=$(git rev-parse HEAD)`，执行 `git merge --no-ff <branch>` 后，统一在 `yi-agent-rs/` 下执行 `just ci-merge "$PRE_MERGE"` 作为唯一权威门禁（按 diff 路径自动路由文档/前端/Tauri/看板 UI/全量 `just ci`，跨界改动自动叠加；若失败且无法安全修复则 `git reset --hard "$PRE_MERGE"` 回滚）。远端 CI 与手动全量仍以 `just ci` 为入口（`msrv-check` 与 `audit` 在 `Cargo.toml`/`Cargo.lock` 有改动时自动触发，远端无条件执行，强制全部门禁用 `just ci-full`）。
 - 改动依赖后同步更新 `rust-version`（取非可选依赖图中的最高值，`msrv-check` 会用该工具链实编）。
-- **纯文档改动**（仅 `docs/`、`CLAUDE.md`、`README.md` 等）免跑 `just ci` / 单测，但仍走 worktree + `git merge --no-ff`。
+- **纯文档改动**（仅 `docs/`、`CLAUDE.md`、`README.md` 等）仍走 worktree + `git merge --no-ff`，合并轮执行 `just ci-merge "$PRE_MERGE"` 会自动路由至文档类轻门禁（`model-setup-docs-check` + `secret-check`），免跑全量 Rust 编译与单测。
 
 ## 测试与构建速查
 
@@ -40,6 +40,7 @@
 | 真实 LLM（live） | `just test-live [suite]`（无 key 时 `SKIPPED`） |
 | 单个测试 | `cargo nextest run --all-features -p <crate> -E 'test(<name>)'` |
 | 分支内快速门禁 | `just ci-fast`（增量 fmt + 定向 clippy + `test-affected` + `secret-check`） |
+| 合并权威门禁（路径感知） | `just ci-merge <pre-merge-rev>`（合并后在 `main` 上执行，自动路由并叠加跨界检查） |
 | 完整本地 CI（强制所有门禁） | `just ci-full`（`YI_FORCE_DEP_GATES=1 just ci`，含 `msrv-check` + `audit`） |
 
 - 避免直接跑 `cargo test --workspace`（易 OOM/级联）；优先按 crate 或用上表 `just` 入口。
