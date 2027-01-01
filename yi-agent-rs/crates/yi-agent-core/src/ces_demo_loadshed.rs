@@ -210,9 +210,9 @@ fn compact_tool_input(name: &str, input: &Value) -> Option<Value> {
     Some(Value::Object(compact))
 }
 
-/// Levels 2 and 3: keep the leading task prompt, one bridge note, and the last
-/// `keep_tail` messages, aligned so the tail never starts on an orphaned
-/// `Role::Tool` result.
+/// Levels 2 and 3: keep the leading task prompt, one bridge note (only when
+/// messages were actually omitted), and the last `keep_tail` messages, aligned
+/// so the tail never starts on an orphaned `Role::Tool` result.
 fn prune_history(messages: &[Message], keep_tail: usize, shed_tail_payloads: bool) -> Vec<Message> {
     if messages.is_empty() {
         return Vec::new();
@@ -229,30 +229,36 @@ fn prune_history(messages: &[Message], keep_tail: usize, shed_tail_payloads: boo
     while tail_start < messages.len() && messages[tail_start].role == Role::Tool {
         tail_start += 1;
     }
-    // The whole history already fits in the tail: hand it back untouched so a
-    // short transcript is never rewritten.
-    if tail_start == head_len {
+    // The whole history already fits in the tail: hand it back untouched unless
+    // tail payload shedding was requested (level 3+), which still rewrites the
+    // non-final tail payloads below so a short heavy transcript sheds bytes.
+    if tail_start == head_len && !shed_tail_payloads {
         return messages.to_vec();
     }
     let tail = &messages[tail_start..];
     let mut output = Vec::with_capacity(head_len + 2 + tail.len());
     output.extend(messages[..head_len].iter().cloned());
-    // Bridge note as its own message. The role is chosen to avoid stacking two
-    // `Role::Assistant` messages (providers read `Role::Tool` as a user-role
-    // message, so a tail opening on an assistant turn needs a user notice) and
-    // to never leave the request ending on an assistant message:
+    // Bridge note as its own message, only when something was actually omitted
+    // between the preserved head and the kept tail (`tail_start > head_len`): a
+    // history that already fits in the tail needs no notice. The role is chosen
+    // to avoid stacking two `Role::Assistant` messages (providers read
+    // `Role::Tool` as a user-role message, so a tail opening on an assistant
+    // turn needs a user notice) and to never leave the request ending on an
+    // assistant message:
     // - tail opens on `Role::User` -> assistant notice (head, notice, tail
     //   alternates cleanly);
     // - tail opens on `Role::Assistant`, or the tail is empty -> user notice
     //   (the same shape the agent loop already uses for ephemeral nudges
     //   appended after a tool result).
-    let bridge = match tail.first().map(|message| message.role) {
-        Some(Role::User) => {
-            Message::assistant(vec![ContentBlock::Text(RECOVERY_BRIDGE_NOTE.to_string())])
-        }
-        _ => Message::user(RECOVERY_BRIDGE_NOTE),
-    };
-    output.push(bridge);
+    if tail_start > head_len {
+        let bridge = match tail.first().map(|message| message.role) {
+            Some(Role::User) => {
+                Message::assistant(vec![ContentBlock::Text(RECOVERY_BRIDGE_NOTE.to_string())])
+            }
+            _ => Message::user(RECOVERY_BRIDGE_NOTE),
+        };
+        output.push(bridge);
+    }
     let last_index = tail.len().saturating_sub(1);
     for (index, message) in tail.iter().enumerate() {
         if shed_tail_payloads && index < last_index {
@@ -340,13 +346,6 @@ mod tests {
             });
         }
         messages
-    }
-
-    fn serialized_bytes(messages: &[Message]) -> usize {
-        messages
-            .iter()
-            .map(|message| serde_json::to_string(message).map(|s| s.len()).unwrap_or(0))
-            .sum()
     }
 
     fn tool_result_texts(message: &Message) -> Vec<&str> {
@@ -535,7 +534,7 @@ mod tests {
     #[test]
     fn level_1_truncation_is_utf8_char_boundary_safe() {
         let mut messages = vec![Message::user("用中文写一个 3D 游戏")];
-        // 900 multi-byte chars: a byte-slicing implementation would panic on a
+        // 840 multi-byte chars: a byte-slicing implementation would panic on a
         // `head(200)` / `tail(100)` cut that lands inside a codepoint.
         let chinese = "中文测试内容🚀".repeat(120);
         messages.push(tool_use_message(
@@ -732,6 +731,179 @@ mod tests {
             17,
             "the aligned boundary must skip the Role::Tool message at index 16"
         );
+
+        // Level 2 keeps its tail verbatim: the level-1 payload shedding only
+        // kicks in at level 3 and above.
+        assert!(
+            level_2
+                .iter()
+                .flat_map(|message| message.content.iter())
+                .all(|block| !matches!(
+                    block,
+                    ContentBlock::ToolUse { input, .. } if input.get("_omitted").is_some()
+                )),
+            "level 2 must not rewrite tail payloads: {level_2:?}"
+        );
+
+        // Level 3 sheds the payloads of the non-final tail messages: its tail
+        // is `[call-9 ToolUse, call-9 ToolResult, final user]`, so the tool pair
+        // must come back compacted/truncated while the final message stays
+        // verbatim.
+        assert_eq!(
+            level_3.last(),
+            original.last(),
+            "level 3 must keep the final tail message verbatim"
+        );
+        assert!(
+            level_3
+                .iter()
+                .flat_map(|message| message.content.iter())
+                .any(|block| matches!(
+                    block,
+                    ContentBlock::ToolUse { id, input, .. }
+                        if id == "call-9"
+                            && input.get("_omitted").and_then(|value| value.as_str())
+                                == Some("large tool input omitted for inference recovery")
+                            && input.get("content").is_none()
+                )),
+            "level 3 must compact the non-final tail ToolUse: {level_3:?}"
+        );
+        let truncated_tail_results: Vec<&str> = level_3
+            .iter()
+            .flat_map(|message| tool_result_texts(message))
+            .collect();
+        assert_eq!(
+            truncated_tail_results.len(),
+            1,
+            "level 3 must keep exactly one tail ToolResult: {level_3:?}"
+        );
+        assert!(
+            truncated_tail_results[0].contains("[... truncated for inference recovery ...]"),
+            "level 3 must truncate the non-final tail ToolResult: {truncated_tail_results:?}"
+        );
+        assert!(
+            truncated_tail_results[0].contains("wrote src/chunk9.js"),
+            "the truncated ToolResult must keep its head: {truncated_tail_results:?}"
+        );
+    }
+
+    #[test]
+    fn level_3_sheds_short_heavy_history_without_dropping_or_bridging() {
+        // Short histories (well under every keep_tail window) are the shape
+        // where the level-3 early return used to hand the heavy payloads back
+        // untouched: level 1 keeps the last 8 messages intact, level 2 keeps
+        // the last 6, so level 3 is the first retry that can drop bytes.
+        let history = vec![
+            Message::user("Build a 3D game in one page."),
+            tool_use_message(
+                "write-1",
+                "write",
+                serde_json::json!({
+                    "path": "src/main.js",
+                    "content": "x".repeat(4_000),
+                }),
+            ),
+            tool_result_message(
+                "write-1",
+                vec![ContentBlock::Text(format!(
+                    "wrote src/main.js\n{}",
+                    "y".repeat(4_000)
+                ))],
+            ),
+            Message::user("Now verify it in the browser."),
+        ];
+        let bytes_before = serialized_bytes(&history);
+
+        for level in 1..=2u8 {
+            let (output, stats) = shed_messages_for_inference_retry(&history, level);
+            assert_eq!(
+                output, history,
+                "level {level} must leave this history intact"
+            );
+            assert_eq!(stats.bytes_after, bytes_before);
+        }
+
+        let (output, stats) = shed_messages_for_inference_retry(&history, 3);
+
+        assert_eq!(stats.level, 3);
+        assert_eq!(stats.messages_before, history.len());
+        assert_eq!(stats.messages_after, history.len());
+        assert_eq!(
+            output.len(),
+            history.len(),
+            "level 3 must not drop messages from a short history"
+        );
+        assert_eq!(output[0], history[0], "the initial prompt must survive");
+        assert_eq!(output[3], history[3], "the final message stays verbatim");
+        assert_eq!(
+            serialized_bytes(&history),
+            bytes_before,
+            "the caller's history must not be mutated"
+        );
+
+        // No bridge note: nothing between head and tail was omitted.
+        assert!(
+            !output
+                .iter()
+                .any(|message| format!("{message:?}").contains("[System recovery notice]")),
+            "a history that fits in the tail must not get a bridge note: {output:?}"
+        );
+
+        assert!(
+            stats.bytes_after < bytes_before,
+            "level 3 must shed bytes on a short heavy history: {} -> {}",
+            stats.bytes_before,
+            stats.bytes_after
+        );
+        assert_eq!(stats.bytes_before, bytes_before);
+        assert_eq!(stats.bytes_after, serialized_bytes(&output));
+
+        // The non-final tail payloads were shed the level-1 way.
+        let compacted_tool_use = &output[1];
+        assert!(
+            compacted_tool_use.content.iter().any(|block| matches!(
+                block,
+                ContentBlock::ToolUse { name, input, .. }
+                    if name == "write"
+                        && input.get("_omitted").and_then(|value| value.as_str())
+                            == Some("large tool input omitted for inference recovery")
+                        && input.get("path").and_then(|value| value.as_str())
+                            == Some("src/main.js")
+                        && input.get("content").is_none()
+            )),
+            "the non-final tail ToolUse must be compacted: {compacted_tool_use:?}"
+        );
+        let truncated_texts = tool_result_texts(&output[2]);
+        assert_eq!(truncated_texts.len(), 1);
+        assert!(
+            truncated_texts[0].contains("[... truncated for inference recovery ...]"),
+            "the non-final tail ToolResult must be truncated: {truncated_texts:?}"
+        );
+        assert!(
+            truncated_texts[0].chars().count() < 400,
+            "the truncated ToolResult must fit the budget"
+        );
+        assert_no_orphaned_tool_result(&output, "level 3 short heavy");
+
+        // A 3-message variant (`user`, `ToolUse`, `ToolResult`) still sheds the
+        // non-final ToolUse and leaves the trailing ToolResult verbatim.
+        let trailing_tool = history[..3].to_vec();
+        let trailing_bytes_before = serialized_bytes(&trailing_tool);
+        let (trailing_output, trailing_stats) =
+            shed_messages_for_inference_retry(&trailing_tool, 3);
+        assert_eq!(trailing_output.len(), 3);
+        assert_eq!(trailing_output[0], trailing_tool[0]);
+        assert_eq!(
+            trailing_output[2], trailing_tool[2],
+            "the final ToolResult must stay verbatim"
+        );
+        assert!(
+            trailing_stats.bytes_after < trailing_bytes_before,
+            "level 3 must shed the short trailing-tool ToolUse: {} -> {}",
+            trailing_stats.bytes_before,
+            trailing_stats.bytes_after
+        );
+        assert_no_orphaned_tool_result(&trailing_output, "level 3 short trailing tool");
     }
 
     #[test]
