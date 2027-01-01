@@ -11,6 +11,9 @@
 - `desktop/src-tauri/src/remote/install.rs`
 - `desktop/src-tauri/src/remote/mod.rs`
 - `desktop/src-tauri/src/bridge.rs`
+- `desktop/src/lib/formatTransfer.ts`
+- `desktop/src/hooks/useRemoteEnvironments.ts`
+- `desktop/src/components/InstallProgressBar.tsx`
 - `desktop/src/RemoteSettings.tsx`
 - `desktop/src/components/ThreadSidebar.tsx`
 - `desktop/src/lib/i18n/messages/{zh,en}/settings.ts`
@@ -141,26 +144,39 @@ When `channel` is `RemoteChannel::Dev`, **no HTTP download is ever initiated and
         - `cargo` present in augmented `PATH`;
         - `rustup target list --installed` contains `<target>` (if `rustup` is available);
         - For Linux targets (`target.contains("linux")`) on non-Linux hosts: verify both `cargo-zigbuild` and `zig` are executable in augmented `PATH`. If missing, fail with `DevBuildError::ToolchainMissing` naming the exact missing tool and install hint (`brew install zig && cargo install cargo-zigbuild --locked && rustup target add <target>`).
-   - **Serialized build execution**:
+   - **Serialized build execution & real-time progress reporting**:
      - Acquire a process-wide mutex keyed by `(dir_key, target)` (same pattern as `prep_download_lock`) so concurrent connections to two Linux hosts do not run duplicate builds. Re-check the local dev cache after acquiring the lock.
-     - Emit `InstallEvent::Stage("building")` to the bridge so the UI shows build progress.
-     - Invoke in `<repo>/yi-agent-rs`:
+     - Emit `InstallEvent::Stage("building")` to the bridge so the UI enters the build stage immediately.
+     - Invoke in `<repo>/yi-agent-rs` with `stderr` piped (and `CARGO_TERM_PROGRESS_WHEN=never` so lines remain plain text):
        - If cross-compiling to Linux (`target.contains("linux")` and host OS is not Linux):
          `cargo zigbuild --release --target <target> -p yi-agent --bin yi-agent`
        - Otherwise:
          `cargo build --release --target <target> -p yi-agent --bin yi-agent`
        - Note: intentionally omits `--features yi-agent/embed-web-ui` so remote CLI builds do not require `npm run build` and compile faster.
+     - Stream `stderr` line-by-line while keeping a rolling tail buffer (last 12 lines) for failure diagnostics:
+       - Parse `Compiling <crate> v<ver>` lines to track `compiled_count` and the current crate name; detect `Finished` / final `yi-agent` crate to report linking/finishing.
+       - Emit `InstallEvent::Progress` frames carrying `mode = Some("zigbuild" | "cargo")`, `total_bytes = None`, and `detail = Some("<crate> (<count>, <elapsed>s)")` (e.g. `"yi-agent-app-server (18, 12s)"`).
+       - Run a lightweight 1-second heartbeat while cargo is still alive so long silent phases (such as linking or LTO) continue updating `<elapsed>s` in the UI instead of appearing frozen.
      - Locate the built binary at `<target_dir>/<target>/release/yi-agent` (respecting `CARGO_TARGET_DIR` if set, otherwise `<repo>/yi-agent-rs/target`).
      - Atomically copy into `<home>/remote-dev/<dir_key>/<target>/yi-agent` (write to `.tmp-<uuid>`, set `0755`, rename) and prune `<home>/remote-dev/` to keep at most the **3 most recent** `<dir_key>` directories.
      - On non-zero exit, fail with `DevBuildError::BuildFailed` including the last 12 lines of stderr.
 6. **Upload & atomic remote install**: pass the resolved raw binary path to `install_for_server(..., local_sidecar = Some(&path), ...)` so it reuses the entire existing smart-transfer pipeline (`zstd` / `delta-zstd` / `rsync` / resumable SSH + atomic remote `mv`).
 
-### 3.5 Error Code & UI Integration (`bridge.rs`, `RemoteSettings.tsx`, `ThreadSidebar.tsx`, i18n)
+### 3.5 Error Code, Build Progress & UI Integration (`bridge.rs`, `InstallProgressBar.tsx`, `RemoteSettings.tsx`, `ThreadSidebar.tsx`, i18n)
 
+- **Extending `InstallProgress` (backward-compatible)**:
+  - Add optional `detail: Option<String>` (`#[serde(skip_serializing_if = "Option::is_none")]`) to `InstallProgress` (Rust) and `TransferProgress` / `RemoteInstallProgress` (TS).
+  - Existing download/upload stages leave `detail: None` with zero behavior change.
+  - `ProgressThrottle` continues throttling at 150ms (always emitting the first progress frame of a stage and any stage transition), and allows updates when `detail` changes after the throttle interval.
+- **UI rendering for `stage === "building"`**:
+  - Add `"building"` to localized stage labels in `desktop/src/lib/i18n/messages/{zh,en}/settings.ts` (zh: `"正在本地编译开发版…"`, en: `"Building local dev binary…"`).
+  - Update `normalizeInstallProgress` and `sameProgress` in `useRemoteEnvironments.ts` to preserve `detail?: string`.
+  - Update `InstallProgressBar.tsx`: when `progress.detail` is present and `totalBytes` is absent (the `building` stage), render the existing indeterminate pulsing progress bar together with `progress.detail` instead of formatting `transferredBytes` as `"0 B"`.
+    - In `RemoteSettings.tsx` (full bar): displays stage label + live `detail` text (current crate, count, elapsed seconds) + pulsing bar.
+    - In `ThreadSidebar.tsx` (compact row): displays localized stage label + live `detail` (single-line truncated) + 2px pulsing bar.
 - **Error code**: `remote_dev_binary_unavailable`
   - Emitted by `bridge.rs` whenever `ensure_installed` fails with a dev-channel resolution/cross-build error (preserving existing `host_key_untrusted` priority if SSH probing failed first).
   - Status payload carries `state: "disconnected"`, `errorCode: "remote_dev_binary_unavailable"`, and `reason: <detailed message>`.
-- **Install stage**: add `"building"` to the localized stage labels in `desktop/src/lib/i18n/messages/{zh,en}/settings.ts` (zh: `"正在本地编译开发版…"`, en: `"Building local dev binary…"`), automatically picked up by `RemoteSettings.tsx` and `ThreadSidebar.tsx` via `settings.remoteServer.stage.*`.
 - **Remediation banner in `RemoteSettings.tsx`**: when `errorCode === "remote_dev_binary_unavailable"`, render an error banner displaying the backend `reason` (which pinpoints dirty repo / commit mismatch / missing `zig` / build stderr) alongside an action button to trigger manual local-file install if desired.
 - **`remote_list` metadata**: `defaultBinaryVersion` continues to report the effective default version string (`channel.expected_version()`) so the Settings UI accurately shows which version the desktop app expects on remote servers.
 
@@ -182,12 +198,15 @@ Add recipe `build-remote-dev target="x86_64-unknown-linux-gnu"`:
    - `remote::dev_build`:
      - Priority order tests (`from` > `YI_AGENT_REMOTE_DEV_BIN` > local sidecar > `remote-dev` cache > cross-build);
      - Pre-flight guard tests (desktop dirty, missing SHA, repo not found, commit mismatch, dirty working tree, missing `zig`/`cargo-zigbuild`);
+     - Cargo stderr progress parser tests (`Compiling <crate> v<ver>` counting, linking/finishing detection, 12-line stderr tail retention);
      - Augmented `PATH` assembly test (dedup + ordering);
      - Cache pruning test (keeps 3 most recent `dir_key` dirs).
    - `bridge`: assert that in `RemoteChannel::Dev`, `install_for_server` / `ensure_installed` makes **0 calls** to `Fetcher::get` / `Fetcher::download_to_file` even when the local artifact is missing, and maps the failure to `errorCode = "remote_dev_binary_unavailable"`.
 2. **Frontend tests (`desktop`)**:
-   - `RemoteSettings.test.tsx`: renders the `"building"` stage label and the `remote_dev_binary_unavailable` remediation banner with detailed reason.
-   - `ThreadSidebar.remote.test.tsx`: renders localized `"building"` stage in the sidebar row.
+   - `InstallProgressBar.test.tsx`: renders indeterminate pulsing bar + `detail` text (without `"0 B"`) when `detail` is provided and `totalBytes` is absent.
+   - `useRemoteEnvironments.test.tsx`: `normalizeInstallProgress` and `sameProgress` handle `detail` cleanly.
+   - `RemoteSettings.test.tsx`: renders the `"building"` stage label with live `detail` progress, and the `remote_dev_binary_unavailable` remediation banner with detailed reason.
+   - `ThreadSidebar.remote.test.tsx`: renders localized `"building"` stage + live `detail` in the sidebar row.
 3. **Manual E2E verification**:
    - On a clean commit with `YI_AGENT_BUILD_KIND=dev`, click connect to `AgenticDev` with empty remote `~/.yi-agent/bin` and empty `~/.yi-agent/remote-dev`: verify UI transitions `probing → building → uploading → connected`, remote installs under `~/.yi-agent/bin/0.1.31-dev-<sha>/yi-agent`, and `yi-agent --version` matches the desktop build's commit SHA.
    - Modify a tracked file without committing, clear cache, reconnect: verify immediate failure with `remote_dev_binary_unavailable` explaining the dirty working tree, with zero GitHub download attempts.
