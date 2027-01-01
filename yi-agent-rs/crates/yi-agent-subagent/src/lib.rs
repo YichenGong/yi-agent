@@ -41,7 +41,7 @@ use yi_agent_core::subagent::task::{
     AttemptId, ChildWriteMode, RootSessionId, TaskId, WorkspaceLeaseId,
 };
 use yi_agent_core::subagent::worker::{
-    AgentWorkerFactory, WorkerError, WorkerHandle, WorkerRecoveryAttestation,
+    AgentWorkerFactory, DeliveryFailureKind, WorkerError, WorkerHandle, WorkerRecoveryAttestation,
     WorkerRecoveryContext, WorkerRecoveryPreflight, WorkerRecoveryPreflightResult, WorkerStart,
     WorkerWorkspace, WorkerWorkspaceService,
 };
@@ -737,7 +737,9 @@ impl DaemonWorkspaceService {
         let delivery = self
             .service
             .inspect_workdir(&workspace.path, &workspace.base_commit)
-            .map_err(|error| WorkerError::Delivery(format!("Git workspace error: {error}")))?;
+            .map_err(|error| {
+                WorkerError::delivery(delivery_failure_kind(&error), error.to_string())
+            })?;
         let head_commit = delivery.head_commit.clone();
         // The base ref is the branch the workdir is on: a delivery is `that
         // branch` at `head_commit`. `parent_branch` is empty for an observed
@@ -1077,14 +1079,24 @@ fn trace_tool_result_summary(result: &ToolResult) -> String {
     summary
 }
 
-fn is_dirty_delivery_error(error: &WorkerError) -> bool {
-    error.to_string().contains("child worktree is dirty")
-}
-
-fn is_empty_delivery_error(error: &WorkerError) -> bool {
-    error
-        .to_string()
-        .contains("child delivery has no commits beyond")
+/// Classifies a worktree delivery failure so the caller can decide whether the
+/// worker itself can repair it, without reading English out of the message.
+///
+/// Only the two repairable outcomes get their own kind: a dirty worktree (the
+/// worker can commit what it left behind) and a delivery with nothing new in it
+/// (the worker can report the text it produced instead). Everything else is
+/// `Other` and is reported as a failure.
+fn delivery_failure_kind(error: &yi_agent_tools::worktree::WorktreeError) -> DeliveryFailureKind {
+    use yi_agent_tools::worktree::WorktreeError;
+    match error {
+        WorktreeError::DirtyWorkdir { .. } | WorktreeError::DirtyChild { .. } => {
+            DeliveryFailureKind::DirtyWorktree
+        }
+        WorktreeError::NoCommitsBeyond { .. } | WorktreeError::EmptyDelivery { .. } => {
+            DeliveryFailureKind::NoCommitsBeyondBase
+        }
+        _ => DeliveryFailureKind::Other,
+    }
 }
 
 fn sandbox_mode_from(inherited: yi_agent_core::InheritedSandbox) -> yi_agent_tools::SandboxMode {
@@ -1896,6 +1908,7 @@ mod tests {
     use yi_agent_store::ipc::{Daemon, IpcRequest, IpcResponse, send_request};
     use yi_agent_store::repository::RuntimeRepository;
     use yi_agent_store::runtime::RuntimeCoordinator;
+    use yi_agent_tools::worktree::WorktreeError;
 
     use super::*;
 
@@ -3305,20 +3318,73 @@ mod tests {
         let error = service.inspect_delivery(&workspace).unwrap_err();
         let rendered = error.to_string();
         assert!(
-            matches!(error, WorkerError::Delivery(_)),
+            matches!(error, WorkerError::Delivery { .. }),
             "expected WorkerError::Delivery, got {error:?}"
         );
         assert!(
-            rendered.starts_with("worker delivery failed: "),
+            rendered.starts_with("delivery error: "),
             "must not say worker startup failed: {rendered}"
         );
         assert!(
-            is_dirty_delivery_error(&error),
-            "retry matcher must still recognize dirty delivery: {rendered}"
+            error.is_dirty_delivery(),
+            "the dirty kind must be classified, not sniffed from the message: {rendered}"
         );
         assert!(
             rendered.contains("uncommitted.txt"),
             "dirty summary must reach the worker error: {rendered}"
+        );
+    }
+
+    /// A dirty worktree and a child with nothing new are the two delivery
+    /// outcomes the worker can repair on its own; each must classify into its
+    /// own kind so callers never read English out of a message.
+    #[test]
+    fn delivery_failure_kind_maps_dirty_worktree_variants() {
+        let dirty_workdir = WorktreeError::DirtyWorkdir {
+            path: PathBuf::from("/tmp/child-worktree"),
+            dirty_summary: "\n M src/lib.rs".into(),
+        };
+        let dirty_child = WorktreeError::DirtyChild {
+            path: PathBuf::from("/tmp/child-worktree"),
+        };
+        assert_eq!(
+            delivery_failure_kind(&dirty_workdir),
+            DeliveryFailureKind::DirtyWorktree
+        );
+        assert_eq!(
+            delivery_failure_kind(&dirty_child),
+            DeliveryFailureKind::DirtyWorktree
+        );
+    }
+
+    #[test]
+    fn delivery_failure_kind_maps_no_commits_beyond_base_variants() {
+        let no_commits = WorktreeError::NoCommitsBeyond {
+            path: PathBuf::from("/tmp/child-worktree"),
+            base: "0123456789abcdef0123456789abcdef01234567".into(),
+        };
+        let empty = WorktreeError::EmptyDelivery {
+            base: "0123456789abcdef0123456789abcdef01234567".into(),
+        };
+        assert_eq!(
+            delivery_failure_kind(&no_commits),
+            DeliveryFailureKind::NoCommitsBeyondBase
+        );
+        assert_eq!(
+            delivery_failure_kind(&empty),
+            DeliveryFailureKind::NoCommitsBeyondBase
+        );
+    }
+
+    #[test]
+    fn delivery_failure_kind_falls_back_to_other_for_unclassified_errors() {
+        let unrelated = WorktreeError::ReviewedHeadChanged {
+            reviewed: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            current: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+        };
+        assert_eq!(
+            delivery_failure_kind(&unrelated),
+            DeliveryFailureKind::Other
         );
     }
 
