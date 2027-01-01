@@ -323,6 +323,39 @@ describe("ThreadSidebar remote workspaces", () => {
     expect(detailEl?.textContent).toBe("42% · 320 KB/s");
   });
 
+  it("shows the local dev build stage label and live detail in the compact row", () => {
+    const progress = {
+      transferredBytes: 0,
+      mode: "zigbuild",
+      detail: "serde (7, 9s)",
+    };
+    const statuses: Record<string, StatusRow> = {
+      "gpu-1": { status: "installing", stage: "building", progress },
+    };
+    const { container } = renderSidebar(
+      {
+        remoteEnabled: true,
+        unifiedWorkspaces: [
+          remoteWorkspace({
+            connectionState: "installing",
+            stage: "building",
+            progress,
+          }),
+        ],
+        environmentServers: [SERVER],
+        environmentStatuses: statuses,
+      },
+      true,
+    );
+    const row = container.querySelector(`[data-remote-status-row="installing"]`);
+    expect(row).not.toBeNull();
+    // 编译阶段没有总量：仍是不确定态（不能编百分比），并展示实时的编译细节。
+    expect(row!.querySelector('[role="progressbar"]')!.getAttribute("aria-valuenow")).toBeNull();
+    expect(row!.textContent).toContain("正在本地编译开发版…");
+    expect(row!.textContent).toContain("serde (7, 9s)");
+    expect(row!.textContent).not.toContain("0 B");
+  });
+
   it("shows error with retry, trust host (only for host_key_untrusted) and settings", () => {
     const onRetryRemoteConnect = vi.fn();
     const onTrustRemoteHost = vi.fn();

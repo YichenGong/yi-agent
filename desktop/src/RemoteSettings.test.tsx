@@ -194,6 +194,58 @@ describe("RemoteSettings", () => {
     expect(screen.getByText("正在下载远端组件…")).toBeTruthy();
   });
 
+  it("renders the local dev build stage with its live detail", async () => {
+    const { invoke } = fakeInvoke({
+      remote_enabled: true,
+      remote_list: { enabled: true, servers: [FOO] },
+      remote_status: {
+        slots: {
+          "build-box": {
+            status: "installing",
+            stage: "building",
+            progress: {
+              transferredBytes: 0,
+              mode: "zigbuild",
+              detail: "yi-agent (42, 25s)",
+            },
+          },
+        },
+      },
+    });
+    render(<RemoteSettings invoke={invoke} />);
+
+    expect(await screen.findByText("正在本地编译开发版…")).toBeTruthy();
+    expect(screen.getByText("yi-agent (42, 25s)")).toBeTruthy();
+    // 没有 totalBytes：仍是不确定态进度条（不能编出一个百分比）。
+    expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBeNull();
+  });
+
+  it("shows the dev-binary-unavailable remediation banner with a local binary action", async () => {
+    const bus = fakeBus();
+    const { invoke } = fakeInvoke({
+      remote_enabled: true,
+      remote_list: { enabled: true, servers: [FOO] },
+      remote_status: { slots: { "build-box": { status: "connecting" } } },
+    });
+    render(<RemoteSettings invoke={invoke} listen={bus.listen} />);
+    await waitFor(() => expect(bus.events()).toContain("app-server://status/build-box"));
+
+    bus.emit("app-server://status/build-box", {
+      state: "disconnected",
+      reason: "local repo has uncommitted tracked changes",
+      errorCode: "remote_dev_binary_unavailable",
+    });
+
+    expect(
+      await screen.findByText("local repo has uncommitted tracked changes"),
+    ).toBeTruthy();
+    expect(screen.getByText(/未能自动编译匹配远端的二进制/)).toBeTruthy();
+
+    mockOpenDialog.mockResolvedValueOnce("/tmp/yi-agent");
+    fireEvent.click(screen.getByRole("button", { name: "选择本地二进制" }));
+    expect(await screen.findByText(/将上传 \/tmp\/yi-agent/)).toBeTruthy();
+  });
+
   it("treats malformed progress as indeterminate and clears it once connected", async () => {
     const bus = fakeBus();
     const { invoke } = fakeInvoke({

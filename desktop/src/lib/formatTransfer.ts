@@ -12,6 +12,11 @@ export interface RemoteInstallProgress {
   bytesPerSec?: number;
   resumed?: boolean;
   mode?: string;
+  /**
+   * 一行实时说明。本地编译开发版时宿主把 cargo 的进度（当前 crate、已编译数量、
+   * 已耗时）塞在这里；此时没有 `totalBytes`，进度条走不确定态。
+   */
+  detail?: string;
 }
 
 const UNIT = 1024;

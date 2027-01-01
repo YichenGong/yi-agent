@@ -212,6 +212,7 @@ export const zhSettings = {
   "settings.remoteServer.stage.downloading": "正在下载远端组件…",
   "settings.remoteServer.stage.uploading": "正在上传到远端…",
   "settings.remoteServer.stage.unpacking": "正在远端安装…",
+  "settings.remoteServer.stage.building": "正在本地编译开发版…",
   "settings.remoteServer.badge.resumed": "已续传",
   "settings.remoteServer.badge.delta": "增量",
   "settings.remoteServer.version": " · 版本 {version}",
@@ -225,6 +226,9 @@ export const zhSettings = {
   "settings.remoteServer.protocolIncompatibleHint":
     "远端 yi-agent 版本不支持常驻 app-server attach 协议，请重新安装或从本地选择匹配版本。",
   "settings.remoteServer.reinstallAndConnect": "重新安装并连接",
+  "settings.remoteServer.devBinaryUnavailableHint":
+    "当前开发版未能自动编译匹配远端的二进制（见上方原因）。提交代码或补齐工具链后可重试，也可以直接手动选择本地二进制上传。",
+  "settings.remoteServer.chooseLocalBinary": "选择本地二进制",
   "settings.remoteServer.trustHint":
     "这台主机的主机密钥尚未被信任。信任后会把它的指纹写入 known_hosts，之后的连接不再询问。",
   "settings.remoteServer.trustAndRetry": "信任主机并重试",

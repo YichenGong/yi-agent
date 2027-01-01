@@ -78,6 +78,43 @@ fn main() {
     // 版本号与 `tauri.conf.json` 同源：CI 会断言两边相等。
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
     println!("cargo:rustc-env=YI_AGENT_WRAPPER_VERSION={version}");
+
+    // dev 桌面端要锁定「编译它的那个 clean commit」：远端通道用它拼出
+    // `0.1.31-dev+<sha>`，本地交叉编译前也用它校验仓库 HEAD 是否一致。
+    // release 构建一律写空串，二进制里不留开发者机器路径。
+    if kind == "dev" {
+        let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+        let repo_root = Path::new(&manifest_dir).join("../..");
+        if let Some(git_dir) = git_output(&repo_root, &["rev-parse", "--absolute-git-dir"]) {
+            for rel in ["HEAD", "index"] {
+                let p = Path::new(&git_dir).join(rel);
+                if p.exists() {
+                    println!("cargo:rerun-if-changed={}", p.display());
+                }
+            }
+        }
+        let sha = git_output(&repo_root, &["rev-parse", "--short", "HEAD"]).unwrap_or_default();
+        let dirty = git_output(
+            &repo_root,
+            &["status", "--porcelain", "--untracked-files=no"],
+        )
+        .is_some_and(|s| !s.trim().is_empty());
+        let canonical_root = std::fs::canonicalize(&repo_root)
+            .unwrap_or(repo_root)
+            .to_string_lossy()
+            .into_owned();
+        println!("cargo:rustc-env=YI_AGENT_DEV_GIT_SHA={sha}");
+        println!(
+            "cargo:rustc-env=YI_AGENT_DEV_GIT_DIRTY={}",
+            if dirty { "1" } else { "0" }
+        );
+        println!("cargo:rustc-env=YI_AGENT_DEV_REPO_ROOT={canonical_root}");
+    } else {
+        println!("cargo:rustc-env=YI_AGENT_DEV_GIT_SHA=");
+        println!("cargo:rustc-env=YI_AGENT_DEV_GIT_DIRTY=0");
+        println!("cargo:rustc-env=YI_AGENT_DEV_REPO_ROOT=");
+    }
+
     println!(
         "cargo:rerun-if-changed={}",
         Path::new("tauri.conf.json").display()
@@ -106,4 +143,19 @@ fn main() {
              align them (release scripts rewrite both)"
         );
     }
+}
+
+/// 在 `repo_root` 下跑一条 git 命令并取 stdout（失败或空输出一律 `None`）。
+fn git_output(repo_root: &Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(repo_root)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }

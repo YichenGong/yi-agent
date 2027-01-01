@@ -296,6 +296,26 @@ YI_PREV_VER=0.1.29
         assert!(!probed_prefix.version_installed);
     }
 
+    #[test]
+    fn dev_expected_version_matches_only_exact_clean_commit() {
+        let expected = "0.1.31-dev+797f59856";
+        assert!(version_matches("yi-agent 0.1.31-dev+797f59856", expected));
+        assert!(!version_matches("yi-agent 0.1.31", expected));
+        assert!(!version_matches("yi-agent 0.1.31-dev+aaaaaaaaa", expected));
+        assert!(!version_matches(
+            "yi-agent 0.1.31-dev+797f59856-dirty",
+            expected
+        ));
+
+        let output = "YI_UNAME=Linux x86_64\nYI_BIN_VERSION=yi-agent 0.1.31-dev+797f59856-dirty\n";
+        let probe = parse_probe(output, expected).unwrap();
+        assert!(!probe.version_installed);
+        assert_eq!(
+            probe.reported_version.as_deref(),
+            Some("0.1.31-dev+797f59856-dirty")
+        );
+    }
+
     /// 远端二进制缺失时探针输出空标记 `YI_BIN_VERSION=`，必须判成「没装」。
     /// 这条守的是缺失二进制的验收判据（spec §5），而不是提取函数的孤立行为。
     #[test]
