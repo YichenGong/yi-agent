@@ -426,6 +426,7 @@ where
         Arc::clone(&hub),
         cfg,
         permission_timeout,
+        crate::server::ApprovalDisconnectPolicy::AbortOnDisconnectWithTimeout,
         workspaces,
         pairing,
         attachments,

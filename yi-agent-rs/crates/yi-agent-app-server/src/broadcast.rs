@@ -66,6 +66,14 @@ impl ClientId {
         Self(format!("ws-{uuid}"))
     }
 
+    /// 一条 Unix Domain Socket 连接（远端常驻 `app-server` 的每个 UDS 连接）。
+    ///
+    /// 与 `ws-` 同形：每个连接一枚独立 id，故一个连接断连与另一个重连互不
+    /// 干扰（常驻进程可能同时挂着桌面与多条 SSH `attach` 转发）。
+    pub fn unix(uuid: uuid::Uuid) -> Self {
+        Self(format!("unix-{uuid}"))
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -238,6 +246,19 @@ impl Broadcaster {
         if let Some(client) = guard.get_mut(id) {
             client.feed = Feed::Only(thread_ids.into_iter().collect());
         }
+    }
+
+    /// 该客户端的 feed 是否为「全收」（`Feed::All`，即从未 `thread/subscribe`）。
+    ///
+    /// 重连重放的准入判据：只有全收的客户端（桌面 / UDS 常驻连接）才在
+    /// `initialize` 后拿到全部未决审批，已收窄订阅的客户端要等
+    /// `thread/subscribe` 命中对应会话才拿得到。未注册按 `false` 处理。
+    pub fn feed_is_all(&self, id: &ClientId) -> bool {
+        self.clients
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+            .is_some_and(|c| matches!(c.feed, Feed::All))
     }
 
     /// 设置该客户端的出站压缩方式。未注册则无操作。
@@ -466,6 +487,58 @@ impl Broadcaster {
             guard.remove(id);
         }
         Err(Closed)
+    }
+
+    /// 把仍未决的审批请求重放给某个客户端（重连恢复，spec §4.2.2）。
+    ///
+    /// `filter_threads` 为 `None` 时重放全部未决审批（刚 `initialize` 的
+    /// `Feed::All` 客户端，如桌面 / UDS 常驻连接）；`Some(set)` 时只重放
+    /// `thread_id` 落在集合内的条目（`thread/subscribe` 之后）。
+    ///
+    /// 投递顺序按 `perm_id` 的序号递增，使客户端看到的弹窗顺序与它们被触发的
+    /// 顺序一致；同一客户端只收到每一帧一次——重放只走 `reply`（定向），不再
+    /// 广播，故不会给其它连接制造重复弹窗。`pending` 的锁只在取快照时持有，
+    /// 逐帧投递前已释放，避免背压等待期间挡住审批响应路由。
+    ///
+    /// 底层队列已关闭（连接已注销）时停止重放：调用方本就只是"尽力补一帧"，
+    /// 客户端的收尾由它自己的断连路径负责。
+    pub(crate) async fn replay_pending_approvals(
+        &self,
+        client: &ClientId,
+        pending: &crate::server::PendingApprovals,
+        filter_threads: Option<&HashSet<String>>,
+    ) {
+        let frames: Vec<Value> = {
+            let guard = pending.lock().await;
+            let mut entries: Vec<(&String, &crate::server::PendingApproval)> = guard
+                .iter()
+                .filter(|(_, entry)| match filter_threads {
+                    None => true,
+                    Some(set) => set.contains(&entry.thread_id),
+                })
+                .collect();
+            entries.sort_by(|a, b| approval_order(a.0, b.0));
+            entries.into_iter().map(|(_, e)| e.frame.clone()).collect()
+        };
+        for frame in frames {
+            if self.reply(client, frame).await.is_err() {
+                tracing::warn!(
+                    client = client.as_str(),
+                    "pending approval replay stopped: outbound queue closed"
+                );
+                return;
+            }
+        }
+    }
+}
+
+/// 未决审批的投递顺序：按 `perm-<seq>` 的序号递增（`perm-10` 排在 `perm-2`
+/// 之后）。非该形状的 key 退回字典序，保持全序不丢条目。
+fn approval_order(a: &str, b: &str) -> std::cmp::Ordering {
+    let seq = |id: &str| id.strip_prefix("perm-").and_then(|n| n.parse::<u64>().ok());
+    match (seq(a), seq(b)) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        _ => a.cmp(b),
     }
 }
 

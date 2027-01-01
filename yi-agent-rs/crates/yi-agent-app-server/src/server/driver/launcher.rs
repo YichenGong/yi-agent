@@ -11,8 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
-use tokio::sync::{Mutex, mpsc, oneshot};
-use yi_agent_core::permission::Decision;
+use tokio::sync::mpsc;
 use yi_agent_runtime::config::RuntimeConfig;
 use yi_agent_subagent::thread_root::ThreadRoot;
 
@@ -116,8 +115,11 @@ pub(crate) struct ServeLauncher<'a, F: ?Sized> {
     pub(crate) cfg: &'a RuntimeConfig,
     pub(crate) hub: &'a Arc<crate::broadcast::Broadcaster>,
     pub(crate) turn_tx: &'a mpsc::Sender<TurnEvent>,
-    pub(crate) pending: &'a Arc<Mutex<HashMap<String, oneshot::Sender<Decision>>>>,
+    pub(crate) pending: &'a crate::server::PendingApprovals,
     pub(crate) permission_timeout: Duration,
+    /// 审批断连 / 超时语义，原样转交给被驱动的会话（见
+    /// [`crate::server::ApprovalDisconnectPolicy`]）。
+    pub(crate) approval_policy: crate::server::ApprovalDisconnectPolicy,
     pub(crate) perm_seq: &'a Arc<AtomicU64>,
     pub(crate) theme: &'a crate::theme_tool::ThemeHandle,
     pub(crate) workspaces: &'a Arc<WorkspaceIndex>,
@@ -324,6 +326,7 @@ where
             self.turn_tx,
             self.pending,
             self.permission_timeout,
+            self.approval_policy,
             self.perm_seq,
             self.theme,
             self.workspaces,
@@ -712,6 +715,7 @@ where
             self.turn_tx,
             self.pending,
             self.permission_timeout,
+            self.approval_policy,
             self.perm_seq,
             self.theme,
             self.workspaces,

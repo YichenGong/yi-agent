@@ -225,6 +225,7 @@ pub(crate) async fn handle(
                 state.turn_tx,
                 state.pending,
                 state.permission_timeout,
+                state.approval_policy,
                 state.perm_seq,
                 state.theme_handle,
                 state.workspaces,

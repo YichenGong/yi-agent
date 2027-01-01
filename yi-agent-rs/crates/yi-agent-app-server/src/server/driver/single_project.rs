@@ -18,8 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
-use tokio::sync::{Mutex, mpsc, oneshot};
-use yi_agent_core::permission::Decision;
+use tokio::sync::{Mutex, mpsc};
 use yi_agent_runtime::config::RuntimeConfig;
 use yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding;
 
@@ -150,10 +149,12 @@ pub async fn serve_single_project_driver(
     let hub: Arc<crate::broadcast::Broadcaster> = Arc::new(crate::broadcast::Broadcaster::new());
 
     let (turn_tx, mut turn_rx) = mpsc::channel::<TurnEvent>(64);
-    let pending: Arc<Mutex<HashMap<String, oneshot::Sender<Decision>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let pending: crate::server::PendingApprovals = Arc::new(Mutex::new(HashMap::new()));
     let perm_seq = Arc::new(AtomicU64::new(1));
     let permission_timeout = PERMISSION_TIMEOUT;
+    // 单项目无头宿主（`serve_single_project`）只服务本进程内的 stdio / 内置调用，
+    // 没有「客户端断连后重连」的概念，沿用既有语义。
+    let approval_policy = crate::server::ApprovalDisconnectPolicy::AbortOnDisconnectWithTimeout;
 
     let theme = crate::theme_tool::ThemeHandle::new(cfg.workdir.clone());
     crate::translate::set_inference_telemetry_enabled(
@@ -339,6 +340,7 @@ pub async fn serve_single_project_driver(
                         &turn_tx,
                         &pending,
                         permission_timeout,
+                        approval_policy,
                         &perm_seq,
                         &theme,
                         &workspaces,
@@ -403,6 +405,7 @@ pub async fn serve_single_project_driver(
                             turn_tx: &turn_tx,
                             pending: &pending,
                             permission_timeout,
+                            approval_policy,
                             perm_seq: &perm_seq,
                             theme: &theme,
                             workspaces: &workspaces,

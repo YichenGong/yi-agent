@@ -12,6 +12,7 @@ use crate::protocol::{
 };
 use crate::rpc::{AppState, Flow};
 use crate::server::{require_thread_id, store_lookup, thread_status};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 pub(crate) mod context_read;
@@ -282,6 +283,7 @@ pub(crate) async fn handle(
                     .await?;
                 return Ok(Flow::Continue);
             }
+            let subscribed_set: HashSet<String> = ids.iter().cloned().collect();
             state.hub.subscribe(state.client, ids.clone());
             state
                 .ok(
@@ -290,6 +292,13 @@ pub(crate) async fn handle(
                         .unwrap_or(serde_json::Value::Null),
                 )
                 .await?;
+            // 重连恢复（spec §4.2.2）：收窄订阅的客户端（桌面切到某个会话）
+            // 在 `initialize` 时拿不到全量重放，靠这里补上它刚订阅会话里仍然
+            // 悬着的审批，否则弹窗永不出现、回合停在 `AwaitingApproval`。
+            state
+                .hub
+                .replay_pending_approvals(state.client, state.pending, Some(&subscribed_set))
+                .await;
         }
         "thread/readItems" => {
             // 只读补齐：读已落盘的 items，**不 resume、不重建 agent、

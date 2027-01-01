@@ -603,6 +603,7 @@ async fn driver_ignores_interrupt_tagged_with_other_turn() {
             client,
             pending: Arc::new(Mutex::new(HashMap::new())),
             permission_timeout: Duration::from_secs(60),
+            approval_policy: crate::server::ApprovalDisconnectPolicy::AbortOnDisconnectWithTimeout,
             perm_seq: Arc::new(AtomicU64::new(1)),
             catalog: None,
             store,
@@ -1478,6 +1479,7 @@ async fn turn_driver_emits_failed_completion_when_event_stream_drops_without_ter
             client,
             pending: Arc::new(Mutex::new(HashMap::new())),
             permission_timeout: Duration::from_secs(60),
+            approval_policy: crate::server::ApprovalDisconnectPolicy::AbortOnDisconnectWithTimeout,
             perm_seq: Arc::new(AtomicU64::new(1)),
             catalog: None,
             store: Arc::clone(&store),
@@ -1628,6 +1630,7 @@ async fn driver_uses_unique_item_ids_across_turns() {
             client,
             pending: Arc::new(Mutex::new(HashMap::new())),
             permission_timeout: Duration::from_secs(60),
+            approval_policy: crate::server::ApprovalDisconnectPolicy::AbortOnDisconnectWithTimeout,
             perm_seq: Arc::new(AtomicU64::new(1)),
             catalog: None,
             store,
@@ -1947,6 +1950,7 @@ async fn approval_request_survives_a_full_outbound_queue() {
             client,
             pending: Arc::clone(&pending),
             permission_timeout: Duration::from_secs(60),
+            approval_policy: crate::server::ApprovalDisconnectPolicy::AbortOnDisconnectWithTimeout,
             perm_seq: Arc::clone(&perm_seq),
             catalog: None,
             store,
@@ -2024,8 +2028,8 @@ async fn approval_request_survives_a_full_outbound_queue() {
     );
 
     // 收尾:回一个决定,让 driver 退出而不是挂在审批等待上。
-    if let Some(tx) = pending.lock().await.remove("perm-1") {
-        let _ = tx.send(yi_agent_core::permission::Decision::Deny);
+    if let Some(entry) = pending.lock().await.remove("perm-1") {
+        let _ = entry.tx.send(yi_agent_core::permission::Decision::Deny);
     }
     drop(prompt_tx);
     let _ = tokio::time::timeout(EVENT_WAIT, handle).await;
@@ -2072,6 +2076,7 @@ async fn stale_interrupt_does_not_cancel_turn_during_approval() {
             client,
             pending: Arc::clone(&pending),
             permission_timeout: Duration::from_secs(60),
+            approval_policy: crate::server::ApprovalDisconnectPolicy::AbortOnDisconnectWithTimeout,
             perm_seq: Arc::clone(&perm_seq),
             catalog: None,
             store,
@@ -2140,12 +2145,12 @@ async fn stale_interrupt_does_not_cancel_turn_during_approval() {
     tokio::time::sleep(Duration::from_millis(80)).await;
 
     // 用正确的决定回应;若 pending 项已被残留中断移除,这里为 None → 断言失败。
-    let sender = pending
+    let entry = pending
         .lock()
         .await
         .remove(&approval_id)
         .expect("pending approval must survive a stale interrupt");
-    sender.send(Decision::AllowOnce).unwrap();
+    entry.tx.send(Decision::AllowOnce).unwrap();
 
     let ev = tokio::time::timeout(EVENT_WAIT, turn_rx.recv())
         .await
@@ -2888,6 +2893,7 @@ async fn spawn_approval_disconnect_driver(thread_id: &str) -> ApprovalDisconnect
             client: initiator,
             pending: Arc::new(Mutex::new(HashMap::new())),
             permission_timeout: Duration::from_secs(60),
+            approval_policy: crate::server::ApprovalDisconnectPolicy::AbortOnDisconnectWithTimeout,
             perm_seq: Arc::new(AtomicU64::new(1)),
             catalog: None,
             store: Arc::clone(&store),
@@ -4114,9 +4120,21 @@ async fn a_completed_item_never_trails_its_own_buffered_delta() {
 /// broadcast) belongs to Task 5's E2E; here the routing core is pinned.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_second_approval_answer_is_a_noop_and_the_first_wins() {
-    let pending: Mutex<HashMap<String, oneshot::Sender<Decision>>> = Mutex::new(HashMap::new());
+    let pending: crate::server::PendingApprovals = Arc::new(Mutex::new(HashMap::new()));
     let (tx, mut rx) = oneshot::channel::<Decision>();
-    pending.lock().await.insert("perm-1".to_string(), tx);
+    pending.lock().await.insert(
+        "perm-1".to_string(),
+        crate::server::PendingApproval {
+            tx,
+            thread_id: "thread-1".to_string(),
+            frame: json!({
+                "jsonrpc": "2.0",
+                "id": "perm-1",
+                "method": "item/toolCall/requestApproval",
+                "params": { "threadId": "thread-1", "toolName": "bash" }
+            }),
+        },
+    );
 
     let resp = ClientResponse {
         jsonrpc: Some("2.0".to_string()),
@@ -5202,6 +5220,7 @@ async fn a_server_reloaded_during_a_turn_reaches_the_registry_on_the_next_turn()
             client,
             pending: Arc::new(Mutex::new(HashMap::new())),
             permission_timeout: Duration::from_secs(60),
+            approval_policy: crate::server::ApprovalDisconnectPolicy::AbortOnDisconnectWithTimeout,
             perm_seq: Arc::new(AtomicU64::new(1)),
             catalog: None,
             store: Arc::clone(&store),
@@ -5811,6 +5830,7 @@ async fn driver_preserves_tool_events_and_records_preview_when_live_preview_enab
             client,
             pending: Arc::new(Mutex::new(HashMap::new())),
             permission_timeout: Duration::from_secs(60),
+            approval_policy: crate::server::ApprovalDisconnectPolicy::AbortOnDisconnectWithTimeout,
             perm_seq: Arc::new(AtomicU64::new(1)),
             catalog: None,
             store: store.clone(),
@@ -6254,6 +6274,7 @@ async fn driver_records_preview_snapshot_for_bash_file_changes() {
             client,
             pending: Arc::new(Mutex::new(HashMap::new())),
             permission_timeout: Duration::from_secs(60),
+            approval_policy: crate::server::ApprovalDisconnectPolicy::AbortOnDisconnectWithTimeout,
             perm_seq: Arc::new(AtomicU64::new(1)),
             catalog: None,
             store: store.clone(),
@@ -6607,6 +6628,7 @@ async fn preview_write_summary_uses_the_workspace_relative_path() {
             client,
             pending: Arc::new(Mutex::new(HashMap::new())),
             permission_timeout: Duration::from_secs(60),
+            approval_policy: crate::server::ApprovalDisconnectPolicy::AbortOnDisconnectWithTimeout,
             perm_seq: Arc::new(AtomicU64::new(1)),
             catalog: None,
             store: store.clone(),
@@ -7134,7 +7156,7 @@ async fn turn_interrupt_rpc_result(
     use std::sync::Arc;
     use std::sync::Mutex as StdMutex;
     use std::sync::atomic::AtomicU64;
-    use tokio::sync::{Mutex, oneshot};
+    use tokio::sync::Mutex;
 
     let hub = Arc::new(crate::broadcast::Broadcaster::new());
     let client = crate::broadcast::ClientId::local();
@@ -7159,8 +7181,7 @@ async fn turn_interrupt_rpc_result(
     let mut trace_watches: HashMap<String, TraceWatch> = HashMap::new();
     let mut children_watches: HashMap<String, ChildrenWatch> = HashMap::new();
     let mut process_watches: HashMap<String, ProcessWatch> = HashMap::new();
-    let pending: Arc<Mutex<HashMap<String, oneshot::Sender<Decision>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let pending: crate::server::PendingApprovals = Arc::new(Mutex::new(HashMap::new()));
     let perm_seq = Arc::new(AtomicU64::new(0));
     let (turn_tx, mut turn_rx) = mpsc::channel(1);
     let mut side_tasks = tokio::task::JoinSet::new();
@@ -7233,6 +7254,7 @@ async fn turn_interrupt_rpc_result(
             pending: &pending,
             perm_seq: &perm_seq,
             permission_timeout: PERMISSION_TIMEOUT,
+            approval_policy: crate::server::ApprovalDisconnectPolicy::AbortOnDisconnectWithTimeout,
             turn_rx: &mut turn_rx,
             turn_tx: &turn_tx,
             build_agent: &build_agent,
@@ -7383,6 +7405,7 @@ async fn turn_interrupt_cancels_during_slow_mcp_reload_before_stream_starts() {
             client,
             pending: Arc::new(Mutex::new(HashMap::new())),
             permission_timeout: Duration::from_secs(60),
+            approval_policy: crate::server::ApprovalDisconnectPolicy::AbortOnDisconnectWithTimeout,
             perm_seq: Arc::new(AtomicU64::new(1)),
             catalog: None,
             store: Arc::clone(&store),
@@ -7624,4 +7647,481 @@ async fn turn_start_with_quotes_formats_prompt_and_persists_quotes() {
     );
 
     h.shutdown().await;
+}
+
+// ---- 常驻传输：0 客户端挂起审批与重连重放（spec §4） --------------------------
+
+/// 直接起 `serve()` 并交给它 `ApprovalDisconnectPolicy::PersistUntilResolved`。
+///
+/// 为什么不走 `Harness`：`Harness` 起的是 `serve_scoped`（stdio 路径），那条
+/// 路径的审批策略写死为「断连即中止」，恰好是本组用例要区分的行为。将来的
+/// `serve_unix` 走的也是这个入口，只是换掉 transport 接线。
+struct PersistApprovalFixture {
+    hub: Arc<crate::broadcast::Broadcaster>,
+    inbound: mpsc::Sender<(crate::broadcast::ClientId, anyhow::Result<String>)>,
+    scopes: ClientScopes,
+    handle: tokio::task::JoinHandle<anyhow::Result<()>>,
+    /// 三个隔离目录必须活到用例结束：会话落盘、工作区索引/设备表、常驻登记
+    /// 都写在它们下面，提前 drop 会把目录删掉。
+    _dirs: (tempfile::TempDir, tempfile::TempDir, tempfile::TempDir),
+}
+
+impl PersistApprovalFixture {
+    async fn spawn() -> Self {
+        let workdir = tempfile::TempDir::new().unwrap();
+        let index_dir = tempfile::TempDir::new().unwrap();
+        let resident_dir = tempfile::TempDir::new().unwrap();
+        let mut cfg = test_config();
+        cfg.workdir = workdir.path().to_path_buf();
+        let workspaces = Arc::new(WorkspaceIndex::new(
+            index_dir.path().join("workspaces.json"),
+        ));
+        let pairing = Arc::new(PairingState::new(crate::device_store::DeviceStore::new(
+            index_dir.path().join("devices.json"),
+        )));
+        let hub = Arc::new(crate::broadcast::Broadcaster::new());
+        let (inbound_tx, inbound_rx) =
+            mpsc::channel::<(crate::broadcast::ClientId, anyhow::Result<String>)>(64);
+        let scopes: ClientScopes = Arc::new(Mutex::new(HashMap::new()));
+        let initialized: ClientInitialized = Arc::new(Mutex::new(HashMap::new()));
+        let attachments = crate::server::RuntimeAttachments {
+            runtimes: Arc::new(StdMutex::new(HashMap::new())),
+            thread_roots: Arc::new(StdMutex::new(HashMap::new())),
+            models_path: isolated_models_path(index_dir.path()),
+            websearch_path: index_dir.path().join("websearch.json"),
+            settings_path: index_dir.path().join("settings.json"),
+            live_settings: None,
+            lead_gate: crate::feature_gates::constant(false),
+            side_gate: crate::feature_gates::constant(false),
+            kanban_gate: crate::feature_gates::constant(false),
+            onboarding_preferences_path: index_dir.path().join("preferences.json"),
+            resident_dir: resident_dir.path().to_path_buf(),
+            skills_home: index_dir.path().to_path_buf(),
+            live_side_parents: None,
+            side_bridge: None,
+            theme: crate::theme_tool::ThemeHandle::new(cfg.workdir.clone()),
+            lead_inbox: crate::lead::LeadInbox::new(),
+            lead_action_inbox: crate::lead::LeadActionInbox::new(),
+            kanban_wake_override: Some(Arc::new(|_| {
+                Err("persist fixture: daemon wake disabled".to_string())
+            })),
+            peer_inbox: crate::peer_messaging::PeerInbox::new(),
+            peer_gate: crate::feature_gates::constant(false),
+            peer_relay: None,
+            persistent_gate: crate::feature_gates::constant(false),
+            auto_resume_gate: crate::auto_resume_gate::constant(false),
+        };
+        let handle = tokio::spawn(crate::server::serve(
+            inbound_rx,
+            Arc::clone(&hub),
+            cfg,
+            PERMISSION_TIMEOUT,
+            ApprovalDisconnectPolicy::PersistUntilResolved,
+            workspaces,
+            pairing,
+            attachments,
+            build_permission_agent,
+            Arc::clone(&scopes),
+            initialized,
+            // 常驻进程没有 stdio 读端：0 客户端时主循环不该因 EOF 退出。
+            None,
+            None,
+        ));
+        Self {
+            hub,
+            inbound: inbound_tx,
+            scopes,
+            handle,
+            _dirs: (workdir, index_dir, resident_dir),
+        }
+    }
+
+    /// 注册一个 UDS 客户端（`unix-<uuid>`、`Scope::Admin`、默认 `Feed::All`），
+    /// 返回它的身份与专属出站队列。
+    async fn connect(
+        &self,
+    ) -> (
+        crate::broadcast::ClientId,
+        mpsc::Receiver<serde_json::Value>,
+    ) {
+        let id = crate::broadcast::ClientId::unix(uuid::Uuid::new_v4());
+        let rx = self.hub.register(id.clone());
+        self.scopes
+            .lock()
+            .await
+            .insert(id.clone(), crate::protocol::Scope::Admin);
+        (id, rx)
+    }
+
+    async fn send(&self, client: &crate::broadcast::ClientId, frame: serde_json::Value) {
+        self.inbound
+            .send((client.clone(), Ok(frame.to_string())))
+            .await
+            .expect("the serve loop must still be reading the inbound channel");
+    }
+
+    /// 起一个会触发 bash 审批的会话与回合，返回 `thread_id`。
+    async fn start_approval_thread(
+        &self,
+        client: &crate::broadcast::ClientId,
+        rx: &mut mpsc::Receiver<serde_json::Value>,
+    ) -> String {
+        self.send(
+            client,
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        )
+        .await;
+        let init = await_response(rx, 1).await;
+        assert!(
+            init.get("error").is_none(),
+            "initialize must succeed: {init}"
+        );
+
+        self.send(
+            client,
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"thread/start","params":{}}),
+        )
+        .await;
+        let started = await_response(rx, 2).await;
+        let thread_id = started["result"]["thread_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("thread/start must report a thread id: {started}"))
+            .to_string();
+
+        self.send(
+            client,
+            serde_json::json!({
+                "jsonrpc":"2.0","id":3,"method":"turn/start",
+                "params":{"threadId": thread_id, "input":[{"type":"text","text":"hi"}]},
+            }),
+        )
+        .await;
+        let turn = await_response(rx, 3).await;
+        assert!(
+            turn.get("error").is_none(),
+            "turn/start must be accepted: {turn}"
+        );
+        thread_id
+    }
+}
+
+/// 等到 `rx` 上出现 `want` 命中的帧：返回它，以及途中跳过的帧（供「某帧从未
+/// 出现」的断言使用）。超时与队列关闭都直接 panic，并带上已见帧。
+async fn await_frame(
+    rx: &mut mpsc::Receiver<serde_json::Value>,
+    what: &str,
+    mut want: impl FnMut(&serde_json::Value) -> bool,
+) -> (serde_json::Value, Vec<serde_json::Value>) {
+    let deadline = tokio::time::Instant::now() + EVENT_WAIT;
+    let mut skipped = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let frame = tokio::time::timeout(left, rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {what}; saw {skipped:?}"))
+            .unwrap_or_else(|| panic!("outbound queue closed while waiting for {what}"));
+        if want(&frame) {
+            return (frame, skipped);
+        }
+        skipped.push(frame);
+    }
+}
+
+/// 等 `id` 相符的 JSON-RPC 响应（跳过通知与反向请求）。
+async fn await_response(rx: &mut mpsc::Receiver<serde_json::Value>, id: u64) -> serde_json::Value {
+    let (frame, _) = await_frame(rx, &format!("response id={id}"), |v| {
+        v.get("method").is_none() && v.get("id") == Some(&serde_json::json!(id))
+    })
+    .await;
+    frame
+}
+
+/// 在 `window` 内收集 `rx` 上到达的全部帧（负断言的观察窗口）。
+async fn collect_frames_within(
+    rx: &mut mpsc::Receiver<serde_json::Value>,
+    window: Duration,
+) -> Vec<serde_json::Value> {
+    let until = tokio::time::Instant::now() + window;
+    let mut frames = Vec::new();
+    while let Ok(Some(frame)) = tokio::time::timeout_at(until, rx.recv()).await {
+        frames.push(frame);
+    }
+    frames
+}
+
+fn is_request_approval(frame: &serde_json::Value) -> bool {
+    frame.get("method").and_then(|m| m.as_str()) == Some("item/toolCall/requestApproval")
+}
+
+/// 轮询 `thread/list` 直到目标会话的状态变成 `awaiting_approval`。
+///
+/// 0 客户端时没有人能收到 `thread/status/updated` 广播，故只能由后来接上的
+/// 客户端读列表来确认「回合还悬在那里」。
+async fn await_awaiting_approval(
+    fx: &PersistApprovalFixture,
+    client: &crate::broadcast::ClientId,
+    rx: &mut mpsc::Receiver<serde_json::Value>,
+    thread_id: &str,
+) -> String {
+    let deadline = tokio::time::Instant::now() + EVENT_WAIT;
+    let mut seq = 100u64;
+    let mut last_status = serde_json::Value::Null;
+    while tokio::time::Instant::now() < deadline {
+        seq += 1;
+        fx.send(
+            client,
+            serde_json::json!({"jsonrpc":"2.0","id": seq, "method":"thread/list","params":{}}),
+        )
+        .await;
+        let list = await_response(rx, seq).await;
+        let status = list["result"]["threads"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|row| row["thread_id"] == serde_json::json!(thread_id))
+            .map(|row| row["status"].clone());
+        if status == Some(serde_json::json!("awaiting_approval")) {
+            return "awaiting_approval".to_string();
+        }
+        last_status = status.unwrap_or(serde_json::Value::Null);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("thread {thread_id} never parked in AwaitingApproval; last status: {last_status}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn persist_policy_keeps_awaiting_approval_with_zero_clients_and_replays_on_initialize() {
+    let fx = PersistApprovalFixture::spawn().await;
+
+    // --- 客户端 A：握手 → 建会话 → 起一个需要 bash 审批的回合 ---
+    let (a, mut a_rx) = fx.connect().await;
+    let thread_id = fx.start_approval_thread(&a, &mut a_rx).await;
+
+    // 审批触发前断开 A（UDS 上就是这条连接 EOF）：常驻进程此刻 0 客户端。
+    fx.hub.unregister(&a);
+    assert_eq!(
+        fx.hub.client_count(),
+        0,
+        "the daemon must have no client left after A disconnects"
+    );
+    drop(a_rx);
+
+    // --- 探针：空订阅客户端只用来读线程状态，不参与审批 ---
+    let (probe, mut probe_rx) = fx.connect().await;
+    fx.hub.subscribe(&probe, Vec::new());
+    fx.send(
+        &probe,
+        serde_json::json!({"jsonrpc":"2.0","id":10,"method":"initialize","params":{}}),
+    )
+    .await;
+    let probe_init = await_response(&mut probe_rx, 10).await;
+    assert!(
+        probe_init.get("error").is_none(),
+        "initialize must succeed: {probe_init}"
+    );
+    let status = await_awaiting_approval(&fx, &probe, &mut probe_rx, &thread_id).await;
+    assert_eq!(
+        status, "awaiting_approval",
+        "the in-flight turn must park in AwaitingApproval while nobody is connected"
+    );
+
+    // 空订阅的探针不得收到任何审批请求：0 客户端时那次广播没有收件人，而
+    // `initialize` 的重放只对 `Feed::All` 生效。
+    let probe_frames = collect_frames_within(&mut probe_rx, Duration::from_millis(300)).await;
+    let leaked: Vec<_> = probe_frames
+        .iter()
+        .filter(|frame| is_request_approval(frame))
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "a Feed::Only client must not receive the pending approval: {leaked:?}"
+    );
+    fx.hub.unregister(&probe);
+    assert_eq!(fx.hub.client_count(), 0);
+
+    // --- 客户端 B 重连：`initialize` 后必须收到被重放的审批请求 ---
+    let (b, mut b_rx) = fx.connect().await;
+    fx.send(
+        &b,
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+    )
+    .await;
+    let init_b = await_response(&mut b_rx, 1).await;
+    assert!(
+        init_b.get("error").is_none(),
+        "initialize must succeed: {init_b}"
+    );
+    let (approval, before) = await_frame(&mut b_rx, "the replayed approval request", |v| {
+        is_request_approval(v)
+    })
+    .await;
+    assert!(
+        !before
+            .iter()
+            .any(|f| f.get("method").and_then(|m| m.as_str()) == Some("turn/completed")),
+        "the turn must not have been interrupted while nobody was connected: {before:?}"
+    );
+    let perm_id = approval["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a reverse request must carry a string id: {approval}"))
+        .to_string();
+    assert!(
+        perm_id.starts_with("perm-"),
+        "approval ids carry the process-wide sequence: {approval}"
+    );
+    assert_eq!(
+        approval["params"]["thread_id"],
+        serde_json::json!(thread_id),
+        "the replayed frame must address its own thread: {approval}"
+    );
+    assert_eq!(
+        approval["params"]["tool_name"],
+        serde_json::json!("bash"),
+        "the replayed frame must carry the original tool name: {approval}"
+    );
+
+    // 作答（allow）→ 广播 `approvalResolved`，且回合正常走完。
+    fx.send(
+        &b,
+        serde_json::json!({
+            "jsonrpc":"2.0","id": perm_id, "result":{"decision":"allow_once"},
+        }),
+    )
+    .await;
+    let (resolved, _) = await_frame(&mut b_rx, "item/toolCall/approvalResolved", |v| {
+        v.get("method").and_then(|m| m.as_str()) == Some("item/toolCall/approvalResolved")
+    })
+    .await;
+    assert_eq!(
+        resolved["params"]["perm_id"],
+        serde_json::json!(perm_id),
+        "the resolution must name the answered approval: {resolved}"
+    );
+    assert_eq!(
+        resolved["params"]["decision"],
+        serde_json::json!("allow_once")
+    );
+
+    let (completed, _) = await_frame(&mut b_rx, "turn/completed", |v| {
+        v.get("method").and_then(|m| m.as_str()) == Some("turn/completed")
+    })
+    .await;
+    assert_eq!(
+        completed["params"]["status"],
+        serde_json::json!("completed"),
+        "the resumed turn must finish normally: {completed}"
+    );
+    assert_eq!(
+        completed["params"]["thread_id"],
+        serde_json::json!(thread_id),
+        "{completed}"
+    );
+
+    fx.handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn persist_policy_replays_matching_approval_on_thread_subscribe() {
+    let fx = PersistApprovalFixture::spawn().await;
+
+    // A 起回合后在审批触发前断开：未决审批挂在一个 0 客户端的常驻进程里。
+    let (a, mut a_rx) = fx.connect().await;
+    let thread_id = fx.start_approval_thread(&a, &mut a_rx).await;
+    fx.hub.unregister(&a);
+    drop(a_rx);
+    assert_eq!(fx.hub.client_count(), 0);
+
+    // B 注册为 `Feed::Only(empty)`：仍能发 RPC 读状态，但内容层一帧都不收。
+    let (b, mut b_rx) = fx.connect().await;
+    fx.hub.subscribe(&b, Vec::new());
+    fx.send(
+        &b,
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+    )
+    .await;
+    let init_b = await_response(&mut b_rx, 1).await;
+    assert!(
+        init_b.get("error").is_none(),
+        "initialize must succeed: {init_b}"
+    );
+    let status = await_awaiting_approval(&fx, &b, &mut b_rx, &thread_id).await;
+    assert_eq!(status, "awaiting_approval");
+
+    // 先订阅**别的**会话：未决审批属于 `thread_id`，不该被重放。
+    fx.send(
+        &b,
+        serde_json::json!({
+            "jsonrpc":"2.0","id":20,"method":"thread/subscribe",
+            "params":{"threadIds":["some-other-thread"]},
+        }),
+    )
+    .await;
+    let other = await_response(&mut b_rx, 20).await;
+    assert!(
+        other.get("error").is_none(),
+        "subscribe must answer: {other}"
+    );
+    let stray = collect_frames_within(&mut b_rx, Duration::from_millis(300)).await;
+    assert!(
+        !stray.iter().any(is_request_approval),
+        "a subscription that does not cover the pending approval's thread must not replay it: {stray:?}"
+    );
+
+    // 订阅目标会话：未决审批必须被重放给这条连接。
+    fx.send(
+        &b,
+        serde_json::json!({
+            "jsonrpc":"2.0","id":21,"method":"thread/subscribe",
+            "params":{"threadIds":[thread_id]},
+        }),
+    )
+    .await;
+    let subscribed = await_response(&mut b_rx, 21).await;
+    assert!(
+        subscribed.get("error").is_none(),
+        "subscribe must answer: {subscribed}"
+    );
+    let (approval, _) = await_frame(&mut b_rx, "the replayed approval request", |v| {
+        is_request_approval(v)
+    })
+    .await;
+    assert_eq!(
+        approval["params"]["thread_id"],
+        serde_json::json!(thread_id),
+        "only the subscribed thread's approval may be replayed: {approval}"
+    );
+    assert_eq!(
+        approval["params"]["tool_name"],
+        serde_json::json!("bash"),
+        "{approval}"
+    );
+    let perm_id = approval["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a reverse request must carry a string id: {approval}"))
+        .to_string();
+
+    // 作答后同样收到 `approvalResolved` 且回合正常走完：重放的确实是那个未决请求。
+    fx.send(
+        &b,
+        serde_json::json!({
+            "jsonrpc":"2.0","id": perm_id, "result":{"decision":"allow_once"},
+        }),
+    )
+    .await;
+    let (resolved, _) = await_frame(&mut b_rx, "item/toolCall/approvalResolved", |v| {
+        v.get("method").and_then(|m| m.as_str()) == Some("item/toolCall/approvalResolved")
+    })
+    .await;
+    assert_eq!(resolved["params"]["perm_id"], serde_json::json!(perm_id));
+    let (completed, _) = await_frame(&mut b_rx, "turn/completed", |v| {
+        v.get("method").and_then(|m| m.as_str()) == Some("turn/completed")
+    })
+    .await;
+    assert_eq!(
+        completed["params"]["status"],
+        serde_json::json!("completed"),
+        "the resumed turn must finish normally: {completed}"
+    );
+
+    fx.handle.abort();
 }

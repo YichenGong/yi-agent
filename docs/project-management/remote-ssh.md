@@ -19,9 +19,10 @@ v2 把「远端」从「每个项目一个进程 + 一条 relay session」收敛
   （`workspaces` 为可选字段：旧 v2 无此字段反序列化为空数组，空数组不写盘）。
 - **一条 SSH 通道**：`ssh -o BatchMode=yes -o ConnectTimeout=20
   -o StrictHostKeyChecking=yes [-p <port>] <host>
-  'exec "$HOME/.yi-agent/bin/<version>/yi-agent" app-server --listen stdio://'`
+  'exec "$HOME/.yi-agent/bin/<version>/yi-agent" app-server attach [--replace]'`
   — 没有 `--relay`、没有 `cd`、不设 `YI_AGENT_HOME`。帧仍走
-  `app-server://message/<slot>`。
+  `app-server://message/<slot>`。自 2027-01-01 起远端是**常驻 UDS `app-server`**，
+  `attach` 只是转发进程（见后文「远端常驻 UDS App-Server」一节）。
 - **槽位只按需连接、隐式路由**：挂载时只读清单与状态；展开远程工作区、
   选中远程会话/草稿工作区、或点「选择文件夹」「配置模型」才
   `ensureSlotConnected` 拉 ssh 通道。全局环境切换器已移除；选中会话或切换
@@ -104,7 +105,10 @@ v2 把「远端」从「每个项目一个进程 + 一条 relay session」收敛
 - 远端需自行配置模型；未配置时 `model/list` 返回 `-32027 model_not_configured`
   （属预期，前端据此请出引导）。GUI 引导写入的是**远端** `~/.yi-agent/models.json`，
   不会复制本机密钥。
-- 不做会话恢复：远端通道断开会重连，进程内状态不保留。
+- ~~不做会话恢复：远端通道断开会重连，进程内状态不保留。~~（2027-01-01 已改变：远端
+  改为常驻 UDS `app-server`，本地断连后重新 `attach` 回同一进程，在途 turn 与挂起审批
+  继续存活 — `desktop/src-tauri/src/remote/argv.rs:72`。）本机 `local` 槽位仍是
+  `stdio` 侧车，进程退出即丢内存状态。
 - `remote.json` v2 **不迁移** v1：升级后旧配置视为空（需重新添加服务器）。
   v1 是实验功能且默认关，故按数据丢失风险可接受处理。
 - 默认远端版本 `DEFAULT_BINARY_VERSION` 必须与 `tauri.conf.json` 的 `version`
@@ -208,6 +212,35 @@ cd desktop/src-tauri && cargo test --lib
 
 # 前端（版本偏斜纯函数、槽位版本回调、运行版本透传、设置页入口、App 版偏斜横幅、中英 i18n 对齐）
 cd desktop && npx tsc --noEmit && npx vitest run
+
+# 全量门禁
+cd yi-agent-rs && just ci
+```
+
+## 远端常驻 UDS App-Server（spec 2027-01-01-remote-ssh-persistent-server-design）
+
+设计见 [Remote SSH 远端常驻 App-Server 设计](../superpowers/specs/2027-01-01-remote-ssh-persistent-server-design.md)，计划见[同名 plan](../superpowers/plans/2027-01-01-remote-ssh-persistent-server.md)。远端从「一条 SSH = 一个 `stdio` 进程（本地关闭即退）」演进为「`setsid()` 常驻 `app-server --listen unix://<sock>` + SSH 按需 `app-server attach`」，仍复用纯 SSH `stdio` 管道，不开放 TCP 端口、不引入配对 token（UDS 权限 `0600` 即准入凭据，连接直接授予 `Scope::Admin`）。
+
+- [x] **0 客户端挂起审批与重连重放（app-server 侧）** — `ApprovalDisconnectPolicy`（`yi-agent-rs/crates/yi-agent-app-server/src/server/driver/turn_driver.rs:35`）两档：`AbortOnDisconnectWithTimeout`（既有 `stdio`/`ws` 语义不变）与 `PersistUntilResolved`（`:40`，常驻 UDS 用）；后者在 `:1225` 跳过「无客户端即中止」分支、在 `:1308` 关掉 `PERMISSION_TIMEOUT` 超时分支，审批停在 `AwaitingApproval` 直到有客户端作答或本轮被显式中断。`PendingApproval { tx, thread_id, frame }`（`:49`，`PendingApprovals` `:58`）保留原始 `item/toolCall/requestApproval` 反向请求帧；`Broadcaster::feed_is_all`（`src/broadcast.rs:256`）作重放准入，`replay_pending_approvals`（`:505`）在 `initialize`（`Feed::All` 客户端）与 `thread/subscribe`（只重放订阅集合内的线程）后按 `perm-<n>` **数值**序（`approval_order` `:537`，`perm-2` 先于 `perm-10`）定向补帧，取快照后释放 `pending` 锁再逐帧投递；`ClientId::unix(uuid)`（`:73`）注册 UDS 客户端。判据：`cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-app-server -E 'test(persist_policy_)'`（2 passed：`persist_policy_keeps_awaiting_approval_with_zero_clients_and_replays_on_initialize` `src/server/tests/turn.rs:7893`、`persist_policy_replays_matching_approval_on_thread_subscribe` `:8024`）
+- [x] **`serve_unix` Unix Domain Socket 传输（0 客户端常驻存活）** — `yi-agent-rs/crates/yi-agent-app-server/src/unix.rs:81`（`serve_unix`，仅 `#[cfg(unix)]`，`lib.rs` 同名 re-export）；路径契约 `default_remote_socket_path` `:69` / `remote_server_lock_path` `:59` / `remote_server_meta_path` `:64` / `RemoteServerMeta` `:51`（锁与 meta 与 socket 同目录，`instance_home = socket.parent()`）。启动序：先建私有实例目录 `0700`（`ensure_private_instance_dir` `:366`，在拿锁之前，否则 `flock` 内 `create_dir_all` 会按 umask 建目录使 0700 失效）→ 独占实例 `flock`（冲突即 `already running`，此时**尚未**碰 socket/meta，不破坏活实例）→ 清残留 socket → `UnixListener::bind` + `set_permissions(0o600)` → 原子写 meta → drop guard 在任意退出路径清 `.sock`/`.meta.json`；`serve()` 传 `stdio_eof = None` + `PersistUntilResolved`（`local_required == false`），accept 任务独占 `inbound` 发送端，故 0 客户端时主循环、tick、在途 turn 均不退出，单客户端 EOF 只注销该 `ClientId`。判据：`cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-app-server -E 'test(unix_)'`（3 passed：`unix_socket_has_0600_permissions_and_writes_meta_and_lock` `unix.rs:588`、`unix_server_survives_all_clients_disconnecting_and_reattaches` `:664`、`unix_server_keeps_in_flight_approval_across_client_reconnect` `:730`）
+- [x] **CLI `--listen unix://` 与 `app-server attach` / `stop` 生命周期** — `yi-agent-rs/crates/yi-agent/src/config.rs:329`（`AppServerAction::{Attach { socket, replace }, Stop { socket }}`，挂在 `Command::AppServer` `:216`）；`yi-agent-rs/crates/yi-agent/src/main.rs:189`（`Listen::Unix`）、`:192` 的 `parse_listen` unix 分支（`:5843` 单测）、`:240`（`AppServerMode::Unix`）、`:515`/`:536`（`serve_unix_mode` 的 unix / 非 unix 两个 arm，非 Unix 明确报错而不是模糊解析失败）；`yi-agent-rs/crates/yi-agent/src/remote_attach.rs:183`（`run_attach`）：持 `remote-app-server.start.lock` → 复用同版本活实例 / `--replace` 或版本不符时 SIGTERM（5s）再 SIGKILL（2s）→ `spawn_daemon`（`:457`，`pre_exec(setsid)` + `stdin/stdout = null` + stderr 重定向 `logs/remote-app-server.log`，`:507` `rotate_log` 超 10 MiB 轮转）→ 轮询就绪（10s）→ `pump_both_ways`（`:567`，纯字节双向转发，stdin EOF 退出码 0）；`run_stop`（`:214`）+ `stop_remote_server`（`:316`）幂等停服并清理 socket/meta；`:291` 的 `await_reusable_instance`（3s）兜住「已持锁但 meta 尚未落盘」的 bind→meta 窗口。判据：`cd yi-agent-rs && cargo nextest run --all-features -p yi-agent -E 'test(attach_) | test(concurrent_attach) | test(stop_terminates) | test(app_server_)'`（25 passed，含 `attach_spawns_detached_server_and_reuses_same_pid_on_second_attach` `remote_attach.rs:816`、`concurrent_attach_spawns_only_one_server` `:918`、`stop_terminates_running_server_and_is_idempotent` `:953`）
+- [x] **桌面桥接改走 `attach`、一次性 `--replace` 与 `remote_stop_server`** — `desktop/src-tauri/src/remote/argv.rs:72`（`remote_argv_with_options(server, version, mux, replace)` 生成 `exec "$HOME/.yi-agent/bin/<ver>/yi-agent" app-server attach[ --replace]`，`:102` 的 `ssh_argv_for_subcommand` 统一做 host/version 校验与 ssh 选项拼接）、`:90`（`remote_stop_argv_with_mux` → `app-server stop`）；桌面侧已无 `--listen stdio://`（`desktop_only_ever_attaches_or_stops_never_listens` `:233`）；`desktop/src-tauri/src/bridge.rs:536`/`:544`（`Sidecar::mark_pending_replace`/`take_pending_replace`：`force_reinstall` 首轮才 `--replace`，监督循环重连取不到标志自动回到普通 `attach`）；`:2184`（`remote_stop_server`：`remote_gate()` + `validate_profile_id` → 先按 `remote_disconnect` 做本地断开 → `stop_remote_daemon`（`:2229`）在 15s 预算内跑一次 `app-server stop`，`stop_verdict`（`:2247`）把退出码 `0`/`127`（远端无该版本 = 没在跑）都视为已停止）；注册于 `desktop/src-tauri/src/lib.rs`、`build.rs`（`APP_COMMANDS`）与 `capabilities/default.json`（`allow-remote-stop-server`），由 `tests/app_command_capability.rs` 三方交叉校验；`desktop/src-tauri/src/remote/transfer.rs:932`（`remote_prune_old_versions_cmd` 先读 `$HOME/.yi-agent/remote-app-server.meta.json` 的 `version` 为 `RUNNING`，清理循环 `[ "$d" = "$RUNNING" ] && continue` 保护在跑版本目录）。判据：`cd yi-agent-rs && just desktop-rust-check`（含 `remote_argv_with_options_appends_replace_only_when_asked` `argv.rs:304`、`remote_stop_argv_with_mux_runs_app_server_stop` `:342`、`remote_prune_old_versions_protects_the_running_version` `transfer.rs:1894`、`pending_replace_is_consumed_by_one_spawn_only` `bridge.rs:4226`、`remote_stop_server_gates_before_any_side_effect` `:4276`）
+- [x] **桌面「停止服务」按钮与断连状态保留** — `desktop/src/RemoteSettings.tsx:488`（经既有 `act` 助手 `invoke("remote_stop_server", { serverId })`，每行独立 `stoppingId` `:273`）、`:802`/`:809`（停止服务幽灵按钮：对**每台已配置**服务器可见——常驻进程本就可能活过已断的链路——`busy`/停止中/安装中禁用，tooltip「停止远端常驻 app-server 进程」）、`:775`（「断开」按钮 tooltip「仅断开本地连接，远端任务继续运行」，与停止服务显式区分）；`desktop/src/hooks/notificationRouter.ts:911`（远端槽位 `disconnected` 只调 `clearSlotApprovals`（`:412`，按 `sourceSlot` 只清该槽位未决审批句柄，杜绝离线点空弹窗），**不**写中断标记、不重置列表同步/推送状态/重连调度）、`:954`（`exited` 的中断标记（`markThreadsInterrupted` + `sidecar_exited`）仅限 `LOCAL_SLOT`，避免把远端仍在跑的 turn 永久标成「中断未恢复」）；中英双语文案 `settings.remoteServer.{disconnectHint,stopServer,stoppingServer,stopServerConfirmTitle,stopServerTooltip,action.stopServer}`。判据：`cd desktop && npx vitest run src/hooks/notificationRouter.test.ts src/RemoteSettings.test.tsx`（`keeps remote running/awaiting threads alive on disconnected and restores replayed approvals` `notificationRouter.test.ts:710`、`only the local sidecar's exited marks threads interrupted` `:741`、`stops the remote daemon through remote_stop_server` `RemoteSettings.test.tsx:260`、`offers stop-server for a configured server even when the link is down` `:283`、`disables the stop button while installing and while a stop is in flight` `:294`、`surfaces a stop-server failure instead of failing silently` `:334`）
+
+### 验证命令（本次远端常驻 UDS App-Server）
+
+```bash
+# app-server（UDS 传输、0 客户端存活、挂起审批重放）
+cd yi-agent-rs && cargo nextest run --all-features -p yi-agent-app-server -E 'test(unix_) | test(persist_policy_)'
+
+# CLI（--listen unix://、attach/stop 生命周期、并发 attach）
+cd yi-agent-rs && cargo nextest run --all-features -p yi-agent -E 'test(attach_) | test(concurrent_attach) | test(stop_terminates) | test(app_server_)'
+
+# Tauri 壳（attach/stop argv、一次性 --replace、清理保护、remote_stop_server 闸门）
+cd yi-agent-rs && just desktop-rust-check
+
+# 前端（远端断连不改写状态、重连恢复审批、设置页停止服务按钮）
+cd desktop && npx vitest run src/hooks/notificationRouter.test.ts src/RemoteSettings.test.tsx
 
 # 全量门禁
 cd yi-agent-rs && just ci

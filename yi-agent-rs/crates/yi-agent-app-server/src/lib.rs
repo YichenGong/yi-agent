@@ -66,6 +66,9 @@ pub mod theme_tool;
 pub mod thread_store;
 pub mod translate;
 pub mod transport;
+/// 远端常驻 `app-server` 的 Unix Domain Socket 传输层（`--listen unix://<path>`）。
+#[cfg(unix)]
+pub mod unix;
 pub mod workspace_index;
 pub(crate) mod worktree_reclaim;
 pub mod ws;
@@ -74,5 +77,9 @@ pub mod ws;
 /// 项目级跑同一套驱动引擎。
 pub use server::{SingleProjectDriverConfig, SingleProjectExitReason, serve_single_project_driver};
 pub use server::{run, serve_stdio_with_relay};
+// 远端常驻 `app-server` 的 UDS 入口：CLI 的 `app-server --listen unix://<path>`
+// 直接调它（`unix` 模块本身仍公开，供 `attach` / `stop` 取锁与元数据路径）。
+#[cfg(unix)]
+pub use unix::serve_unix;
 // Merged entry for `app-server --listen stdio:// --relay <url>`: the CLI crate
 // calls it, so it must be publicly reachable (the underlying core is private).

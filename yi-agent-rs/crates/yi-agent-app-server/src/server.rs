@@ -159,10 +159,11 @@ pub use transport::{run, serve_stdio_with_relay};
 
 #[allow(unused_imports)]
 pub(crate) use driver::{
-    DRIVER_TICK, DeltaCoalescer, DriverChannels, DriverRuntime, DriverServices, EVICT_IDLE_AFTER,
-    LeadActionCtx, LeadTarget, PERMISSION_TIMEOUT, POWER_TICK, PartialTurnInput, PeerActionCtx,
-    ServeLauncher, SessionDriverCtx, TITLE_TIMEOUT, driver_tick, evict_idle_runtimes,
-    project_root_of, resolve_lead_target, run_thread_driver,
+    ApprovalDisconnectPolicy, DRIVER_TICK, DeltaCoalescer, DriverChannels, DriverRuntime,
+    DriverServices, EVICT_IDLE_AFTER, LeadActionCtx, LeadTarget, PERMISSION_TIMEOUT, POWER_TICK,
+    PartialTurnInput, PeerActionCtx, PendingApproval, PendingApprovals, ServeLauncher,
+    SessionDriverCtx, TITLE_TIMEOUT, driver_tick, evict_idle_runtimes, project_root_of,
+    resolve_lead_target, run_thread_driver,
 };
 // `lib.rs` 以 `pub use` 把它们交给 CLI 的 `kanban-host`,这条链必须一路 `pub`。
 #[allow(unused_imports)]

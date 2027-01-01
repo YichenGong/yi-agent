@@ -34,7 +34,8 @@ pub use single_project::{
 };
 pub(crate) use tick::driver_tick;
 pub(crate) use turn_driver::{
-    DriverChannels, DriverRuntime, DriverServices, SessionDriverCtx, run_thread_driver,
+    ApprovalDisconnectPolicy, DriverChannels, DriverRuntime, DriverServices, PendingApproval,
+    PendingApprovals, SessionDriverCtx, run_thread_driver,
 };
 
 /// 权限审批等待客户端响应的默认超时;超时按 Deny 处理。

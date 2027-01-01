@@ -10,7 +10,7 @@ use crate::protocol::{ClientResponse, RequestId};
 use crate::server::{TurnEvent, parse_client_decision};
 use crate::session::ThreadSession;
 use crate::workspace_index::WorkspaceIndex;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use yi_agent_core::permission::Decision;
 
 /// 回放分块的字节软预算（256 KiB）。单帧序列化后须**远小于**
@@ -54,19 +54,19 @@ pub(crate) fn chunk_items_for_replay(
 /// no-op 成功,而不是报错——报错会让另一端弹出一个无意义的失败提示。
 pub(crate) async fn route_client_response(
     resp: ClientResponse,
-    pending: &Mutex<HashMap<String, oneshot::Sender<Decision>>>,
+    pending: &crate::server::PendingApprovals,
 ) -> Option<(String, Decision)> {
     let RequestId::Str(key) = resp.id else {
         tracing::warn!("ignoring client response with non-string id");
         return None;
     };
-    let Some(tx) = pending.lock().await.remove(&key) else {
+    let Some(entry) = pending.lock().await.remove(&key) else {
         // 已被先到的应答取走:安静地当作 no-op,不 warn(双答是预期场景)。
         tracing::debug!("approval {key} was already resolved");
         return None;
     };
     let decision = parse_client_decision(resp.result.as_ref());
-    let _ = tx.send(decision.clone());
+    let _ = entry.tx.send(decision.clone());
     Some((key, decision))
 }
 /// 构造一个 `TurnEvent::Finished`,避免在 driver 里重复拼字段。

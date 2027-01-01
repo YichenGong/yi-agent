@@ -6,6 +6,10 @@
 //! v2 模型下远端没有「项目目录」概念：ssh 起来的只是 app-server，cwd 由远端
 //! 用户自己挑（`workspace/*` 走绝对路径）。因此这里既没有 `cd`，也没有
 //! `env YI_AGENT_HOME`，更没有 `--relay`。
+//!
+//! 远端 app-server 是**常驻** daemon（`--listen unix://<sock>`，由 `attach` 在
+//! 远端机器上自己派生）：桌面端只会 `attach`（或 `attach --replace` 换掉旧进程）
+//! 与 `stop`，因此这里从不给远端指定 `--listen`。
 
 use std::path::Path;
 
@@ -39,17 +43,67 @@ pub(crate) fn control_master_options(mux: &Path) -> Vec<String> {
 ///
 /// 最后一个是完整的远端命令串：ssh 会把 host 之后的所有 argv 用空格拼起来交给
 /// 远端 shell，所以这里刻意只放**一个**元素，避免参数被重复分词。
+///
+/// 生产路径走 [`remote_argv_with_options`]（要按槽位传 `replace`）；这一对不带
+/// options 的签名保留为纯函数的稳定入口，单测直接钉它们。
+#[allow(dead_code)]
 pub fn remote_argv(server: &RemoteServer, version: &str) -> Result<Vec<String>, ProfileError> {
-    remote_argv_with_mux(server, version, None)
+    remote_argv_with_options(server, version, None, false)
 }
 
 /// 同 [`remote_argv`]，但给了 `mux` 就追加 `ControlMaster` 连接复用选项。
 ///
 /// Windows 调用方传 `None`（`mux_socket_path` 在 Windows 返回 `None`）。
+#[allow(dead_code)]
 pub fn remote_argv_with_mux(
     server: &RemoteServer,
     version: &str,
     mux: Option<&Path>,
+) -> Result<Vec<String>, ProfileError> {
+    remote_argv_with_options(server, version, mux, false)
+}
+
+/// 同 [`remote_argv_with_mux`]，`replace == true` 时追加 `--replace`。
+///
+/// `--replace` 的含义：远端 `attach` 若发现已有同版本常驻进程在跑，仍要优雅地
+/// 停掉它再拉起一个新的（用户要求强制重装后必须跑的是刚上传的那份二进制）。
+/// 只给**强制重装后的第一次** spawn 用；监督循环的自动重连必须回到 `false`，
+/// 否则一次网络闪断就会重启一个本来健康的常驻进程。
+pub fn remote_argv_with_options(
+    server: &RemoteServer,
+    version: &str,
+    mux: Option<&Path>,
+    replace: bool,
+) -> Result<Vec<String>, ProfileError> {
+    let subcommand = if replace {
+        "app-server attach --replace"
+    } else {
+        "app-server attach"
+    };
+    ssh_argv_for_subcommand(server, version, mux, subcommand)
+}
+
+/// 停止远端常驻 `app-server`：`app-server stop`（幂等，没在跑也返回 0）。
+///
+/// 与 [`remote_argv_with_options`] 共用 ssh 选项与安全校验——「停止」这条命令
+/// 少一条 `StrictHostKeyChecking=yes` 就等于给陌生人一条能连的通道。
+pub fn remote_stop_argv_with_mux(
+    server: &RemoteServer,
+    version: &str,
+    mux: Option<&Path>,
+) -> Result<Vec<String>, ProfileError> {
+    ssh_argv_for_subcommand(server, version, mux, "app-server stop")
+}
+
+/// 校验 + 拼 ssh 选项 + 一条 `exec "<bin>" <subcommand>`。
+///
+/// attach / attach --replace / stop 三条命令共用这一份：ssh 选项与安全校验只在
+/// 这里出现一次，漏选项或漏校验不会只发生在其中一条命令上。
+fn ssh_argv_for_subcommand(
+    server: &RemoteServer,
+    version: &str,
+    mux: Option<&Path>,
+    subcommand: &str,
 ) -> Result<Vec<String>, ProfileError> {
     if !host_is_safe(&server.host) {
         return Err(ProfileError::Host(server.host.clone()));
@@ -81,7 +135,7 @@ pub fn remote_argv_with_mux(
     }
     args.push(server.host.clone());
     args.push(format!(
-        "exec \"{}\" app-server --listen stdio://",
+        "exec \"{}\" {subcommand}",
         remote_binary_expr(version)
     ));
     Ok(args)
@@ -111,7 +165,7 @@ mod tests {
         let command = argv.last().unwrap();
         assert_eq!(
             command,
-            "exec \"$HOME/.yi-agent/bin/0.1.19/yi-agent\" app-server --listen stdio://"
+            "exec \"$HOME/.yi-agent/bin/0.1.19/yi-agent\" app-server attach"
         );
     }
 
@@ -170,14 +224,21 @@ mod tests {
         }
     }
 
-    /// 远端只允许 stdio：一旦有人改成 ws/tcp，远端就自己开了个无鉴权端口。
+    /// 桌面端**从不**让远端自己开监听口：远端常驻进程的 `--listen unix://<sock>`
+    /// 由 `app-server attach` 在远端机器上自己派生，桌面这里只说「接上」或「停掉」。
+    ///
+    /// 这条钉住的是「桌面引不出 ws:// / tcp:// 监听」——那等于在远端开一个无鉴权
+    /// 端口（spec §4.6）。
     #[test]
-    fn listen_is_always_stdio() {
-        let argv = remote_argv(&server(), "0.1.19").unwrap();
-        let command = argv.last().unwrap();
-        assert!(command.contains("--listen stdio://"), "{command}");
-        assert!(!command.contains("--listen ws://"), "{command}");
-        assert!(!command.contains("--listen tcp://"), "{command}");
+    fn desktop_only_ever_attaches_or_stops_never_listens() {
+        for argv in [
+            remote_argv(&server(), "0.1.19").unwrap(),
+            remote_argv_with_mux(&server(), "0.1.19", None).unwrap(),
+        ] {
+            let command = argv.last().unwrap();
+            assert!(command.ends_with("app-server attach"), "{command}");
+            assert!(!command.contains("--listen"), "{command}");
+        }
     }
 
     #[test]
@@ -236,6 +297,101 @@ mod tests {
         assert!(argv
             .windows(2)
             .any(|p| p[0] == "-o" && p[1] == "ControlPersist=60"));
+    }
+
+    /// 默认 `attach`；`replace == true` 时追加 `--replace`（强制重装后的那一次启动）。
+    #[test]
+    fn remote_argv_with_options_appends_replace_only_when_asked() {
+        assert_eq!(
+            remote_argv_with_options(&server(), "0.1.19", None, false)
+                .unwrap()
+                .last()
+                .unwrap(),
+            "exec \"$HOME/.yi-agent/bin/0.1.19/yi-agent\" app-server attach"
+        );
+
+        let mux = Path::new("/tmp/m.sock");
+        let replaced = remote_argv_with_options(&server(), "0.1.19", Some(mux), true).unwrap();
+        assert_eq!(
+            replaced.last().unwrap(),
+            "exec \"$HOME/.yi-agent/bin/0.1.19/yi-agent\" app-server attach --replace"
+        );
+        assert!(replaced
+            .windows(2)
+            .any(|p| p[0] == "-o" && p[1] == "ControlPath=/tmp/m.sock"));
+        // `--replace` 只由这一个函数决定；stop 命令永远不带它。
+        assert_eq!(
+            replaced.last().unwrap().matches("--replace").count(),
+            1,
+            "{replaced:?}"
+        );
+    }
+
+    /// 既有签名 `remote_argv_with_mux` 就是 `replace == false` 的那一档。
+    #[test]
+    fn remote_argv_with_mux_is_identical_to_options_without_replace() {
+        let mux = Path::new("/tmp/m.sock");
+        assert_eq!(
+            remote_argv_with_mux(&server(), "0.1.19", Some(mux)).unwrap(),
+            remote_argv_with_options(&server(), "0.1.19", Some(mux), false).unwrap()
+        );
+    }
+
+    /// 停止远端常驻进程：`app-server stop`，同一套 ssh 选项与安全校验。
+    #[test]
+    fn remote_stop_argv_with_mux_runs_app_server_stop() {
+        let mux = Path::new("/tmp/m.sock");
+        let argv = remote_stop_argv_with_mux(&server(), "0.1.19", Some(mux)).unwrap();
+        assert_eq!(
+            argv.last().unwrap(),
+            "exec \"$HOME/.yi-agent/bin/0.1.19/yi-agent\" app-server stop"
+        );
+        assert_eq!(argv[argv.len() - 2], "dev@10.0.0.5");
+        for expected in [
+            "BatchMode=yes",
+            "ConnectTimeout=20",
+            "StrictHostKeyChecking=yes",
+            "ControlMaster=auto",
+            "ControlPath=/tmp/m.sock",
+            "ControlPersist=60",
+        ] {
+            assert!(
+                argv.windows(2)
+                    .any(|pair| pair[0] == "-o" && pair[1] == expected),
+                "missing `-o {expected}`: {argv:?}"
+            );
+        }
+        assert!(
+            !argv.last().unwrap().contains("--replace"),
+            "stop must never ask for a replacement"
+        );
+    }
+
+    /// stop 与 attach 走同一道安全闸：非法主机/版本拼不出命令。
+    #[test]
+    fn remote_stop_argv_rejects_unsafe_host_and_version() {
+        let mut bad = server();
+        bad.host = "dev@10.0.0.5;id".into();
+        assert!(matches!(
+            remote_stop_argv_with_mux(&bad, "0.1.19", None),
+            Err(ProfileError::Host(_))
+        ));
+        assert!(matches!(
+            remote_stop_argv_with_mux(&server(), "../../etc/passwd", None),
+            Err(ProfileError::Version(_))
+        ));
+    }
+
+    /// stop 也带 `-p`（端口）：非默认端口的主机才连得上。
+    #[test]
+    fn remote_stop_argv_carries_the_port() {
+        let mut with_port = server();
+        with_port.port = Some(2222);
+        let argv = remote_stop_argv_with_mux(&with_port, "0.1.19", None).unwrap();
+        let index = argv.iter().position(|arg| arg == "-p").expect("-p present");
+        assert_eq!(argv[index + 1], "2222");
+        assert_eq!(argv[index + 2], "dev@10.0.0.5");
+        assert!(!argv.iter().any(|arg| arg.contains("Control")), "{argv:?}");
     }
 
     /// 既有签名不带 mux；安全校验在带 mux 的版本里同样生效。

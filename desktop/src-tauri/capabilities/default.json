@@ -16,6 +16,7 @@
     "allow-kill-remote-slots",
     "allow-remote-connect",
     "allow-remote-disconnect",
+    "allow-remote-stop-server",
     "allow-remote-enabled",
     "allow-remote-list",
     "allow-remote-remove",

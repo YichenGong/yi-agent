@@ -13,9 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
-use tokio::sync::{Mutex, mpsc, oneshot};
-
-use yi_agent_core::permission::Decision;
+use tokio::sync::mpsc;
 use yi_agent_runtime::config::RuntimeConfig;
 use yi_agent_subagent::thread_root::ThreadRoot;
 
@@ -107,8 +105,10 @@ pub(crate) struct BootAutoResumeCtx<'a, F: ?Sized> {
     pub(crate) cfg: &'a RuntimeConfig,
     pub(crate) hub: &'a Arc<crate::broadcast::Broadcaster>,
     pub(crate) turn_tx: &'a mpsc::Sender<TurnEvent>,
-    pub(crate) pending: &'a Arc<Mutex<HashMap<String, oneshot::Sender<Decision>>>>,
+    pub(crate) pending: &'a crate::server::PendingApprovals,
     pub(crate) permission_timeout: Duration,
+    /// 审批断连 / 超时语义，原样转交（见 [`crate::server::ApprovalDisconnectPolicy`]）。
+    pub(crate) approval_policy: crate::server::ApprovalDisconnectPolicy,
     pub(crate) perm_seq: &'a Arc<AtomicU64>,
     pub(crate) theme: &'a ThemeHandle,
     pub(crate) workspaces: &'a Arc<WorkspaceIndex>,
@@ -146,6 +146,7 @@ impl<'a, F: ?Sized> BootAutoResumeCtx<'a, F> {
             turn_tx: self.turn_tx,
             pending: self.pending,
             permission_timeout: self.permission_timeout,
+            approval_policy: self.approval_policy,
             perm_seq: self.perm_seq,
             theme: self.theme,
             workspaces: self.workspaces,

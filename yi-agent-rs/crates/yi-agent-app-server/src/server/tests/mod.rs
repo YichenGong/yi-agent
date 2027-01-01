@@ -2114,6 +2114,27 @@ pub(crate) async fn serve_ws_with_permission_agent(
     .await
 }
 
+/// UDS 版 [`serve_ws_with_permission_agent`]：agent 工厂会触发一次 bash 审批，供
+/// `unix.rs` 的「0 客户端挂起审批 → 重连重放」E2E 用。
+#[cfg(unix)]
+pub(crate) async fn serve_unix_with_permission_agent(
+    socket_path: std::path::PathBuf,
+    cfg: RuntimeConfig,
+    workspaces: Arc<WorkspaceIndex>,
+) -> anyhow::Result<()> {
+    let theme = crate::theme_tool::ThemeHandle::new(cfg.workdir.clone());
+    crate::unix::serve_unix_inner(
+        socket_path,
+        cfg,
+        workspaces,
+        theme,
+        // 这条测试接缝没有设置来源：静态装配，与历史行为一致。
+        None,
+        build_permission_agent,
+    )
+    .await
+}
+
 async fn read_until_approval(h: &mut Harness) -> String {
     for _ in 0..20 {
         let v = h.read_value().await;
