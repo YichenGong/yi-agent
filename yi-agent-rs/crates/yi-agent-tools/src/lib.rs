@@ -29,9 +29,9 @@ pub use fs::path_util;
 pub use fs::view_image::ImageMaxDimResolver;
 pub use fs::{EditTool, GlobTool, GrepTool, ReadDocumentTool, ReadTool, ViewImageTool, WriteTool};
 pub use process::{
-    ManagedProcessSnapshot, OnExitPolicy, ProcessEvent, ProcessKillTool, ProcessListTool,
-    ProcessManager, ProcessReadResult, ProcessReadTool, ProcessSelector, ProcessStartOptions,
-    ProcessStartResult, ProcessStartTool, ProcessStatus,
+    MAX_READ_WAIT_SEC, ManagedProcessSnapshot, OnExitPolicy, ProcessEvent, ProcessKillTool,
+    ProcessListTool, ProcessManager, ProcessReadResult, ProcessReadTool, ProcessSelector,
+    ProcessStartOptions, ProcessStartResult, ProcessStartTool, ProcessStatus,
 };
 pub use sandbox::{SandboxController, SandboxMode, SandboxPolicy};
 pub use shell::BashTool;
@@ -166,6 +166,34 @@ pub fn register_builtin_tools_with_controller_env_and_image_dim(
     session_env: Vec<(String, String)>,
     image_max_dim: Option<ImageMaxDimResolver>,
 ) {
+    register_builtin_tools_with_process_manager(
+        registry,
+        roots,
+        controller,
+        sandbox_writable_roots,
+        session_env,
+        image_max_dim,
+        None,
+    );
+}
+
+/// 同 [`register_builtin_tools_with_controller_env_and_image_dim`]，但可为 `bash`
+/// 注入一个共享的 [`ProcessManager`]。
+///
+/// 注入后 `bash` 在前台等待预算耗尽时不再杀掉仍在跑的命令，而是把它移交给该
+/// manager 托管（转后台并返回 `process_id`）；`None` 保持原行为（超时即终止）。
+/// 生产路径传入的必须是**与 `register_process_tools` 及
+/// `ToolSetup.process_manager` 相同的那个 `Arc`**，否则 `process_*` 工具看不到
+/// `bash` 移交过来的进程。
+pub fn register_builtin_tools_with_process_manager(
+    registry: &mut ToolRegistry,
+    roots: Vec<PathBuf>,
+    controller: SandboxController,
+    sandbox_writable_roots: Vec<PathBuf>,
+    session_env: Vec<(String, String)>,
+    image_max_dim: Option<ImageMaxDimResolver>,
+    process_manager: Option<Arc<ProcessManager>>,
+) {
     register_builtin_tools_with_options(
         registry,
         roots,
@@ -174,11 +202,16 @@ pub fn register_builtin_tools_with_controller_env_and_image_dim(
         sandbox_writable_roots,
         session_env,
         image_max_dim,
+        process_manager,
     );
 }
 
 /// [`register_builtin_tools_with_controller_env_and_image_dim`] 的底层实现：
-/// 显式接受 `read_only_roots`（只进读工具的根集，绝不进写工具或 shell 沙箱）。
+/// 显式接受 `read_only_roots`（只进读工具的根集，绝不进写工具或 shell 沙箱），
+/// 以及可选的共享 `process_manager`（注入 `bash` 用于自动转后台）。
+// 8 个参数是各公开注册入口逐一透传的结果；打包成结构体只是把同一个参数表换个
+// 写法，反而让每个调用点都要多写一层构造。仓内同类底层装配函数同样如此处理。
+#[allow(clippy::too_many_arguments)]
 fn register_builtin_tools_with_options(
     registry: &mut ToolRegistry,
     roots: Vec<PathBuf>,
@@ -187,6 +220,7 @@ fn register_builtin_tools_with_options(
     sandbox_writable_roots: Vec<PathBuf>,
     session_env: Vec<(String, String)>,
     image_max_dim: Option<ImageMaxDimResolver>,
+    process_manager: Option<Arc<ProcessManager>>,
 ) {
     // FS 读写根集 = 整集（关联根也进工具层）；`read_only_roots`（如 skills 目录）
     // 只供读工具使用，写/编辑工具严格限定在 `roots`；shell 沙箱的主根仍取
@@ -211,7 +245,11 @@ fn register_builtin_tools_with_options(
     }
     registry.register(Arc::new(GlobTool::new(ctx.clone())));
     registry.register(Arc::new(GrepTool::new(ctx.clone())));
-    registry.register(Arc::new(BashTool::with_sandbox(ctx, sandbox)));
+    let mut bash = BashTool::with_sandbox(ctx, sandbox);
+    if let Some(manager) = process_manager {
+        bash = bash.with_process_manager(manager);
+    }
+    registry.register(Arc::new(bash));
 
     // Web tools
     registry.register(Arc::new(WebFetchTool::new()));
@@ -280,6 +318,62 @@ mod tests {
         } else {
             panic!("expected text block");
         }
+    }
+
+    /// `register_builtin_tools_with_process_manager` 注入的同一个
+    /// `Arc<ProcessManager>` 必须真的到达 `bash`：前台等待预算到期后不杀进程，
+    /// 而是把它移交给 manager 托管，返回 `process_id` 并留下一条活跃记录。
+    #[tokio::test]
+    async fn builtin_registration_with_process_manager_enables_bash_auto_background() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pm = ProcessManager::new(tmp.path().to_path_buf());
+        let controller = SandboxController::new(
+            yi_agent_core::autonomy::YoloSwitch::new(false),
+            SandboxMode::WorkspaceWrite,
+            false,
+        );
+        let mut registry = yi_agent_core::ToolRegistry::new();
+        register_builtin_tools_with_process_manager(
+            &mut registry,
+            vec![tmp.path().to_path_buf()],
+            controller,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some(Arc::clone(&pm)),
+        );
+
+        let bash = registry.get("bash").expect("bash is registered");
+        let result = bash
+            .call(serde_json::json!({ "command": "sleep 3", "timeout": 1 }))
+            .await;
+        // Snapshot before shutting down: shutdown reaps the very process the
+        // assertion is about.
+        let listed = pm.list();
+        // Always shut the manager down, even if an assertion below fails, so an
+        // adopted `sleep 3` can never outlive this test.
+        let shutdown = pm.shutdown().await;
+
+        let text = match &result.content[0] {
+            yi_agent_core::ContentBlock::Text(s) => s.clone(),
+            other => panic!("expected text block, got {other:?}"),
+        };
+        assert!(!result.is_error, "bash must not fail: {text}");
+        assert!(
+            text.contains("process_id:"),
+            "handoff must report a process_id: {text}"
+        );
+        assert_eq!(
+            listed.len(),
+            1,
+            "adopted process must be registered: {listed:?}"
+        );
+        assert_eq!(
+            listed[0].status,
+            ProcessStatus::Running,
+            "adopted process must still be running: {listed:?}"
+        );
+        assert!(shutdown.is_ok(), "shutdown failed: {shutdown:?}");
     }
 
     /// 关掉开关就不该注册任何搜索工具。
@@ -410,6 +504,7 @@ mod tests {
             controller,
             Vec::new(),
             Vec::new(),
+            None,
             None,
         );
 

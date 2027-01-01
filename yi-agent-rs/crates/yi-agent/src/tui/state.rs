@@ -30,7 +30,9 @@ pub struct TaskState {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub status: TaskStatus,
-    pub expected_timeout_sec: u32,
+    /// Foreground wait budget (seconds) the bash call was given: once it
+    /// elapses the command moves to the background instead of being killed.
+    pub timeout_sec: u64,
 }
 
 impl TaskState {
@@ -39,12 +41,6 @@ impl TaskState {
             Some(end) => end.duration_since(self.start_time),
             None => self.start_time.elapsed(),
         }
-    }
-
-    /// True if the task is running and has exceeded its expected timeout.
-    pub fn exceeds_expected(&self) -> bool {
-        self.status == TaskStatus::Running
-            && self.elapsed().as_secs() > self.expected_timeout_sec as u64
     }
 }
 
@@ -61,13 +57,7 @@ impl RunningTaskRegistry {
         }
     }
 
-    pub fn on_tool_call(
-        &mut self,
-        id: &str,
-        tool_name: &str,
-        command: &str,
-        expected_timeout_sec: u32,
-    ) {
+    pub fn on_tool_call(&mut self, id: &str, tool_name: &str, command: &str, timeout_sec: u64) {
         let state = TaskState {
             id: id.into(),
             tool_name: tool_name.into(),
@@ -78,7 +68,7 @@ impl RunningTaskRegistry {
             stdout: Vec::new(),
             stderr: Vec::new(),
             status: TaskStatus::Running,
-            expected_timeout_sec,
+            timeout_sec,
         };
         if self.tasks.insert(id.into(), state).is_none() {
             self.order.push(id.into());
@@ -183,7 +173,7 @@ mod tests {
     #[test]
     fn test_registry_lifecycle() {
         let mut r = RunningTaskRegistry::new();
-        r.on_tool_call("t1", "bash", "ls -la", 120);
+        r.on_tool_call("t1", "bash", "ls -la", 60);
         assert_eq!(r.running_count(), 1);
         r.on_output_delta("t1", OutputStream::Stdout, "hello\n");
         r.on_output_delta("t1", OutputStream::Stderr, "warn\n");
@@ -198,7 +188,7 @@ mod tests {
     #[test]
     fn test_registry_truncation() {
         let mut r = RunningTaskRegistry::new();
-        r.on_tool_call("t1", "bash", "cat big", 120);
+        r.on_tool_call("t1", "bash", "cat big", 60);
         let big = "x".repeat(100 * 1024);
         r.on_output_delta("t1", OutputStream::Stdout, &big);
         let state = r.get("t1").unwrap();
@@ -208,9 +198,9 @@ mod tests {
     #[test]
     fn test_registry_listing_order() {
         let mut r = RunningTaskRegistry::new();
-        r.on_tool_call("a", "bash", "cmd_a", 120);
+        r.on_tool_call("a", "bash", "cmd_a", 60);
         std::thread::sleep(std::time::Duration::from_millis(10));
-        r.on_tool_call("b", "bash", "cmd_b", 120);
+        r.on_tool_call("b", "bash", "cmd_b", 60);
         let list = r.list();
         assert_eq!(list[0].id, "b"); // newest first
         assert_eq!(list[1].id, "a");
@@ -219,7 +209,7 @@ mod tests {
     #[test]
     fn test_registry_failed_and_timeout_status() {
         let mut r = RunningTaskRegistry::new();
-        r.on_tool_call("f", "bash", "exit 1", 120);
+        r.on_tool_call("f", "bash", "exit 1", 60);
         r.on_exit("f", Some(1));
         assert_eq!(r.get("f").unwrap().status, TaskStatus::Failed);
 
@@ -232,38 +222,45 @@ mod tests {
     #[test]
     fn test_result_finalizes_running_task_and_preserves_streaming_terminals() {
         let mut r = RunningTaskRegistry::new();
-        r.on_tool_call("error", "web_search", "query", 120);
+        r.on_tool_call("error", "web_search", "query", 60);
         r.on_result("error", true);
         assert_eq!(r.get("error").unwrap().status, TaskStatus::Failed);
 
-        r.on_tool_call("exit", "bash", "echo hi", 120);
+        r.on_tool_call("exit", "bash", "echo hi", 60);
         r.on_exit("exit", Some(0));
         r.on_result("exit", true);
         assert_eq!(r.get("exit").unwrap().status, TaskStatus::Done);
 
-        r.on_tool_call("timeout", "bash", "sleep 10", 120);
+        r.on_tool_call("timeout", "bash", "sleep 10", 60);
         r.on_timeout("timeout");
         r.on_result("timeout", false);
         assert_eq!(r.get("timeout").unwrap().status, TaskStatus::Timeout);
     }
 
+    /// The wait budget is display-only: exhausting it moves the command to
+    /// the background, so there is no "exceeded / stuck" state to derive.
+    /// `on_tool_call` must still record the task and keep exactly the budget
+    /// the caller gave it.
     #[test]
-    fn test_registry_exceeds_expected() {
+    fn test_registry_records_the_wait_budget() {
         let mut r = RunningTaskRegistry::new();
-        r.on_tool_call("t", "bash", "sleep 5", 0);
-        // expected=0, any elapsed > 0s counts as exceeded
-        std::thread::sleep(std::time::Duration::from_millis(1100));
-        assert!(r.get("t").unwrap().exceeds_expected());
+        r.on_tool_call("t", "bash", "sleep 5", 600);
+        let task = r.get("t").unwrap();
+        assert_eq!(task.timeout_sec, 600);
+        assert_eq!(task.status, TaskStatus::Running);
+        assert_eq!(r.running_count(), 1);
+
+        // A finished task keeps the budget it was started with.
         r.on_exit("t", Some(0));
-        // Once done, exceeds_expected is false (status != Running)
-        assert!(!r.get("t").unwrap().exceeds_expected());
+        assert_eq!(r.get("t").unwrap().timeout_sec, 600);
+        assert_eq!(r.get("t").unwrap().status, TaskStatus::Done);
     }
 
     #[test]
     fn test_registry_duplicate_id_does_not_duplicate_order() {
         let mut r = RunningTaskRegistry::new();
-        r.on_tool_call("t1", "bash", "a", 120);
-        r.on_tool_call("t1", "bash", "b", 120); // same id, second call overwrites
+        r.on_tool_call("t1", "bash", "a", 60);
+        r.on_tool_call("t1", "bash", "b", 60); // same id, second call overwrites
         let list = r.list();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].command, "b");
@@ -272,7 +269,7 @@ mod tests {
     #[test]
     fn test_abort_all_running_freezes_running_task() {
         let mut r = RunningTaskRegistry::new();
-        r.on_tool_call("t1", "bash", "sleep 10", 120);
+        r.on_tool_call("t1", "bash", "sleep 10", 60);
         assert_eq!(r.get("t1").unwrap().status, TaskStatus::Running);
         assert!(r.get("t1").unwrap().end_time.is_none());
         r.abort_all_running();
@@ -289,9 +286,9 @@ mod tests {
     #[test]
     fn test_abort_all_running_aborts_only_running() {
         let mut r = RunningTaskRegistry::new();
-        r.on_tool_call("a", "bash", "cmd_a", 120);
-        r.on_tool_call("b", "bash", "cmd_b", 120);
-        r.on_tool_call("c", "bash", "cmd_c", 120);
+        r.on_tool_call("a", "bash", "cmd_a", 60);
+        r.on_tool_call("b", "bash", "cmd_b", 60);
+        r.on_tool_call("c", "bash", "cmd_c", 60);
         // Finalize "a" normally, leave "b" and "c" running.
         r.on_exit("a", Some(0));
         assert_eq!(r.running_count(), 2);

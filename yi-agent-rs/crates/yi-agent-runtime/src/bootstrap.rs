@@ -393,20 +393,25 @@ pub fn build_tool_setup_owned(
     sandbox_writable.sort();
     sandbox_writable.dedup();
 
-    yi_agent_tools::register_builtin_tools_with_controller_env_and_image_dim(
-        &mut registry,
-        roots.to_vec(),
-        controller.clone(),
-        sandbox_writable.clone(),
-        session_env.clone(),
-        image_max_dim,
-    );
-
+    // 先建 manager，再把它同时交给 `bash`（自动转后台需要它）与 `process_*`
+    // 工具：两边必须是**同一个 `Arc`**，否则 `bash` 移交过来的进程在
+    // `process_list` / `process_read` 里看不到。
     let process_manager = yi_agent_tools::ProcessManager::with_controller(
         primary,
         controller.clone(),
-        sandbox_writable,
+        sandbox_writable.clone(),
     );
+
+    yi_agent_tools::register_builtin_tools_with_process_manager(
+        &mut registry,
+        roots.to_vec(),
+        controller.clone(),
+        sandbox_writable,
+        session_env.clone(),
+        image_max_dim,
+        Some(Arc::clone(&process_manager)),
+    );
+
     yi_agent_tools::register_process_tools(&mut registry, Arc::clone(&process_manager));
 
     // MCP 配置是项目级文件(`.yi-agent/mcp.json`,被 gitignore),固定在项目根

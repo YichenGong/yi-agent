@@ -824,7 +824,7 @@ mod tests {
     #[test]
     fn test_render_statusbar_with_running_task() {
         let mut tasks = RunningTaskRegistry::new();
-        tasks.on_tool_call("t1", "bash", "ls", 120);
+        tasks.on_tool_call("t1", "bash", "ls", 60);
         let state = StatusBarState::default();
         let line = render_statusbar_with(&state, &tasks, 0, 0, "model", 80, TuiTheme::DARK);
         let text: String = line
@@ -875,7 +875,7 @@ mod tests {
     #[test]
     fn test_render_statusbar_shows_bash_and_managed_processes_together() {
         let mut tasks = RunningTaskRegistry::new();
-        tasks.on_tool_call("bash-1", "bash", "sleep 10", 120);
+        tasks.on_tool_call("bash-1", "bash", "sleep 10", 60);
         let state = StatusBarState::default();
         let line = render_statusbar_with(&state, &tasks, 1, 0, "model", 80, TuiTheme::DARK);
         let text: String = line

@@ -49,23 +49,59 @@ async fn test_bash_stream_emits_exit_code() {
     assert_eq!(exit_code, Some(0));
 }
 
+/// There is no idle watchdog any more: a silent command that finishes inside
+/// its foreground wait budget is never killed, however long it stays quiet.
 #[tokio::test]
-async fn test_bash_stream_expected_timeout_kills_on_no_output() {
+async fn test_bash_stream_silence_within_timeout_is_not_killed() {
+    let tool = make_tool();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<ToolEvent>(64);
+    // 2s of silence, well past the old `expected * 1.5` idle window.
+    let result = tool
+        .call_stream(
+            serde_json::json!({"command": "sleep 2; echo done", "timeout": 5}),
+            tx,
+        )
+        .await;
+    assert!(
+        !result.is_error,
+        "silence within the wait budget must not be fatal: {:?}",
+        result.content
+    );
+    let mut text = String::new();
+    if let yi_agent_core::ContentBlock::Text(s) = &result.content[0] {
+        text.push_str(s);
+    }
+    assert!(text.contains("done"), "got: {text}");
+    let mut got_timeout = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(ev, ToolEvent::Timeout) {
+            got_timeout = true;
+        }
+    }
+    assert!(!got_timeout, "no Timeout event expected for a clean exit");
+}
+
+/// Hitting the wait budget with no `ProcessManager` attached terminates the
+/// command and reports it as a timeout.
+#[tokio::test]
+async fn test_bash_stream_timeout_without_manager_terminates_and_emits_timeout_event() {
     let tool = make_tool();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<ToolEvent>(64);
     let start = std::time::Instant::now();
     let result = tool
-        .call_stream(
-            serde_json::json!({"command": "sleep 10", "expected_timeout_sec": 1}),
-            tx,
-        )
+        .call_stream(serde_json::json!({"command": "sleep 10", "timeout": 1}), tx)
         .await;
     let elapsed = start.elapsed();
     assert!(
         elapsed < Duration::from_secs(5),
-        "watchdog should kill within ~1.5s, took {elapsed:?}"
+        "the wait budget should fire after ~1s, took {elapsed:?}"
     );
     assert!(result.is_error);
+    if let yi_agent_core::ContentBlock::Text(s) = &result.content[0] {
+        assert!(s.contains("command timeout after 1s"), "got: {s}");
+    } else {
+        panic!("expected text block");
+    }
     let mut got_timeout = false;
     while let Ok(ev) = rx.try_recv() {
         if matches!(ev, ToolEvent::Timeout) {
@@ -75,21 +111,57 @@ async fn test_bash_stream_expected_timeout_kills_on_no_output() {
     assert!(got_timeout, "expected Timeout event");
 }
 
+/// Steadily streaming output for ~0.8s still completes normally when the
+/// command exits inside its foreground wait budget (no idle watchdog, no
+/// background handoff).
 #[tokio::test]
-async fn test_bash_stream_expected_timeout_allows_long_output() {
+async fn test_bash_stream_long_output_within_budget_completes() {
     let tool = make_tool();
     let (tx, _rx) = tokio::sync::mpsc::channel::<ToolEvent>(64);
-    let cmd = "for i in $(seq 1 15); do echo $i; sleep 0.2; done";
+    let cmd = "for i in $(seq 1 8); do echo $i; sleep 0.1; done";
     let result = tool
-        .call_stream(
-            serde_json::json!({"command": cmd, "expected_timeout_sec": 1}),
-            tx,
-        )
+        .call_stream(serde_json::json!({"command": cmd, "timeout": 5}), tx)
         .await;
     assert!(
         !result.is_error,
-        "should complete despite exceeding expected_timeout, because output resets watchdog"
+        "a command that streams and finishes inside the budget must succeed: {:?}",
+        result.content
     );
+}
+
+/// Output no longer resets the wait budget: a command that keeps printing is
+/// still stopped once the total budget is spent.
+#[tokio::test]
+async fn test_bash_stream_output_does_not_extend_wait_budget() {
+    let tool = make_tool();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<ToolEvent>(64);
+    // Prints every 0.2s for ~8s; the 1s budget is total, not idle-based.
+    let cmd = "for i in $(seq 1 40); do echo $i; sleep 0.2; done";
+    let start = std::time::Instant::now();
+    let result = tool
+        .call_stream(
+            serde_json::json!({"command": cmd, "timeout": 1, "kill_on_timeout": true}),
+            tx,
+        )
+        .await;
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "continuous output must not extend the budget, took {elapsed:?}"
+    );
+    assert!(result.is_error);
+    if let yi_agent_core::ContentBlock::Text(s) = &result.content[0] {
+        assert!(s.contains("command timeout after 1s"), "got: {s}");
+    } else {
+        panic!("expected text block");
+    }
+    let mut got_timeout = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(ev, ToolEvent::Timeout) {
+            got_timeout = true;
+        }
+    }
+    assert!(got_timeout, "expected Timeout event");
 }
 
 #[tokio::test]
@@ -166,8 +238,7 @@ async fn bash_tool_does_not_leak_busy_loop_after_timeout() {
     let result = tool
         .call(serde_json::json!({
             "command": cmd,
-            "timeout": 1,
-            "expected_timeout_sec": 1
+            "timeout": 1
         }))
         .await;
     assert!(result.is_error, "expected timeout");

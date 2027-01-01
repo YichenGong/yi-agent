@@ -28,6 +28,13 @@ use crate::shell::blocklist;
 
 pub const DEFAULT_STREAM_CAP_BYTES: usize = 256 * 1024;
 
+/// Ceiling for `process_read`'s blocking `wait_sec` argument.
+pub const MAX_READ_WAIT_SEC: u64 = 300;
+
+/// Hard cap on records in the process table. `BashTool` hands its still-running
+/// commands to the same table, so this covers adopted processes too.
+pub(crate) const MAX_MANAGED_PROCESSES: usize = 32;
+
 /// kill 时留给进程响应 SIGTERM 的宽限期（仅 Unix：Windows 用 Job Object 直接终止）。
 #[cfg(not(windows))]
 const KILL_GRACE: Duration = Duration::from_secs(3);
@@ -268,6 +275,75 @@ pub struct ProcessStartResult {
     pub prevent_idle_sleep: bool,
 }
 
+/// Everything a caller (today: `BashTool`) hands over so a still-running local
+/// child becomes a managed process without losing a byte of output.
+///
+/// The caller owns every handle until it passes this request to
+/// [`ProcessManager::adopt`]. On success the manager owns the child, the
+/// readers and the stream filter; on failure [`ProcessAdoptError`] returns the
+/// handles the caller must terminate itself.
+pub(crate) struct ProcessAdoptRequest {
+    pub command: String,
+    pub cwd: PathBuf,
+    pub pid: Option<u32>,
+    pub child: tokio::process::Child,
+    /// Windows Job Object owning the child's tree (always `None` on Unix).
+    #[cfg(windows)]
+    pub job: Option<WinJobHandle>,
+    /// When the child was originally spawned, so `elapsed_sec` keeps counting
+    /// from the real start instead of from the handoff.
+    pub start_time: Instant,
+    /// Output already captured — and already shown to the user — before the
+    /// handoff. Seeded into the record's ring buffers so the returned cursor
+    /// resumes exactly after it.
+    pub initial_stdout: Vec<u8>,
+    pub initial_stderr: Vec<u8>,
+    pub stdout_rx: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
+    pub stderr_rx: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
+    /// Stateful stdout filter carried over from the caller, so a Windows cwd
+    /// sentinel withheld across the handoff still resolves in the forwarder.
+    pub stdout_filter: crate::shell::bash::StdoutStreamFilter,
+    pub stdout_reader: tokio::task::JoinHandle<()>,
+    pub stderr_reader: tokio::task::JoinHandle<()>,
+    pub on_exit: OnExitPolicy,
+    pub prevent_idle_sleep: bool,
+}
+
+/// Where the caller resumes reading: `next_cursor` is the record's output
+/// cursor after seeding `initial_stdout` / `initial_stderr`.
+pub(crate) struct ProcessAdoptResult {
+    pub process_id: String,
+    pub next_cursor: u64,
+}
+
+/// Why the handoff was refused, plus every handle the caller must terminate
+/// itself — a refused adoption registers nothing, so nothing leaks into the
+/// manager's table.
+pub(crate) struct ProcessAdoptError {
+    pub reason: String,
+    pub child: tokio::process::Child,
+    #[cfg(windows)]
+    pub job: Option<WinJobHandle>,
+    pub stdout_reader: tokio::task::JoinHandle<()>,
+    pub stderr_reader: tokio::task::JoinHandle<()>,
+}
+
+impl ProcessAdoptError {
+    /// Refuse a handoff: the reason plus the handles taken back out of the
+    /// request. The request's buffered output is dropped — the caller already
+    /// holds and reports it itself.
+    fn refused(reason: &str, req: ProcessAdoptRequest) -> Self {
+        Self {
+            reason: reason.to_owned(),
+            child: req.child,
+            #[cfg(windows)]
+            job: req.job,
+            stdout_reader: req.stdout_reader,
+            stderr_reader: req.stderr_reader,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcessSelector {
     Id(String),
@@ -393,7 +469,7 @@ fn job_reports_drained(count: Result<u32, std::io::Error>) -> bool {
 ///
 /// Both conditions are needed: reaping the leader says nothing about its
 /// descendants, which is exactly the case this wait exists for.
-async fn local_group_drained(
+pub(crate) async fn local_group_drained(
     child: &mut tokio::process::Child,
     pid: u32,
     job: Option<&WinJobHandle>,
@@ -671,7 +747,7 @@ impl ProcessManager {
             // explicit `kill()` / `shutdown()`.
             processes
                 .retain(|_, process| !is_terminal(&process.status) || holds_live_job_tree(process));
-            if processes.len() >= 16 {
+            if processes.len() >= MAX_MANAGED_PROCESSES {
                 return Err("maximum managed process count reached".into());
             }
             if let Some(name) = &name
@@ -830,6 +906,111 @@ impl ProcessManager {
         })
     }
 
+    /// Take ownership of a still-running local child and register it as a
+    /// managed process, so a caller that ran out of foreground wait budget can
+    /// hand the work over instead of killing it.
+    ///
+    /// Nothing is lost at the seam: `initial_stdout` / `initial_stderr` seed the
+    /// record's ring buffers (the returned `next_cursor` resumes exactly after
+    /// them) and the still-open channels keep streaming through forwarder tasks
+    /// that apply the carried-over `stdout_filter` just as the caller did.
+    ///
+    /// A refusal ([`ProcessAdoptError`]) hands every handle back to the caller
+    /// and registers nothing: the caller stays responsible for terminating the
+    /// process group. Only two things can refuse — shutdown and a full table.
+    // Boxing the error would only add an allocation to the refusal path and
+    // hide the handles the caller must reclaim; the size is the point.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn adopt(
+        self: &Arc<Self>,
+        req: ProcessAdoptRequest,
+    ) -> Result<ProcessAdoptResult, ProcessAdoptError> {
+        let (process_id, output_cursor) = {
+            let mut processes = self.lock_processes();
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return Err(ProcessAdoptError::refused(
+                    "process manager is shutting down",
+                    req,
+                ));
+            }
+            // Same reclaim as `start`: a terminal record must not hold a slot
+            // forever, except one whose retained Windows job still owns a tree.
+            processes
+                .retain(|_, process| !is_terminal(&process.status) || holds_live_job_tree(process));
+            if processes.len() >= MAX_MANAGED_PROCESSES {
+                return Err(ProcessAdoptError::refused(
+                    "maximum managed process count reached",
+                    req,
+                ));
+            }
+
+            let process_id = self.next_process_id();
+            // Both streams share one timeline, so the stderr seed is offset by
+            // the stdout seed. The cursor handed back is where both seeds end:
+            // reading from it replays nothing the caller has not already shown.
+            let mut stdout = StreamRingBuffer::new(DEFAULT_STREAM_CAP_BYTES);
+            let mut stderr = StreamRingBuffer::new(DEFAULT_STREAM_CAP_BYTES);
+            let mut output_cursor: u64 = 0;
+            if !req.initial_stdout.is_empty() {
+                stdout.push_at(output_cursor, &req.initial_stdout);
+                output_cursor = output_cursor.saturating_add(req.initial_stdout.len() as u64);
+            }
+            if !req.initial_stderr.is_empty() {
+                stderr.push_at(output_cursor, &req.initial_stderr);
+                output_cursor = output_cursor.saturating_add(req.initial_stderr.len() as u64);
+            }
+            processes.insert(
+                process_id.clone(),
+                ManagedProcess {
+                    process_id: process_id.clone(),
+                    name: None,
+                    pid: req.pid,
+                    command: req.command,
+                    cwd: req.cwd,
+                    status: ProcessStatus::Running,
+                    ready: false,
+                    on_exit: req.on_exit,
+                    exit_code: None,
+                    start_time: req.start_time,
+                    end_time: None,
+                    output_cursor,
+                    stdout,
+                    stderr,
+                    child: Some(SpawnedChild { child: req.child }),
+                    #[cfg(windows)]
+                    job: req.job,
+                    prevent_idle_sleep: req.prevent_idle_sleep,
+                },
+            );
+            (process_id, output_cursor)
+        };
+
+        self.spawn_adopted_forward(
+            process_id.clone(),
+            StreamKind::Stdout,
+            req.stdout_rx,
+            Some(req.stdout_filter),
+            req.stdout_reader.abort_handle(),
+        );
+        self.spawn_adopted_forward(
+            process_id.clone(),
+            StreamKind::Stderr,
+            req.stderr_rx,
+            None,
+            req.stderr_reader.abort_handle(),
+        );
+        // A child that exited in the instant before the handoff is caught by the
+        // waiter's first tick, so the record's state machine stays honest.
+        self.spawn_waiter(process_id.clone());
+        self.emit(ProcessEvent::Started {
+            process_id: process_id.clone(),
+        });
+        Ok(ProcessAdoptResult {
+            process_id,
+            next_cursor: output_cursor,
+        })
+    }
+
     /// 是否存在**仍在活跃**、且显式请求了防休眠的后台进程。
     ///
     /// 只读内存表的轻量谓词（不 spawn、不读盘、不 fork）：主循环每 10 秒采样一次
@@ -945,6 +1126,88 @@ impl ProcessManager {
                     ready: process.ready,
                     prevent_idle_sleep: process.prevent_idle_sleep,
                 })
+            }
+        }
+    }
+
+    /// Read with an optional blocking wait.
+    ///
+    /// `wait` of zero (or a cursor-less snapshot request) behaves exactly like
+    /// [`Self::read`]. Otherwise this subscribes to the manager's event stream
+    /// *before* the first table check, then waits until new output lands after
+    /// `cursor`, the process reaches a terminal state, or `wait` expires
+    /// (whichever comes first). Timing out is not an error: the caller gets the
+    /// current snapshot of its cursor window and can decide to keep waiting or
+    /// kill the process.
+    pub async fn read_wait(
+        &self,
+        selector: ProcessSelector,
+        cursor: Option<u64>,
+        max_bytes: usize,
+        wait: Duration,
+    ) -> Result<ProcessReadResult, String> {
+        if wait.is_zero() || cursor.is_none() {
+            return self.read(selector, cursor, max_bytes).await;
+        }
+        if max_bytes == 0 {
+            return Err("max_bytes must be greater than 0".into());
+        }
+        let process_id = self.selector_to_id(&selector)?;
+        // Subscribe BEFORE reading so we cannot miss an Output/Exited/Killed
+        // broadcast that lands between the initial check and entering recv().
+        let mut events = self.subscribe();
+        let initial = self
+            .read(ProcessSelector::Id(process_id.clone()), cursor, max_bytes)
+            .await?;
+        if has_readable_progress(&initial) {
+            return Ok(initial);
+        }
+
+        let clamped = wait.min(Duration::from_secs(MAX_READ_WAIT_SEC));
+        let deadline = time::Instant::now()
+            .checked_add(clamped)
+            .unwrap_or_else(|| time::Instant::now() + Duration::from_secs(MAX_READ_WAIT_SEC));
+
+        loop {
+            let remaining = deadline.saturating_duration_since(time::Instant::now());
+            if remaining.is_zero() {
+                return self
+                    .read(ProcessSelector::Id(process_id), cursor, max_bytes)
+                    .await;
+            }
+            match time::timeout(remaining, events.recv()).await {
+                Ok(Ok(event)) => {
+                    let matches_id = match &event {
+                        ProcessEvent::Output { process_id: id }
+                        | ProcessEvent::Exited { process_id: id, .. }
+                        | ProcessEvent::Killed { process_id: id } => id == &process_id,
+                        ProcessEvent::Started { .. } | ProcessEvent::Ready { .. } => false,
+                    };
+                    if !matches_id {
+                        continue;
+                    }
+                    let next = self
+                        .read(ProcessSelector::Id(process_id.clone()), cursor, max_bytes)
+                        .await?;
+                    if has_readable_progress(&next) {
+                        return Ok(next);
+                    }
+                }
+                // Dropped events mean the buffer may already hold what we are
+                // waiting for, so re-read instead of continuing to wait.
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
+                    let next = self
+                        .read(ProcessSelector::Id(process_id.clone()), cursor, max_bytes)
+                        .await?;
+                    if has_readable_progress(&next) {
+                        return Ok(next);
+                    }
+                }
+                Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => {
+                    return self
+                        .read(ProcessSelector::Id(process_id), cursor, max_bytes)
+                        .await;
+                }
             }
         }
     }
@@ -1168,6 +1431,55 @@ impl ProcessManager {
                         manager.append_output(&process_id, stream, &buf[..n]);
                     }
                     Err(_) => break,
+                }
+            }
+        });
+    }
+
+    /// Forward the chunks an adopting caller's reader tasks are still producing
+    /// into the record's ring buffers.
+    ///
+    /// Mirrors [`Self::spawn_reader`]: the task holds only a `Weak`, so it can
+    /// never keep the manager alive past its last owner, and it aborts the
+    /// underlying reader once the manager is gone.
+    fn spawn_adopted_forward(
+        self: &Arc<Self>,
+        process_id: String,
+        stream: StreamKind,
+        rx: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
+        mut stream_filter: Option<crate::shell::bash::StdoutStreamFilter>,
+        reader_abort: tokio::task::AbortHandle,
+    ) {
+        let manager = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut rx = rx;
+            if let Some(rx) = rx.as_mut() {
+                while let Some(chunk) = rx.recv().await {
+                    let bytes = match stream_filter.as_mut() {
+                        Some(filter) => filter.push(&chunk),
+                        None => chunk,
+                    };
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    let Some(manager) = manager.upgrade() else {
+                        // The table is gone: stop the reader so its pipe FD is
+                        // released rather than lingering on a dead manager.
+                        reader_abort.abort();
+                        return;
+                    };
+                    manager.append_output(&process_id, stream, &bytes);
+                }
+            }
+            // Channel EOF: the reader has finished, so flush whatever the filter
+            // was still withholding. A resolved cwd sentinel is dropped here; any
+            // other tail is real output the record must keep.
+            if let Some(filter) = stream_filter.as_mut() {
+                let tail = filter.finish();
+                if !tail.is_empty()
+                    && let Some(manager) = manager.upgrade()
+                {
+                    manager.append_output(&process_id, stream, &tail);
                 }
             }
         });
@@ -1439,6 +1751,13 @@ fn is_terminal(status: &ProcessStatus) -> bool {
         status,
         ProcessStatus::Exited { .. } | ProcessStatus::Killed | ProcessStatus::FailedToStart { .. }
     )
+}
+
+/// Whether a read result is worth returning immediately from `read_wait`:
+/// it carries bytes past the requested cursor, or the process can produce no
+/// more output.
+fn has_readable_progress(result: &ProcessReadResult) -> bool {
+    !result.stdout.is_empty() || !result.stderr.is_empty() || is_terminal(&result.status)
 }
 
 /// Whether this record holds a Windows Job Object that may still own a live
@@ -2570,6 +2889,457 @@ mod tests {
             .start(start_options(&sleep_30(), "after-eviction"))
             .await
             .expect("terminal processes must not exhaust the slot budget");
+
+        manager.shutdown().await.unwrap();
+    }
+
+    /// A child spawned outside the manager's table the way `BashTool` spawns its
+    /// shell: piped streams drained by two reader tasks into channels. This is
+    /// exactly the handoff state `ProcessManager::adopt` receives.
+    struct AdoptableChild {
+        child: tokio::process::Child,
+        stdout_rx: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
+        stderr_rx: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
+        stdout_reader: tokio::task::JoinHandle<()>,
+        stderr_reader: tokio::task::JoinHandle<()>,
+    }
+
+    async fn spawn_adoptable(manager: &ProcessManager, command: &str) -> AdoptableChild {
+        let cwd = manager.root.clone();
+        let (program, args) = manager
+            .sandbox
+            .process_command(command, &cwd)
+            .expect("shell wrapper");
+        let mut cmd = Command::new(&program);
+        cmd.args(&args)
+            .current_dir(&cwd)
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        configure_process_group_die_with_parent(&mut cmd);
+        #[cfg(windows)]
+        crate::process_group::configure_tokio_no_window(&mut cmd);
+        let mut child = cmd.spawn().expect("spawn adoptable child");
+        let stdout = child.stdout.take().expect("stdout piped");
+        let stderr = child.stderr.take().expect("stderr piped");
+        let (stdout_tx, stdout_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let (stderr_tx, stderr_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let stdout_reader = tokio::spawn(async move {
+            let mut stdout = stdout;
+            let mut buf = [0_u8; 4096];
+            loop {
+                match stdout.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if stdout_tx.send(buf[..n].to_vec()).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let stderr_reader = tokio::spawn(async move {
+            let mut stderr = stderr;
+            let mut buf = [0_u8; 4096];
+            loop {
+                match stderr.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if stderr_tx.send(buf[..n].to_vec()).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        AdoptableChild {
+            child,
+            stdout_rx: Some(stdout_rx),
+            stderr_rx: Some(stderr_rx),
+            stdout_reader,
+            stderr_reader,
+        }
+    }
+
+    impl AdoptableChild {
+        fn into_adopt_request(
+            self,
+            command: &str,
+            cwd: PathBuf,
+            initial_stdout: Vec<u8>,
+            initial_stderr: Vec<u8>,
+        ) -> ProcessAdoptRequest {
+            ProcessAdoptRequest {
+                command: command.to_owned(),
+                cwd,
+                pid: self.child.id(),
+                child: self.child,
+                #[cfg(windows)]
+                job: None,
+                start_time: Instant::now(),
+                initial_stdout,
+                initial_stderr,
+                stdout_rx: self.stdout_rx,
+                stderr_rx: self.stderr_rx,
+                stdout_filter: crate::shell::bash::StdoutStreamFilter::new(),
+                stdout_reader: self.stdout_reader,
+                stderr_reader: self.stderr_reader,
+                on_exit: OnExitPolicy::Kill,
+                prevent_idle_sleep: false,
+            }
+        }
+    }
+
+    /// Terminates the handles a rejected `adopt` handed back, so a failed
+    /// adoption leaves neither a process nor a reader task behind.
+    async fn terminate_rejected_adoption(err: ProcessAdoptError) {
+        let mut child = err.child;
+        #[cfg(unix)]
+        if let Some(pid) = child.id() {
+            crate::process_group::signal_process_group(pid, crate::process_group::SIGKILL);
+        }
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        err.stdout_reader.abort();
+        err.stderr_reader.abort();
+    }
+
+    #[tokio::test]
+    async fn adopt_transfers_live_process_initial_buffers_and_streams_further_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = ProcessManager::new(temp.path().to_path_buf());
+        let command = if cfg!(windows) {
+            "[Console]::Out.Write(\"before`n\"); Start-Sleep -Milliseconds 300; [Console]::Out.Write(\"after`n\")"
+        } else {
+            "printf 'before\\n'; sleep 0.3; printf 'after\\n'"
+        };
+        let mut raw = spawn_adoptable(&manager, command).await;
+
+        // Bytes the caller already showed the user before the handoff.
+        let mut initial_stdout = Vec::new();
+        while initial_stdout.len() < b"before\n".len() {
+            let chunk = time::timeout(
+                Duration::from_secs(5),
+                raw.stdout_rx.as_mut().unwrap().recv(),
+            )
+            .await
+            .expect("initial stdout chunk within 5s")
+            .expect("stdout channel still open");
+            initial_stdout.extend_from_slice(&chunk);
+        }
+        assert_eq!(initial_stdout, b"before\n".to_vec());
+
+        let request = raw.into_adopt_request(
+            command,
+            temp.path().to_path_buf(),
+            initial_stdout.clone(),
+            Vec::new(),
+        );
+        let adopted = match manager.adopt(request) {
+            Ok(adopted) => adopted,
+            Err(err) => panic!("adopt must accept a healthy live process: {}", err.reason),
+        };
+        assert_eq!(
+            adopted.next_cursor,
+            initial_stdout.len() as u64,
+            "the cursor must resume exactly where the initial buffer ends"
+        );
+
+        let mut cursor = adopted.next_cursor;
+        let mut received = String::new();
+        let mut status;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let page = manager
+                .read(
+                    ProcessSelector::Id(adopted.process_id.clone()),
+                    Some(cursor),
+                    4096,
+                )
+                .await
+                .unwrap();
+            received.push_str(&page.stdout);
+            cursor = page.next_cursor;
+            status = page.status;
+            if received == "after\n" && matches!(status, ProcessStatus::Exited { .. }) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "adopted process never streamed its remaining output: {received:?} ({status:?})"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            received, "after\n",
+            "only post-handoff bytes may follow the cursor; the prefix must not replay"
+        );
+        assert_eq!(status, ProcessStatus::Exited { code: Some(0) });
+        manager.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn adopt_returns_handles_on_shutting_down_without_leaking() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = ProcessManager::new(temp.path().to_path_buf());
+        let command = sleep_for(30);
+        let raw = spawn_adoptable(&manager, &command).await;
+        let pid = raw.child.id();
+        manager.shutdown().await.unwrap();
+
+        let request =
+            raw.into_adopt_request(&command, temp.path().to_path_buf(), Vec::new(), Vec::new());
+        let err = match manager.adopt(request) {
+            Ok(_) => panic!("adopt must refuse once the manager is shutting down"),
+            Err(err) => err,
+        };
+        assert!(
+            err.reason.contains("shutting down"),
+            "the refusal must explain itself, got {:?}",
+            err.reason
+        );
+        assert!(
+            manager.list().is_empty(),
+            "a rejected adoption must not register a record"
+        );
+
+        terminate_rejected_adoption(err).await;
+
+        #[cfg(unix)]
+        if let Some(pid) = pid {
+            wait_until(Duration::from_secs(5), || !pid_exists(pid)).await;
+        }
+        #[cfg(not(unix))]
+        let _ = pid;
+    }
+
+    #[tokio::test]
+    async fn adopt_respects_max_managed_processes_cap() {
+        assert_eq!(
+            MAX_MANAGED_PROCESSES, 32,
+            "the slot cap is part of the contract"
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let manager = ProcessManager::new(temp.path().to_path_buf());
+        {
+            // Fill every slot with a live-looking record: `Running` is not
+            // terminal, so the prune inside `adopt` must not reclaim them.
+            let mut processes = manager.lock_processes();
+            for index in 0..MAX_MANAGED_PROCESSES {
+                let process_id = format!("proc_fill_{index}");
+                processes.insert(
+                    process_id.clone(),
+                    ManagedProcess {
+                        process_id,
+                        name: None,
+                        pid: None,
+                        command: "fill".into(),
+                        cwd: temp.path().to_path_buf(),
+                        status: ProcessStatus::Running,
+                        ready: false,
+                        on_exit: OnExitPolicy::Kill,
+                        exit_code: None,
+                        start_time: Instant::now(),
+                        end_time: None,
+                        output_cursor: 0,
+                        stdout: StreamRingBuffer::new(1024),
+                        stderr: StreamRingBuffer::new(1024),
+                        child: None,
+                        #[cfg(windows)]
+                        job: None,
+                        prevent_idle_sleep: false,
+                    },
+                );
+            }
+        }
+
+        let command = sleep_for(30);
+        let raw = spawn_adoptable(&manager, &command).await;
+        let request =
+            raw.into_adopt_request(&command, temp.path().to_path_buf(), Vec::new(), Vec::new());
+        let err = match manager.adopt(request) {
+            Ok(_) => panic!("adopt must refuse when every slot is taken"),
+            Err(err) => err,
+        };
+        assert!(
+            err.reason.contains("maximum managed process count"),
+            "unexpected refusal reason: {:?}",
+            err.reason
+        );
+        assert_eq!(
+            manager.list().len(),
+            MAX_MANAGED_PROCESSES,
+            "a refused adoption must not add a record"
+        );
+
+        terminate_rejected_adoption(err).await;
+    }
+
+    /// Boot token, then a short pause, then `late` — used to prove `read_wait`
+    /// wakes on output that had not arrived yet when the call started.
+    fn boot_then_late() -> String {
+        if cfg!(windows) {
+            "[Console]::Out.Write('boot'); Start-Sleep -Milliseconds 250; \
+             [Console]::Out.Write('late-token'); Start-Sleep -Seconds 30"
+                .to_string()
+        } else {
+            "printf boot; sleep 0.25; printf late-token; sleep 30".to_string()
+        }
+    }
+
+    #[tokio::test]
+    async fn read_wait_returns_immediately_when_output_already_available() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = ProcessManager::new(temp.path().to_path_buf());
+        let command = format!("{}; {}", write_stdout("hello-token"), sleep_30());
+        let started = manager
+            .start(start_options(&command, "buffered"))
+            .await
+            .unwrap();
+        let process_id = started.process_id;
+        wait_until(Duration::from_secs(5), || {
+            manager.output_contains(&process_id, "hello-token")
+        })
+        .await;
+
+        let before = Instant::now();
+        let result = manager
+            .read_wait(
+                ProcessSelector::Id(process_id.clone()),
+                Some(0),
+                4096,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let elapsed = before.elapsed();
+
+        assert_eq!(result.stdout, "hello-token");
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "buffered output must return without waiting, took {elapsed:?}"
+        );
+
+        manager.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_wait_blocks_until_new_output_arrives() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = ProcessManager::new(temp.path().to_path_buf());
+        let command = boot_then_late();
+        let started = manager
+            .start(start_options(&command, "late"))
+            .await
+            .unwrap();
+        let process_id = started.process_id;
+        wait_until(Duration::from_secs(5), || {
+            manager.output_contains(&process_id, "boot")
+        })
+        .await;
+        let cursor = manager
+            .next_output_cursor(&process_id)
+            .expect("started process has a cursor");
+
+        let before = Instant::now();
+        let result = manager
+            .read_wait(
+                ProcessSelector::Id(process_id.clone()),
+                Some(cursor),
+                4096,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let elapsed = before.elapsed();
+
+        assert!(
+            result.stdout.contains("late-token"),
+            "expected the late chunk, got {:?}",
+            result.stdout
+        );
+        assert!(
+            !result.stdout.contains("boot"),
+            "read_wait must resume at the cursor, got {:?}",
+            result.stdout
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "read_wait must wake on new output, took {elapsed:?}"
+        );
+
+        manager.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_wait_blocks_until_process_exits_without_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = ProcessManager::new(temp.path().to_path_buf());
+        let command = if cfg!(windows) {
+            "Start-Sleep -Milliseconds 250".to_string()
+        } else {
+            "sleep 0.25".to_string()
+        };
+        let started = manager
+            .start(start_options(&command, "silent-exit"))
+            .await
+            .unwrap();
+        let process_id = started.process_id;
+
+        let before = Instant::now();
+        let result = manager
+            .read_wait(
+                ProcessSelector::Id(process_id.clone()),
+                Some(0),
+                4096,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let elapsed = before.elapsed();
+
+        assert_eq!(result.status, ProcessStatus::Exited { code: Some(0) });
+        assert!(result.stdout.is_empty() && result.stderr.is_empty());
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "read_wait must wake on process exit, took {elapsed:?}"
+        );
+
+        manager.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_wait_returns_empty_result_on_timeout() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = ProcessManager::new(temp.path().to_path_buf());
+        let command = sleep_30();
+        let started = manager
+            .start(start_options(&command, "quiet"))
+            .await
+            .unwrap();
+        let process_id = started.process_id;
+
+        let before = Instant::now();
+        let result = manager
+            .read_wait(
+                ProcessSelector::Id(process_id.clone()),
+                Some(0),
+                4096,
+                Duration::from_millis(200),
+            )
+            .await
+            .unwrap();
+        let elapsed = before.elapsed();
+
+        assert_eq!(result.status, ProcessStatus::Running);
+        assert!(result.stdout.is_empty(), "got {:?}", result.stdout);
+        assert!(result.stderr.is_empty(), "got {:?}", result.stderr);
+        assert!(
+            elapsed >= Duration::from_millis(150) && elapsed < Duration::from_secs(3),
+            "read_wait must wait for its own timeout, took {elapsed:?}"
+        );
 
         manager.shutdown().await.unwrap();
     }
