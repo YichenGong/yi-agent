@@ -2,6 +2,7 @@ import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { AgentMessage } from "../../src/components/MarkdownText";
 import { TurnProcessFold } from "../../src/components/TurnProcessFold";
+import { ToolCallCard } from "../../src/components/ToolCallCard";
 import { I18nProvider } from "../../src/lib/i18n";
 import "../../src/index.css";
 
@@ -49,6 +50,25 @@ function Fixture() {
             >
               <AgentMessage text="我会先查一下组件和主题 token 定义，再对比正文排版和 hover 交互。" />
               <div className="my-1 text-sm text-fg-faint">已读取 desktop/src/index.css</div>
+              <ToolCallCard
+                item={{
+                  type: "toolCall",
+                  id: "tc-fixture-long",
+                  call_id: "c-fixture-long",
+                  name: "bash",
+                  status: "completed",
+                  input: {
+                    command:
+                      "curl -sS https://example.com/api/v1/very/long/unbreakable/endpoint/" +
+                      "segment_".repeat(30) +
+                      " --header 'Authorization: Bearer " +
+                      "tok".repeat(40) +
+                      "'",
+                  },
+                  result:
+                    "LONG_OUTPUT_" + "0123456789abcdef".repeat(25) + "\n" + "line\n".repeat(40),
+                }}
+              />
             </TurnProcessFold>
             <AgentMessage text="展开状态下保留左侧细竖线与底部无框收起按钮，确保长执行过程易于收起且与最终答复边界清晰。" />
           </section>
