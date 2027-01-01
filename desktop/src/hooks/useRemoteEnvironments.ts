@@ -43,6 +43,8 @@ export interface StatusEventPayload {
   reason?: string;
   lastError?: string;
   errorCode?: string;
+  /** 该槽位本次 ssh 拉起的远端二进制版本；断开/安装中时宿主会省略。 */
+  runningVersion?: string | null;
   /** 安装/传输进度；`null`/缺失表示当前没有可画的进度数字。 */
   progress?: RemoteInstallProgress | null;
 }
@@ -59,6 +61,11 @@ export interface StatusRow {
   stage?: string | null;
   lastError?: string | null;
   errorCode?: string | null;
+  /**
+   * 实际运行中的远端二进制版本（`remote_status` / 状态事件里的 `runningVersion`）。
+   * 与配置里的目标版本分开：两者不等就说明「改过配置但还没重连」。
+   */
+  runningVersion?: string | null;
   progress?: RemoteInstallProgress | null;
 }
 
@@ -130,6 +137,15 @@ function sameProgress(
   );
 }
 
+/**
+ * 运行版本归一化：非空字符串才保留（trim 后），其余（缺失 / `null` / 空白）
+ * 一律 `null`。宿主在 `disconnected` / `installing` 时会省略该字段，归一化后
+ * 与显式 `null` 等价，`sameStatusRow` 才能纯按值比较。
+ */
+function normalizeRunningVersion(raw: string | null | undefined): string | null {
+  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+}
+
 function statusRowOf(row: {
   status?: string;
   state?: string;
@@ -137,6 +153,7 @@ function statusRowOf(row: {
   lastError?: string | null;
   reason?: string | null;
   errorCode?: string | null;
+  runningVersion?: string | null;
   progress?: RemoteInstallProgress | null;
 }): StatusRow {
   const status = row.status ?? row.state ?? "disconnected";
@@ -145,6 +162,7 @@ function statusRowOf(row: {
     stage: row.stage ?? null,
     lastError: row.lastError ?? row.reason ?? null,
     errorCode: row.errorCode ?? null,
+    runningVersion: normalizeRunningVersion(row.runningVersion),
     progress: normalizeInstallProgress(row.progress),
   };
 }
@@ -156,6 +174,7 @@ function sameStatusRow(a: StatusRow | undefined, b: StatusRow): boolean {
     (a.stage ?? null) === (b.stage ?? null) &&
     (a.lastError ?? null) === (b.lastError ?? null) &&
     (a.errorCode ?? null) === (b.errorCode ?? null) &&
+    (a.runningVersion ?? null) === (b.runningVersion ?? null) &&
     sameProgress(a.progress, b.progress)
   );
 }
@@ -258,6 +277,7 @@ export function useRemoteEnvironments(): RemoteEnvironmentsState {
             lastError?: string | null;
             reason?: string | null;
             errorCode?: string | null;
+            runningVersion?: string | null;
             progress?: RemoteInstallProgress | null;
           }
         >;
@@ -331,6 +351,7 @@ export function useRemoteEnvironments(): RemoteEnvironmentsState {
                 reason: payload?.reason,
                 lastError: payload?.lastError,
                 errorCode: payload?.errorCode,
+                runningVersion: payload?.runningVersion,
                 progress: payload?.progress,
               });
               setStatuses((prev) =>
