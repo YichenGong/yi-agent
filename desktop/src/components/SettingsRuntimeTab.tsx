@@ -210,6 +210,9 @@ export function SettingsRuntimeTab({
   call,
   isMobile = false,
   subscribe,
+  activeGroup,
+  onActiveGroupChange,
+  initialGroup,
 }: {
   call: RuntimeSettingsCall;
   /**
@@ -226,6 +229,12 @@ export function SettingsRuntimeTab({
    * 自己去取全局 client 会在重连后订阅到旧连接上，那台已死的宿主永远不发通知。
    */
   subscribe?: (listener: () => void) => () => void;
+  /** 受控的二级分组（`null` = 一级目录）。不传则由组件自己管理。 */
+  activeGroup?: string | null;
+  /** 用户进入某组或返回一级目录时通知宿主。 */
+  onActiveGroupChange?: (group: string | null) => void;
+  /** 非受控时的初始分组（深链接 / 单独测试用）。 */
+  initialGroup?: string | null;
 }) {
   const { t, locale } = useI18n();
   const [fields, setFields] = useState<RuntimeField[]>([]);
@@ -323,6 +332,28 @@ export function SettingsRuntimeTab({
 
   const groupLabels = useMemo(() => getGroupLabels(locale), [locale]);
   const groupHints = useMemo(() => getGroupHints(locale), [locale]);
+
+  /**
+   * 两级导航：一级是分组目录，二级是单组的字段卡片。
+   *
+   * 分组状态放在**草稿与保存状态之外**：切换层级绝不能动 `draftState`，
+   * 否则用户在二级改了值返回一级就会把未保存的编辑丢掉。
+   */
+  const [internalGroup, setInternalGroup] = useState<string | null>(initialGroup ?? null);
+  const currentGroup = activeGroup !== undefined ? activeGroup : internalGroup;
+  const setCurrentGroup = useCallback(
+    (next: string | null) => {
+      if (activeGroup === undefined) setInternalGroup(next);
+      onActiveGroupChange?.(next);
+    },
+    [activeGroup, onActiveGroupChange],
+  );
+  /**
+   * 当前分组对应的数据。受控值指向一个已被隐藏/不存在的组时回落到一级目录：
+   * 手机端切到桌面专属组、或后端删掉某组时，界面不能卡在一个空卡片上。
+   */
+  const selectedGroupData =
+    currentGroup !== null ? (grouped.find((g) => g.group === currentGroup) ?? null) : null;
 
   const save = async (patch: Record<string, string | null>) => {
     if (Object.keys(patch).length === 0) return;
@@ -453,46 +484,97 @@ export function SettingsRuntimeTab({
           </SettingsBanner>
         ) : null}
 
-        {grouped.map(({ group, fields: rows }) => {
-          const customCount = rows.filter((f) => f.value !== null).length;
-          return (
-            <section key={group}>
-              <div className="flex items-center gap-2 px-0.5">
-                <h3 className="text-xs font-semibold tracking-wide text-fg-muted">
-                  {groupLabels[group] ?? group}
-                </h3>
-                {customCount > 0 ? (
-                  <span className="rounded-full bg-raised px-2 py-0.5 text-[11px] font-normal text-fg-subtle">
-                    {t("settings.runtime.customizedCount", { count: customCount })}
-                  </span>
+        {selectedGroupData === null ? (
+          <section className="overflow-hidden rounded-xl border border-line bg-surface/55 divide-y divide-line">
+            {grouped.map(({ group, fields: rows }) => {
+              const customCount = rows.filter((f) => f.value !== null).length;
+              const hasDirty = rows.some((f) => dirtyFieldKeys.has(f.key));
+              return (
+                <button
+                  key={group}
+                  type="button"
+                  data-runtime-group={group}
+                  onClick={() => setCurrentGroup(group)}
+                  className={`flex w-full items-center justify-between gap-4 px-4 py-3.5 text-left transition-colors hover:bg-raised/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-fg-muted/40 ${isMobile ? "min-h-11" : ""}`}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="text-sm font-medium text-fg">
+                      {groupLabels[group] ?? group}
+                    </div>
+                    {groupHints[group] ? (
+                      <p className="mt-0.5 text-xs text-fg-subtle">{groupHints[group]}</p>
+                    ) : null}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    {hasDirty ? (
+                      <span className="rounded bg-trace-warning/15 px-1.5 py-0.5 text-[11px] font-medium text-trace-warning">
+                        {t("settings.runtime.field.unsaved")}
+                      </span>
+                    ) : null}
+                    {customCount > 0 ? (
+                      <span className="rounded-full bg-raised px-2 py-0.5 text-[11px] font-normal text-fg-subtle">
+                        {t("settings.runtime.customizedCount", { count: customCount })}
+                      </span>
+                    ) : null}
+                    <span aria-hidden="true" className="text-base text-fg-subtle">›</span>
+                  </div>
+                </button>
+              );
+            })}
+          </section>
+        ) : (
+          <section key={selectedGroupData.group} className="space-y-3">
+            <div className="flex items-start justify-between gap-3 px-0.5">
+              <div className="min-w-0">
+                <button
+                  type="button"
+                  onClick={() => setCurrentGroup(null)}
+                  className={`inline-flex items-center gap-1 text-xs font-medium text-fg-muted transition-colors hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-fg-muted/40 ${isMobile ? "min-h-11 -ml-1 px-1" : ""}`}
+                >
+                  <span aria-hidden="true">‹</span>
+                  <span>{t("settings.runtime.backToGroups")}</span>
+                </button>
+                <div className="mt-1 flex items-center gap-2">
+                  <h3 className="text-sm font-semibold text-fg">
+                    {groupLabels[selectedGroupData.group] ?? selectedGroupData.group}
+                  </h3>
+                  {selectedGroupData.fields.filter((f) => f.value !== null).length > 0 ? (
+                    <span className="rounded-full bg-raised px-2 py-0.5 text-[11px] font-normal text-fg-subtle">
+                      {t("settings.runtime.customizedCount", {
+                        count: selectedGroupData.fields.filter((f) => f.value !== null).length,
+                      })}
+                    </span>
+                  ) : null}
+                </div>
+                {groupHints[selectedGroupData.group] ? (
+                  <p className="mt-0.5 text-xs text-fg-subtle">
+                    {groupHints[selectedGroupData.group]}
+                  </p>
                 ) : null}
               </div>
-              {groupHints[group] ? (
-                <p className="mt-1 px-0.5 text-xs text-fg-subtle">{groupHints[group]}</p>
-              ) : null}
-              <div className="@container mt-2.5 overflow-hidden rounded-xl border border-line bg-surface/55 divide-y divide-line">
-                {rows.map((field) => (
-                  <RuntimeFieldRow
-                    key={field.key}
-                    field={{
-                      ...field,
-                      label: fieldLabel(field, locale),
-                      description: fieldDescription(field, locale),
-                    }}
-                    value={values[field.key] ?? ""}
-                    isDirty={dirtyFieldKeys.has(field.key)}
-                    saving={saving}
-                    onChange={(next) =>
-                      setDraftState((state) => editRuntimeDraft(state, field.key, next))
-                    }
-                    onRestore={() => void save({ [field.key]: null })}
-                    labelFor={labelFor}
-                  />
-                ))}
-              </div>
-            </section>
-          );
-        })}
+            </div>
+            <div className="@container overflow-hidden rounded-xl border border-line bg-surface/55 divide-y divide-line">
+              {selectedGroupData.fields.map((field) => (
+                <RuntimeFieldRow
+                  key={field.key}
+                  field={{
+                    ...field,
+                    label: fieldLabel(field, locale),
+                    description: fieldDescription(field, locale),
+                  }}
+                  value={values[field.key] ?? ""}
+                  isDirty={dirtyFieldKeys.has(field.key)}
+                  saving={saving}
+                  onChange={(next) =>
+                    setDraftState((state) => editRuntimeDraft(state, field.key, next))
+                  }
+                  onRestore={() => void save({ [field.key]: null })}
+                  labelFor={labelFor}
+                />
+              ))}
+            </div>
+          </section>
+        )}
       </div>
 
       <div className="sticky bottom-0 flex flex-wrap items-center justify-between gap-3 border-t border-line bg-panel/95 px-6 py-3 backdrop-blur-xs">
