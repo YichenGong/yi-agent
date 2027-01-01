@@ -137,6 +137,16 @@ describe("buildIslandModel", () => {
     expect(m.finished).toEqual([]);
   });
 
+  it("does not also report a running thread as finished", () => {
+    // 正在跑（含重启后 auto-resume 续跑）的会话不能同时落入 finished 桶。
+    const m = buildIslandModel(
+      [{ ...running("a"), unread: true, completedAt: 500 }],
+      null,
+    );
+    expect(m.running.map((x) => x.threadId)).toEqual(["a"]);
+    expect(m.finished).toEqual([]);
+  });
+
   it("does not also report an awaiting thread as running", () => {
     const m = buildIslandModel([{ ...awaiting("a", 1000), status: "running" }], null);
     expect(m.awaiting).toHaveLength(1);

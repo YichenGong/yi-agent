@@ -220,7 +220,16 @@ pub(crate) async fn persist_and_finish_turn(
     // 三者都落在同一个 `.meta.json`，单次 `record_turn_finished` 在同一个
     // `meta_lock` 临界区里完成，且只在确有字段变化时才真正落盘。全为 `None` 时
     // 直接跳过（`clear` / `compact` / `SetPreserveThinking` 收尾），不白白读盘。
-    let completed_at_update = turn_id.map(|_| completed_at);
+    // 进程关停 teardown 期间账本已冻结：此刻对在途 turn 的取消是为了优雅退出与
+    // 重启续跑，绝不是「回合自然跑完」。不推进 `last_completed_at`，避免重启后
+    // 侧栏小蓝点与灵动岛把未完成的会话误报为「已完成」。
+    let is_teardown =
+        active_ledger.is_some_and(crate::active_session_ledger::ActiveSessionLedger::is_frozen);
+    let completed_at_update = if is_teardown {
+        None
+    } else {
+        turn_id.map(|_| completed_at)
+    };
     if last_item_id.is_some() || title_hint.is_some() || completed_at_update.is_some() {
         let update = crate::thread_store::TurnFinishMeta {
             last_item_id: last_item_id.as_deref(),

@@ -10596,6 +10596,53 @@ describe("App 灵动岛接线", () => {
     );
   });
 
+  it("hides the sidebar unread blue dot while a background thread is running or awaiting approval", async () => {
+    state.threads = [
+      { thread_id: "t1", title: "one", permission_mode: "normal" },
+      { thread_id: "t2", title: "two", permission_mode: "normal" },
+    ];
+    await ready();
+    // 先把后台会话 t2 标记为有未读（模拟旧版残留水位），此时 idle 状态应可见蓝点。
+    notify("turn/completed", {
+      thread_id: "t2",
+      turn_id: "turn-old",
+      status: "completed",
+      completed_at: 1000,
+    });
+    await waitFor(() => {
+      expect(screen.getByLabelText("Unread")).toBeTruthy();
+    });
+
+    // t2 变为 running（模拟重启 auto-resume 正在续跑）后，侧栏蓝点必须隐藏。
+    notify("thread/status/updated", {
+      thread_id: "t2",
+      status: "running",
+    });
+    await waitFor(() => {
+      expect(screen.queryByLabelText("Unread")).toBeNull();
+    });
+
+    // awaiting_approval 状态同样不显示未读完成蓝点。
+    notify("thread/status/updated", {
+      thread_id: "t2",
+      status: "awaiting_approval",
+    });
+    await waitFor(() => {
+      expect(screen.queryByLabelText("Unread")).toBeNull();
+    });
+
+    // 回合真正结束回到 idle 后，未读蓝点应正常显示。
+    notify("turn/completed", {
+      thread_id: "t2",
+      turn_id: "turn-done",
+      status: "completed",
+      completed_at: 2000,
+    });
+    await waitFor(() => {
+      expect(screen.getByLabelText("Unread")).toBeTruthy();
+    });
+  });
+
   /**
    * 闭环接线：后台会话跑完 → 上报 `finished` → 打开该会话 → 最新一次
    * `island_report` 就是完整空模型（spec §3.3 的 App 层闭环用例）。

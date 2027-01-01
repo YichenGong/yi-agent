@@ -110,6 +110,7 @@ export function buildIslandModel(
     }
     if (input.status === "running") {
       running.push({ slot: input.slot, threadId: input.threadId, title: input.title });
+      continue;
     }
     // 当前会话跑完不算「待关注」：用户正看着。必须同时匹配槽位与会话 id，
     // 否则打开 local:t1 会误把另一台机器上的 t1 从已完成列表里滤掉。

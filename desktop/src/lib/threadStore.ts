@@ -876,13 +876,17 @@ export class ThreadStore {
         v.status = "idle";
         this.statusSource.set(id, "live");
       }
-      // 广播发生在服务端落盘**之前**，随后的 `thread/listAll` 可能还读到旧的
-      // `last_completed_at`。故通知自带 `completed_at`（旧服务端没有：退回本地
-      // 时钟），按 max 合入即可收敛，不必另造一套「哪个来源更权威」的机制。
-      const completedAt = n.params.completed_at ?? Date.now();
-      v.lastCompletedAt = Math.max(v.lastCompletedAt, completedAt);
-      // 用户正看着的那个会话不算未读；后台跑完的才算。
-      v.unread = id !== this.currentId && v.lastCompletedAt > v.lastReadAt;
+      // 崩溃回放标记（`turn_id === "crashed"`）不是一轮「跑完了」的回合：
+      // 仅用于收敛运行态与展示重启中断横幅，绝不推进未读水位。
+      if (n.params.turn_id !== "crashed") {
+        // 广播发生在服务端落盘**之前**，随后的 `thread/listAll` 可能还读到旧的
+        // `last_completed_at`。故通知自带 `completed_at`（旧服务端没有：退回本地
+        // 时钟），按 max 合入即可收敛，不必另造一套「哪个来源更权威」的机制。
+        const completedAt = n.params.completed_at ?? Date.now();
+        v.lastCompletedAt = Math.max(v.lastCompletedAt, completedAt);
+        // 用户正看着的那个会话不算未读；后台跑完的才算。
+        v.unread = id !== this.currentId && v.lastCompletedAt > v.lastReadAt;
+      }
       // 回合结束就不该再显示休眠徽章（sleep 结束的 `turn/sleepEnded` 可能被
       // 丢弃/晚到，回合边界是更强的「已经不在睡」的证据）。
       v.sleeping = null;

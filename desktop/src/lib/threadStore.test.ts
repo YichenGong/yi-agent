@@ -387,6 +387,43 @@ describe("ThreadStore", () => {
     });
     expect(s.view("ghost").mode).toBe("normal");
   });
+
+  it("does not mark a background thread unread on synthetic crashed turn replay", () => {
+    const store = new ThreadStore();
+    store.select("current-thread");
+    store.setStatus("bg-thread", "running");
+
+    // 即使旧服务端附带 completed_at，crashed 回放标记也不得推进未读水位。
+    store.applyNotification({
+      method: "turn/completed",
+      params: {
+        thread_id: "bg-thread",
+        turn_id: "crashed",
+        status: "interrupted",
+        error: "Turn interrupted: server restarted before completion",
+        completed_at: 1_700_000_000_000,
+      },
+    });
+
+    const v = store.view("bg-thread");
+    expect(v.status).toBe("idle");
+    expect(v.lastCompletedAt).toBe(0);
+    expect(v.unread).toBe(false);
+    expect(v.session.lastInterruptedReason).toBe("crashed");
+
+    // 正常回合结束仍照常推进水位并标记未读。
+    store.applyNotification({
+      method: "turn/completed",
+      params: {
+        thread_id: "bg-thread",
+        turn_id: "turn-normal",
+        status: "completed",
+        completed_at: 1_700_000_005_000,
+      },
+    });
+    expect(v.lastCompletedAt).toBe(1_700_000_005_000);
+    expect(v.unread).toBe(true);
+  });
 });
 
 describe("threadStore reasoning effort", () => {

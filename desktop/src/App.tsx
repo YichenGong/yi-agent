@@ -3032,7 +3032,13 @@ export default function App() {
         const v = store.peek(t.thread_id);
         if (!v) continue;
         statuses.set(t.thread_id, v.status);
-        if (!hideUnread && v.unread && t.thread_id !== sess.currentId)
+        if (
+          !hideUnread &&
+          v.unread &&
+          v.status !== "running" &&
+          v.status !== "awaiting_approval" &&
+          t.thread_id !== sess.currentId
+        )
           unread.set(t.thread_id, v.session.lastStatus ?? "completed");
       }
     return { statuses, unread };
