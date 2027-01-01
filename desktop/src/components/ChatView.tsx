@@ -346,7 +346,7 @@ const ChatItem = memo(
     })();
     return (
       <div
-        className="flex shrink-0 flex-col"
+        className="flex min-w-0 max-w-full shrink-0 flex-col"
         data-item-id={item.id}
         data-item-index={index}
         data-transcript-region={region}

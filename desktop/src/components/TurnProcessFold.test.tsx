@@ -428,7 +428,7 @@ describe("TurnProcessFold", () => {
     expect(bottomBtn.lastElementChild).toBe(bottomChevron);
   });
 
-  it("adds a blank line of top spacing above the fold shell while preserving bottom margin", () => {
+  it("adds a blank line of top spacing above the fold shell and constrains width within the transcript column", () => {
     const { container, rerender, props } = renderFold({
       isActive: true,
       expanded: true,
@@ -440,8 +440,16 @@ describe("TurnProcessFold", () => {
     const activeClasses = shell(container).className.split(/\s+/);
     expect(activeClasses).toContain("mt-6");
     expect(activeClasses).toContain("mb-1");
-    expect(activeClasses).toContain("self-start");
+    expect(activeClasses).toContain("w-full");
+    expect(activeClasses).toContain("min-w-0");
+    expect(activeClasses).toContain("max-w-full");
+    expect(activeClasses).not.toContain("self-start");
     expect(activeClasses).not.toContain("my-1");
+
+    const body = container.querySelector<HTMLElement>("[data-turn-process-body]")!;
+    const bodyClasses = body.className.split(/\s+/);
+    expect(bodyClasses).toContain("min-w-0");
+    expect(bodyClasses).toContain("max-w-full");
 
     rerender(
       <TurnProcessFold
@@ -455,6 +463,10 @@ describe("TurnProcessFold", () => {
     const collapsedClasses = shell(container).className.split(/\s+/);
     expect(collapsedClasses).toContain("mt-6");
     expect(collapsedClasses).toContain("mb-1");
+    expect(collapsedClasses).toContain("w-full");
+    expect(collapsedClasses).toContain("min-w-0");
+    expect(collapsedClasses).toContain("max-w-full");
+    expect(collapsedClasses).not.toContain("self-start");
     expect(collapsedClasses).not.toContain("my-1");
   });
 });

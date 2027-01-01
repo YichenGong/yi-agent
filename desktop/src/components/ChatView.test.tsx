@@ -4185,3 +4185,27 @@ describe("ChatView narrow layout wrap guards", () => {
     expect(content!.className).toContain("pb-10");
   });
 });
+
+describe("ChatView transcript row width guards", () => {
+  it("constrains every transcript item row with min-w-0 and max-w-full so expanded tool cards cannot widen the column", () => {
+    const items: Item[] = [
+      {
+        type: "toolCall",
+        id: "tc-wide",
+        call_id: "c-wide",
+        name: "bash",
+        input: { command: "echo " + "x".repeat(300) },
+        result: "y".repeat(300),
+        status: "completed",
+      },
+    ];
+    const { container } = render(
+      <ChatView items={items} threadId="t-wide" structuralVersion={1} />,
+    );
+    const row = container.querySelector<HTMLElement>('[data-item-id="tc-wide"]');
+    expect(row).not.toBeNull();
+    const classes = row!.className.split(/\s+/);
+    expect(classes).toContain("min-w-0");
+    expect(classes).toContain("max-w-full");
+  });
+});
