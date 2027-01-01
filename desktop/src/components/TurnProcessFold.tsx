@@ -141,7 +141,7 @@ export function TurnProcessFold({
     <div
       data-turn-process-fold={groupKey}
       data-collapsed={expanded ? "false" : "true"}
-      className="mt-6 mb-1 self-start"
+      className="mt-6 mb-1 w-full min-w-0 max-w-full"
     >
       <button
         type="button"
@@ -190,7 +190,7 @@ export function TurnProcessFold({
       {expanded && (
         <div
           data-turn-process-body=""
-          className="mt-1 ml-2 border-l border-line pl-2.5"
+          className="mt-1 ml-2 min-w-0 max-w-full border-l border-line pl-2.5"
         >
           {children}
           <div className="mt-1.5 flex items-center">
