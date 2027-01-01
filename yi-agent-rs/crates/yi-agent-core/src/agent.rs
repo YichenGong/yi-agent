@@ -2972,17 +2972,15 @@ enum EphemeralSuffix {
 }
 
 impl EphemeralSuffix {
-    /// Clone `req` and append the suffix to its message list.
-    fn apply_to(&self, req: &ProviderRequest) -> ProviderRequest {
-        let mut cloned = req.clone();
+    /// Append the suffix to a message list that is already a request copy.
+    fn append_to(&self, messages: &mut Vec<Message>) {
         match self {
-            Self::UserNudge(nudge) => cloned.messages.push(Message::user(nudge.clone())),
+            Self::UserNudge(nudge) => messages.push(Message::user(nudge.clone())),
             Self::AssistantThenUserNudge { assistant, nudge } => {
-                cloned.messages.push(Message::assistant(assistant.clone()));
-                cloned.messages.push(Message::user(nudge.clone()));
+                messages.push(Message::assistant(assistant.clone()));
+                messages.push(Message::user(nudge.clone()));
             }
         }
-        cloned
     }
 }
 
@@ -3027,7 +3025,7 @@ impl AttemptOverrides<'_> {
             *effort = "low".to_string();
         }
         if let Some(suffix) = self.ephemeral_suffix {
-            cloned = suffix.apply_to(&cloned);
+            suffix.append_to(&mut cloned.messages);
         }
         if let Some(reminder) = self.soft_budget_reminder {
             append_ephemeral_tail_text(&mut cloned.messages, reminder);
@@ -3061,8 +3059,9 @@ fn append_ephemeral_tail_text(messages: &mut Vec<Message>, text: &str) {
 /// CES Demo only: after a retry has been granted for a server-side
 /// `oellm runtime failed: inference_failed` error, raise the load-shedding
 /// level so the next attempt sends a progressively lighter copy of the frozen
-/// operation. Logs the statistics the shedder produces for the current
-/// transcript. Env-gated by `ces_demo_gate_on`; a no-op otherwise.
+/// operation. Logs the statistics the shedder produces for the outbound
+/// request messages (`req.messages`), the base the next attempt sheds.
+/// Env-gated by `ces_demo_gate_on`; a no-op otherwise.
 fn escalate_inference_loadshed(
     ces_demo_gate_on: bool,
     messages: &[Message],
@@ -3357,7 +3356,7 @@ async fn think_phase(
                         if let StreamEnd::Failed(error) = &attempt.end {
                             escalate_inference_loadshed(
                                 ces_demo_gate_on,
-                                &state.messages,
+                                &req.messages,
                                 &mut inference_loadshed_level,
                                 turn,
                                 error,
@@ -3419,7 +3418,7 @@ async fn think_phase(
                     RetryDecision::Retry => {
                         escalate_inference_loadshed(
                             ces_demo_gate_on,
-                            &state.messages,
+                            &req.messages,
                             &mut inference_loadshed_level,
                             turn,
                             &error,
