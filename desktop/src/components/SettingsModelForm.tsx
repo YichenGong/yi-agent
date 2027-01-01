@@ -3,6 +3,7 @@ import {
   CONTEXT_LENGTH_MIN,
   looksMissingV1,
   type ModelEntryView,
+  type ModelProvider,
 } from "../lib/models";
 import { useI18n } from "../lib/i18n";
 
@@ -15,7 +16,8 @@ export type ModelDraft = {
   /** 新增模式下「从已有模型复制配置」选中的源条目名；未复制为 `null`。 */
   copiedFrom: string | null;
   name: string;
-  provider: "anthropic" | "openai";
+  /** 与 `ModelEntryView.provider` 同源；`openai_chatgpt` 走订阅账号自动鉴权。 */
+  provider: ModelProvider;
   api_url: string;
   model: string;
   api_key: string;
@@ -49,6 +51,12 @@ export type SettingsModelFormProps = {
   actionError: string | null;
   testResult: { ok: boolean; reason: string | null } | null;
   isMobile: boolean;
+  /**
+   * `chatgpt_subscription_oauth` 开关是否开着（且当前目标是本机槽位）。
+   * 关闭时下拉里不出现 `openai_chatgpt`——编辑一条既有的 `openai_chatgpt`
+   * 条目例外，见下方 `showChatgptOption`。
+   */
+  chatgptOAuthEnabled?: boolean;
   onPatch: (fields: Partial<ModelDraft>) => void;
   onToggleAdvanced: () => void;
   onTest: () => void;
@@ -82,6 +90,7 @@ export function SettingsModelForm({
   actionError,
   testResult,
   isMobile,
+  chatgptOAuthEnabled = false,
   onPatch,
   onToggleAdvanced,
   onTest,
@@ -90,6 +99,11 @@ export function SettingsModelForm({
 }: SettingsModelFormProps) {
   const { t } = useI18n();
   const showMissingV1Hint = looksMissingV1(draft.provider, draft.api_url);
+  // `openai_chatgpt` 用订阅账号凭证自动鉴权：地址、密钥、API 通道都由 provider 决定，
+  // 三个控件全藏，只留一行说明。
+  const isChatgpt = draft.provider === "openai_chatgpt";
+  // 开关关着也要能编辑已有条目：否则一条 openai_chatgpt 模型点开编辑就没法保存了。
+  const showChatgptOption = chatgptOAuthEnabled || draft.provider === "openai_chatgpt";
   const buttonPad = isMobile ? "px-3.5 py-2 text-sm" : "px-3 py-1.5 text-sm";
 
   return (
@@ -167,32 +181,54 @@ export function SettingsModelForm({
             {t("settings.models.form.apiFormat")}
             <select
               value={draft.provider}
-              onChange={(e) => onPatch({ provider: e.target.value as ModelDraft["provider"] })}
+              onChange={(e) => {
+                const provider = e.target.value as ModelDraft["provider"];
+                // 切到订阅 provider 时把已经填过 / 选过的连接字段清掉：
+                // 它们对 openai_chatgpt 无意义，留着会被当作「用户改过」一起写盘。
+                onPatch(
+                  provider === "openai_chatgpt"
+                    ? { provider, api_url: "", api_key: "", keyEdited: false, api_style: UNSET }
+                    : { provider },
+                );
+              }}
               disabled={disabled}
               className={`${CONTROL_CLASS} ${isMobile ? "" : "max-w-[14rem]"}`}
             >
               <option value="anthropic">anthropic</option>
               <option value="openai">openai</option>
+              {showChatgptOption && (
+                <option value="openai_chatgpt">
+                  {t("settings.models.form.providerChatgpt")}
+                </option>
+              )}
             </select>
           </label>
 
-          <div className="flex flex-col gap-1.5">
-            <label className="flex flex-col gap-1.5 text-xs text-fg-muted">
-              {t("settings.models.form.apiUrl")}
-              <input
-                value={draft.api_url}
-                onChange={(e) => onPatch({ api_url: e.target.value })}
-                disabled={disabled}
-                className={`${CONTROL_CLASS} font-mono`}
-              />
-            </label>
-            {showMissingV1Hint && (
-              <p className="text-xs text-trace-warning">
-                {t("settings.models.missingV1Hint")}
-              </p>
-            )}
-          </div>
+          {isChatgpt ? (
+            <p className="text-xs text-fg-subtle">
+              {t("settings.models.form.chatgptAutoAuth")}
+            </p>
+          ) : (
+            <div className="flex flex-col gap-1.5">
+              <label className="flex flex-col gap-1.5 text-xs text-fg-muted">
+                {t("settings.models.form.apiUrl")}
+                <input
+                  value={draft.api_url}
+                  onChange={(e) => onPatch({ api_url: e.target.value })}
+                  disabled={disabled}
+                  className={`${CONTROL_CLASS} font-mono`}
+                />
+              </label>
+              {showMissingV1Hint && (
+                <p className="text-xs text-trace-warning">
+                  {t("settings.models.missingV1Hint")}
+                </p>
+              )}
+            </div>
+          )}
 
+          {/* 订阅 provider 不需要条目级密钥：整个密钥块（含「已保存 …」提示）一起藏。 */}
+          {!isChatgpt && (
           <div className="flex flex-col gap-1.5">
             <div className="flex items-center justify-between gap-2 text-xs">
               <label htmlFor="model-form-api-key" className="text-fg-muted">
@@ -234,6 +270,7 @@ export function SettingsModelForm({
               className={CONTROL_CLASS}
             />
           </div>
+          )}
         </div>
       </div>
 
@@ -279,31 +316,34 @@ export function SettingsModelForm({
           />
         </label>
 
-        <div>
-          <button
-            type="button"
-            aria-expanded={advancedOpen}
-            onClick={onToggleAdvanced}
-            className="text-xs text-fg-subtle hover:text-fg-muted"
-          >
-            {`${advancedOpen ? "▾" : "▸"} ${t("settings.models.form.advanced")}`}
-          </button>
-          {advancedOpen && (
-            <label className="mt-2 flex flex-col gap-1.5 text-xs text-fg-muted">
-              {t("settings.models.form.apiStyle")}
-              <select
-                value={draft.api_style}
-                onChange={(e) => onPatch({ api_style: e.target.value })}
-                disabled={disabled}
-                className={`${CONTROL_CLASS} ${isMobile ? "" : "max-w-[14rem]"}`}
-              >
-                <option value={UNSET}>{t("settings.models.form.apiStyleAuto")}</option>
-                <option value="responses">responses</option>
-                <option value="chat">chat</option>
-              </select>
-            </label>
-          )}
-        </div>
+        {/* `openai_chatgpt` 固定走 Responses 通道，没有可选的 API 通道——整块不渲染。 */}
+        {!isChatgpt && (
+          <div>
+            <button
+              type="button"
+              aria-expanded={advancedOpen}
+              onClick={onToggleAdvanced}
+              className="text-xs text-fg-subtle hover:text-fg-muted"
+            >
+              {`${advancedOpen ? "▾" : "▸"} ${t("settings.models.form.advanced")}`}
+            </button>
+            {advancedOpen && (
+              <label className="mt-2 flex flex-col gap-1.5 text-xs text-fg-muted">
+                {t("settings.models.form.apiStyle")}
+                <select
+                  value={draft.api_style}
+                  onChange={(e) => onPatch({ api_style: e.target.value })}
+                  disabled={disabled}
+                  className={`${CONTROL_CLASS} ${isMobile ? "" : "max-w-[14rem]"}`}
+                >
+                  <option value={UNSET}>{t("settings.models.form.apiStyleAuto")}</option>
+                  <option value="responses">responses</option>
+                  <option value="chat">chat</option>
+                </select>
+              </label>
+            )}
+          </div>
+        )}
       </div>
 
       {testResult !== null && (

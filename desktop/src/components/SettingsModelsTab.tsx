@@ -22,12 +22,14 @@ import {
   getSubagentRoleMeta,
   type SubagentRole,
 } from "../lib/models";
+import { readChatgptOAuthFlag } from "../lib/chatgptAuth";
 import { REASONING_EFFORTS, supportedEffortsOf } from "../lib/modelPicker";
 import { onModelCapabilitiesChanged } from "../lib/modelCapabilitiesBus";
 import { getActiveLocale, t as translate, useI18n } from "../lib/i18n";
 import { LOCAL_SLOT, type Slot } from "../lib/slots";
 import type { EnvironmentServer } from "../hooks/useRemoteEnvironments";
 import type { RpcClient } from "../lib/rpc";
+import { ChatgptSubscriptionCard } from "./ChatgptSubscriptionCard";
 import { SettingsModelList } from "./SettingsModelList";
 import { SettingsModelForm, UNSET, type ModelDraft } from "./SettingsModelForm";
 import {
@@ -208,6 +210,33 @@ export function SettingsModelsTab({
     setConnectedClient(null);
     setProbing(new Set());
   }, [targetSlot]);
+
+  /**
+   * `chatgpt_subscription_oauth` 实验开关。
+   *
+   * 只在「目标 = 本机槽位」时问一次 `flags/list`——远端跑的是它自己的二进制，
+   * 它的开关描述的是那台机器，而这张卡片读写的 `~/.codex/auth.json` 只有本机有。
+   * `readChatgptOAuthFlag` 对 `-32601`（非 dev 构建 / 老宿主）、缺字段与任何异常
+   * 都回 `false`：开关关着时整块区域静默不渲染，这是这个特性该有的表现。
+   */
+  const [chatgptFlagEnabled, setChatgptFlagEnabled] = useState(false);
+
+  useEffect(() => {
+    if (!call || targetSlot !== LOCAL_SLOT) {
+      setChatgptFlagEnabled(false);
+      return;
+    }
+    let cancelled = false;
+    void readChatgptOAuthFlag(call).then((enabled) => {
+      if (!cancelled) setChatgptFlagEnabled(enabled);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [call, targetSlot]);
+
+  /** 卡片的渲染条件，也是表单里 `openai_chatgpt` 选项的开关。 */
+  const chatgptOAuthEnabled = chatgptFlagEnabled && targetSlot === LOCAL_SLOT && call !== undefined;
 
   const selectedRemote =
     selectorActive && targetSlot !== LOCAL_SLOT
@@ -637,6 +666,7 @@ export function SettingsModelsTab({
         actionError={actionError}
         testResult={testResult}
         isMobile={isMobile}
+        chatgptOAuthEnabled={chatgptOAuthEnabled}
         onPatch={patch}
         onToggleAdvanced={() => setAdvancedOpen((v) => !v)}
         onTest={() => void runTest()}
@@ -958,6 +988,11 @@ export function SettingsModelsTab({
               />
             )}
           </div>
+
+          {/* 区块 3：ChatGPT 订阅（实验）。开关关着 / 目标是远端时整块不存在。 */}
+          {call !== undefined && chatgptOAuthEnabled && (
+            <ChatgptSubscriptionCard call={call} onModelAdded={() => void reload()} />
+          )}
         </>
       )}
     </SettingsPageContainer>
