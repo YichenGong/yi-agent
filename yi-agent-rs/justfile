@@ -294,6 +294,19 @@ run-ci-check:
 ci-full:
     YI_FORCE_DEP_GATES=1 just ci
 
+# 路径感知合并门禁（在 main 的合并树上跑）：文档/桌面/看板改动只跑对应轻量门禁。
+# 用法：just ci-merge <合并前提交>，例如 just ci-merge "$(git merge-base main HEAD)"
+# 编排在 scripts/ci-merge.sh：按 diff 路径路由（文档 / 桌面 web / 桌面 Tauri / 看板 UI），
+# 叠加跨边界覆盖（protocol.rs 与生成物必带 desktop-check）。无法识别的路径、空 diff
+# 与非法入参一律保守回落到完整 just ci；加 --dry-run 只打印 PLAN 不执行。
+ci-merge pre_merge_rev *flags:
+    bash scripts/ci-merge.sh "{{pre_merge_rev}}" {{flags}}
+
+# ci-merge.sh 路由判据自测（假 just + FAKE_DIFF 驱动，不跑真实门禁、秒级）。
+# 进 fast-checks：判据写宽会放过真回归、写窄会拖慢每次合并，两种都不报错，只能靠断言发现。
+ci-merge-check:
+    bash scripts/test_ci_merge.sh
+
 # Magpie agent 插件检查（需 Node）。刻意不进 `ci`：GitLab MR 的 `rust:latest`
 # 镜像没有 Node，塞进去会把整条流水线拖垮；由 `.github/workflows/magpie-agent-yi-agent.yml`
 # 按路径单独触发。本地可用 `just magpie-agent-yi-agent-check` 跑。
