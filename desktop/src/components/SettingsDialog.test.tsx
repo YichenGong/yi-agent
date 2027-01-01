@@ -746,6 +746,12 @@ describe("SettingsDialog hides desktop-only runtime groups on the phone", () => 
       },
     );
     fireEvent.click(screen.getByRole("tab", { name: "运行参数" }));
+    // 运行参数页现在是两级目录：桌面专属组先以 Level-1 目录行的形式出现，
+    // 点进去才展开它的字段（Level-2）。这条用例只关心「桌面上这个组存在」，
+    // 故断言目录行可达，并顺带确认它能展开出「终端通知」明细页。
+    const tuiRow = await screen.findByRole("button", { name: /终端通知/ });
+    expect(tuiRow.getAttribute("data-runtime-group")).toBe("tui");
+    fireEvent.click(tuiRow);
     expect(await screen.findByRole("heading", { name: "终端通知" })).toBeTruthy();
     desktop.unmount();
 
@@ -765,7 +771,11 @@ describe("SettingsDialog hides desktop-only runtime groups on the phone", () => 
     fireEvent.click(
       document.querySelector('[data-settings-category="runtime"]') as HTMLElement,
     );
-    expect(await screen.findByRole("heading", { name: "Agent" })).toBeTruthy();
+    // 手机端的「Agent」组同样是 Level-1 目录行。
+    expect(await screen.findByRole("button", { name: /Agent/ })).toBeTruthy();
+    // 桌面专属的 tui 组连目录行都不该出现（也就不可能展开出它的明细页）。
+    expect(document.querySelector('[data-runtime-group="tui"]')).toBeNull();
+    expect(screen.queryByRole("button", { name: /终端通知/ })).toBeNull();
     expect(screen.queryByRole("heading", { name: "终端通知" })).toBeNull();
   });
 
