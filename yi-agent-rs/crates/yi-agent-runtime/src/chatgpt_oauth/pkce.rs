@@ -154,8 +154,9 @@ pub fn parse_callback_input(input: &str) -> Result<CallbackInput, String> {
             .ok_or_else(|| "回调输入里没有 code 参数".to_string());
     }
 
-    // 明显是查询串但连 `code=` 都没有：不要把它当授权码发给上游。
-    if trimmed.contains('&') && trimmed.contains('=') {
+    // 明显是查询串但连 `code=` 都没有（`?state=...` 也算）：不要把它当授权码
+    // 发给上游。
+    if trimmed.starts_with('?') || (trimmed.contains('&') && trimmed.contains('=')) {
         return Err("回调输入里没有 code 参数".to_string());
     }
 
@@ -428,6 +429,19 @@ mod tests {
             "state=state_1&foo=1",
             "http://localhost:1455/auth/callback?code_secret=1",
         ] {
+            let error = parse_callback_input(input)
+                .expect_err(&format!("input {input:?} must be rejected"));
+            let rendered = error.to_string();
+            assert!(
+                !rendered.contains("state_1") && !rendered.contains("code_secret"),
+                "parse error must not echo the input: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_query_string_without_a_code_is_rejected() {
+        for input in ["?state=state_1", "?code_secret=1", "?a=1&b=2"] {
             let error = parse_callback_input(input)
                 .expect_err(&format!("input {input:?} must be rejected"));
             let rendered = error.to_string();

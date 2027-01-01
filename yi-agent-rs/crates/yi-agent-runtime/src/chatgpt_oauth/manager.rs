@@ -9,6 +9,11 @@
 //!    `spawn_blocking` 里取，别卡住异步运行时）；
 //! 3. 拿到两级锁之后**先重读磁盘**：如果别的协程/进程刚刷完，直接用磁盘上的新
 //!    令牌，不再打 `/oauth/token`。
+//!
+//! 取锁顺序处处一致：先进程内 `refresh_mutex`，再跨进程 `flock`，且任何锁都不跨
+//! `await` 长期持有。写 `chatgpt-oauth.json` 的三条路径（刷新、登录完成、退出登
+//! 录）都拿这两级锁，所以它们互不踩踏：退出登录不会被在飞的刷新写回凭证，新登录
+//! 也不会被旧账号的刷新盖掉。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -157,8 +162,10 @@ impl PendingLogin {
 /// 实现 [`TokenProvider`]，因此可以直接以 `Arc<dyn TokenProvider>` 交给推理侧。
 pub struct ChatgptTokenManager {
     ctx: LoginContext,
-    /// 进程内串行：同一实例内所有刷新走这一把。
-    refresh_mutex: AsyncMutex<()>,
+    /// 进程内串行：同一实例内所有刷新、登录落盘、退出登录都走这一把。
+    ///
+    /// 用 `Arc` 是为了让 `start_login` 拉起的监听任务也能共享同一把锁。
+    refresh_mutex: Arc<AsyncMutex<()>>,
     /// 待完成登录（同一时刻至多一个）。
     pending_login: Arc<AsyncMutex<Option<PendingLogin>>>,
     /// 监听任务结束的信号：拿到它才知道端口什么时候真的还回系统。
@@ -186,7 +193,7 @@ impl ChatgptTokenManager {
                 api_base_url,
                 client_id: CLIENT_ID.to_string(),
             },
-            refresh_mutex: AsyncMutex::new(()),
+            refresh_mutex: Arc::new(AsyncMutex::new(())),
             pending_login: Arc::new(AsyncMutex::new(None)),
             listener_done: AsyncMutex::new(None),
             callback_port: DEFAULT_CALLBACK_PORT,
@@ -323,6 +330,7 @@ impl ChatgptTokenManager {
                 *self.listener_done.lock().await = Some(done_rx);
 
                 let ctx = self.ctx.clone();
+                let refresh_mutex = self.refresh_mutex.clone();
                 let pending_login = self.pending_login.clone();
                 let session_id = session_id.clone();
                 tokio::spawn(async move {
@@ -333,6 +341,7 @@ impl ChatgptTokenManager {
                         CallbackOutcome::Code { code } => {
                             match complete_login(
                                 &ctx,
+                                &refresh_mutex,
                                 &pending_login,
                                 &session_id,
                                 &code,
@@ -381,6 +390,7 @@ impl ChatgptTokenManager {
         let parsed = parse_callback_input(callback_input).map_err(anyhow::Error::msg)?;
         complete_login(
             &self.ctx,
+            &self.refresh_mutex,
             &self.pending_login,
             session_id,
             &parsed.code,
@@ -414,15 +424,32 @@ impl ChatgptTokenManager {
     }
 
     /// 退出登录：取消待完成登录 + 删凭证文件；返回是否删掉了文件。
+    ///
+    /// 删除走与刷新同样的两级锁（进程内锁 → `flock`）：否则一个正在飞的刷新会
+    /// 在删掉文件之后把凭证写回来，已经退出的会话就复活了。
     pub async fn logout(&self) -> bool {
+        // 先取消登录再取锁：监听任务可能正卡在等刷新锁上，不能握着锁等它退出。
         self.cancel_login(None).await;
-        match delete_credentials(&self.ctx.home) {
+
+        let _in_process = self.refresh_mutex.lock().await;
+        // 跨进程锁拿不到时只记告警：用户要退出的意图优先，本实例的刷新仍被上面
+        // 那把进程内锁挡着。
+        let lock = match acquire_file_lock(self.ctx.home.clone()).await {
+            Ok(lock) => Some(lock),
+            Err(error) => {
+                tracing::warn!(%error, "获取 ChatGPT 凭证锁失败，仍尝试删除凭证");
+                None
+            }
+        };
+        let deleted = match delete_credentials(&self.ctx.home) {
             Ok(existed) => existed,
             Err(error) => {
                 tracing::warn!(%error, "删除 ChatGPT 凭证失败");
                 false
             }
-        }
+        };
+        drop(lock);
+        deleted
     }
 
     // ---- 模型目录 ----------------------------------------------------------
@@ -477,10 +504,8 @@ impl ChatgptTokenManager {
         }
 
         let _in_process = self.refresh_mutex.lock().await;
-        let home = self.ctx.home.clone();
-        let lock = tokio::task::spawn_blocking(move || acquire_credential_lock(&home))
+        let lock = acquire_file_lock(self.ctx.home.clone())
             .await
-            .map_err(|error| ProviderError::Server(format!("ChatGPT 凭证锁任务异常: {error}")))?
             .map_err(|error| ProviderError::Server(format!("ChatGPT 凭证锁不可用: {error}")))?;
 
         let result = self.refresh_locked(now_unix(), failed_access_token).await;
@@ -601,6 +626,8 @@ pub fn shared_token_manager(home: &Path) -> Arc<ChatgptTokenManager> {
     if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
         return existing;
     }
+    // 顺手清掉已经没人持有的条目，免得注册表跟着历史 home 一直涨。
+    guard.retain(|_, entry| entry.strong_count() > 0);
     let manager = ChatgptTokenManager::new(key.clone());
     guard.insert(key, Arc::downgrade(&manager));
     manager
@@ -629,6 +656,7 @@ fn resolve_home_from(home: Option<PathBuf>) -> anyhow::Result<PathBuf> {
 /// **保留**，用户可以改粘贴内容再试（例如网络抖动后重贴同一条链接）。
 async fn complete_login(
     ctx: &LoginContext,
+    refresh_mutex: &Arc<AsyncMutex<()>>,
     pending_login: &Arc<AsyncMutex<Option<PendingLogin>>>,
     session_id: &str,
     code: &str,
@@ -661,9 +689,20 @@ async fn complete_login(
     .map_err(|message| anyhow::anyhow!("ChatGPT 授权码兑换失败: {message}"))?;
 
     let now = now_unix();
-    let previous = load_credentials(&ctx.home).ok().flatten();
-    let creds = ChatgptCredentials::from_tokens(previous.as_ref(), &tokens, now);
-    save_credentials_atomic(&ctx.home, &creds).context("保存 ChatGPT 凭证失败")?;
+    // 新登录**不继承**磁盘上的旧凭证：换账号登录时旧账号的 email / account_id /
+    // plan_type / id_token / refresh_token 一个都不许混进来（只有刷新才谈「沿用」）。
+    let creds = ChatgptCredentials::from_tokens(None, &tokens, now);
+
+    // 落盘走与刷新同样的两级锁（进程内锁 → `flock`）：否则一个在飞的刷新会在新
+    // 凭证落盘之后用旧账号的令牌把它盖掉。锁在 `clear_pending_login` 之前释放，
+    // 这样取消监听任务时不会握着刷新锁。
+    {
+        let _in_process = refresh_mutex.lock().await;
+        let _lock = acquire_file_lock(ctx.home.clone())
+            .await
+            .context("获取 ChatGPT 凭证锁失败")?;
+        save_credentials_atomic(&ctx.home, &creds).context("保存 ChatGPT 凭证失败")?;
+    }
 
     // 落盘成功才清空待完成登录（同时丢弃取消通道，监听任务随之退出）。
     clear_pending_login(pending_login, session_id).await;
@@ -737,6 +776,14 @@ pub(crate) fn acquire_credential_lock(home: &Path) -> anyhow::Result<CredentialL
         }
         std::thread::sleep(LOCK_RETRY_INTERVAL);
     }
+}
+
+/// 取 `<instance_home>/chatgpt-oauth.lock` 的 `flock`：阻塞部分放在
+/// `spawn_blocking` 里，别卡住异步运行时。
+async fn acquire_file_lock(home: PathBuf) -> anyhow::Result<CredentialLock> {
+    tokio::task::spawn_blocking(move || acquire_credential_lock(&home))
+        .await
+        .map_err(|error| anyhow::anyhow!("等待 ChatGPT 凭证锁的任务异常: {error}"))?
 }
 
 /// 非阻塞试锁：`Ok(false)` 表示锁被别人拿着。
@@ -831,7 +878,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
     use yi_agent_core::ProviderError;
     use yi_agent_llm::chatgpt::TokenProvider;
@@ -944,11 +991,17 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/oauth/token"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "access_token": "eyJhbGciOiJub25lIn0.e30.sig",
-                "refresh_token": "rt_new_2",
-                "expires_in": 3600
-            })))
+            .respond_with(
+                // 给在飞的那次刷新一点时间：其余 9 个调用必须真的堵在锁上，
+                // 走锁内双重检查，而不是顺着快路径各刷一次。
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(30))
+                    .set_body_json(json!({
+                        "access_token": "eyJhbGciOiJub25lIn0.e30.sig",
+                        "refresh_token": "rt_new_2",
+                        "expires_in": 3600
+                    })),
+            )
             .expect(1)
             .mount(&server)
             .await;
@@ -1001,11 +1054,16 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/oauth/token"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "access_token": "tok_refreshed",
-                "refresh_token": "rt_new_2",
-                "expires_in": 3600
-            })))
+            .respond_with(
+                // 同上：让第二个实例真的堵在 `flock` 上，才能验到锁内重读。
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(30))
+                    .set_body_json(json!({
+                        "access_token": "tok_refreshed",
+                        "refresh_token": "rt_new_2",
+                        "expires_in": 3600
+                    })),
+            )
             .expect(1)
             .mount(&server)
             .await;
@@ -1730,6 +1788,222 @@ mod tests {
             "logout must release the callback port"
         );
         assert!(!mgr.logout().await, "second logout has nothing to delete");
+    }
+
+    // ---- 登录与刷新的竞态（review 第一轮） -----------------------------------
+
+    /// 等一次刷新真的进到慢路径：`token_for` 先拿进程内锁、再在 `spawn_blocking`
+    /// 里开 `chatgpt-oauth.lock`，所以锁文件一出现就说明这次刷新已经握着进程内锁
+    /// 且网络请求在飞。只在全新 tempdir（锁文件还没被创建过）上有意义。
+    async fn wait_for_refresh_in_flight(home: &std::path::Path) {
+        for _ in 0..250 {
+            if lock_file_path(home).exists() {
+                // 文件是 `open(create)` 时出现的：让出一小会儿，等 HTTP 请求发出去。
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the refresh never reached the slow path");
+    }
+
+    fn previous_account_credentials() -> ChatgptCredentials {
+        ChatgptCredentials {
+            version: 1,
+            access_token: access_token_with_claims(),
+            refresh_token: "rt_account_a".into(),
+            id_token: Some(fake_jwt(json!({ "sub": "account_a_sub" }))),
+            expires_at: now_unix() + 3600,
+            account_id: Some("acct_1234567890".into()),
+            email: Some("user@example.com".into()),
+            plan_type: Some("plus".into()),
+            reauth_required: false,
+            reauth_reason: None,
+            updated_at: now_unix(),
+        }
+    }
+
+    /// 换账号重新登录：新账号的令牌响应里没有 email / account_id / plan_type /
+    /// id_token，磁盘上旧账号的值一个都不许混进新登录。
+    #[tokio::test]
+    async fn relogin_does_not_inherit_claims_from_the_previous_account() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+        mount_token_endpoint(
+            &server,
+            json!({
+                "access_token": "opaque_token_for_account_b",
+                "refresh_token": "rt_account_b",
+                "expires_in": 3600
+            }),
+        )
+        .await;
+        save_credentials_atomic(tmp.path(), &previous_account_credentials()).unwrap();
+
+        let mgr = manager(tmp.path(), &server);
+        let outcome = mgr.start_login().await.unwrap();
+        let state = auth_url_params(&outcome.auth_url)["state"].clone();
+        let status = mgr
+            .submit_callback(&outcome.session_id, &format!("the_code#{state}"))
+            .await
+            .unwrap();
+
+        assert!(status.logged_in);
+        assert_eq!(
+            status.email, None,
+            "the previous account's email must not leak into the new login"
+        );
+        assert_eq!(status.account_id_masked, None);
+        assert_eq!(status.plan_type, None);
+
+        let saved = load_credentials(tmp.path()).unwrap().unwrap();
+        assert_eq!(saved.access_token, "opaque_token_for_account_b");
+        assert_eq!(saved.refresh_token, "rt_account_b");
+        assert_eq!(
+            saved.email, None,
+            "account A's email must not be merged into a new login"
+        );
+        assert_eq!(saved.account_id, None);
+        assert_eq!(saved.plan_type, None);
+        assert_eq!(saved.id_token, None);
+    }
+
+    /// 后台刷新在飞的时候点退出登录：刷新完成后不许把删掉的凭证写回来。
+    #[tokio::test]
+    async fn logout_racing_an_in_flight_refresh_leaves_no_credentials_on_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(300))
+                    .set_body_json(json!({
+                        "access_token": "tok_refreshed",
+                        "refresh_token": "rt_new_2",
+                        "expires_in": 3600
+                    })),
+            )
+            .mount(&server)
+            .await;
+        save_credentials_atomic(tmp.path(), &expired_credentials()).unwrap();
+
+        let mgr = manager(tmp.path(), &server);
+        let refresher = {
+            let m = mgr.clone();
+            tokio::spawn(async move { m.get_token(None).await })
+        };
+        wait_for_refresh_in_flight(tmp.path()).await;
+
+        // 刷新的网络请求还在飞的时候退出登录。
+        assert!(mgr.logout().await);
+
+        let refreshed = refresher.await.unwrap();
+        assert!(
+            refreshed.is_ok(),
+            "the in-flight refresh itself still finishes: {refreshed:?}"
+        );
+        assert!(
+            !credentials_path(tmp.path()).exists(),
+            "a completing refresh must not resurrect the session logout just wiped"
+        );
+
+        let err = mgr.get_token(None).await.unwrap_err();
+        assert!(
+            matches!(err, ProviderError::Auth(_)),
+            "logout must stick: {err:?}"
+        );
+        assert!(!mgr.status().await.logged_in);
+    }
+
+    /// 旧授权链的刷新在飞的时候完成一次新登录（也就是换了账号）：在飞的刷新
+    /// 不许用旧账号的令牌盖掉刚存下的新凭证。
+    #[tokio::test]
+    async fn relogin_racing_an_in_flight_refresh_keeps_the_new_login() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+        // 刷新（旧授权链）：慢，回来的是旧账号的令牌。
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .and(body_string_contains("refresh_token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(300))
+                    .set_body_json(json!({
+                        "access_token": "tok_refreshed_from_old_account",
+                        "refresh_token": "rt_stale",
+                        "expires_in": 3600
+                    })),
+            )
+            .mount(&server)
+            .await;
+        // 换码（新登录）：立刻回应。
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .and(body_string_contains("authorization_code"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": access_token_with_claims(),
+                "refresh_token": "rt_new_login",
+                "expires_in": 3600
+            })))
+            .mount(&server)
+            .await;
+        save_credentials_atomic(tmp.path(), &expired_credentials()).unwrap();
+
+        let mgr = manager(tmp.path(), &server);
+        let refresher = {
+            let m = mgr.clone();
+            tokio::spawn(async move { m.get_token(None).await })
+        };
+        wait_for_refresh_in_flight(tmp.path()).await;
+
+        let outcome = mgr.start_login().await.unwrap();
+        let state = auth_url_params(&outcome.auth_url)["state"].clone();
+        let status = mgr
+            .submit_callback(&outcome.session_id, &format!("the_code#{state}"))
+            .await
+            .unwrap();
+        assert!(status.logged_in);
+        assert_eq!(status.email.as_deref(), Some("user@example.com"));
+
+        let refreshed = refresher.await.unwrap();
+        assert!(
+            refreshed.is_ok(),
+            "the stale refresh finishes without error: {refreshed:?}"
+        );
+
+        let saved = load_credentials(tmp.path()).unwrap().unwrap();
+        assert_eq!(
+            saved.access_token,
+            access_token_with_claims(),
+            "the in-flight refresh from the old account must not overwrite the new login"
+        );
+        assert_eq!(saved.refresh_token, "rt_new_login");
+        assert_eq!(saved.email.as_deref(), Some("user@example.com"));
+        assert_eq!(saved.account_id.as_deref(), Some("acct_1234567890"));
+        assert!(!saved.reauth_required);
+    }
+
+    // ---- TokenProvider 对象安全 ---------------------------------------------
+
+    /// 手写展开的 `#[async_trait]` 签名必须仍然能当 trait object 用。
+    #[tokio::test]
+    async fn the_manager_is_usable_as_a_dyn_token_provider() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+        save_credentials_atomic(tmp.path(), &fresh_credentials()).unwrap();
+
+        let mgr = manager(tmp.path(), &server);
+        let provider: Arc<dyn TokenProvider> = mgr.clone();
+        let token = provider.get_token(None).await.unwrap();
+        assert_eq!(token.access_token, "tok_fresh");
+
+        let borrowed: &dyn TokenProvider = mgr.as_ref();
+        assert_eq!(
+            borrowed.get_token(None).await.unwrap().access_token,
+            "tok_fresh"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     // ---- 模型目录 ----------------------------------------------------------
