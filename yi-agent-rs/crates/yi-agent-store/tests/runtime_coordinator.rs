@@ -5438,3 +5438,216 @@ async fn coding_workdir_can_be_reused_serially_after_first_child_settles() {
         .expect("a settled coding child frees its workdir for serial reuse");
     assert_ne!(child2, child1);
 }
+
+/// A coding child must not start in a worktree that already carries
+/// uncommitted work: it would spend minutes running and then fail at delivery
+/// when the inspection reports `child worktree is dirty`. The refusal is
+/// synchronous, happens before any row is written, and names the paths.
+#[tokio::test]
+async fn coding_spawn_rejects_dirty_workdir_synchronously() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let wt = directory.path().join("wt_dirty");
+    std::fs::create_dir_all(&wt).unwrap();
+    initialize_git_repository(&wt);
+    // One modified tracked file plus six untracked ones: both kinds of dirt
+    // must count, and `git status --porcelain` sorts the listing by path, so
+    // the modified `README.md` leads.
+    std::fs::write(wt.join("README.md"), "modified\n").unwrap();
+    for name in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt"] {
+        std::fs::write(wt.join(name), "uncommitted\n").unwrap();
+    }
+    let service = Arc::new(StaticWorkspaceService {
+        workspace: WorkerWorkspace {
+            lease_id: WorkspaceLeaseId::new(),
+            repository_root: wt.clone(),
+            path: wt.clone(),
+            branch: String::new(),
+            parent_branch: String::new(),
+            base_commit: String::new(),
+        },
+    });
+    let factory = Arc::new(MessageRecordingFactory {
+        workspace_service: Some(service as Arc<dyn WorkerWorkspaceService>),
+        ..Default::default()
+    });
+    let coordinator = RuntimeCoordinator::open(&database, factory).unwrap();
+    let session = coordinator.create_session().unwrap();
+    let root = coordinator.root_task_id(&session).unwrap();
+    coordinator.start_worker(&session, &root).await.unwrap();
+
+    let error = coordinator
+        .spawn_child_with_objective(
+            &session,
+            &root,
+            "coding child in a dirty worktree".into(),
+            ChildWriteMode::Coding,
+            None,
+            Some(wt.clone()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+
+    match error {
+        RuntimeCoordinatorError::CodingWorkdirDirty {
+            workdir,
+            dirty_summary,
+        } => {
+            assert_eq!(workdir, wt.canonicalize().unwrap_or_else(|_| wt.clone()));
+            let lines: Vec<&str> = dirty_summary.lines().collect();
+            assert_eq!(
+                lines.len(),
+                6,
+                "five paths plus the overflow marker, got: {dirty_summary}"
+            );
+            assert!(dirty_summary.contains("a.txt"), "{dirty_summary}");
+            assert!(
+                dirty_summary.contains("M README.md"),
+                "a modified tracked file is dirt too: {dirty_summary}"
+            );
+            assert!(
+                !dirty_summary.contains("e.txt") && !dirty_summary.contains("f.txt"),
+                "only the first five paths are listed: {dirty_summary}"
+            );
+            assert_eq!(lines[5], "(+2 more)", "{dirty_summary}");
+        }
+        other => panic!("expected CodingWorkdirDirty, got {other:?}"),
+    }
+
+    let snapshots = RuntimeRepository::open(&database)
+        .unwrap()
+        .task_snapshots()
+        .unwrap();
+    assert_eq!(
+        snapshots.len(),
+        1,
+        "a refused spawn must not insert a child row, found {snapshots:?}"
+    );
+    assert_eq!(snapshots[0].task_id, root.to_string());
+}
+
+/// Ordering matters: while a coding sibling is live its in-progress edits are
+/// the sibling's, so the refusal names the occupant instead of blaming the
+/// parent for leaving dirt behind. The in-use verdict must win over the dirty
+/// one even though the workdir really is dirty at that moment.
+#[tokio::test]
+async fn coding_spawn_reports_in_use_before_dirty_when_sibling_active() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let wt = directory.path().join("wt_shared");
+    std::fs::create_dir_all(&wt).unwrap();
+    initialize_git_repository(&wt);
+    let service = Arc::new(StaticWorkspaceService {
+        workspace: WorkerWorkspace {
+            lease_id: WorkspaceLeaseId::new(),
+            repository_root: wt.clone(),
+            path: wt.clone(),
+            branch: String::new(),
+            parent_branch: String::new(),
+            base_commit: String::new(),
+        },
+    });
+    let factory = Arc::new(MessageRecordingFactory {
+        workspace_service: Some(service as Arc<dyn WorkerWorkspaceService>),
+        ..Default::default()
+    });
+    let coordinator = RuntimeCoordinator::open(&database, factory).unwrap();
+    let session = coordinator.create_session().unwrap();
+    let root = coordinator.root_task_id(&session).unwrap();
+    coordinator.start_worker(&session, &root).await.unwrap();
+
+    let child_a = coordinator
+        .spawn_child_with_objective(
+            &session,
+            &root,
+            "first coding child".into(),
+            ChildWriteMode::Coding,
+            None,
+            Some(wt.clone()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("a clean worktree admits a coding child");
+    coordinator.start_worker(&session, &child_a).await.unwrap();
+
+    // The live child edits its workdir: dirt the parent did not leave.
+    std::fs::write(wt.join("in-progress.txt"), "edit\n").unwrap();
+
+    let error = coordinator
+        .spawn_child_with_objective(
+            &session,
+            &root,
+            "second coding child".into(),
+            ChildWriteMode::Coding,
+            None,
+            Some(wt.clone()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    match error {
+        RuntimeCoordinatorError::CodingWorkdirInUse { occupying_task, .. } => {
+            assert_eq!(
+                occupying_task, child_a,
+                "the live sibling is the occupant, not leftover dirt"
+            );
+        }
+        other => panic!("expected CodingWorkdirInUse, got {other:?}"),
+    }
+}
+
+/// Read-only children inspect a directory without mutating it, so uncommitted
+/// work in that directory is none of their business.
+#[tokio::test]
+async fn read_only_spawn_allows_dirty_git_workdir() {
+    let directory = TempDir::new().unwrap();
+    let database = directory.path().join("runtime.sqlite");
+    let wt = directory.path().join("wt_dirty");
+    std::fs::create_dir_all(&wt).unwrap();
+    initialize_git_repository(&wt);
+    std::fs::write(wt.join("uncommitted.txt"), "dirty\n").unwrap();
+    let service = Arc::new(StaticWorkspaceService {
+        workspace: WorkerWorkspace {
+            lease_id: WorkspaceLeaseId::new(),
+            repository_root: wt.clone(),
+            path: wt.clone(),
+            branch: String::new(),
+            parent_branch: String::new(),
+            base_commit: String::new(),
+        },
+    });
+    let factory = Arc::new(MessageRecordingFactory {
+        workspace_service: Some(service as Arc<dyn WorkerWorkspaceService>),
+        ..Default::default()
+    });
+    let coordinator = RuntimeCoordinator::open(&database, factory).unwrap();
+    let session = coordinator.create_session().unwrap();
+    let root = coordinator.root_task_id(&session).unwrap();
+    coordinator.start_worker(&session, &root).await.unwrap();
+
+    coordinator
+        .spawn_child_with_objective(
+            &session,
+            &root,
+            "read-only child in a dirty worktree".into(),
+            ChildWriteMode::ReadOnly,
+            None,
+            Some(wt.clone()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("a read-only child may inspect a dirty git workdir");
+}

@@ -137,6 +137,16 @@ pub enum RuntimeCoordinatorError {
         workdir: PathBuf,
         occupying_task: TaskId,
     },
+    #[error(
+        "coding workdir '{workdir}' has uncommitted changes:\n{dirty_summary}\n\
+         Commit, stash, or clean the worktree (or create a fresh git worktree) \
+         before spawning a coding child.",
+        workdir = workdir.display()
+    )]
+    CodingWorkdirDirty {
+        workdir: PathBuf,
+        dirty_summary: String,
+    },
 }
 
 /// Stable wire prefix for "a coding child needs a git worktree with a HEAD".
@@ -1576,6 +1586,55 @@ fn coding_git_precondition(workdir: &std::path::Path) -> Result<(), CodingRequir
         return Err(CodingRequiresGitReason::NoInitialCommit);
     }
     Ok(())
+}
+
+/// The dirty summary lists at most this many paths before it collapses the rest
+/// into an overflow marker: the parent needs to recognise the dirt, not read a
+/// 400-file listing back through a tool response.
+const DIRTY_SUMMARY_MAX_LINES: usize = 5;
+
+/// The `git status --porcelain` summary of a coding workdir, or `None` when it
+/// is clean (or git cannot be asked at all).
+///
+/// A coding child must start from a clean worktree: dirt it did not create is
+/// indistinguishable from its own at delivery time, so the spawn would burn a
+/// whole run and then fail with `child worktree is dirty`. Rejecting the
+/// directory here turns minutes of wasted work into an immediate refusal.
+///
+/// The probe is the same `git status --porcelain` the delivery inspection runs,
+/// so the precheck can never be stricter or laxer than the check it front-runs.
+pub(crate) fn coding_workdir_dirty_summary(workdir: &std::path::Path) -> Option<String> {
+    let mut cmd = std::process::Command::new("git");
+    yi_agent_paths::process_util::configure_git_command(&mut cmd);
+    let output = cmd
+        .args(["status", "--porcelain"])
+        .current_dir(workdir)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    let lines: Vec<&str> = stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let mut summary = lines
+        .iter()
+        .take(DIRTY_SUMMARY_MAX_LINES)
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n");
+    if lines.len() > DIRTY_SUMMARY_MAX_LINES {
+        summary.push_str(&format!(
+            "\n(+{} more)",
+            lines.len() - DIRTY_SUMMARY_MAX_LINES
+        ));
+    }
+    Some(summary)
 }
 
 /// Runs git and returns its stdout on success. `None` on any failure keeps the
