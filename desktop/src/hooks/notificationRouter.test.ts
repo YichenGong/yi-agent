@@ -617,6 +617,141 @@ describe("sidecar exited 时写入受影响会话的中断提示", () => {
 });
 
 /**
+ * 远端槽位断连保护（spec §4.3）。
+ *
+ * 远端 `app-server` 现在是独立于 SSH 链路的常驻进程：本地链路断掉只推一帧
+ * `app-server://status/<slot>` 的 `disconnected`，远端那条在跑的 turn 与挂起的
+ * 审批都还在。所以断连**不能**把 `running` / `awaiting_approval` 的会话误标成
+ * `interrupted (sidecar_exited)`（那是「宿主进程没了」的语义），也不能把过期的
+ * 瞬态审批弹窗句柄留在界面上——离线状态下点它必然发不出去。重连后服务端重放的
+ * `item/toolCall/requestApproval` 必须照常落进待审批态。
+ */
+describe("远端槽位断连保护", () => {
+  const REMOTE: Slot = "srv-1";
+
+  const approvalRequest = (
+    id: string,
+    threadId: string,
+    sourceSlot?: Slot,
+  ): ApprovalRequest => ({
+    id,
+    ...(sourceSlot !== undefined ? { sourceSlot } : {}),
+    params: {
+      thread_id: threadId,
+      turn_id: "turn-1",
+      request_id: 1,
+      tool_name: "bash",
+      tool_input: {},
+      prefix_suggestion: null,
+      kind: "Normal",
+    },
+  });
+
+  /** 远端槽位是**活动**槽位：那正是 `exited` 会误标中断、审批会直接弹框的那条路径。 */
+  function remoteHarness() {
+    const store = new ThreadStore();
+    const setStatus = vi.fn();
+    const setListSynced = vi.fn();
+    const scheduleReconnect = vi.fn();
+    const handlers = {
+      approval: null as null | ((r: ApprovalRequest) => void),
+      status: null as null | ((s: { state: string; code?: number }) => void),
+    };
+    const client = {
+      request: vi.fn().mockResolvedValue({}),
+      onNotification: () => () => {},
+      onApproval: (cb: (r: ApprovalRequest) => void) => {
+        handlers.approval = cb;
+        return () => {};
+      },
+      onStatus: (cb: (s: { state: string; code?: number }) => void) => {
+        handlers.status = cb;
+        return () => {};
+      },
+      dispose: vi.fn(),
+    };
+    const router = createNotificationRouter({
+      activeSlotRef: { current: REMOTE },
+      sess: {
+        groupsRef: { current: [] },
+        pinnedRef: { current: [] },
+        groupsBySlotRef: { current: {} },
+        pinnedBySlotRef: { current: {} },
+        currentIdRef: { current: "t-approval" },
+        refreshThreads: vi.fn(),
+        setRunningSubagents: vi.fn(),
+      } as never,
+      prefs: {
+        repairingRef: { current: false },
+        repairDismissedRef: { current: false },
+      } as never,
+      proc: {} as never,
+      railStore: new SubagentRailStore(),
+      store,
+      subWindow: { current: {} } as never,
+      toppedUp: { current: new Set<string>() },
+      warm: { current: new Set<string>() },
+      setStatus,
+      setTagOverrides: () => {},
+      markThreadRead: () => {},
+      schedulePersist: () => {},
+      setListSynced,
+      selectThread: async () => "unknown" as const,
+      notifySyncActivity: () => {},
+      disposed: false,
+      scheduleReconnect,
+      acceptSideNotification: () => {},
+      trace: createSubagentTraceController(),
+    });
+    router(client as unknown as RpcClient, REMOTE);
+    return { store, handlers, setListSynced, scheduleReconnect, setStatus };
+  }
+
+  it("keeps remote running/awaiting threads alive on disconnected and restores replayed approvals", () => {
+    const { store, handlers } = remoteHarness();
+    store.view("t-running").status = "running";
+    store.view("t-approval").status = "awaiting_approval";
+    store.view("t-idle").status = "idle";
+    // 断连前界面上那条待审批弹窗的句柄。
+    store.setApproval(approvalRequest("req-stale", "t-approval", REMOTE));
+    expect(store.peek("t-approval")!.approval).not.toBeNull();
+
+    handlers.status!({ state: "disconnected" });
+
+    // 1. 不误标中断：远端进程还活着，任务待重连后由 `thread/listAll` 权威覆写。
+    expect(store.isClientInterrupted("t-running")).toBe(false);
+    expect(store.isClientInterrupted("t-approval")).toBe(false);
+    expect(store.peek("t-running")!.session.lastStatus).toBeNull();
+    expect(store.peek("t-running")!.session.lastInterruptedReason).toBeNull();
+    expect(store.peek("t-approval")!.session.lastInterruptedReason).toBeNull();
+
+    // 2. 线程状态原地保留（重连后由 listAll 覆写，本地不猜）。
+    expect(store.peek("t-running")!.status).toBe("running");
+    expect(store.peek("t-approval")!.status).toBe("awaiting_approval");
+
+    // 3. 过期的瞬态审批弹窗句柄被清掉：离线点它只会发出一个必然失败的响应。
+    expect(store.peek("t-approval")!.approval).toBeNull();
+
+    // 4. 重连后服务端重放的 `item/toolCall/requestApproval` 照常落进待审批态。
+    handlers.approval!(approvalRequest("req-replay", "t-running"));
+    expect(store.peek("t-running")!.approval?.id).toBe("req-replay");
+    expect(store.peek("t-running")!.approval?.sourceSlot).toBe(REMOTE);
+  });
+
+  it("only the local sidecar's exited marks threads interrupted", () => {
+    const { store, handlers } = remoteHarness();
+    store.view("t-running").status = "running";
+
+    handlers.status!({ state: "exited" });
+
+    // `exited` 的语义是「宿主进程没了，内存 agent 全没了」。远端常驻进程不随本地
+    // 链路消失，把远端会话按本地 sidecar 退出处理会写下一个假的 sidecar_exited。
+    expect(store.isClientInterrupted("t-running")).toBe(false);
+    expect(store.peek("t-running")!.session.lastInterruptedReason).toBeNull();
+  });
+});
+
+/**
  * 界面语言通知：另一台设备（或设置页自己）改了语言后，本端要跟随。
  *
  * 与主题的 `ui/settings/updated` 分开成一条独立通知：语言只经

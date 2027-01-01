@@ -226,6 +226,15 @@ export const enSettings: Record<keyof typeof zhSettings, string> = {
   "settings.remoteServer.cancel": "Cancel",
   "settings.remoteServer.connect": "Connect",
   "settings.remoteServer.disconnect": "Disconnect",
+  // Disconnect only drops the local SSH link (remote tasks keep running); stopping
+  // the server kills the persistent remote app-server. Keep the two distinct.
+  "settings.remoteServer.disconnectHint": "Disconnects locally; remote tasks keep running",
+  "settings.remoteServer.stopServer": "Stop server",
+  "settings.remoteServer.stoppingServer": "Stopping...",
+  "settings.remoteServer.stopServerConfirmTitle":
+    "Stop the persistent remote app-server process",
+  "settings.remoteServer.stopServerTooltip":
+    "Stop the persistent remote app-server process",
   "settings.remoteServer.addFolder": "Add folder",
   "settings.remoteServer.configureModels": "Configure models",
   "settings.remoteServer.edit": "Edit",
@@ -234,6 +243,7 @@ export const enSettings: Record<keyof typeof zhSettings, string> = {
   "settings.remoteServer.action.remove": "Delete",
   "settings.remoteServer.action.connect": "Connect",
   "settings.remoteServer.action.disconnect": "Disconnect",
+  "settings.remoteServer.action.stopServer": "Stop server",
   "settings.remoteServer.action.removeWorkspace": "Remove folder",
   "settings.remoteServer.action.trust": "Trust host",
   "settings.remoteServer.action.reinstall": "Reinstall",

@@ -397,6 +397,29 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
     );
     coalescersBySlot.set(slot, coalescer);
 
+    /**
+     * 摘掉某个槽位已经失效的瞬态审批弹窗句柄。
+     *
+     * 审批句柄是「一次性的阻塞推送」：请求只对发出它的那条连接有意义，弹窗背后
+     * 那个 `respond` 也只能回到那条连接。本地链路一断，留在界面上的弹窗既点不下
+     * 去（点下去是一次必然失败的 RPC），也不再对应远端的真实状态——远端重连后会
+     * 重放真正的待审批请求（`PersistUntilResolved`），届时由重放帧重新弹出即可。
+     *
+     * 只清**来源是这个槽位**的句柄：`sourceSlot` 是路由在收到反向请求时盖上的
+     * 来源戳，按它过滤才不会连带抹掉别的槽位仍在等的那一条（`ThreadStore` 是
+     * 所有槽位共用的一份，而审批 id 只在各自的 app-server 里有意义）。
+     */
+    const clearSlotApprovals = (target: Slot) => {
+      const stale: string[] = [];
+      for (const id of store.ids()) {
+        if (store.peek(id)?.approval?.sourceSlot === target) stale.push(id);
+      }
+      if (stale.length === 0) return;
+      store.batch(() => {
+        for (const id of stale) store.clearApproval(id);
+      });
+    };
+
     client.onNotification((n) => {
       // 非合批帧是 FIFO 屏障：先把已经排队的流式帧同步排空，再处理它自己。
       // 放在最前（先于任何副作用分支）是为了「`item/delta` 绝不晚于对应的
@@ -877,6 +900,17 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
           prefs.setRepairNotice(repairRemovedText());
           prefs.setRepairing(true);
         }
+        // 远端槽位断连 ≠ 进程没了：远端 app-server 现在是独立于 SSH 链路的常驻
+        // 进程，这条 `disconnected` 只说明**本地链路**断了（spec §4.3）。
+        //
+        // 所以这里刻意什么都不重置：不标 `sidecar_exited`、不清列表对账结论、
+        // 不清订阅窗口与 push 状态（远端那些都还成立），也不重连——远端会话在
+        // 重连后由 `thread/listAll` 的 `running` / `awaiting_approval` 与重放的
+        // `item/toolCall/requestApproval` 权威覆写。唯一要动的是该槽位那些已经
+        // 失效的瞬态审批弹窗句柄：用户此刻离线，点它只会发出一个必然失败的响应。
+        if (s.state === "disconnected" && !disposed && slot !== LOCAL_SLOT) {
+          clearSlotApprovals(slot);
+        }
         // sidecar 退出后宿主会自动重启它(bridge 的监管循环)。重连不能依赖用户
         // 重启 App:等新进程起来、状态回到 connecting 时重新握手。断开时清掉
         // warm 缓存,免得切回旧对话时跳过 resume(新进程并不记得任何会话)。
@@ -910,10 +944,19 @@ export function createNotificationRouter(deps: NotificationRouterDeps) {
           // 替它们收尾（旧进程里的 memory agent 已随进程消失），本地必须留下
           // 「未恢复中断」的痕迹并把提示写进已打开的会话。在 forgetPushStatuses
           // 之前扫描——那之后 push 状态作废，就看不出谁「原本在跑」了。
-          const affectedIds = store.ids().filter((id) => {
-            const st = store.peek(id)?.status;
-            return st === "running" || st === "awaiting_approval";
-          });
+          //
+          // **仅限本地槽位**（spec §4.3）：`exited` 的语义是「宿主进程没了，内存
+          // agent 全没了」，而远端那台常驻 app-server 不随本地链路消失——把远端
+          // 会话按本地 sidecar 退出处理会写下一个假的 `sidecar_exited`，把一条其实
+          // 还在远端跑的 turn 永久标成「中断未恢复」。桥接层也不再给远端槽位发
+          // `exited`（统一用 `disconnected`），这里只是把契约钉死在类型之外。
+          const affectedIds =
+            slot === LOCAL_SLOT
+              ? store.ids().filter((id) => {
+                  const st = store.peek(id)?.status;
+                  return st === "running" || st === "awaiting_approval";
+                })
+              : [];
           if (affectedIds.length > 0) {
             // 合并成一次通知：中断集合与各会话横幅同时落定。
             store.batch(() => {
