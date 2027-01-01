@@ -37,10 +37,6 @@ pub(crate) enum ApprovalDisconnectPolicy {
     #[default]
     AbortOnDisconnectWithTimeout,
     /// 不因断连中止、不自动超时，直到有客户端作答或本轮被显式中断。
-    // 生产代码里目前只有 `AbortOnDisconnectWithTimeout` 被构造：常驻 UDS 入口
-    // （`src/unix.rs` 的 `serve_unix`）是下一项任务，落地后本属性即可摘掉。
-    // 单测（`server/tests/turn.rs` 的 `persist_policy_*`）已经在构造它。
-    #[allow(dead_code)]
     PersistUntilResolved,
 }
 
