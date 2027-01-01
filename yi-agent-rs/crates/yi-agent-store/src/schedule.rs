@@ -5,7 +5,7 @@ use std::fmt;
 use chrono::{DateTime, Local, Utc};
 use croner::parser::{CronParser, Seconds};
 use serde::{Deserialize, Serialize};
-use yi_agent_core::subagent::task::{BudgetKind, TimeoutKind};
+use yi_agent_core::subagent::task::{BudgetKind, TaskState, TimeoutKind};
 
 /// A validated user-facing schedule. The expression always uses standard
 /// five-field cron; the parser is explicitly configured to reject seconds.
@@ -118,8 +118,18 @@ pub fn evaluate_retry(
         RetryFailure::Tool {
             explicitly_retryable: false,
         } => RetryDecision::Failed,
+        // A 429 is throttled by the provider's rate window rather than by a transient
+        // fault, so it backs off from a 5s base, caps at 60s, and adds at most 1s of
+        // jitter on top. Everything else keeps the 1s base / 30s cap formula, whose
+        // jitter is clamped into the headroom under the cap.
+        RetryFailure::ProviderRateLimited if retries_used < retry_limit => {
+            let base_millis = 5_000_u64.saturating_mul(1_u64 << retries_used.min(5));
+            let capped_base_millis = base_millis.min(60_000);
+            let delay_millis =
+                capped_base_millis.saturating_add(u64::from(jitter_millis).min(1_000));
+            RetryDecision::RetryAfter(std::time::Duration::from_millis(delay_millis))
+        }
         RetryFailure::ProviderNetwork
-        | RetryFailure::ProviderRateLimited
         | RetryFailure::ProviderServer
         | RetryFailure::ProviderStream
         | RetryFailure::Tool {
@@ -159,7 +169,7 @@ impl Default for WatchdogLimits {
             max_wall_time_secs: Some(2_700),
             max_idle_time_secs: Some(300),
             max_resource_wait_secs: None,
-            max_provider_retries: Some(3),
+            max_provider_retries: Some(15),
             max_tool_retries: Some(2),
             max_rework_cycles: Some(2),
         }
@@ -190,6 +200,12 @@ pub struct WatchdogUsage {
     /// 只记 cache read：用户口径明确只关注缓存**读取**量，cache write 不统计。
     #[serde(default)]
     pub cache_read_tokens: u64,
+    /// The most recent provider error that caused a retry, as reported by the worker.
+    ///
+    /// 只在收到带错误摘要的 `ProviderRetry` 时更新；后来的无摘要重试不会把它清掉。
+    /// `serde(default)` 让本次改造前落盘的 `usage_json`（没有这个键）照样能读。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_provider_error: Option<String>,
 }
 
 /// 一次 watchdog 进度上报里携带的 token 分项增量。
@@ -211,6 +227,27 @@ pub struct WatchdogObservation {
     pub last_meaningful_at: DateTime<Utc>,
     pub resource_wait_started_at: Option<DateTime<Utc>>,
     pub usage: WatchdogUsage,
+    /// The durable task state at the moment of the scan.
+    ///
+    /// A queued or resource-waiting attempt is not idle and is not "running long":
+    /// it is parked waiting for admission, and nothing it could report would move
+    /// either clock. Judging it by wall/idle time kills healthy work that never got
+    /// a chance to run; its only meaningful bound is `max_resource_wait_secs`.
+    pub task_state: TaskState,
+}
+
+impl WatchdogObservation {
+    /// Whether wall-clock and idle deadlines describe this attempt at all.
+    ///
+    /// Queue states are exempt: they are waiting for a slot, so time passing is not
+    /// evidence of a stuck agent. Usage budgets and the queue deadline remain armed
+    /// for them — those measure work already done and time already spent queued.
+    fn is_actively_running(&self) -> bool {
+        !matches!(
+            self.task_state,
+            TaskState::Queued | TaskState::WaitingForResource(_)
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -262,22 +299,29 @@ pub fn evaluate_watchdog(
     }
 
     let elapsed = |from: DateTime<Utc>| now.signed_duration_since(from).num_seconds().max(0) as u64;
-    if reached(
-        elapsed(observation.attempt_started_at),
-        limits.max_wall_time_secs,
-    ) {
+    let running = observation.is_actively_running();
+    if running
+        && reached(
+            elapsed(observation.attempt_started_at),
+            limits.max_wall_time_secs,
+        )
+    {
         return Some(WatchdogOutcome::TimedOut(TimeoutKind::WallClock));
     }
+    // The queue deadline is what bounds a wait, so it is *not* gated on `running`:
+    // it is the only clock a queued attempt is still measured against.
     if observation
         .resource_wait_started_at
         .is_some_and(|queued_at| reached(elapsed(queued_at), limits.max_resource_wait_secs))
     {
         return Some(WatchdogOutcome::TimedOut(TimeoutKind::Deadline));
     }
-    if reached(
-        elapsed(observation.last_meaningful_at),
-        limits.max_idle_time_secs,
-    ) {
+    if running
+        && reached(
+            elapsed(observation.last_meaningful_at),
+            limits.max_idle_time_secs,
+        )
+    {
         return Some(WatchdogOutcome::Stalled);
     }
     None
@@ -342,5 +386,306 @@ impl Default for SchedulePolicy {
             overlap_policy: OverlapPolicy::Skip,
             missed_run_policy: MissedRunPolicy::Skip,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+
+    fn limits() -> WatchdogLimits {
+        WatchdogLimits {
+            max_turns: Some(30),
+            max_tokens: None,
+            max_cost_micros: None,
+            max_wall_time_secs: Some(900),
+            max_idle_time_secs: Some(300),
+            max_resource_wait_secs: Some(60),
+            max_provider_retries: Some(3),
+            max_tool_retries: Some(2),
+            max_rework_cycles: Some(2),
+        }
+    }
+
+    fn waiting_for_resource() -> TaskState {
+        TaskState::WaitingForResource(yi_agent_core::subagent::task::ResourceWait(
+            "resident:global".into(),
+        ))
+    }
+
+    /// A task that has been alive for a while and has not reported progress for a
+    /// while: over both the wall and the idle ceiling.
+    fn over_both_clocks(state: TaskState, now: DateTime<Utc>) -> WatchdogObservation {
+        WatchdogObservation {
+            attempt_started_at: now - Duration::seconds(1_000),
+            last_meaningful_at: now - Duration::seconds(400),
+            resource_wait_started_at: None,
+            usage: WatchdogUsage::default(),
+            task_state: state,
+        }
+    }
+
+    /// The exemption is only meaningful if the same observation kills a running
+    /// task: without this, the queued assertions would also pass on thresholds that
+    /// were never crossed.
+    #[test]
+    fn queued_and_resource_waiting_tasks_are_exempt_from_wall_and_idle_clocks() {
+        let now = Utc::now();
+        let limits = limits();
+        assert_eq!(
+            evaluate_watchdog(&limits, &over_both_clocks(TaskState::Running, now), now),
+            Some(WatchdogOutcome::TimedOut(TimeoutKind::WallClock)),
+        );
+
+        for state in [TaskState::Queued, waiting_for_resource()] {
+            assert_eq!(
+                evaluate_watchdog(&limits, &over_both_clocks(state.clone(), now), now),
+                None,
+                "{state:?} is waiting for admission, not running: neither the wall \
+                 clock nor the idle clock may kill it",
+            );
+        }
+    }
+
+    /// A queued task that idles past the idle ceiling alone is still exempt, so the
+    /// exemption cannot be an accident of the wall-clock ordering.
+    #[test]
+    fn a_queued_task_that_only_exceeds_the_idle_ceiling_is_not_stalled() {
+        let now = Utc::now();
+        let limits = limits();
+        for state in [TaskState::Queued, waiting_for_resource()] {
+            let observation = WatchdogObservation {
+                attempt_started_at: now - Duration::seconds(10),
+                last_meaningful_at: now - Duration::seconds(400),
+                resource_wait_started_at: None,
+                usage: WatchdogUsage::default(),
+                task_state: state.clone(),
+            };
+            assert_eq!(
+                evaluate_watchdog(&limits, &observation, now),
+                None,
+                "{state:?} must not be reported as Stalled while it waits in the queue",
+            );
+        }
+    }
+
+    /// The queue deadline is the check that is supposed to end a queued task's
+    /// wait, so it must stay armed for exactly the states that lost the other clocks.
+    #[test]
+    fn queued_and_resource_waiting_tasks_still_lose_their_queue_deadline() {
+        let now = Utc::now();
+        let limits = limits();
+        for state in [TaskState::Queued, waiting_for_resource()] {
+            let mut observation = over_both_clocks(state.clone(), now);
+            observation.resource_wait_started_at = Some(now - Duration::seconds(61));
+            assert_eq!(
+                evaluate_watchdog(&limits, &observation, now),
+                Some(WatchdogOutcome::TimedOut(TimeoutKind::Deadline)),
+                "{state:?} must still be bounded by max_resource_wait_secs",
+            );
+
+            observation.resource_wait_started_at = Some(now - Duration::seconds(60));
+            assert_eq!(
+                evaluate_watchdog(&limits, &observation, now),
+                Some(WatchdogOutcome::TimedOut(TimeoutKind::Deadline)),
+            );
+
+            observation.resource_wait_started_at = Some(now - Duration::seconds(59));
+            assert_eq!(
+                evaluate_watchdog(&limits, &observation, now),
+                None,
+                "an in-budget queue wait must not be killed early",
+            );
+        }
+    }
+
+    /// Budget counters measure work the attempt actually did, so they stay armed
+    /// regardless of state: a queued task that burned its turn budget is over budget.
+    #[test]
+    fn queued_tasks_are_still_bounded_by_usage_budgets() {
+        let now = Utc::now();
+        let limits = limits();
+        let mut observation = over_both_clocks(TaskState::Queued, now);
+        observation.usage.turns = 30;
+        assert_eq!(
+            evaluate_watchdog(&limits, &observation, now),
+            Some(WatchdogOutcome::BudgetExhausted(BudgetKind::Turns)),
+        );
+    }
+
+    #[test]
+    fn a_running_task_is_stalled_by_idleness_and_killed_by_the_wall_clock() {
+        let now = Utc::now();
+        let limits = limits();
+        let mut observation = over_both_clocks(TaskState::Running, now);
+        observation.attempt_started_at = now - Duration::seconds(30);
+        assert_eq!(
+            evaluate_watchdog(&limits, &observation, now),
+            Some(WatchdogOutcome::Stalled),
+        );
+
+        observation.last_meaningful_at = now - Duration::seconds(1);
+        observation.attempt_started_at = now - Duration::seconds(900);
+        assert_eq!(
+            evaluate_watchdog(&limits, &observation, now),
+            Some(WatchdogOutcome::TimedOut(TimeoutKind::WallClock)),
+        );
+
+        observation.attempt_started_at = now - Duration::seconds(899);
+        assert_eq!(
+            evaluate_watchdog(&limits, &observation, now),
+            None,
+            "an in-budget running task must survive the scan",
+        );
+    }
+
+    fn retry_delay_millis(
+        failure: RetryFailure,
+        retries_used: u16,
+        retry_limit: u16,
+        jitter_millis: u16,
+    ) -> u128 {
+        match evaluate_retry(failure, retries_used, retry_limit, jitter_millis) {
+            RetryDecision::RetryAfter(delay) => delay.as_millis(),
+            other => panic!("expected a retry decision, got {other:?}"),
+        }
+    }
+
+    /// 429s are throttled by the provider's own rate window, so their backoff starts
+    /// at 5s, doubles, caps at 60s, and adds at most 1s of jitter on top.
+    #[test]
+    fn rate_limited_retries_use_a_five_second_base_sixty_second_cap_and_bounded_jitter() {
+        assert_eq!(
+            retry_delay_millis(RetryFailure::ProviderRateLimited, 0, 15, 0),
+            5_000
+        );
+        assert_eq!(
+            retry_delay_millis(RetryFailure::ProviderRateLimited, 1, 15, 0),
+            10_000
+        );
+        assert_eq!(
+            retry_delay_millis(RetryFailure::ProviderRateLimited, 2, 15, 0),
+            20_000
+        );
+        assert_eq!(
+            retry_delay_millis(RetryFailure::ProviderRateLimited, 3, 15, 0),
+            40_000
+        );
+        assert_eq!(
+            retry_delay_millis(RetryFailure::ProviderRateLimited, 4, 15, 0),
+            60_000,
+            "the 80s base must be capped at 60s"
+        );
+        assert_eq!(
+            retry_delay_millis(RetryFailure::ProviderRateLimited, 5, 15, 0),
+            60_000
+        );
+        assert_eq!(
+            retry_delay_millis(RetryFailure::ProviderRateLimited, 2, 15, 999),
+            20_999,
+            "jitter is added on top of the exponential base"
+        );
+        assert_eq!(
+            retry_delay_millis(RetryFailure::ProviderRateLimited, 4, 15, 1_000),
+            61_000
+        );
+        assert_eq!(
+            retry_delay_millis(RetryFailure::ProviderRateLimited, 4, 15, u16::MAX),
+            61_000,
+            "jitter is clamped to 1s, so the delay never exceeds cap + 1s"
+        );
+        assert_eq!(
+            evaluate_retry(RetryFailure::ProviderRateLimited, 15, 15, 0),
+            RetryDecision::Failed,
+            "an exhausted 429 budget is not retried again"
+        );
+    }
+
+    /// Non-429 transient failures keep the pre-existing 1s base / 30s cap formula
+    /// byte-for-byte: jitter is clamped into the headroom under the cap.
+    #[test]
+    fn non_rate_limited_transient_failures_keep_their_one_second_base_and_thirty_second_cap() {
+        assert_eq!(
+            retry_delay_millis(RetryFailure::ProviderServer, 0, 15, 137),
+            1_137
+        );
+        assert_eq!(
+            retry_delay_millis(RetryFailure::ProviderNetwork, 2, 15, 0),
+            4_000
+        );
+        assert_eq!(
+            retry_delay_millis(RetryFailure::ProviderStream, 5, 15, 999),
+            30_000,
+            "the 32s base caps at 30s and the jitter has no headroom left"
+        );
+    }
+
+    /// 本次改造前落盘的 `usage_json` 没有 `last_provider_error` 这个键：`serde(default)`
+    /// 让它照样能读（读到 `None`），未设置时也不回写这个键。
+    #[test]
+    fn legacy_watchdog_usage_json_without_last_provider_error_reads_as_none() {
+        let legacy = r#"{"turns":2,"tokens":300,"cost_micros":5,"provider_retries":1,"tool_retries":0,"rework_cycles":0}"#;
+        let usage: WatchdogUsage = serde_json::from_str(legacy).unwrap();
+        assert_eq!(usage.provider_retries, 1);
+        assert_eq!(usage.last_provider_error, None);
+        assert!(
+            !serde_json::to_string(&usage)
+                .unwrap()
+                .contains("last_provider_error"),
+            "an unset last_provider_error must not appear in the serialized usage"
+        );
+
+        let with_error = WatchdogUsage {
+            last_provider_error: Some("429 too many requests".into()),
+            ..WatchdogUsage::default()
+        };
+        let round_tripped: WatchdogUsage =
+            serde_json::from_str(&serde_json::to_string(&with_error).unwrap()).unwrap();
+        assert_eq!(
+            round_tripped.last_provider_error.as_deref(),
+            Some("429 too many requests")
+        );
+    }
+
+    #[test]
+    fn watchdog_default_provider_retries_budget_is_fifteen() {
+        assert_eq!(WatchdogLimits::default().max_provider_retries, Some(15));
+    }
+
+    #[test]
+    fn evaluate_watchdog_reports_provider_retries_budget_exhausted_at_the_limit() {
+        let now = Utc::now();
+        let mut observation = WatchdogObservation {
+            attempt_started_at: now,
+            last_meaningful_at: now,
+            resource_wait_started_at: None,
+            usage: WatchdogUsage {
+                provider_retries: 2,
+                ..WatchdogUsage::default()
+            },
+            task_state: TaskState::Running,
+        };
+        let limits = limits();
+        assert_eq!(evaluate_watchdog(&limits, &observation, now), None);
+        observation.usage.provider_retries = 3;
+        assert_eq!(
+            evaluate_watchdog(&limits, &observation, now),
+            Some(WatchdogOutcome::BudgetExhausted(
+                BudgetKind::ProviderRetries
+            )),
+        );
+
+        // The default limits must reach the same verdict at the raised budget.
+        let defaults = WatchdogLimits::default();
+        observation.usage.provider_retries = 14;
+        assert_eq!(evaluate_watchdog(&defaults, &observation, now), None);
+        observation.usage.provider_retries = 15;
+        assert_eq!(
+            evaluate_watchdog(&defaults, &observation, now),
+            Some(WatchdogOutcome::BudgetExhausted(
+                BudgetKind::ProviderRetries
+            )),
+        );
     }
 }

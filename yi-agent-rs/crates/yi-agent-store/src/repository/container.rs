@@ -448,6 +448,7 @@ mod container_role_tests {
                     last_meaningful_at: chrono::Utc::now(),
                     elapsed_secs: 309,
                     current_wait: None,
+                    last_error: None,
                 },
             )
             .unwrap();

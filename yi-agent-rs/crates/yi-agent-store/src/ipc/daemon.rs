@@ -303,11 +303,29 @@ impl Daemon {
                     );
                 }
                 // A stop that landed while reconciliation ran must not be
-                // followed by the minute maintenance: schedule evaluation and
-                // watchdog termination can take far longer than the caller's
-                // stop budget (Windows' console close grace is ~5s). Exit now
-                // so teardown closes the listener and releases the instance
-                // lock promptly.
+                // followed by a queue wake -- that could admit a worker the
+                // daemon is about to tear down -- nor by the minute maintenance:
+                // schedule evaluation and watchdog termination can take far
+                // longer than the caller's stop budget (Windows' console close
+                // grace is ~5s). Exit now so teardown closes the listener and
+                // releases the instance lock promptly.
+                if thread_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                // A worker that just went terminal released its resident slot in
+                // the reconcile above, which can only raise a flag (it runs on
+                // lock-holding paths). Drain it here -- no lock held, no settings
+                // save needed -- so the oldest queued resident takes the slot on
+                // this tick rather than on the next capacity change.
+                let admitted = runtime.block_on(coordinator.maybe_wake_queued_residents());
+                if admitted > 0 {
+                    tracing::info!(
+                        admitted,
+                        "admitted queued resident children after a worker released its slot"
+                    );
+                }
+                // Admission blocks on the supervisor locks, so a stop requested
+                // while the wake pass ran still beats the minute maintenance.
                 if thread_stop.load(Ordering::Acquire) {
                     break;
                 }
@@ -465,6 +483,9 @@ impl Daemon {
                 "watchdog evaluation failed; over-budget attempts survive until the next tick"
             ),
         }
+        // No separate queue wake here: `evaluate_watchdogs` drains the resident
+        // wake flag itself after it terminates over-budget attempts, so a queued
+        // resident already took the slot a watchdog just freed on this tick.
         // Trace retention is cleanup, not work: a failure here must never wedge
         // the accept loop, but a wedged database must be visible rather than silent.
         match coordinator.prune_terminal_traces(Utc::now()) {
@@ -2130,6 +2151,13 @@ mod watchdog_tick_tests {
         let started = ancient_start();
         {
             let mut repository = RuntimeRepository::open(&database).unwrap();
+            // 看门狗的 idle/墙钟只描述**运行中**的 attempt：`queued`/`waiting_for_resource`
+            // 是排队等准入，时间流逝不构成「卡住」的证据（见 schedule.rs）。本测试要验的
+            // 是「已经跑起来、然后不再报进度」的 attempt 会被秒级维护终止，所以先把根任务
+            // 推进到 `running`。
+            repository
+                .transition_task(&root, "running", RuntimeEvent::TaskStarted)
+                .unwrap();
             repository
                 .save_attempt_watchdog_snapshot(
                     &root,
@@ -2213,13 +2241,15 @@ mod watchdog_tick_tests {
         let unhydrated_attempt = yi_agent_core::AttemptId::new();
         {
             let mut repository = RuntimeRepository::open(&database).unwrap();
+            // 坏记录本身也必须是**可判**的 `running`：`queued` 现在被豁免于
+            // idle/墙钟，那样这条记录根本走不到 commit，隔离就无从验证了。
             repository
                 .create_task_with_attempt(
                     &unhydrated_task,
                     &unhydrated_session,
                     &unhydrated_attempt,
                     1,
-                    "queued",
+                    "running",
                 )
                 .unwrap();
             repository
@@ -2241,6 +2271,10 @@ mod watchdog_tick_tests {
         let hydrated_attempt = active_attempt_id(&database, &hydrated_root);
         {
             let mut repository = RuntimeRepository::open(&database).unwrap();
+            // 同上：只有 `running` 的 attempt 才会被 idle 时钟判定。
+            repository
+                .transition_task(&hydrated_root, "running", RuntimeEvent::TaskStarted)
+                .unwrap();
             repository
                 .save_attempt_watchdog_snapshot(
                     &hydrated_root,
@@ -2288,7 +2322,7 @@ mod watchdog_tick_tests {
         );
         assert_eq!(
             repository.task_state(&unhydrated_task).unwrap(),
-            "queued",
+            "running",
             "an unhydrated session's attempt must be skipped, not judged"
         );
         assert!(

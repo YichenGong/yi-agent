@@ -55,6 +55,28 @@ impl RuntimeRepository {
         Ok(())
     }
 
+    /// Arms the queue deadline of an attempt that has just been parked on a
+    /// resource queue, without ever restarting a deadline that already runs.
+    ///
+    /// `COALESCE` keeps the timestamp of the *original* join: being refused the
+    /// same resource again must not push the deadline out. An attempt without a
+    /// watchdog row stays without one -- the scan only reads rows that exist.
+    pub fn arm_resource_wait_clock(
+        &mut self,
+        attempt: &AttemptId,
+        resource_key: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), RepositoryError> {
+        self.connection.execute(
+            "UPDATE attempt_watchdogs
+                SET resource_wait_key = COALESCE(resource_wait_key, ?1),
+                    resource_wait_started_at = COALESCE(resource_wait_started_at, ?2)
+              WHERE attempt_id = ?3",
+            params![resource_key, now.to_rfc3339(), attempt.to_string()],
+        )?;
+        Ok(())
+    }
+
     pub fn attempt_watchdog_snapshot(
         &self,
         attempt: &AttemptId,
@@ -66,8 +88,11 @@ impl RuntimeRepository {
                         attempt_watchdogs.usage_json, attempt_watchdogs.last_meaningful_event_id,
                         attempt_watchdogs.last_meaningful_at,
                         attempt_watchdogs.resource_wait_key,
-                        attempt_watchdogs.resource_wait_started_at
-                 FROM attempt_watchdogs JOIN attempts ON attempts.id = attempt_watchdogs.attempt_id
+                        attempt_watchdogs.resource_wait_started_at,
+                        tasks.state_json
+                 FROM attempt_watchdogs
+                 JOIN attempts ON attempts.id = attempt_watchdogs.attempt_id
+                 JOIN tasks ON tasks.id = attempt_watchdogs.task_id
                  WHERE attempt_watchdogs.attempt_id = ?1",
                 params![attempt.to_string()],
                 |row| {
@@ -79,6 +104,7 @@ impl RuntimeRepository {
                         row.get::<_, String>(4)?,
                         row.get::<_, Option<String>>(5)?,
                         row.get::<_, Option<String>>(6)?,
+                        row.get::<_, String>(7)?,
                     ))
                 },
             )
@@ -92,6 +118,7 @@ impl RuntimeRepository {
                 last_meaningful_at,
                 wait_key,
                 wait_started_at,
+                state_label,
             )| {
                 let parse_time = |value: &str| {
                     DateTime::parse_from_rfc3339(value)
@@ -125,6 +152,15 @@ impl RuntimeRepository {
                                 reason: format!("invalid usage JSON: {error}"),
                             }
                         })?,
+                        // `tasks.state_json` is the supervisor's state *label*
+                        // (`queued`, `running`, ...), not a serialized `TaskState`:
+                        // payload-bearing variants are persisted by label only.
+                        task_state: TaskState::from_state_label(&state_label).ok_or_else(|| {
+                            RepositoryError::InvalidWatchdogSnapshot {
+                                attempt: attempt.to_string(),
+                                reason: format!("unknown task state label {state_label:?}"),
+                            }
+                        })?,
                     },
                     last_meaningful_event_id: last_event,
                     current_wait: match (wait_key, wait_started_at) {
@@ -149,6 +185,9 @@ impl RuntimeRepository {
 
     /// Atomically adds durable worker usage and, for a non-generated progress
     /// point, records the event ID used by the idle watchdog.
+    ///
+    /// `last_provider_error` carries the provider error summary of a retry event;
+    /// a report without one (`None`) never erases the error already on record.
     #[allow(clippy::too_many_arguments)]
     pub fn record_watchdog_progress(
         &mut self,
@@ -161,6 +200,7 @@ impl RuntimeRepository {
         meaningful: bool,
         now: DateTime<Utc>,
         usage_delta: WatchdogTokenDelta,
+        last_provider_error: Option<String>,
     ) -> Result<(), RepositoryError> {
         let transaction = self
             .connection
@@ -195,6 +235,9 @@ impl RuntimeRepository {
             .saturating_add(usage_delta.cache_read_tokens);
         usage.provider_retries = usage.provider_retries.saturating_add(provider_retry_delta);
         usage.tool_retries = usage.tool_retries.saturating_add(tool_retry_delta);
+        // 只在这条上报真的带了错误摘要时覆盖：后来的一次无摘要重试不得抹掉已记录的
+        // provider 错误。截断在 worker 侧做，store 原样保存。
+        usage.last_provider_error = last_provider_error.or(usage.last_provider_error);
         let progress_event_id = meaningful
             .then(|| append_event(&transaction, task, RuntimeEvent::TaskProgress))
             .transpose()?;
@@ -283,7 +326,8 @@ impl RuntimeRepository {
                 // embedded session be settled after 300 seconds of quiet. `pending`
                 // roots still appear when their role is `execution`, because their
                 // verdict is "refuse the terminal", not "might be a container".
-                "SELECT tasks.root_session_id, tasks.id, attempt_watchdogs.attempt_id
+                "SELECT tasks.root_session_id, tasks.id, attempt_watchdogs.attempt_id,
+                        tasks.state_json
                  FROM attempt_watchdogs
                  JOIN tasks ON tasks.id = attempt_watchdogs.task_id
                  WHERE tasks.active_attempt_id = attempt_watchdogs.attempt_id
@@ -299,20 +343,29 @@ impl RuntimeRepository {
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?
         };
 
         rows.into_iter()
-            .map(|(session_id, task_id, attempt_id)| {
-                let attempt_id =
-                    attempt_id
-                        .parse()
-                        .map_err(|_| RepositoryError::InvalidWatchdogSnapshot {
-                            attempt: attempt_id.clone(),
-                            reason: "invalid attempt ID".into(),
-                        })?;
+            .map(|(session_id, task_id, attempt_id, state_label)| {
+                let attempt_id = attempt_id.parse::<AttemptId>().map_err(|_| {
+                    RepositoryError::InvalidWatchdogSnapshot {
+                        attempt: attempt_id.clone(),
+                        reason: "invalid attempt ID".into(),
+                    }
+                })?;
+                // The candidate query admits five labels and every one of them is in
+                // `TaskState::from_state_label`, so a miss here means the row and the
+                // filter disagree — refuse it rather than guess a verdict.
+                let task_state = TaskState::from_state_label(&state_label).ok_or_else(|| {
+                    RepositoryError::InvalidWatchdogSnapshot {
+                        attempt: attempt_id.to_string(),
+                        reason: format!("unknown task state label {state_label:?}"),
+                    }
+                })?;
                 let snapshot = self
                     .attempt_watchdog_snapshot(&attempt_id)?
                     .ok_or_else(|| RepositoryError::InvalidWatchdogSnapshot {
@@ -333,6 +386,7 @@ impl RuntimeRepository {
                         }
                     })?,
                     attempt_id,
+                    task_state,
                     snapshot,
                 })
             })

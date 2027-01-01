@@ -16,14 +16,14 @@ use yi_agent_core::subagent::task::ChildWriteMode;
 use yi_agent_core::subagent::trace::TraceAggregator;
 use yi_agent_core::subagent::worker::{WorkerError, WorkerHandle, WorkerStart, WorkerWorkspace};
 use yi_agent_core::{Agent, AgentConfig, AgentEvent, Provider, Tool, ToolRegistry};
-use yi_agent_store::schedule::{RetryDecision, evaluate_retry};
 
 use crate::{
-    CallerContext, DEFAULT_PROVIDER_RETRY_LIMIT, DaemonAgentWorkerFactory, DaemonCancelAgentTool,
-    DaemonInspectAgentTool, DaemonSendMessageTool, DaemonSpawnAgentTool, DaemonWaitAgentTool,
-    DaemonWorkspaceService, UNKNOWN_TOOL_NAME, WorkerWorkspaceService as _, provider_retry_failure,
-    resolve_effective_sandbox, retry_jitter_millis, run_worker_guarding_panics,
-    trace_tool_call_summary, trace_tool_result_summary,
+    CallerContext, DaemonAgentWorkerFactory, DaemonCancelAgentTool, DaemonInspectAgentTool,
+    DaemonSendMessageTool, DaemonSpawnAgentTool, DaemonWaitAgentTool, DaemonWorkspaceService,
+    UNKNOWN_TOOL_NAME, WorkerWorkspaceService as _, outer_provider_retry_delay,
+    provider_retry_label, resolve_effective_sandbox, retry_jitter_millis,
+    run_worker_guarding_panics, trace_tool_call_summary, trace_tool_result_summary,
+    truncate_provider_error,
 };
 use yi_agent_core::subagent::worker::StopWitness;
 
@@ -421,8 +421,13 @@ pub(crate) fn spawn_worker_thread(
                             Some(AgentEvent::ToolRetry { .. }) => {
                                 reporter.report_tool_retry();
                             }
-                            Some(AgentEvent::ProviderRetry { .. }) => {
-                                reporter.report_provider_retry();
+                            Some(AgentEvent::ProviderRetry { cause, .. }) => {
+                                // An inner-loop backoff carries no error text,
+                                // so the label is the root-cause hint: without
+                                // it the persisted retry count has no story.
+                                reporter.report_provider_retry(Some(
+                                    provider_retry_label(cause).to_string(),
+                                ));
                             }
                             Some(AgentEvent::ToolResult { id, result }) => {
                                 // Recorded before the success-only
@@ -554,21 +559,17 @@ pub(crate) fn spawn_worker_thread(
                                 break 'run;
                             }
                             Some(AgentEvent::Error(error)) => {
-                                let retry = provider_retry_failure(&error).and_then(|failure| {
-                                    match evaluate_retry(
-                                        failure,
-                                        provider_retries,
-                                        DEFAULT_PROVIDER_RETRY_LIMIT,
-                                        retry_jitter_millis(),
-                                    ) {
-                                        RetryDecision::RetryAfter(delay) => Some(delay),
-                                        RetryDecision::Blocked | RetryDecision::Failed => None,
-                                    }
-                                });
+                                let retry = outer_provider_retry_delay(
+                                    &error,
+                                    provider_retries,
+                                    retry_jitter_millis(),
+                                );
                                 if let Some(delay) = retry {
                                     provider_retries += 1;
                                     retrying_provider = true;
-                                    reporter.report_provider_retry();
+                                    reporter.report_provider_retry(Some(
+                                        truncate_provider_error(&error.to_string(), 512),
+                                    ));
                                     tokio::select! {
                                         _ = tokio::time::sleep(delay) => continue 'run,
                                         _ = cancellation.cancelled() => {

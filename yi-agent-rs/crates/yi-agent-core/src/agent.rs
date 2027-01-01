@@ -1529,6 +1529,40 @@ fn stall_backoff_delay(base: std::time::Duration, attempt: u16) -> std::time::Du
     scaled.min(std::time::Duration::from_secs(30))
 }
 
+/// Floor for a rate-limited (HTTP 429) backoff base.
+///
+/// The shared `think_stall_backoff_base` (2s by default) exists to ride out a
+/// stalled stream; a 429 is a *capacity* answer, and retrying it two seconds
+/// later is what turns one rate limit into a retry storm. Retention is
+/// exponential off 5s, i.e. 5s / 10s / 20s / 40s / 60s.
+const RATE_LIMITED_BACKOFF_FLOOR: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Ceiling for a rate-limited backoff, wider than the shared 30s so the second
+/// and third retries actually outlast a typical shedding window.
+const RATE_LIMITED_BACKOFF_CAP: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Delay before one shared-budget retry `attempt` (1-based), by cause.
+///
+/// A rate-limited retry gets `max(base, 5s) * 2^(attempt-1)` capped at 60s;
+/// every other cause keeps the stall schedule (`base * 2^(attempt-1)`, 30s cap).
+/// Kept pure so the two schedules can be asserted without sleeping through a
+/// real 60s backoff.
+fn retry_backoff_delay(
+    cause: RetryCause,
+    base: std::time::Duration,
+    attempt: u16,
+) -> std::time::Duration {
+    match cause {
+        RetryCause::RateLimited => {
+            let shift = u32::from(attempt.saturating_sub(1)).min(5);
+            base.max(RATE_LIMITED_BACKOFF_FLOOR)
+                .saturating_mul(1u32 << shift)
+                .min(RATE_LIMITED_BACKOFF_CAP)
+        }
+        _ => stall_backoff_delay(base, attempt),
+    }
+}
+
 /// Delay before `worker_recovering` retry `attempt` (1-based).
 ///
 /// `base` is the attempt's entry in `schedule` (the last entry repeats once
@@ -1941,7 +1975,9 @@ struct RetryNotice {
     cause: RetryCause,
     limit: u16,
     idle_secs: u64,
-    /// Exponential backoff base (`base * 2^(n-1)`, capped at 30s).
+    /// Exponential backoff base (`base * 2^(n-1)`, capped at 30s; a
+    /// `RetryCause::RateLimited` retry instead gets `max(base, 5s)` off a 60s
+    /// ceiling — see [`retry_backoff_delay`]).
     backoff_base: std::time::Duration,
     log_message: &'static str,
 }
@@ -1967,7 +2003,7 @@ async fn wait_for_retry(
     lease: Option<Box<dyn ProviderTurnLease>>,
 ) -> RetryWait {
     *stall_retries += 1;
-    let delay = stall_backoff_delay(notice.backoff_base, *stall_retries);
+    let delay = retry_backoff_delay(notice.cause, notice.backoff_base, *stall_retries);
     tracing::warn!(
         turn,
         attempt = *stall_retries,
@@ -7011,7 +7047,11 @@ mod tests {
 
     /// A rate-limited rejection is resent and succeeds; the retry is announced
     /// with its own cause so the backoff is never a silent freeze.
-    #[tokio::test(flavor = "multi_thread")]
+    ///
+    /// A 429 backs off a 5s floor, so this test runs on the
+    /// paused clock and asserts the *observed* wait instead of burning five real
+    /// seconds — the floor is the requirement, the wall clock is not.
+    #[tokio::test(start_paused = true)]
     async fn agent_retries_a_rate_limited_rejection_and_completes() {
         let provider = Arc::new(ErrOnceThenSucceedProvider::new(vec![
             ProviderError::RateLimited,
@@ -7020,7 +7060,13 @@ mod tests {
         let tools = Arc::new(ToolRegistry::new());
         let mut agent = Agent::new(provider, tools, fast_stall_config());
 
+        let started = tokio::time::Instant::now();
         let events = collect_events_async(agent.run("hi".into()).await.unwrap()).await;
+        let waited = started.elapsed();
+        assert!(
+            waited >= std::time::Duration::from_secs(5),
+            "a 429 must back off for at least the 5s floor, waited {waited:?}"
+        );
 
         assert_eq!(
             *calls.calls.lock().unwrap(),
@@ -7124,7 +7170,11 @@ mod tests {
 
     /// A rate limit that never clears exhausts the budget and then reports the
     /// error, instead of looping forever.
-    #[tokio::test(flavor = "multi_thread")]
+    ///
+    /// The three 429 retries schedule 5s + 10s + 20s, so
+    /// this runs on the paused clock and asserts the whole schedule rather than
+    /// sleeping 35 real seconds.
+    #[tokio::test(start_paused = true)]
     async fn an_unrelenting_rate_limit_exhausts_the_budget_then_reports() {
         let provider = Arc::new(ErrOnceThenSucceedProvider::new(vec![
             ProviderError::RateLimited,
@@ -7136,7 +7186,14 @@ mod tests {
         let tools = Arc::new(ToolRegistry::new());
         let mut agent = Agent::new(provider, tools, fast_stall_config());
 
+        let started = tokio::time::Instant::now();
         let events = collect_events_async(agent.run("hi".into()).await.unwrap()).await;
+        let waited = started.elapsed();
+        assert_eq!(
+            waited,
+            std::time::Duration::from_secs(35),
+            "three 429 retries must schedule 5s + 10s + 20s"
+        );
 
         // Initial attempt + the 3-retry limit.
         assert_eq!(*calls.calls.lock().unwrap(), 4);
@@ -7342,7 +7399,10 @@ mod tests {
 
     /// A rate limit delivered *inside* the stream (an SSE error frame) is just
     /// as transient as an HTTP 429 before the response.
-    #[tokio::test(flavor = "multi_thread")]
+    ///
+    /// The 429 floor applies to the stream path too, so the
+    /// test runs on the paused clock and asserts the observed 5s wait.
+    #[tokio::test(start_paused = true)]
     async fn agent_retries_a_stream_rate_limit_and_completes() {
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![
@@ -7357,7 +7417,14 @@ mod tests {
             ],
         ]));
         let mut agent = Agent::new(provider, Arc::new(ToolRegistry::new()), fast_stall_config());
+        let started = tokio::time::Instant::now();
         let events = collect_events_async(agent.run("hi".into()).await.unwrap()).await;
+        let waited = started.elapsed();
+        assert_eq!(
+            waited,
+            std::time::Duration::from_secs(5),
+            "a stream-level 429 must back off off the 5s floor"
+        );
         let causes: Vec<RetryCause> = events
             .iter()
             .filter_map(|e| match e {
@@ -9301,6 +9368,70 @@ mod tests {
         assert_eq!(
             stall_backoff_delay(base, 10),
             std::time::Duration::from_secs(30)
+        );
+    }
+
+    /// A 429 is a *capacity* signal, not a defect in the request: backing off
+    /// for a stall-scale 2s and then hammering the gateway again while it is
+    /// still shedding load is what turns one rate limit into a retry storm. The
+    /// rate-limited schedule therefore has its own 5s floor and 60s ceiling,
+    /// and every other cause keeps the shared 30s-ceilinged one.
+    #[test]
+    fn rate_limited_provider_retry_backoff_uses_a_5s_floor_and_a_60s_cap() {
+        let tiny = std::time::Duration::from_millis(10);
+        let secs = std::time::Duration::from_secs;
+
+        // Floor: a 10ms policy base still yields 5s for a 429.
+        assert_eq!(
+            retry_backoff_delay(RetryCause::RateLimited, tiny, 1),
+            secs(5)
+        );
+        assert_eq!(
+            retry_backoff_delay(RetryCause::RateLimited, tiny, 2),
+            secs(10)
+        );
+        assert_eq!(
+            retry_backoff_delay(RetryCause::RateLimited, tiny, 3),
+            secs(20)
+        );
+        assert_eq!(
+            retry_backoff_delay(RetryCause::RateLimited, tiny, 4),
+            secs(40)
+        );
+        // ...and the ceiling is 60s, not the shared 30s.
+        assert_eq!(
+            retry_backoff_delay(RetryCause::RateLimited, tiny, 5),
+            secs(60)
+        );
+        assert_eq!(
+            retry_backoff_delay(RetryCause::RateLimited, tiny, 12),
+            secs(60)
+        );
+
+        // A policy base above the floor is still honoured, not shortened.
+        assert_eq!(
+            retry_backoff_delay(RetryCause::RateLimited, secs(8), 1),
+            secs(8)
+        );
+
+        // Every other cause keeps today's behaviour byte for byte.
+        assert_eq!(
+            retry_backoff_delay(RetryCause::ServerError, secs(2), 1),
+            secs(2)
+        );
+        assert_eq!(
+            retry_backoff_delay(RetryCause::ServerError, secs(2), 3),
+            secs(8)
+        );
+        assert_eq!(
+            retry_backoff_delay(RetryCause::IdleStall, secs(2), 10),
+            secs(30),
+            "the non-rate-limited ceiling stays at 30s"
+        );
+        assert_eq!(
+            retry_backoff_delay(RetryCause::NetworkError, tiny, 1),
+            tiny,
+            "a small policy base still applies to a non-429 cause"
         );
     }
 

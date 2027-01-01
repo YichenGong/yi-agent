@@ -47,11 +47,16 @@ use yi_agent_core::subagent::worker::{
 };
 use yi_agent_core::{
     AgentConfig, AgentError, ContentBlock, Message, Provider, ProviderError, ProviderTurnGate,
-    Session, ToolRegistry, ToolResult,
+    RetryCause, Session, ToolRegistry, ToolResult,
 };
 use yi_agent_runtime::models::CatalogWatcher;
-use yi_agent_store::schedule::RetryFailure;
+use yi_agent_store::schedule::{RetryDecision, RetryFailure, evaluate_retry};
 
+/// How many times the outer launcher may resend one terminal provider failure.
+///
+/// The only condition that reaches it is
+/// `ProviderError::Stream` (everything else is retried to exhaustion inside the
+/// inner `Agent`), so this bounds stream breaks only.
 const DEFAULT_PROVIDER_RETRY_LIMIT: u16 = 3;
 
 /// How often an in-flight tool call refreshes the worker's idle clock.
@@ -868,27 +873,45 @@ impl WorkerWorkspaceService for DaemonWorkspaceService {
     }
 }
 
+/// How the outer launcher classifies a *terminal* provider failure, or `None`
+/// when the outer launcher must not retry it at all.
+///
+/// The inner `Agent` already retries `Server`, `RateLimited`,
+/// `Network` and `Connection` to exhaustion (`agent.rs::retryable_provider_error_cause`)
+/// and owns a dedicated `worker_recovering` budget
+/// (`agent.rs::wait_for_worker_recovering`) whose failure is terminal once
+/// spent. Classifying any of those here again burned the outer
+/// `provider_retries` budget — the watchdog's own retry counter — a *second*
+/// time for a single failure, and counted a gateway-side worker restart as if
+/// the request had been at fault.
+///
+/// `Stream` is the only condition the inner loop deliberately never retries, so
+/// it is the only one the outer launcher still owns.
+///
+/// Residual gap: the outer loop no longer resends a terminal `WorkerRecovering`,
+/// `Server`, `RateLimited` or `Network` failure, but the inner backoff still
+/// announces `AgentEvent::ProviderRetry { cause: RetryCause::ServerError, .. }`
+/// while it waits out a `worker_recovering` restart, and the watchdog counts
+/// each of those as one `provider_retries` unit. The event carries no
+/// discriminator that could tell the two apart (`RetryCause` is a wire enum
+/// shared with the app-server and the desktop UI), so that accounting stays as
+/// it is; what this function guarantees is only that a *terminal*
+/// `worker_recovering` failure costs no further outer retry.
 fn provider_retry_failure(error: &AgentError) -> Option<RetryFailure> {
     match error {
-        // A timeout is the only transport condition that was always a
-        // `Network` failure.
-        AgentError::Provider(ProviderError::Network(_)) => Some(RetryFailure::ProviderNetwork),
-        // `Connection` is new as a *variant*, but not as a failure: a
-        // non-timeout transport break used to arrive here as `Stream` and was
-        // classified `ProviderStream`. Keeping that category preserves the
-        // runtime's existing retry budget, backoff and telemetry for exactly
-        // the same wire condition. Whether a connection break should be
-        // retried differently is a core-agent decision (Task 2), not something
-        // this compatibility shim may pre-empt.
-        AgentError::Provider(ProviderError::Connection(_) | ProviderError::Stream(_)) => {
-            Some(RetryFailure::ProviderStream)
-        }
-        AgentError::Provider(ProviderError::RateLimited) => Some(RetryFailure::ProviderRateLimited),
-        AgentError::Provider(ProviderError::Server(_))
-        | AgentError::Provider(
-            ProviderError::WorkerRecovering { .. } | ProviderError::InvalidModelToolOutput(_),
-        ) => Some(RetryFailure::ProviderServer),
-        AgentError::Provider(ProviderError::Auth(_) | ProviderError::InvalidRequest(_))
+        // The one condition the inner loop never retries: a stream-level break
+        // that is not one of the classified transient errors.
+        AgentError::Provider(ProviderError::Stream(_)) => Some(RetryFailure::ProviderStream),
+        // Retried to exhaustion (or owned by its own budget) inside the inner
+        // `Agent`, so a failure reaching here is already terminal.
+        AgentError::Provider(ProviderError::Network(_))
+        | AgentError::Provider(ProviderError::Connection(_))
+        | AgentError::Provider(ProviderError::Server(_))
+        | AgentError::Provider(ProviderError::RateLimited)
+        | AgentError::Provider(ProviderError::WorkerRecovering { .. })
+        | AgentError::Provider(ProviderError::InvalidModelToolOutput(_))
+        // Deterministic: resending the same request fails the same way.
+        | AgentError::Provider(ProviderError::Auth(_) | ProviderError::InvalidRequest(_))
         | AgentError::ProviderTurnAdmission(_)
         // A failed settings snapshot is a controlled stop, not a transport
         // condition: resending the same operation would only fail the same way.
@@ -897,6 +920,80 @@ fn provider_retry_failure(error: &AgentError) -> Option<RetryFailure> {
         | AgentError::Budget(_)
         | AgentError::RequestTooLarge { .. }
         | AgentError::Internal(_) => None,
+    }
+}
+
+/// The outer launcher's retry decision for one terminal provider failure:
+/// `Some(delay)` means "retry after this long", `None` means "terminal".
+///
+/// Pure so the bound (3 attempts) and the single retryable condition (`Stream`)
+/// can be asserted without sleeping through a real ~7s schedule.
+fn outer_provider_retry_delay(
+    error: &AgentError,
+    provider_retries: u16,
+    jitter_millis: u16,
+) -> Option<Duration> {
+    provider_retry_failure(error).and_then(|failure| {
+        match evaluate_retry(
+            failure,
+            provider_retries,
+            DEFAULT_PROVIDER_RETRY_LIMIT,
+            jitter_millis,
+        ) {
+            RetryDecision::RetryAfter(delay) => Some(delay),
+            RetryDecision::Blocked | RetryDecision::Failed => None,
+        }
+    })
+}
+
+/// The payload this module puts in `WorkerWatchdogEvent::ProviderRetry`.
+///
+/// Single-line, at most `max_bytes` *including* the `"..."` suffix: the result
+/// is collapsed (raw wire text carries newlines, CR and runs of whitespace) and
+/// cut on a UTF-8 char boundary so a multi-byte character can never be split.
+/// Edge whitespace is trimmed, so an all-whitespace input yields an empty
+/// string rather than a lone separator.
+fn truncate_provider_error(err: &str, max_bytes: usize) -> String {
+    let collapsed = err.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.len() <= max_bytes {
+        return collapsed;
+    }
+    const SUFFIX: &str = "...";
+    // The body must share the budget with the suffix, or the result would
+    // overshoot `max_bytes` exactly when the text gets interesting.
+    let body = char_boundary_prefix(&collapsed, max_bytes.saturating_sub(SUFFIX.len()));
+    if !body.is_empty() {
+        return format!("{body}{SUFFIX}");
+    }
+    // A budget too small for one whole character *plus* the suffix keeps a
+    // plain prefix: a lone `"..."` would be less useful than the text it
+    // replaced.
+    char_boundary_prefix(&collapsed, max_bytes).to_string()
+}
+
+/// The longest prefix of `text` that fits in `max_bytes` without splitting a
+/// UTF-8 character.
+fn char_boundary_prefix(text: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// The stable snake_case label for an inner-loop retry cause.
+///
+/// Mirrors the wire names the client already speaks for a `ProviderRetry`
+/// (`yi-agent-app-server/src/translate.rs`), so the persisted hint reads the
+/// same as the event it came from. Kept private here on purpose: moving it into
+/// `yi-agent-core` would put a wire vocabulary in the wrong layer.
+fn provider_retry_label(cause: RetryCause) -> &'static str {
+    match cause {
+        RetryCause::IdleStall => "idle_stall",
+        RetryCause::RequestTimeout => "request_timeout",
+        RetryCause::RateLimited => "rate_limited",
+        RetryCause::ServerError => "server_error",
+        RetryCause::NetworkError => "network_error",
     }
 }
 
@@ -1509,44 +1606,207 @@ mod worker_panic_isolation_tests {
 mod tests {
     use yi_agent_core::Tool as _;
 
-    /// Review I1: the runtime retry category for a non-timeout connection break
-    /// must be the one a non-timeout transport break already had. Before the
-    /// `Connection` variant existed those failures arrived as `Stream`, so
-    /// `ProviderStream` is the only compatible mapping; folding them into
-    /// `ProviderNetwork` would silently change the budget/backoff/telemetry of
-    /// the same wire event.
+    /// The inner `Agent` already retries `Server`,
+    /// `RateLimited`, `Network` and `Connection` to exhaustion and owns a
+    /// dedicated `worker_recovering` budget (`agent.rs::wait_for_worker_recovering`).
+    /// Re-classifying any of those at the outer launcher burned
+    /// `provider_retries` a *second* time for one failure — and `WorkerRecovering`
+    /// is precisely the gateway saying "worker restarting, the request is fine",
+    /// so counting it as a provider retry blamed the request for someone else's
+    /// restart. The outer launcher therefore retries only `Stream`, the one
+    /// condition the inner loop deliberately never retries.
     #[test]
-    fn a_connection_break_keeps_the_retry_category_a_transport_break_had() {
+    fn provider_retry_outer_decision_retries_only_a_stream_break_three_times() {
+        use super::{DEFAULT_PROVIDER_RETRY_LIMIT, outer_provider_retry_delay};
+        use yi_agent_core::agent::AgentError;
+        use yi_agent_core::provider::ProviderError;
+
+        let stream = AgentError::Provider(ProviderError::Stream("unexpected eof".into()));
+        for used in 0..DEFAULT_PROVIDER_RETRY_LIMIT {
+            assert!(
+                outer_provider_retry_delay(&stream, used, 0).is_some(),
+                "a stream break is the one condition the outer launcher still retries \
+                 (retries_used={used})"
+            );
+        }
+        assert_eq!(
+            DEFAULT_PROVIDER_RETRY_LIMIT, 3,
+            "the outer bound stays at 3 attempts"
+        );
+        assert!(
+            outer_provider_retry_delay(&stream, DEFAULT_PROVIDER_RETRY_LIMIT, 0).is_none(),
+            "the decision after the third retry must stop"
+        );
+
+        let left_to_the_inner_loop = [
+            ProviderError::Server("500: boom".into()),
+            ProviderError::RateLimited,
+            ProviderError::Network("timed out".into()),
+            ProviderError::Connection("connection reset by peer".into()),
+            ProviderError::WorkerRecovering {
+                retry_after_secs: None,
+                message: "worker restarting".into(),
+            },
+            ProviderError::InvalidModelToolOutput("bad tool call".into()),
+            ProviderError::Auth("no key".into()),
+            ProviderError::InvalidRequest("400: bad".into()),
+        ];
+        for error in left_to_the_inner_loop {
+            assert!(
+                outer_provider_retry_delay(&AgentError::Provider(error.clone()), 0, 0).is_none(),
+                "{error:?} must not be retried again by the outer launcher"
+            );
+        }
+        assert!(
+            outer_provider_retry_delay(&AgentError::Internal("boom".into()), 0, 0).is_none(),
+            "a deterministic internal failure is never retried"
+        );
+    }
+
+    /// `WorkerRecovering` is the gateway stating the *worker* is restarting:
+    /// the inner loop owns that budget, and the outer launcher must not double
+    /// count it as a provider retry. `Connection` inherits the same treatment
+    /// as its sibling transport breaks (`Network`): both are inner-loop causes.
+    ///
+    /// (Replaces the pre-Task-3 premise that a connection break had to keep
+    /// `ProviderStream` for the *outer* budget — that category now belongs to
+    /// the inner loop, so the outer mapping is `None`.)
+    #[test]
+    fn provider_retry_failure_leaves_worker_recovering_and_transport_breaks_to_the_inner_loop() {
         use super::provider_retry_failure;
         use yi_agent_core::agent::AgentError;
         use yi_agent_core::provider::ProviderError;
         use yi_agent_store::schedule::RetryFailure;
 
         assert_eq!(
-            provider_retry_failure(&AgentError::Provider(ProviderError::Connection(
-                "connection reset by peer".into()
-            ))),
-            Some(RetryFailure::ProviderStream),
-            "a connection break must keep the category a non-timeout transport break had"
-        );
-        assert_eq!(
-            provider_retry_failure(&AgentError::Provider(ProviderError::Network(
-                "timed out".into()
-            ))),
-            Some(RetryFailure::ProviderNetwork),
-            "a timeout is still the only Network failure"
-        );
-        assert_eq!(
             provider_retry_failure(&AgentError::Provider(ProviderError::Stream(
                 "bad json".into()
             ))),
-            Some(RetryFailure::ProviderStream)
+            Some(RetryFailure::ProviderStream),
+            "`Stream` is the only condition the inner loop never retries, so the \
+             outer launcher owns it"
         );
+        assert_eq!(
+            provider_retry_failure(&AgentError::Provider(ProviderError::WorkerRecovering {
+                retry_after_secs: None,
+                message: "worker restarting".into(),
+            })),
+            None,
+            "a worker restart is not a provider retry: the inner agent owns a \
+             dedicated worker_recovering budget"
+        );
+        for error in [
+            ProviderError::Connection("connection reset by peer".into()),
+            ProviderError::Network("timed out".into()),
+            ProviderError::Server("500: boom".into()),
+            ProviderError::RateLimited,
+            ProviderError::InvalidModelToolOutput("bad tool call".into()),
+        ] {
+            assert_eq!(
+                provider_retry_failure(&AgentError::Provider(error.clone())),
+                None,
+                "{error:?} is retried to exhaustion by the inner agent loop"
+            );
+        }
         assert_eq!(
             provider_retry_failure(&AgentError::Provider(ProviderError::Auth("no key".into()))),
             None,
             "a credential failure is deterministic and must not be retried"
         );
+    }
+
+    /// Provider errors carry raw wire text (multi-line JSON, headers, ANSI
+    /// noise). The watchdog payload holds one bounded line: the newlines are
+    /// collapsed, and the result — *including* the `"..."` suffix — never
+    /// exceeds the byte budget, even when the text is multi-byte UTF-8 and a
+    /// naive byte slice would panic mid-character.
+    #[test]
+    fn truncate_provider_error_collapses_whitespace_and_fits_the_byte_budget() {
+        use super::truncate_provider_error;
+
+        // Newlines, CR and runs of whitespace collapse into single spaces; the
+        // edges are trimmed so the stored line has no dangling separator.
+        assert_eq!(
+            truncate_provider_error("rate limited:\r\n\tplease retry   later", 512),
+            "rate limited: please retry later"
+        );
+        assert_eq!(truncate_provider_error("  alone  ", 512), "alone");
+        assert_eq!(truncate_provider_error("boom", 512), "boom");
+        assert_eq!(truncate_provider_error("", 512), "");
+
+        // ASCII: the result fills the budget exactly, suffix included.
+        let long = "x".repeat(1_000);
+        let out = truncate_provider_error(&long, 512);
+        assert_eq!(out.len(), 512, "the result must use the whole budget");
+        assert_eq!(out, format!("{}...", "x".repeat(509)));
+
+        // CJK (3-byte chars): the cut lands on a char boundary. 509 bytes of
+        // body = 169 chars (507 bytes); the 170th would overflow the budget.
+        let cjk = "限流".repeat(200);
+        let out = truncate_provider_error(&cjk, 512);
+        assert_eq!(out.len(), 510, "507 bytes of body + the 3-byte suffix");
+        assert!(out.ends_with("..."));
+        assert_eq!(out, format!("{}...", &cjk[..507]));
+        assert!(
+            cjk.starts_with(out.trim_end_matches("...")),
+            "the kept body must be a prefix of the original text"
+        );
+
+        // Emoji (4-byte chars): 17 bytes of body allow only 4 whole emoji.
+        let emoji = "😀".repeat(50);
+        let out = truncate_provider_error(&emoji, 20);
+        assert_eq!(out.len(), 19);
+        assert_eq!(out, format!("{}...", "😀".repeat(4)));
+
+        // A budget too small for the suffix still yields a bounded result.
+        assert_eq!(truncate_provider_error("abcdef", 2), "ab");
+        assert_eq!(truncate_provider_error("限流", 4), "限");
+        assert_eq!(truncate_provider_error("abc", 0), "");
+
+        // The real call-site bound: an error text far longer than 512 bytes is
+        // clamped, and the clamp is a hard `<= 512` for any input.
+        let huge = format!("{} {}", "限流".repeat(400), "e".repeat(400));
+        assert!(truncate_provider_error(&huge, 512).len() <= 512);
+    }
+
+    /// The watchdog payload stores a *hint*, not a wire field, so the label has
+    /// to be the same snake_case name the client already speaks for a
+    /// `ProviderRetry` — anything else would need a second vocabulary.
+    #[test]
+    fn provider_retry_labels_match_the_wire_names_the_client_already_uses() {
+        use super::provider_retry_label;
+        use yi_agent_core::RetryCause;
+
+        assert_eq!(provider_retry_label(RetryCause::IdleStall), "idle_stall");
+        assert_eq!(
+            provider_retry_label(RetryCause::RequestTimeout),
+            "request_timeout"
+        );
+        assert_eq!(
+            provider_retry_label(RetryCause::RateLimited),
+            "rate_limited"
+        );
+        assert_eq!(
+            provider_retry_label(RetryCause::ServerError),
+            "server_error"
+        );
+        assert_eq!(
+            provider_retry_label(RetryCause::NetworkError),
+            "network_error"
+        );
+        for cause in [
+            RetryCause::IdleStall,
+            RetryCause::RequestTimeout,
+            RetryCause::RateLimited,
+            RetryCause::ServerError,
+            RetryCause::NetworkError,
+        ] {
+            let label = provider_retry_label(cause);
+            assert!(
+                !label.is_empty() && !label.contains(char::is_whitespace),
+                "{label:?} must be a single-token label"
+            );
+        }
     }
 
     /// A plain directory is still a project, so re-attaching its root must work.
@@ -4624,9 +4884,14 @@ mod tests {
             let mut saw_retry = false;
             loop {
                 let events = handle.take_watchdog_events();
-                saw_retry |= events
-                    .iter()
-                    .any(|event| matches!(event, WorkerWatchdogEvent::ProviderRetry));
+                saw_retry |= events.iter().any(|event| {
+                    matches!(
+                        event,
+                        WorkerWatchdogEvent::ProviderRetry {
+                            last_error: Some(label)
+                        } if label == "network_error"
+                    )
+                });
                 if saw_retry && *provider.calls.lock().unwrap() == 2 {
                     return saw_retry;
                 }

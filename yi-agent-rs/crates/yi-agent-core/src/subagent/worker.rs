@@ -522,7 +522,15 @@ pub enum WorkerWatchdogEvent {
         cache_creation_tokens: u64,
         cache_read_tokens: u64,
     },
-    ProviderRetry,
+    ProviderRetry {
+        /// Why the retry happened, as one bounded single line: the provider's
+        /// own error text on the outer retry path, or a `RetryCause` label on an
+        /// inner-loop backoff. `None` when no cause was available.
+        ///
+        /// In-process only — `WorkerWatchdogEvent` has no serde representation;
+        /// the contract is reporter → `take_watchdog_events`.
+        last_error: Option<String>,
+    },
     ToolRetry,
     MeaningfulProgress,
 }
@@ -651,8 +659,12 @@ impl WorkerHandle {
     }
 
     /// Records an automatic retry after a classified transient provider failure.
-    pub fn report_provider_retry(&self) {
-        self.report_watchdog(WorkerWatchdogEvent::ProviderRetry);
+    ///
+    /// `last_error` is the root-cause hint the supervisor carries alongside the
+    /// retry count: one bounded line (see `truncate_provider_error` in
+    /// `yi-agent-subagent`) or `None` when nothing better than the count exists.
+    pub fn report_provider_retry(&self, last_error: Option<String>) {
+        self.report_watchdog(WorkerWatchdogEvent::ProviderRetry { last_error });
     }
 
     /// Records an automatic retry of a tool that explicitly opted in.
@@ -1015,6 +1027,33 @@ mod stop_confirmation_tests {
         assert!(
             !handle.execution_stopped(),
             "a self-reported terminal state says nothing about the thread"
+        );
+    }
+
+    /// `WorkerWatchdogEvent` is an in-process hand-off, not a wire type: it has
+    /// no serde representation anywhere in the workspace. The
+    /// contract that *does* exist is reporter → `take_watchdog_events`, and the
+    /// retry payload must survive it intact so a later persistence step can
+    /// read the root cause instead of a bare counter bump.
+    #[test]
+    fn provider_retry_watchdog_event_carries_its_last_error_through_the_reporter() {
+        let handle = WorkerHandle::new(CancellationToken::new());
+        handle.report_provider_retry(Some("429 too many requests".into()));
+        handle.report_provider_retry(None);
+
+        assert_eq!(
+            handle.take_watchdog_events(),
+            vec![
+                WorkerWatchdogEvent::ProviderRetry {
+                    last_error: Some("429 too many requests".into())
+                },
+                WorkerWatchdogEvent::ProviderRetry { last_error: None },
+            ],
+            "the reported payload must be the payload the supervisor drains"
+        );
+        assert!(
+            handle.take_watchdog_events().is_empty(),
+            "draining must not leave the event behind"
         );
     }
 

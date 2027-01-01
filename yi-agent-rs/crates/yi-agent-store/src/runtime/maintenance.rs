@@ -88,11 +88,13 @@ impl RuntimeCoordinator {
         let mut terminal_count = 0;
 
         for watchdog in watchdogs {
-            let Some(outcome) = evaluate_watchdog(
-                &watchdog.snapshot.limits,
-                &watchdog.snapshot.observation,
-                now,
-            ) else {
+            // The verdict must be decided from the same state read that made this
+            // attempt a candidate: the scan query and the exemption for queue states
+            // are two halves of one policy.
+            let mut observation = watchdog.snapshot.observation.clone();
+            observation.task_state = watchdog.task_state.clone();
+            let Some(outcome) = evaluate_watchdog(&watchdog.snapshot.limits, &observation, now)
+            else {
                 continue;
             };
             let terminal = match outcome {
@@ -104,11 +106,25 @@ impl RuntimeCoordinator {
                 .signed_duration_since(watchdog.snapshot.observation.last_meaningful_at)
                 .num_seconds()
                 .max(0) as u64;
+            // 只有「provider 重试预算耗尽」这一种判决带最后一条 provider 错误：别的
+            // 终态（stalled / timed-out / 其它预算）拿它没有意义，也可能是过期的。
+            let last_error = match &terminal {
+                WatchdogTerminal::BudgetExhausted(BudgetKind::ProviderRetries) => watchdog
+                    .snapshot
+                    .observation
+                    .usage
+                    .last_provider_error
+                    .clone(),
+                WatchdogTerminal::Stalled
+                | WatchdogTerminal::TimedOut(_)
+                | WatchdogTerminal::BudgetExhausted(_) => None,
+            };
             let evidence = WatchdogEvidence {
                 last_meaningful_event_id: watchdog.snapshot.last_meaningful_event_id,
                 last_meaningful_at: watchdog.snapshot.observation.last_meaningful_at,
                 elapsed_secs,
                 current_wait: watchdog.snapshot.current_wait.clone(),
+                last_error,
             };
             match self
                 .record_watchdog_terminal(
@@ -129,6 +145,10 @@ impl RuntimeCoordinator {
                 ),
             }
         }
+        // Every terminal verdict above released its resident slot, which only
+        // raised the wake-up flag. Drain it now that no supervisor lock is held:
+        // a watchdog kill is the other way a queued resident's slot frees up.
+        self.maybe_wake_queued_residents().await;
         Ok(terminal_count)
     }
 

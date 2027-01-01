@@ -158,6 +158,7 @@ mod provider_turn_admission_tests {
                 .with_timezone(&Utc),
             elapsed_secs: 601,
             current_wait: None,
+            last_error: None,
         };
         assert!(
             coordinator
@@ -1181,6 +1182,36 @@ mod admission_race_tests {
             Err(RuntimeCoordinatorError::Draining) => {}
             other => panic!("expected the commit to be refused with Draining, got {other:?}"),
         }
+    }
+
+    /// Draining must suppress the wake-up *before* the flag is consumed.
+    ///
+    /// The end-to-end contract ("a queued child stays queued") also holds without
+    /// the guard, because `ensure_admitting` refuses every start while draining:
+    /// the pass would run, admit nothing and swap the flag away, leaving the
+    /// suppression indistinguishable from "nothing to do". Keeping the flag set is
+    /// the only part of the guard that is observable at all, so it is pinned here.
+    #[tokio::test]
+    async fn draining_leaves_the_resident_wakeup_flag_untouched() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let database = directory.path().join("runtime.sqlite");
+        let coordinator = RuntimeCoordinator::open(&database, Arc::new(IdleFactory)).unwrap();
+
+        coordinator
+            .resident_wake_needed
+            .store(true, Ordering::Release);
+        coordinator.draining.store(true, Ordering::Release);
+
+        assert_eq!(
+            coordinator.maybe_wake_queued_residents().await,
+            0,
+            "a draining runtime admits nothing"
+        );
+        assert!(
+            coordinator.resident_wake_needed.load(Ordering::Acquire),
+            "the wake-up must not be consumed while draining: the skipped pass would \
+             lose the signal for the process that restarts the queue"
+        );
     }
 }
 
