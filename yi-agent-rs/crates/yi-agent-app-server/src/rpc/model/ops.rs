@@ -261,6 +261,16 @@ fn entry_view(entry: &ModelEntry) -> Value {
 
 /// `model/upsert`：全量校验 → 改内存 → 落盘。校验失败直接 `Err`，
 /// 一个字节都不写（调用方在 `save_catalog_to` 之前就返回）。
+/// `openai_chatgpt` 在 `chatgpt_subscription_oauth` 开关关闭（或 release 构建）时
+/// 的统一错误：点名开关名——用户要能看懂是「哪个开关没开」。
+///
+/// `model/upsert` 与 `model/test` 共用同一句，避免两处门控文案漂移。
+pub fn chatgpt_disabled_error() -> RpcError {
+    RpcError::invalid_model(
+        "openai_chatgpt is unavailable: the chatgpt_subscription_oauth flag is disabled",
+    )
+}
+
 fn upsert(path: &Path, params: &Value, chatgpt: ChatgptAccess) -> Result<Value, RpcError> {
     let name = string_field(params, "name").unwrap_or_default();
     if name.trim().is_empty() {
@@ -276,9 +286,7 @@ fn upsert(path: &Path, params: &Value, chatgpt: ChatgptAccess) -> Result<Value, 
     // 文案点名开关名——用户要能看懂是「哪个开关没开」，而不是「provider 未知」。
     let is_chatgpt = provider == ModelProvider::OpenaiChatgpt;
     if is_chatgpt && !chatgpt.gate_enabled {
-        return Err(RpcError::invalid_model(
-            "openai_chatgpt is unavailable: the chatgpt_subscription_oauth flag is disabled",
-        ));
+        return Err(chatgpt_disabled_error());
     }
     let api_url = string_field(params, "api_url").unwrap_or_default();
     // 订阅条目**允许** `api_url` 留空：留空即用默认订阅后端地址。这与加载期的
@@ -701,16 +709,20 @@ fn import_env(path: &Path, cfg: &RuntimeConfig) -> Result<Value, RpcError> {
 /// API Key 探测。
 pub fn test_targets_chatgpt(path: &Path, params: &Value) -> bool {
     let declared = string_field(params, "provider").unwrap_or_default();
-    if let Some(provider) = ModelProvider::parse(&declared) {
-        return provider == ModelProvider::OpenaiChatgpt;
+    // 明写了 provider 就只认它：未知 provider 绝不能因为 `name` 撞上订阅条目
+    // 就被当成 chatgpt 目标（否则 `resolve_test_settings` 的「未知 provider」
+    // 报错会被绕开，转而去拉订阅目录）。
+    if !declared.trim().is_empty() {
+        return ModelProvider::parse(&declared) == Some(ModelProvider::OpenaiChatgpt);
     }
-    // 没声明 provider（旧客户端只带 `name`）：按名字查已存条目。
+    // 没声明 provider（旧客户端只带 `name`）：按名字查已存条目。用容错的
+    // `load_catalog_from`（含 `magpie.models.json` 叠加层），与 `model/list`
+    // 看到的清单同源。
     let name = string_field(params, "name").unwrap_or_default();
     if name.trim().is_empty() {
         return false;
     }
-    try_load_catalog_from(path)
-        .unwrap_or_default()
+    load_catalog_from(path)
         .models
         .iter()
         .any(|entry| entry.name == name && entry.provider == ModelProvider::OpenaiChatgpt)
@@ -3250,6 +3262,15 @@ mod tests {
             "a stored anthropic entry must stay on the API-key probe path"
         );
         assert!(!test_targets_chatgpt(&path, &json!({})));
+        // 未知 provider + 撞上订阅条目的 `name`：不能被当成 chatgpt 目标，
+        // 否则会绕开 `resolve_test_settings` 的「未知 provider」报错。
+        assert!(
+            !test_targets_chatgpt(
+                &path,
+                &json!({ "provider": "bogus", "name": "chatgpt/gpt-5", "model": "gpt-5" })
+            ),
+            "an unknown provider must not be routed to chatgpt just because `name` matches"
+        );
     }
 
     /// 未登录 / 上游失败（回退清单）⇒ `ok: false` 且给一句可照做的 `reason`；

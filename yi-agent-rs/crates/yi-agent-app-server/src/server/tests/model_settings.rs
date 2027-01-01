@@ -44,6 +44,26 @@ async fn thread_start_accepts_an_explicit_injection_without_a_catalog() {
     assert!(v.get("error").is_none(), "got {v}");
 }
 
+/// `model/test` 的 `openai_chatgpt` 分支必须在 `chatgpt_subscription_oauth`
+/// 开关关闭时（默认 harness 即关闭，release 构建恒关闭）被挡住：不许去读
+/// 令牌存储或打上游 `/models`，并给出点名开关的错误。
+#[tokio::test(flavor = "multi_thread")]
+async fn model_test_rejects_openai_chatgpt_while_the_chatgpt_gate_is_off() {
+    let mut h = Harness::new();
+    initialize(&mut h).await;
+    h.send(
+        r#"{"jsonrpc":"2.0","id":2,"method":"model/test","params":{"provider":"openai_chatgpt","model":"gpt-5","api_url":""}}"#,
+    )
+    .await;
+    let v = read_response(&mut h, 2).await;
+    let message = v["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("chatgpt_subscription_oauth"),
+        "expected the gate error naming the flag, got {v}"
+    );
+    h.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn config_read_returns_redacted_view() {
     let mut h = Harness::new();

@@ -328,8 +328,6 @@ export function ChatgptSubscriptionCard({
   const tokenStateLabel = (state: ChatgptTokenState): string =>
     t(`settings.models.chatgpt.tokenState.${state}`);
 
-  const loggedIn = status !== null && status.logged_in;
-
   return (
     <section
       aria-label={t("settings.models.chatgpt.title")}
@@ -398,8 +396,11 @@ export function ChatgptSubscriptionCard({
             </div>
           )}
         </div>
-      ) : loggedIn ? (
-        // ─── 已登录 ────────────────────────────────────────────────────────
+      ) : status !== null && (status.logged_in || status.token_state === "reauth_required") ? (
+        // ─── 已登录（或凭证失效待重登）──────────────────────────────────────
+        // 宿主在 `reauth_required` 时返回 `logged_in: false`（凭证已不可用），
+        // 但界面必须仍走「已登录」这一支：否则醒目告警与「重新登录」入口永远
+        // 显示不出来，用户只会看到普通的未登录页。
         <div className="space-y-3 text-xs">
           {status.token_state === "reauth_required" && (
             <div

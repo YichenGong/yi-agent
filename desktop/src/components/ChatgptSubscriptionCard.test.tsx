@@ -213,7 +213,14 @@ describe("ChatgptSubscriptionCard", () => {
   it("warns prominently with the reason and offers a re-login when reauth is required", async () => {
     const call = vi.fn(async (method: string) => {
       if (method === "chatgptAuth/status")
-        return { ...LOGGED_IN, token_state: "reauth_required", reauth_reason: "refresh_token_reused" };
+        // 宿主的真实形状：`reauth_required` 时 `logged_in` 是 `false`（凭证已
+        // 不可用），但 `email` / `plan_type` 仍在，告警必须照样显示。
+        return {
+          ...LOGGED_IN,
+          logged_in: false,
+          token_state: "reauth_required",
+          reauth_reason: "refresh_token_reused",
+        };
       if (method === "chatgptAuth/loginStart") return LOGIN_START_LISTENING;
       return {};
     });

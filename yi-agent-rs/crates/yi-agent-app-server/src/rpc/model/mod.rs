@@ -141,6 +141,13 @@ pub(crate) async fn handle(
             // anthropic 发一次注定失败的请求。判定必须在 `resolve_test_settings`
             // **之前**：那条函数对无 key 的目标是拒绝的。
             if ops::test_targets_chatgpt(state.models_path, &req.params) {
+                // 与 `model/upsert` 同门：开关关闭（含 release 构建）时不许碰令牌
+                // 管理器——这里会读 `chatgpt-oauth.json`、甚至触发一次续期并打
+                // `GET /models`。门必须在 `list_models()` 之前。
+                if !chatgpt.gate_enabled {
+                    state.err(id, ops::chatgpt_disabled_error()).await?;
+                    return Ok(Flow::Continue);
+                }
                 let outcome = state.chatgpt_token_manager.list_models().await;
                 state.ok(id, ops::chatgpt_test_value(&outcome)).await?;
                 return Ok(Flow::Continue);
