@@ -279,10 +279,16 @@ ci-fast-check:
 ci-fast since="":
     bash scripts/ci-fast.sh "{{since}}"
 
-# 合并前/合并后/远端 CI 统一入口（已去重 build/bindings/eval-baseline，并并行化只读脚本）。
-ci: fmt-check lint test build bindings-diff-check fast-checks dep-gates
-    @echo "CI passed"
-    bash scripts/auto-reclaim-main.sh
+# 合并前/合并后/远端 CI 统一入口。编排逻辑在 scripts/run-ci.sh：
+# 先 fmt-check 快速失败，再把只读的 fast-checks 与 Cargo 的
+# lint -> test -> bindings-diff-check 重叠执行，全绿后才跑 dep-gates，
+# 最后打印 CI passed（auto-reclaim 可用 YI_SKIP_AUTO_RECLAIM=1 跳过）。
+ci:
+    bash scripts/run-ci.sh
+
+# run-ci.sh 的编排判据自测（假 just 驱动，不跑真实门禁、秒级）。
+run-ci-check:
+    bash scripts/test_run_ci.sh
 
 # 无条件强制跑完整门禁（含 msrv-check 与 audit），供发版前或手动全检使用。
 ci-full:
