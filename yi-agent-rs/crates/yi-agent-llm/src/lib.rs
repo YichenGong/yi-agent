@@ -19,5 +19,8 @@ mod stream_error;
 pub use anthropic::client::AnthropicProvider;
 pub use anthropic::client::AnthropicProviderOpts;
 
+pub use chatgpt::client::ChatgptProvider;
+pub use chatgpt::client::ChatgptProviderOpts;
+
 pub use openai::client::OpenaiProvider;
 pub use openai::client::OpenaiProviderOpts;
