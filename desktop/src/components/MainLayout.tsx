@@ -147,6 +147,19 @@ export interface MainLayoutModel {
   search: SearchState;
   /** 推理遥测快照；开关关着或还没收到帧时为 `null`。 */
   telemetrySnapshot: ThreadTelemetrySnapshot | null;
+  /**
+   * 远端组件版本偏斜横幅（远端比本机旧才非 null）。
+   *
+   * 由 App 依据各槽位握手带回的版本与本机 `build/info` 版本算出；这里只负责
+   * 把它当非阻塞提示条画在主内容区顶部。「升级到本机版本」清掉手动版本锁再
+   * 重连，「稍后」按 `(slot, remoteVersion)` 记在内存里。
+   */
+  remoteVersionSkewBanner: {
+    remoteVersion: string;
+    localVersion: string;
+    onUpgrade: () => void;
+    onDismiss: () => void;
+  } | null;
 
   selection: {
     /**
@@ -455,6 +468,7 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
   // 解构用与 `App` 相同的短名：搬来的注释与 JSX 因此不必改任何标识符，
   // 对照 git 历史能一眼看出这是纯搬移。
   const { sess, prefs, proc, trace, search, telemetrySnapshot, preview } = model;
+  const { remoteVersionSkewBanner } = model;
   const { selectThread, loadOlderItems } = model.selection;
   /**
    * 跨会话来信气泡的跳转。
@@ -1400,6 +1414,43 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
               )}
               {detailPanelToggleButton}
             </div>
+            {/*
+              远端组件版本偏斜：这台机器上跑的 yi-agent 比本机旧。非阻塞——不遮
+              内容、不动焦点，用户可以照常用着；只有点「升级到本机版本」才动手清
+              版本锁并重连。颜色走语义 token（`trace-warning`），亮/暗主题各自换值。
+            */}
+            {remoteVersionSkewBanner !== null && (
+              <div
+                role="status"
+                data-remote-version-skew=""
+                className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-trace-warning/35 bg-trace-warning/10 px-3 py-1.5 text-xs leading-relaxed text-trace-warning"
+              >
+                <p className="min-w-0 flex-1">
+                  {tr("settings.remoteServer.versionSkew.message", {
+                    remote: remoteVersionSkewBanner.remoteVersion,
+                    local: remoteVersionSkewBanner.localVersion,
+                  })}
+                </p>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-remote-version-skew-upgrade=""
+                    className="rounded-md border border-trace-warning/40 px-2 py-0.5 text-xs font-medium transition-colors hover:bg-trace-warning/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-trace-warning/40"
+                    onClick={remoteVersionSkewBanner.onUpgrade}
+                  >
+                    {tr("settings.remoteServer.versionSkew.upgrade")}
+                  </button>
+                  <button
+                    type="button"
+                    data-remote-version-skew-dismiss=""
+                    className="rounded-md px-2 py-0.5 text-xs text-fg-muted transition-colors hover:bg-raised/70 hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-fg-muted/40"
+                    onClick={remoteVersionSkewBanner.onDismiss}
+                  >
+                    {tr("settings.remoteServer.versionSkew.dismiss")}
+                  </button>
+                </div>
+              </div>
+            )}
             {isMobile && (
               <button
                 type="button"

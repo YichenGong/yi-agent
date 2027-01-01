@@ -217,6 +217,10 @@ export const enSettings: Record<keyof typeof zhSettings, string> = {
   "settings.remoteServer.trustHint":
     "This host's key is not trusted yet. Trusting it writes its fingerprint to known_hosts so later connections no longer ask.",
   "settings.remoteServer.trustAndRetry": "Trust host and retry",
+  "settings.remoteServer.versionSkew.message":
+    "The remote component ({remote}) is older than the local build ({local}); some newer features may be unavailable.",
+  "settings.remoteServer.versionSkew.upgrade": "Upgrade to local version",
+  "settings.remoteServer.versionSkew.dismiss": "Later",
   "settings.remoteServer.manualUpload": "Upload binary manually",
   "settings.remoteServer.willUpload": "Will upload {path}",
   "settings.remoteServer.cancel": "Cancel",

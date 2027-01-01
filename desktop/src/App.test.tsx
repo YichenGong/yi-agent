@@ -80,6 +80,9 @@ const { clients, state, dragDrop, runtimeNative, tauriEvents } = vi.hoisted(() =
     // 要看 release 路径（例如看板转正后的入口）时显式设成 release，
     // `flags/*` 也应随之不可用。
     buildKind: "dev" as "dev" | "nogit" | "release",
+    // `build/info` 回的版本号。默认 `test`（既有用例不关心版本）；握手期「远端
+    // 版本偏斜」横幅的用例把它设成与远端 `serverInfo.version` 可比的三元组。
+    buildVersion: "test",
     // 会话分组：`thread/listAll` 把它们挂到同 workspace 的分组上。
     workspaceGroups: [] as Array<{
       workspace: string;
@@ -150,11 +153,25 @@ const { clients, state, dragDrop, runtimeNative, tauriEvents } = vi.hoisted(() =
     // 除 `remote_enabled` 外的调用都不该出现，行为与「没有 Tauri host」一致。
     remote: {
       enabled: false,
-      servers: [] as Array<{ id: string; label: string; host: string; workspaces?: string[] }>,
+      servers: [] as Array<{
+        id: string;
+        label: string;
+        host: string;
+        port?: number | null;
+        binary_version?: string | null;
+        workspaces?: string[];
+      }>,
       slots: {} as Record<string, { status: string; errorCode?: string }>,
       connectCalls: [] as string[],
       /** `remote_connect` 的返回值；用例挂住它来制造切换竞态。 */
       connectGate: undefined as Promise<void> | undefined,
+      /**
+       * 远端槽位（gen > 0 的连接）握手回给的 `serverInfo.version`。
+       * `null` = 不回 `serverInfo`（既有用例的行为）。
+       */
+      initializeServerInfo: null as string | null,
+      /** 每次 `remote_upsert` 的 `server` payload，按调用顺序留痕。 */
+      upsertCalls: [] as Array<Record<string, unknown>>,
     },
   },
   // 捕获 `@tauri-apps/api/webview` 注册的拖放 handler，供用例驱动事件。
@@ -259,6 +276,35 @@ vi.mock("@tauri-apps/api/core", () => ({
           return undefined;
         case "remote_trust_host":
           return undefined;
+        case "remote_upsert": {
+          // 版本偏斜横幅的「升级到本机版本」经此把手动版本锁清成
+          // `binary_version: null`。像真宿主一样合并进已有条目（保留 workspaces）。
+          const { server } = args as {
+            server: {
+              id?: string;
+              label?: string;
+              host?: string;
+              port?: number | null;
+              binary_version?: string | null;
+            };
+          };
+          state.remote.upsertCalls.push(server as Record<string, unknown>);
+          state.remote.servers = state.remote.servers.map((existing) =>
+            existing.id === server.id
+              ? {
+                  ...existing,
+                  label: server.label ?? existing.label,
+                  host: server.host ?? existing.host,
+                  port: server.port ?? existing.port,
+                  binary_version:
+                    server.binary_version === undefined
+                      ? existing.binary_version
+                      : server.binary_version,
+                }
+              : existing,
+          );
+          return { enabled: true, servers: state.remote.servers };
+        }
         case "remote_workspace_add": {
           const { serverId, path } = args as { serverId: string; path: string };
           state.remote.servers = state.remote.servers.map((server) =>
@@ -294,6 +340,14 @@ vi.mock("@tauri-apps/api/core", () => ({
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({
   open: async () => state.picks.shift() ?? null,
+}));
+
+// `PdfFileView` 在模块顶层以 `?url` 引 pdf.js 的 worker 资源；jsdom 没有 worker，
+// 与 `FileTabView.test.tsx` / `ThreadDetailPanel.test.tsx` 同款桩。顺带让 App 的
+// 巨型依赖图在 worktree 里也能被 vitest 收集（`node_modules` 是指向主仓库的软链，
+// `?url` 资源解析出的绝对路径会落在 Vite 的 fs allow 之外）。
+vi.mock("pdfjs-dist/build/pdf.worker.min.mjs?url", () => ({
+  default: "test-pdf-worker-url",
 }));
 
 vi.mock("./lib/rpc", () => ({
@@ -499,6 +553,11 @@ vi.mock("./lib/rpc", () => ({
       }
       if (method === "workspace/list") return { workspaces: [] };
       if (method === "initialize") {
+        // 远端槽位（本机客户端是 gen 0）：握手带回真实组件版本，是主界面
+        // 「远端版本偏斜」横幅的判据来源。
+        if (state.remote.enabled && state.remote.initializeServerInfo !== null && this.gen > 0) {
+          return { serverInfo: { version: state.remote.initializeServerInfo } };
+        }
         // 与真宿主同形：单一能力位在 `capabilities` 里。默认都不给——老宿主的
         // 握手本来就没有这个字段。
         if (!state.sideSupported) return {};
@@ -534,7 +593,7 @@ vi.mock("./lib/rpc", () => ({
       // 前端回落到 release，于是 `flags/*` 根本不存在。要看 release 路径的
       // 用例把 `state.buildKind` 设成 release。
       if (method === "build/info")
-        return { build_kind: state.buildKind, version: "test" };
+        return { build_kind: state.buildKind, version: state.buildVersion };
       if (method === "flags/list") {
         return {
           flags: [
@@ -762,6 +821,7 @@ beforeEach(() => {
   state.picks = [];
   state.groupWorkspaces = null;
   state.buildKind = "dev";
+  state.buildVersion = "test";
   state.workspaceGroups = [];
   state.dataSources = {};
   state.platformUa = "";
@@ -792,6 +852,8 @@ beforeEach(() => {
   state.remote.slots = {};
   state.remote.connectCalls = [];
   state.remote.connectGate = undefined;
+  state.remote.initializeServerInfo = null;
+  state.remote.upsertCalls = [];
   unifiedWorkspaceCalls.length = 0;
   selectionCapture.selectThread = null;
   dragDrop.fn = null;
@@ -15839,5 +15901,116 @@ describe("App 设置页联动（Task 7）", () => {
     // 设置先关闭；否则同 z-50 且先渲染的 RemoteDirPicker 会被设置弹窗完全遮住。
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "设置" })).toBeNull());
     expect(await screen.findByRole("dialog", { name: "选择远端目录" })).toBeTruthy();
+  });
+});
+
+/**
+ * 远端版本管理加固 Task 6：握手期主动感知版本偏斜。
+ *
+ * 本机 `build/info` 报 0.1.31、远端槽位 `initialize` 的 `serverInfo.version`
+ * 报 0.1.29：主内容区顶部出现非阻塞横幅（带两个版本号）；点「升级到本机版本」
+ * 先经 `remote_upsert` 把手动版本锁清成 `binary_version: null`（其余字段原样
+ * 保留），再 `remote_connect` 重连；「稍后」按 `(slot, remoteVersion)` 记在内
+ * 存里，同一个偏斜不再反复打扰。
+ */
+describe("App remote version skew（Task 6）", () => {
+  const GPU = { id: "gpu-1", label: "构建机", host: "dev@build-box" };
+  const REMOTE_PATH = "/srv/app";
+  const REMOTE_KEY = `remote:gpu-1:${REMOTE_PATH}`;
+
+  async function ready() {
+    render(<App />);
+    await waitFor(() =>
+      expect(clients[0].requests.some((r) => r.method === "thread/resume")).toBe(true),
+    );
+  }
+
+  /** 进远端槽位 `gpu-1` 的草稿：`focusSlot` + `ensureSlotConnected` → 一次握手。 */
+  async function enterRemoteSlot() {
+    await waitFor(() =>
+      expect(document.querySelector(`[data-remote-workspace="${REMOTE_KEY}"]`)).not.toBeNull(),
+    );
+    fireEvent.contextMenu(document.querySelector(`[data-remote-workspace="${REMOTE_KEY}"]`)!);
+    await waitFor(() => expect(document.querySelector("[data-remote-menu-new]")).not.toBeNull());
+    fireEvent.click(document.querySelector("[data-remote-menu-new]")!);
+    await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1"]));
+    await waitFor(() =>
+      expect(document.querySelector('[data-remote-badge="构建机"]')).not.toBeNull(),
+    );
+  }
+
+  /** 版本偏斜横幅（主内容区顶部，非阻塞、可关闭）。 */
+  const skewBanner = () =>
+    document.querySelector("[data-remote-version-skew]") as HTMLElement | null;
+
+  function seedSkew() {
+    state.remote.enabled = true;
+    state.remote.servers = [{ ...GPU, workspaces: [REMOTE_PATH], binary_version: "0.1.29" }];
+    state.buildVersion = "0.1.31";
+    state.remote.initializeServerInfo = "0.1.29";
+  }
+
+  it("shows a non-blocking banner and upgrades by clearing the version lock", async () => {
+    seedSkew();
+    await ready();
+    // 本机槽位没有版本偏斜横幅。
+    expect(skewBanner()).toBeNull();
+
+    await enterRemoteSlot();
+
+    await waitFor(() => expect(skewBanner()).not.toBeNull());
+    // 文案同时给出远端旧版本与本机版本。
+    expect(skewBanner()!.textContent).toContain("0.1.29");
+    expect(skewBanner()!.textContent).toContain("0.1.31");
+    // 非阻塞：不是模态框，主界面照常可交互。
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // 「升级到本机版本」：先清手动版本锁，再重连该槽位。用 invoke 的留痕断言顺序
+    // （`runtimeNative.calls` 按调用先后记录）。
+    fireEvent.click(document.querySelector("[data-remote-version-skew-upgrade]")!);
+
+    await waitFor(() => expect(state.remote.upsertCalls).toHaveLength(1));
+    expect(state.remote.upsertCalls[0]).toEqual({
+      id: "gpu-1",
+      label: "构建机",
+      host: "dev@build-box",
+      port: null,
+      binary_version: null,
+    });
+    await waitFor(() => expect(state.remote.connectCalls).toEqual(["gpu-1", "gpu-1"]));
+    const cmds = runtimeNative.calls.map((c) => c.cmd);
+    expect(cmds.lastIndexOf("remote_upsert")).toBeGreaterThanOrEqual(0);
+    expect(cmds.lastIndexOf("remote_connect")).toBeGreaterThan(
+      cmds.lastIndexOf("remote_upsert"),
+    );
+  });
+
+  it("remembers the dismissal per (slot, remote version) so the same skew stops nagging", async () => {
+    seedSkew();
+    await ready();
+    await enterRemoteSlot();
+    await waitFor(() => expect(skewBanner()).not.toBeNull());
+
+    fireEvent.click(document.querySelector("[data-remote-version-skew-dismiss]")!);
+    await waitFor(() => expect(skewBanner()).toBeNull());
+
+    // 切回本机再切回来：同一个 (槽位, 远端版本) 已被记住，横幅不再出现。
+    act(() => {
+      tauriEvents.handlers.get("island://open-thread")!({
+        payload: { slot: "local", threadId: "t1" },
+      });
+    });
+    await waitFor(() => expect(document.querySelector("[data-remote-badge]")).toBeNull());
+    expect(skewBanner()).toBeNull();
+
+    act(() => {
+      tauriEvents.handlers.get("island://open-thread")!({
+        payload: { slot: "gpu-1", threadId: "t1" },
+      });
+    });
+    await waitFor(() =>
+      expect(document.querySelector('[data-remote-badge="构建机"]')).not.toBeNull(),
+    );
+    expect(skewBanner()).toBeNull();
   });
 });

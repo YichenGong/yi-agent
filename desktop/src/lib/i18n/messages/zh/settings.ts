@@ -217,6 +217,10 @@ export const zhSettings = {
   "settings.remoteServer.trustHint":
     "这台主机的主机密钥尚未被信任。信任后会把它的指纹写入 known_hosts，之后的连接不再询问。",
   "settings.remoteServer.trustAndRetry": "信任主机并重试",
+  "settings.remoteServer.versionSkew.message":
+    "远端组件版本（{remote}）低于本机版本（{local}），部分新功能可能不可用。",
+  "settings.remoteServer.versionSkew.upgrade": "升级到本机版本",
+  "settings.remoteServer.versionSkew.dismiss": "稍后",
   "settings.remoteServer.manualUpload": "手动上传二进制",
   "settings.remoteServer.willUpload": "将上传 {path}",
   "settings.remoteServer.cancel": "取消",
