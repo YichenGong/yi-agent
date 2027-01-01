@@ -2508,8 +2508,9 @@ async fn prepare_think_request(
         if let Some(reply_lang) =
             crate::reply_language::inject_reply_language_reminder(&mut request_messages)
         {
-            tracing::debug!(
+            tracing::info!(
                 ?reply_lang,
+                directive = crate::reply_language::format_language_directive(reply_lang),
                 turn,
                 "injected CES Demo reply language reminder"
             );

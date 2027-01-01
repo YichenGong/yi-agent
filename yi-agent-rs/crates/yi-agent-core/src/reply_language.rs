@@ -449,13 +449,33 @@ fn strip_base_noise(text: &str) -> String {
             out.push(' ');
             continue;
         }
+        // Strip Markdown links `[label](target)` and image links `![label](target)`
+        // before whitespace tokenization so filenames with non-ASCII characters or
+        // spaces never leak into script/language detection.
+        if (bytes[idx] == b'[' || (bytes[idx] == b'!' && bytes.get(idx + 1) == Some(&b'[')))
+            && let Some((end, is_image, label, target)) = parse_markdown_link(text, idx)
+        {
+            if is_image || is_attachment_or_file_target(target) || is_filename_like(label) {
+                out.push(' ');
+            } else {
+                // Ordinary web/prose link: keep the user's prose label, drop the URL/target.
+                out.push(' ');
+                out.push_str(label);
+                out.push(' ');
+            }
+            idx = end;
+            continue;
+        }
         if bytes[idx].is_ascii_whitespace() {
             out.push(bytes[idx] as char);
             idx += 1;
             continue;
         }
         let start = idx;
-        while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() && bytes[idx] != b'`' {
+        while idx < bytes.len()
+            && !bytes[idx].is_ascii_whitespace()
+            && (idx == start || (bytes[idx] != b'`' && bytes[idx] != b'['))
+        {
             idx += 1;
         }
         if is_noise_token(&bytes[start..idx]) {
@@ -467,15 +487,112 @@ fn strip_base_noise(text: &str) -> String {
     out
 }
 
-/// URL or path-like token (whitespace delimited, ASCII only so a CJK
-/// sentence carrying a path is never discarded whole).
+/// Parses a single-line Markdown link `[label](target)` or image link
+/// `![label](target)` starting at `start`.
+///
+/// Returns `(next_byte_idx, is_image, label, target)` if well-formed.
+fn parse_markdown_link(text: &str, start: usize) -> Option<(usize, bool, &str, &str)> {
+    let bytes = text.as_bytes();
+    let (is_image, open_bracket) = if bytes.get(start) == Some(&b'!') {
+        if bytes.get(start + 1) != Some(&b'[') {
+            return None;
+        }
+        (true, start + 1)
+    } else if bytes.get(start) == Some(&b'[') {
+        (false, start)
+    } else {
+        return None;
+    };
+
+    let after_open = open_bracket + 1;
+    let close_rel = text[after_open..].find(']')?;
+    let label = &text[after_open..after_open + close_rel];
+    if label.contains('\n') || label.contains('[') {
+        return None;
+    }
+    let open_paren = after_open + close_rel + 1;
+    if bytes.get(open_paren) != Some(&b'(') {
+        return None;
+    }
+    let after_paren = open_paren + 1;
+    let close_paren_rel = text[after_paren..].find(')')?;
+    let target = &text[after_paren..after_paren + close_paren_rel];
+    if target.contains('\n') || target.is_empty() {
+        return None;
+    }
+    Some((after_paren + close_paren_rel + 1, is_image, label, target))
+}
+
+/// Whether `target` points to an attachment or local file path rather than a
+/// generic prose web link.
+fn is_attachment_or_file_target(target: &str) -> bool {
+    let trimmed = target.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("attachments/")
+        || lower.starts_with("./attachments/")
+        || lower.starts_with("../attachments/")
+        || lower.starts_with("file://")
+        || trimmed.starts_with('/')
+        || trimmed.starts_with("~/")
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+    {
+        return true;
+    }
+    let is_http = lower.starts_with("http://") || lower.starts_with("https://");
+    !is_http && (trimmed.contains('/') || trimmed.contains('\\')) && has_file_extension(trimmed)
+}
+
+/// Whether `label` itself looks like a filename or path (e.g. `04_项目汇报.txt`
+/// or `docs/spec.md`) rather than natural-language prose.
+fn is_filename_like(label: &str) -> bool {
+    let trimmed = label.trim();
+    !trimmed.is_empty()
+        && (has_file_extension(trimmed) || trimmed.contains('/') || trimmed.contains('\\'))
+}
+
+/// Returns `true` if `s` ends with `.ext` where `ext` is 1..=10 ASCII
+/// alphanumerics preceded by at least one non-dot character.
+fn has_file_extension(s: &str) -> bool {
+    let Some((stem, ext)) = s.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && !stem.ends_with('/')
+        && !stem.ends_with('\\')
+        && (1..=10).contains(&ext.len())
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// URL or path-like token (whitespace delimited).
+///
+/// ASCII path tokens with `/` or `\` + `.` are always dropped. Non-ASCII tokens
+/// are only dropped when they begin with an explicit URL/path prefix
+/// (`http://`, `https://`, `file://`, `attachments/`, `./`, `../`, `/`, `~/`)
+/// so a CJK sentence containing an inline slash/dot is never discarded whole.
 fn is_noise_token(token: &[u8]) -> bool {
-    if token.starts_with(b"http://") || token.starts_with(b"https://") {
+    if token.starts_with(b"http://")
+        || token.starts_with(b"https://")
+        || token.starts_with(b"file://")
+    {
+        return true;
+    }
+    if token.starts_with(b"attachments/")
+        || token.starts_with(b"./attachments/")
+        || token.starts_with(b"../attachments/")
+    {
         return true;
     }
     let has_separator = token.contains(&b'/') || token.contains(&b'\\');
     let has_dot = token.contains(&b'.');
-    has_separator && has_dot && token.iter().all(u8::is_ascii)
+    if has_separator && has_dot && token.iter().all(u8::is_ascii) {
+        return true;
+    }
+    let has_explicit_path_prefix = token.starts_with(b"/")
+        || token.starts_with(b"~/")
+        || token.starts_with(b"./")
+        || token.starts_with(b"../");
+    has_explicit_path_prefix && has_separator && has_dot
 }
 
 /// Spans with more inner characters than this are treated as quoted material.
@@ -2729,5 +2846,89 @@ mod tests {
     fn v2_directive_preserves_code_and_identifiers() {
         let directive = format_language_directive(ReplyLanguage::Chinese);
         assert!(directive.contains("keep code, identifiers, and file paths verbatim"));
+    }
+
+    #[test]
+    fn attachment_links_and_paths_never_bias_reply_language() {
+        use ReplyLanguage::*;
+
+        // Exact codex-ces Case 4 regression: Chinese filename in Markdown
+        // attachment link followed by pure English instruction.
+        assert_eq!(
+            detect_reply_language(
+                "[04_项目汇报_街角咖啡活动构想_中英文.txt](attachments/04_项目汇报_街角咖啡活动构想_中英文.txt)  Turn the event idea below into a clean 5-slide PPT presentation for the store manager covering goals, promotions, marketing, budget, and staffing/timeline. Deliver the finished file."
+            ),
+            Some(English)
+        );
+
+        // Attachment link with spaces inside a Chinese filename.
+        assert_eq!(
+            detect_reply_language(
+                "[2027 季度 汇报.pdf](attachments/2027 季度 汇报.pdf) Summarize the key findings."
+            ),
+            Some(English)
+        );
+
+        // Attachment link with Chinese display label and ASCII path under attachments/.
+        assert_eq!(
+            detect_reply_language("[季度经营报告](attachments/report.pdf) Review this report."),
+            Some(English)
+        );
+
+        // Bare non-ASCII attachment path without Markdown link syntax.
+        assert_eq!(
+            detect_reply_language(
+                "attachments/04_项目汇报_街角咖啡活动构想_中英文.txt Please summarize this file."
+            ),
+            Some(English)
+        );
+
+        // Bare non-ASCII local file path.
+        assert_eq!(
+            detect_reply_language("/Users/me/季度经营报告.pdf Please summarize this file."),
+            Some(English)
+        );
+
+        // Chinese instruction with ASCII attachment link still detects Chinese.
+        assert_eq!(
+            detect_reply_language(
+                "[02_management_report.pdf](attachments/02_management_report.pdf) 请帮我总结这份季度经营报告的核心要点。"
+            ),
+            Some(Chinese)
+        );
+
+        // Attachment link alone (no user instruction) must not lock a language from filename.
+        assert_eq!(
+            detect_reply_language(
+                "[04_项目汇报_街角咖啡活动构想_中英文.txt](attachments/04_项目汇报_街角咖啡活动构想_中英文.txt)"
+            ),
+            None
+        );
+
+        // Image attachment link with Chinese alt text must not bias English instruction.
+        assert_eq!(
+            detect_reply_language(
+                "![街角咖啡活动现场截图](attachments/scene.png) Describe the layout issues."
+            ),
+            Some(English)
+        );
+
+        // Ordinary web link: keep prose label, drop URL (even if URL has CJK).
+        assert_eq!(
+            detect_reply_language(
+                "Check [the documentation](https://example.com/中文路径/文档) and summarize it."
+            ),
+            Some(English)
+        );
+        assert_eq!(
+            detect_reply_language("[请帮我总结这篇文档](https://example.com/en/doc)"),
+            Some(Chinese)
+        );
+
+        // Non-link brackets must never stall or corrupt detection.
+        assert_eq!(
+            detect_reply_language("[WIP] Please summarize array[0] and [unclosed bracket"),
+            Some(English)
+        );
     }
 }
