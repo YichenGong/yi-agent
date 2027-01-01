@@ -2956,7 +2956,7 @@ async fn coordinator_persists_worker_usage_and_meaningful_progress() {
     coordinator.start_worker(&session, &task).await.unwrap();
 
     factory.handles.lock().unwrap()[0].report_provider_usage(11, 5, 3, 7);
-    factory.handles.lock().unwrap()[0].report_provider_retry();
+    factory.handles.lock().unwrap()[0].report_provider_retry(None);
     factory.handles.lock().unwrap()[0].report_tool_retry();
     factory.handles.lock().unwrap()[0].report_meaningful_progress();
     coordinator.reconcile_worker_events().await.unwrap();

@@ -728,7 +728,7 @@ impl RuntimeCoordinator {
                         cache_read_tokens,
                     },
                 ),
-                WorkerWatchdogEvent::ProviderRetry => {
+                WorkerWatchdogEvent::ProviderRetry { .. } => {
                     (0, 0, 1, 0, false, WatchdogTokenDelta::default())
                 }
                 WorkerWatchdogEvent::ToolRetry => {
