@@ -2,6 +2,13 @@
 
 > 2026-12-13 起 `mcp_rpc` / `websearch_rpc` / `kanban_rpc` 等顶层域已收编进 `yi-agent-app-server` 的 `src/rpc/`（`src/rpc/<domain>.rs` 或 `src/rpc/<domain>/{mod,ops}.rs`），下文出现的 `*_rpc.rs` 路径均为收编前位置。
 
+## Release 二进制体积优化：KaTeX 仅 woff2 与桌面壳 `opt-level = "s"`（spec 2027-01-01-release-binary-size-optimization-design）
+
+设计见 [Release 二进制体积优化设计](../superpowers/specs/2027-01-01-release-binary-size-optimization-design.md)，计划见[同名 plan](../superpowers/plans/2027-01-01-release-binary-size-optimization.md)。CLI 侧的 release profile 见 [ci-cd](./ci-cd.md)，本地 dmg 压缩格式见 [tooling](./tooling.md)。
+
+- [x] **Vite 插件剔除 KaTeX 旧字体（`.woff` / `.ttf`）** — 新增 `desktop/scripts/vite-katex-woff2-only.ts`：`stripLegacyKatexFonts`（`:11`）按 `LEGACY_FONT_FALLBACK_RE`（`:3-4`）删掉 `@font-face` 里的 `woff` / `truetype` 回退项，`katexWoff2OnlyPlugin`（`:15`）在 `enforce: "pre"` 的 `transform` 里只对路径（去掉 query 后，兼容 POSIX `/` 与 Windows `\`）以 `katex/dist/katex.min.css` 结尾的模块生效；`desktop/vite.config.ts:4` / `:11` 注册插件。判据：`cd desktop && npx vitest run scripts/vite-katex-woff2-only.test.ts`（3 passed）；`cd desktop && npm run build` 产出 19 个 `.woff2` KaTeX 字体、0 个 `.woff` / `.ttf`，构建 CSS 中 20 处 `format("woff2")`、零旧格式；`desktop/dist` 5.2 MB → 4.4 MB。
+- [x] **`desktop/src-tauri` release profile `opt-level` 3 → `"s"`** — `desktop/src-tauri/Cargo.toml:104`，其余（`codegen-units = 1` / `lto = true` / `panic = "abort"` / `strip = true`）保持不变。判据：`cd desktop/src-tauri && cargo build --release` 产物 `8,314,832` B（7.93 MiB，基线 11 MB，约 -28%）；`cd desktop && npm run build` exit 0。
+
 ## 多槽位切换后会话滞留运行态修复（spec 2027-01-01-multi-slot-stale-running-status-fix-design）
 
 设计见 [多槽位切换后会话滞留运行态修复设计](../superpowers/specs/2027-01-01-multi-slot-stale-running-status-fix-design.md)，计划见[同名 plan](../superpowers/plans/2027-01-01-multi-slot-stale-running-status-fix.md)。远端多槽位下会话在非活动槽位后台跑完并翻回 `idle` 后，切回仍显示运行态（Stop 常驻、侧栏运行中、过程折叠组不可收起）；四处联动缺陷一次修复，只改桌面端前端与测试，不动服务端协议、不加依赖。
