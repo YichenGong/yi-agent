@@ -32,6 +32,7 @@ pub fn provider_default_url(provider: ModelProvider) -> &'static str {
     match provider {
         ModelProvider::Openai => "https://api.openai.com/v1",
         ModelProvider::Anthropic => "https://api.anthropic.com",
+        ModelProvider::OpenaiChatgpt => yi_agent_runtime::models::OPENAI_CHATGPT_BASE_URL,
     }
 }
 

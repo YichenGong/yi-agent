@@ -177,6 +177,9 @@ pub fn migrate_model_keys(env_path: &Path, models_path: &Path) -> MigrationOutco
         let (named_key, named_url) = match parsed {
             crate::models::ModelProvider::Openai => ("OPENAI_API_KEY", "OPENAI_BASE_URL"),
             crate::models::ModelProvider::Anthropic => ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"),
+            // ChatGPT 订阅走 OAuth，`.env` 里没有对应凭据键；沿用 OPENAI_* 只为
+            // 让这条迁移路径有定义（正常不会有人把 provider 写成 openai_chatgpt）。
+            crate::models::ModelProvider::OpenaiChatgpt => ("OPENAI_API_KEY", "OPENAI_BASE_URL"),
         };
         // 通用键优先；缺失 / 空 → 回退到 provider 专属键（否则这些键会被注释掉却收不进清单）。
         let first_non_empty = |candidates: [&str; 2]| {
@@ -215,6 +218,7 @@ pub fn migrate_model_keys(env_path: &Path, models_path: &Path) -> MigrationOutco
         let default_url = match parsed {
             crate::models::ModelProvider::Openai => "https://api.openai.com/v1",
             crate::models::ModelProvider::Anthropic => "https://api.anthropic.com",
+            crate::models::ModelProvider::OpenaiChatgpt => crate::models::OPENAI_CHATGPT_BASE_URL,
         };
         let api_url = if settings.api_url.trim().is_empty() {
             default_url.to_string()

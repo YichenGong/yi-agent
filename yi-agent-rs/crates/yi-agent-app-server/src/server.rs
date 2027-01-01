@@ -322,6 +322,20 @@ pub(crate) struct RuntimeAttachments {
     /// （[`crate::rpc::kanban::ops::UnavailableReason::Disabled`]），以及验证判定是
     /// 每请求现读而非装配快照。
     pub(crate) kanban_gate: crate::feature_gates::FeatureGate,
+    /// ChatGPT 订阅 OAuth 实验开关。**判定函数**而不是 `bool`，理由同 `side_gate`：
+    /// 每请求现读，装配快照会让「关掉开关」在已运行的宿主上失效。
+    ///
+    /// 生产构造点统一传 [`crate::feature_gates::flag_gate`] +
+    /// [`crate::feature_gates::CHATGPT_SUBSCRIPTION_OAUTH_FLAG`]（实验开关，默认关）；
+    /// 测试注入 [`crate::feature_gates::constant`]，默认恒关。
+    pub(crate) chatgpt_subscription_oauth_gate: crate::feature_gates::FeatureGate,
+    /// ChatGPT 订阅的令牌管理器（进程内按实例目录共享一份）。
+    ///
+    /// 生产传 `shared_token_manager(&instance_home_dir())`；测试传
+    /// `shared_token_manager(<自己的临时目录>)`，绝不让用例碰到真实
+    /// `~/.yi-agent` 的凭证。
+    pub(crate) chatgpt_token_manager:
+        std::sync::Arc<yi_agent_runtime::chatgpt_oauth::ChatgptTokenManager>,
     /// 普通会话跨项目互聊的信箱（spec `session_messaging`）。与 `lead_inbox` 同
     /// 手法：主循环启动时 `take_receiver()` 取走唯一接收端，工具侧经 clone 投递。
     /// 测试注入同一实例即可直接驱动主循环的 `peer_rx` 分支。

@@ -1469,6 +1469,12 @@ impl Harness {
                 // 需要关的用例走 `with_scope_side_flag_and_registry`。
                 side_gate,
                 kanban_gate,
+                // ChatGPT 订阅是实验开关：harness 默认关（要开的用例自建 harness）。
+                chatgpt_subscription_oauth_gate: crate::feature_gates::constant(false),
+                // 凭证也落隔离目录：harness 绝不读写开发者真实的 `~/.yi-agent`。
+                chatgpt_token_manager: yi_agent_runtime::chatgpt_oauth::shared_token_manager(
+                    models_dir.path(),
+                ),
                 // 引导的 .env / preferences 也落在隔离目录里:onboarding/*
                 // 不得写开发者真实的 `~/.yi-agent`。
                 onboarding_preferences_path: index_dir.path().join("preferences.json"),
@@ -3134,6 +3140,11 @@ impl MergedHarness {
                 // 测试：默认开，关掉的用例自行构造。
                 side_gate: Arc::new(|| true),
                 kanban_gate: Arc::new(|| false),
+                // 本 harness 不跑 ChatGPT 订阅：开关恒关，管理器只指向隔离目录。
+                chatgpt_subscription_oauth_gate: crate::feature_gates::constant(false),
+                chatgpt_token_manager: yi_agent_runtime::chatgpt_oauth::shared_token_manager(
+                    index_dir.path(),
+                ),
                 theme,
                 // 测试注入:同上,不拉起真实 daemon。
                 lead_inbox: crate::lead::LeadInbox::new(),

@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use yi_agent_core::subagent::SubagentRole;
+use yi_agent_runtime::chatgpt_oauth::ChatgptModelsOutcome;
 use yi_agent_runtime::config::{CONTEXT_LENGTH_MAX, CONTEXT_LENGTH_MIN, RuntimeConfig};
 use yi_agent_runtime::models::{
     ModelCatalog, ModelEntry, ModelProvider, effective_entry_for, has_overlay_model,
@@ -26,12 +27,43 @@ use crate::protocol::{
     EffectiveModel, ModelEntryView, ModelListResult, RpcError, SubagentRoleWire,
 };
 
-/// 可测核心：清单文件路径与兜底 cfg 均由调用方注入。
+/// `model/*` 需要知道的 ChatGPT 订阅上下文（目前只有实验开关的当前值）。
+///
+/// 刻意只传一个 `bool` 而不是整个 `AppState`：本模块是纯函数层，不该知道
+/// `AppState` 长什么样，它的单测也不该被迫搭一个。要传的就这一件事——
+/// `model/upsert(openai_chatgpt)` 在开关关闭时必须拒绝。
+#[derive(Debug, Clone, Copy)]
+pub struct ChatgptAccess {
+    /// `chatgpt_subscription_oauth` 实验开关的当前值（每请求现读）。
+    pub gate_enabled: bool,
+}
+
+/// 测试用的两个具名开关值。
+///
+/// 生产只有一处构造（`rpc/model/mod.rs`，由每请求现读的闸门算出），故这两个
+/// 只有测试用的便利构造放在 `cfg(test)` 下——留在生产构建里就是死代码。
+#[cfg(test)]
+impl ChatgptAccess {
+    /// 开关关闭：`openai_chatgpt` 的写入一律拒绝（测试与旧调用方的默认值）。
+    pub fn disabled() -> Self {
+        Self {
+            gate_enabled: false,
+        }
+    }
+
+    /// 开关开启：`openai_chatgpt` 可写入。
+    pub fn enabled() -> Self {
+        Self { gate_enabled: true }
+    }
+}
+
+/// 可测核心：清单文件路径、兜底 cfg 与 ChatGPT 订阅开关均由调用方注入。
 pub fn handle_model_request_at(
     path: &Path,
     method: &str,
     params: &Value,
     fallback: &RuntimeConfig,
+    chatgpt: ChatgptAccess,
 ) -> Result<Value, RpcError> {
     match method {
         "model/list" => {
@@ -60,7 +92,7 @@ pub fn handle_model_request_at(
                 None => Err(RpcError::model_not_found(&name)),
             }
         }
-        "model/upsert" => upsert(path, params),
+        "model/upsert" => upsert(path, params, chatgpt),
         "model/delete" => delete(path, params),
         "model/setDefault" => set_reference(path, params, Reference::Default),
         "model/setSubagent" => set_reference(path, params, Reference::Subagent),
@@ -227,9 +259,19 @@ fn entry_view(entry: &ModelEntry) -> Value {
     serde_json::to_value(ModelEntryView::from(entry)).unwrap_or(Value::Null)
 }
 
+/// `openai_chatgpt` 在 `chatgpt_subscription_oauth` 开关关闭（或 release 构建）时
+/// 的统一错误：点名开关名——用户要能看懂是「哪个开关没开」。
+///
+/// `model/upsert` 与 `model/test` 共用同一句，避免两处门控文案漂移。
+pub fn chatgpt_disabled_error() -> RpcError {
+    RpcError::invalid_model(
+        "openai_chatgpt is unavailable: the chatgpt_subscription_oauth flag is disabled",
+    )
+}
+
 /// `model/upsert`：全量校验 → 改内存 → 落盘。校验失败直接 `Err`，
 /// 一个字节都不写（调用方在 `save_catalog_to` 之前就返回）。
-fn upsert(path: &Path, params: &Value) -> Result<Value, RpcError> {
+fn upsert(path: &Path, params: &Value, chatgpt: ChatgptAccess) -> Result<Value, RpcError> {
     let name = string_field(params, "name").unwrap_or_default();
     if name.trim().is_empty() {
         return Err(RpcError::invalid_model("model name must not be empty"));
@@ -240,7 +282,20 @@ fn upsert(path: &Path, params: &Value) -> Result<Value, RpcError> {
             "unknown provider: {provider_raw}"
         )));
     };
+    // ChatGPT 订阅是实验开关：关闭时不许写进清单（与六个 `chatgptAuth/*` 同门）。
+    // 文案点名开关名——用户要能看懂是「哪个开关没开」，而不是「provider 未知」。
+    let is_chatgpt = provider == ModelProvider::OpenaiChatgpt;
+    if is_chatgpt && !chatgpt.gate_enabled {
+        return Err(chatgpt_disabled_error());
+    }
     let api_url = string_field(params, "api_url").unwrap_or_default();
+    // 订阅条目**允许** `api_url` 留空：留空即用默认订阅后端地址。这与加载期的
+    // `normalize_chatgpt_api_url` 同源，于是「保存了什么」与「读回来是什么」一致。
+    let api_url = if is_chatgpt && api_url.trim().is_empty() {
+        yi_agent_runtime::models::OPENAI_CHATGPT_BASE_URL.to_string()
+    } else {
+        api_url
+    };
     if api_url.trim().is_empty() {
         return Err(RpcError::invalid_model("api_url must not be empty"));
     }
@@ -647,6 +702,52 @@ fn import_env(path: &Path, cfg: &RuntimeConfig) -> Result<Value, RpcError> {
     Ok(json!({ "ok": true, "name": name, "default_model": name }))
 }
 
+/// `model/test` 的目标是不是 ChatGPT 订阅条目。
+///
+/// 先看 `provider`（客户端显式声明）；没声明（旧客户端 / 只带 `name`）时按
+/// `name` 查已存条目。两个都不是 chatgpt 时返回 `false`，让 `model/test` 照旧走
+/// API Key 探测。
+pub fn test_targets_chatgpt(path: &Path, params: &Value) -> bool {
+    let declared = string_field(params, "provider").unwrap_or_default();
+    // 明写了 provider 就只认它：未知 provider 绝不能因为 `name` 撞上订阅条目
+    // 就被当成 chatgpt 目标（否则 `resolve_test_settings` 的「未知 provider」
+    // 报错会被绕开，转而去拉订阅目录）。
+    if !declared.trim().is_empty() {
+        return ModelProvider::parse(&declared) == Some(ModelProvider::OpenaiChatgpt);
+    }
+    // 没声明 provider（旧客户端只带 `name`）：按名字查已存条目。用容错的
+    // `load_catalog_from`（含 `magpie.models.json` 叠加层），与 `model/list`
+    // 看到的清单同源。
+    let name = string_field(params, "name").unwrap_or_default();
+    if name.trim().is_empty() {
+        return false;
+    }
+    load_catalog_from(path)
+        .models
+        .iter()
+        .any(|entry| entry.name == name && entry.provider == ModelProvider::OpenaiChatgpt)
+}
+
+/// `openai_chatgpt` 的 `model/test` 失败时的说明。
+///
+/// 管理器把「未登录」「凭证失效」「上游拉取失败」「目录为空」统一折成回退清单，
+/// 故这句话三种成因都要覆盖：用户照它做即可（去登录，或查网络后重试）。
+const CHATGPT_TEST_UNAVAILABLE_REASON: &str =
+    "ChatGPT 订阅不可用：请在设置中登录 ChatGPT 账号，并确认网络可以访问 ChatGPT 后端";
+
+/// `model/test` 对 `openai_chatgpt` 的响应：与 API Key 探测同一份 `{ ok, reason }`。
+///
+/// `is_fallback == true`（管理器没拿到上游目录）⇒ `ok: false` + 一句可照做的
+/// `reason`；拿到了 ⇒ `ok: true` + `reason: null`（与 `test_connection` 的成功
+/// 形状逐键一致，前端不必为两种 provider 分叉解析）。
+pub fn chatgpt_test_value(outcome: &ChatgptModelsOutcome) -> Value {
+    if outcome.is_fallback {
+        json!({ "ok": false, "reason": CHATGPT_TEST_UNAVAILABLE_REASON })
+    } else {
+        json!({ "ok": true, "reason": Value::Null })
+    }
+}
+
 /// 把 `model/test` 的入参解析成一份可探测的 [`ModelSettings`]。
 ///
 /// 密钥解析是本函数的核心：桌面端的 key 框不回填（明文从不经过桌面端），
@@ -660,6 +761,9 @@ pub fn resolve_test_settings(
     let model = string_field(params, "model").unwrap_or_default();
     let api_url = string_field(params, "api_url").unwrap_or_default();
 
+    // ChatGPT 订阅走 OAuth 令牌，本来就没有 API Key：既不该要求填 key，也不该
+    // 因为「没有 key」把一次合法调用拒掉。
+    let is_chatgpt = ModelProvider::parse(&provider) == Some(ModelProvider::OpenaiChatgpt);
     let explicit = string_field(params, "api_key").filter(|k| !k.is_empty());
     let api_key = match explicit {
         Some(key) => key,
@@ -671,7 +775,12 @@ pub fn resolve_test_settings(
                 .find(|e| e.name == name)
                 .map(|e| e.api_key)
                 .filter(|k| !k.is_empty());
-            stored.ok_or_else(|| RpcError::invalid_model("请填写 API 密钥"))?
+            match stored {
+                Some(key) => key,
+                // 订阅条目没有 key 是正常状态：留空即可。
+                None if is_chatgpt => String::new(),
+                None => return Err(RpcError::invalid_model("请填写 API 密钥")),
+            }
         }
     };
 
@@ -681,7 +790,18 @@ pub fn resolve_test_settings(
         api_url,
         api_key,
     };
-    yi_agent_runtime::onboarding::validate_settings(&settings)
+    // `validate_settings` 无条件要求 `api_key` 非空；订阅条目用一份占位 key 去过
+    // **其余**校验（provider / model / api_url 形状照旧生效），再返回真正没有 key
+    // 的那一份。这样两条路径共用同一套校验，不会因为「订阅」而放松别的约束。
+    let probe = if is_chatgpt && settings.api_key.trim().is_empty() {
+        yi_agent_runtime::onboarding::ModelSettings {
+            api_key: "chatgpt-oauth".to_string(),
+            ..settings.clone()
+        }
+    } else {
+        settings.clone()
+    };
+    yi_agent_runtime::onboarding::validate_settings(&probe)
         .map_err(|e| RpcError::invalid_model(e.to_string()))?;
     Ok(settings)
 }
@@ -823,7 +943,24 @@ mod tests {
     }
 
     fn call(path: &Path, method: &str, params: Value) -> Result<Value, RpcError> {
-        handle_model_request_at(path, method, &params, &fallback_cfg())
+        handle_model_request_at(
+            path,
+            method,
+            &params,
+            &fallback_cfg(),
+            ChatgptAccess::disabled(),
+        )
+    }
+
+    /// 同上，但把 `chatgpt_subscription_oauth` 开关打开（只影响 `openai_chatgpt`）。
+    fn call_chatgpt(path: &Path, method: &str, params: Value) -> Result<Value, RpcError> {
+        handle_model_request_at(
+            path,
+            method,
+            &params,
+            &fallback_cfg(),
+            ChatgptAccess::enabled(),
+        )
     }
 
     /// 常用 upsert 载荷，省略 `api_key`（= 保留）。
@@ -1061,6 +1198,7 @@ mod tests {
         upsert(
             &path,
             &json!({"name":"A","provider":"anthropic","api_url":"https://a.example","model":"m","api_key":"k"}),
+            ChatgptAccess::disabled(),
         )
         .unwrap();
         let catalog = yi_agent_runtime::models::load_catalog_from(&path);
@@ -1075,11 +1213,13 @@ mod tests {
         upsert(
             &path,
             &json!({"name":"A","provider":"anthropic","api_url":"https://a.example","model":"m","api_key":"k"}),
+            ChatgptAccess::disabled(),
         )
         .unwrap();
         upsert(
             &path,
             &json!({"name":"B","provider":"anthropic","api_url":"https://b.example","model":"m","api_key":"k"}),
+            ChatgptAccess::disabled(),
         )
         .unwrap();
         let catalog = yi_agent_runtime::models::load_catalog_from(&path);
@@ -1633,8 +1773,14 @@ mod tests {
         call(&path, "model/upsert", entry_json("A")).unwrap();
         assert!(path.exists(), "upsert must land the file");
         // A second, independent read through the public path-based entry.
-        let list =
-            handle_model_request_at(&path, "model/list", &json!({}), &fallback_cfg()).unwrap();
+        let list = handle_model_request_at(
+            &path,
+            "model/list",
+            &json!({}),
+            &fallback_cfg(),
+            ChatgptAccess::disabled(),
+        )
+        .unwrap();
         assert_eq!(list["models"].as_array().unwrap().len(), 1);
     }
 
@@ -1745,7 +1891,14 @@ mod tests {
         let (_dir, path) = catalog_path();
         let mut cfg = fallback_cfg();
         cfg.api_url = String::new(); // 非法：url 为空
-        let err = handle_model_request_at(&path, "model/importEnv", &json!({}), &cfg).unwrap_err();
+        let err = handle_model_request_at(
+            &path,
+            "model/importEnv",
+            &json!({}),
+            &cfg,
+            ChatgptAccess::disabled(),
+        )
+        .unwrap_err();
         assert_eq!(err.data.unwrap()["code"], "invalid_model");
         assert!(!path.exists(), "a rejected import must not write a catalog");
     }
@@ -1821,7 +1974,14 @@ mod tests {
 
         let mut cfg = fallback_cfg();
         cfg.model_injected = true;
-        let out = handle_model_request_at(&path, "model/list", &json!({}), &cfg).unwrap();
+        let out = handle_model_request_at(
+            &path,
+            "model/list",
+            &json!({}),
+            &cfg,
+            ChatgptAccess::disabled(),
+        )
+        .unwrap();
 
         assert_eq!(
             out["effective"]["source"], "env",
@@ -2419,7 +2579,14 @@ mod tests {
         let (_dir, path) = catalog_path();
         let mut cfg = fallback_cfg();
         cfg.model_context_length = Some(32_000);
-        let out = handle_model_request_at(&path, "model/list", &json!({}), &cfg).unwrap();
+        let out = handle_model_request_at(
+            &path,
+            "model/list",
+            &json!({}),
+            &cfg,
+            ChatgptAccess::disabled(),
+        )
+        .unwrap();
         assert_eq!(out["effective"]["source"], "env");
         assert_eq!(out["effective"]["context_length"], json!(32_000));
     }
@@ -2565,7 +2732,14 @@ mod tests {
         let (_dir, path) = catalog_path();
         let mut cfg = fallback_cfg();
         cfg.model_context_length = Some(256_000);
-        let out = handle_model_request_at(&path, "model/importEnv", &json!({}), &cfg).unwrap();
+        let out = handle_model_request_at(
+            &path,
+            "model/importEnv",
+            &json!({}),
+            &cfg,
+            ChatgptAccess::disabled(),
+        )
+        .unwrap();
         assert_eq!(out["ok"], true);
         assert_eq!(
             context_length_of(&path, "env-model"),
@@ -2581,7 +2755,14 @@ mod tests {
             let (_dir, path) = catalog_path();
             let mut cfg = fallback_cfg();
             cfg.model_context_length = Some(bad);
-            handle_model_request_at(&path, "model/importEnv", &json!({}), &cfg).unwrap();
+            handle_model_request_at(
+                &path,
+                "model/importEnv",
+                &json!({}),
+                &cfg,
+                ChatgptAccess::disabled(),
+            )
+            .unwrap();
             assert_eq!(
                 context_length_of(&path, "env-model"),
                 None,
@@ -2932,5 +3113,221 @@ mod tests {
         let catalog = load_catalog_from(&path);
         assert_eq!(catalog.models.len(), 1);
         assert_eq!(catalog.models[0].name, "A");
+    }
+
+    // ---------- ChatGPT 订阅（`openai_chatgpt`） ----------
+
+    /// 开关关闭：`model/upsert(openai_chatgpt)` 必须被拒绝，文案点名开关名（用户
+    /// 要知道是哪个实验开关没开），且一个字节都不落盘。
+    #[test]
+    fn upsert_openai_chatgpt_is_rejected_when_the_chatgpt_gate_is_off() {
+        for payload in [
+            json!({
+                "name": "chatgpt/gpt-5",
+                "provider": "openai_chatgpt",
+                "api_url": "",
+                "model": "gpt-5",
+            }),
+            json!({
+                "name": "chatgpt/gpt-5",
+                "provider": "openai_chatgpt",
+                "api_url": "https://chatgpt.com/backend-api/codex",
+                "model": "gpt-5",
+                "api_key": "sk-should-not-matter",
+            }),
+        ] {
+            let (_dir, path) = catalog_path();
+            let err = call(&path, "model/upsert", payload).unwrap_err();
+            assert_eq!(err.data.unwrap()["code"], "invalid_model");
+            assert!(
+                err.message.contains("chatgpt_subscription_oauth"),
+                "the rejection must name the flag: {}",
+                err.message
+            );
+            assert!(!path.exists(), "a rejected upsert must not write a catalog");
+        }
+    }
+
+    /// 开关开启：`openai_chatgpt` 条目允许没有 API Key、允许 `api_url` 留空
+    /// （自动补 `OPENAI_CHATGPT_BASE_URL`），且 `model/list` 里 provider 就是
+    /// `openai_chatgpt`（不再被折叠成 `openai`）。
+    #[test]
+    fn upsert_openai_chatgpt_accepts_a_keyless_entry_with_an_empty_api_url() {
+        for (label, payload) in [
+            (
+                "api_url = \"\" / 不带 api_key",
+                json!({
+                    "name": "chatgpt/gpt-5",
+                    "provider": "openai_chatgpt",
+                    "api_url": "",
+                    "model": "gpt-5",
+                }),
+            ),
+            (
+                "api_url 缺省 / api_key 显式空串",
+                json!({
+                    "name": "chatgpt/gpt-5",
+                    "provider": "openai_chatgpt",
+                    "model": "gpt-5",
+                    "api_key": "",
+                }),
+            ),
+        ] {
+            let (_dir, path) = catalog_path();
+            let out = call_chatgpt(&path, "model/upsert", payload)
+                .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            assert_eq!(out["ok"], true, "{label}");
+
+            let list = call(&path, "model/list", json!({})).unwrap();
+            let entry = &list["models"][0];
+            assert_eq!(entry["name"], "chatgpt/gpt-5", "{label}");
+            assert_eq!(
+                entry["provider"], "openai_chatgpt",
+                "{label}: provider must not be folded into openai"
+            );
+            assert_eq!(
+                entry["api_url"],
+                yi_agent_runtime::models::OPENAI_CHATGPT_BASE_URL,
+                "{label}: an empty api_url must be filled with the subscription base URL"
+            );
+            assert_eq!(
+                entry["has_key"], false,
+                "{label}: a subscription entry has no API key"
+            );
+            assert_eq!(
+                entry["api_key_masked"],
+                yi_agent_runtime::models::mask_key(""),
+                "{label}"
+            );
+        }
+    }
+
+    /// 开关开启也不放过别的校验：模型名仍然必填，未知 provider 仍然报错。
+    #[test]
+    fn upsert_openai_chatgpt_still_validates_the_rest() {
+        let (_dir, path) = catalog_path();
+        let err = call_chatgpt(
+            &path,
+            "model/upsert",
+            json!({
+                "name": "chatgpt/x",
+                "provider": "openai_chatgpt",
+                "api_url": "",
+                "model": "",
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.data.unwrap()["code"], "invalid_model");
+        assert!(!path.exists());
+    }
+
+    /// `model/test` 的 chatgpt 判定：`provider` 明写 `openai_chatgpt` 即命中；
+    /// 没声明 provider 的旧客户端按 `name` 查已存条目；其它 provider 不受影响。
+    #[test]
+    fn chatgpt_test_target_detection_covers_provider_and_stored_name() {
+        let (_dir, path) = catalog_path();
+        call(&path, "model/upsert", entry_json("A")).unwrap();
+        call_chatgpt(
+            &path,
+            "model/upsert",
+            json!({
+                "name": "chatgpt/gpt-5",
+                "provider": "openai_chatgpt",
+                "api_url": "",
+                "model": "gpt-5",
+            }),
+        )
+        .unwrap();
+
+        assert!(
+            test_targets_chatgpt(
+                &path,
+                &json!({ "provider": "openai_chatgpt", "model": "gpt-5", "api_url": "" })
+            ),
+            "an explicit openai_chatgpt provider is a chatgpt target"
+        );
+        assert!(
+            test_targets_chatgpt(&path, &json!({ "name": "chatgpt/gpt-5" })),
+            "a stored openai_chatgpt entry is a chatgpt target even without `provider`"
+        );
+        assert!(
+            !test_targets_chatgpt(
+                &path,
+                &json!({ "provider": "openai", "model": "m", "api_url": "https://a/v1" })
+            ),
+            "an openai target must stay on the API-key probe path"
+        );
+        assert!(
+            !test_targets_chatgpt(&path, &json!({ "name": "A" })),
+            "a stored anthropic entry must stay on the API-key probe path"
+        );
+        assert!(!test_targets_chatgpt(&path, &json!({})));
+        // 未知 provider + 撞上订阅条目的 `name`：不能被当成 chatgpt 目标，
+        // 否则会绕开 `resolve_test_settings` 的「未知 provider」报错。
+        assert!(
+            !test_targets_chatgpt(
+                &path,
+                &json!({ "provider": "bogus", "name": "chatgpt/gpt-5", "model": "gpt-5" })
+            ),
+            "an unknown provider must not be routed to chatgpt just because `name` matches"
+        );
+    }
+
+    /// 未登录 / 上游失败（回退清单）⇒ `ok: false` 且给一句可照做的 `reason`；
+    /// 真的拉到上游目录 ⇒ `ok: true` 且 `reason: null`（与 API Key 探测同形）。
+    #[test]
+    fn chatgpt_test_value_maps_the_fallback_and_ok_shapes() {
+        let fallback = ChatgptModelsOutcome {
+            models: Vec::new(),
+            is_fallback: true,
+        };
+        let value = chatgpt_test_value(&fallback);
+        assert_eq!(value["ok"], false);
+        let reason = value["reason"]
+            .as_str()
+            .expect("a failed chatgpt test must explain itself");
+        assert!(!reason.is_empty());
+
+        let live = ChatgptModelsOutcome {
+            models: Vec::new(),
+            is_fallback: false,
+        };
+        let value = chatgpt_test_value(&live);
+        assert_eq!(value["ok"], true);
+        assert!(value["reason"].is_null());
+    }
+
+    /// `model/test` 的目标是 `openai_chatgpt` 时 `resolve_test_settings` 不得因为
+    /// 「没填 API 密钥」拒绝——订阅走 OAuth，本来就没有 key；其余校验照旧生效。
+    #[test]
+    fn test_settings_accept_a_keyless_openai_chatgpt_target() {
+        let (_dir, path) = catalog_path();
+        let settings = resolve_test_settings(
+            &path,
+            &json!({
+                "provider": "openai_chatgpt",
+                "model": "gpt-5",
+                "api_url": "",
+            }),
+        )
+        .unwrap();
+        assert_eq!(settings.provider, "openai_chatgpt");
+        assert_eq!(settings.api_key, "");
+        // `resolve_test_settings` 只解析、不规范化：空的 `api_url` 原样透出，
+        // 由下游 `with_default_url()` 落成订阅后端的默认地址（探测与落盘同源）。
+        assert_eq!(settings.api_url, "");
+        assert_eq!(
+            settings.with_default_url().api_url,
+            yi_agent_runtime::models::OPENAI_CHATGPT_BASE_URL
+        );
+
+        assert!(
+            resolve_test_settings(
+                &path,
+                &json!({ "provider": "openai_chatgpt", "model": "", "api_url": "" })
+            )
+            .is_err(),
+            "an empty model name is still rejected for openai_chatgpt"
+        );
     }
 }

@@ -5,6 +5,7 @@
 
 pub mod anthropic;
 mod auth;
+pub mod chatgpt;
 pub mod http;
 pub mod openai;
 pub mod probe;
@@ -17,6 +18,9 @@ mod stream_error;
 
 pub use anthropic::client::AnthropicProvider;
 pub use anthropic::client::AnthropicProviderOpts;
+
+pub use chatgpt::client::ChatgptProvider;
+pub use chatgpt::client::ChatgptProviderOpts;
 
 pub use openai::client::OpenaiProvider;
 pub use openai::client::OpenaiProviderOpts;

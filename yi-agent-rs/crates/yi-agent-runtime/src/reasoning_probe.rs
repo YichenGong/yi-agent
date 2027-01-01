@@ -70,6 +70,8 @@ pub async fn probe_entry(
 ) -> ProbeOutcome {
     let channel = match provider {
         ModelProvider::Anthropic => ProbeChannel::Anthropic,
+        // ChatGPT 订阅只提供 Responses 通道，探测直接落在 responses 上。
+        ModelProvider::OpenaiChatgpt => ProbeChannel::Responses,
         ModelProvider::Openai => match api_style {
             Some("chat") => ProbeChannel::Chat,
             Some("responses") => ProbeChannel::Responses,

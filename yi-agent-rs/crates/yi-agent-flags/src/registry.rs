@@ -26,6 +26,9 @@ pub const PERSISTENT_MODE_FLAG: &str = "persistent_mode";
 /// app-server 意外关闭重启后自动续跑运行中会话的总开关。dev-only，默认关闭。
 pub const AUTO_RESUME_ON_RESTART_FLAG: &str = "auto_resume_on_restart";
 
+/// ChatGPT 订阅 OAuth 登录与推理的总开关。dev-only，默认关闭。
+pub const CHATGPT_SUBSCRIPTION_OAUTH_FLAG: &str = "chatgpt_subscription_oauth";
+
 pub const REGISTRY: &[FlagDef] = &[
     FlagDef {
         name: LEAD_AGENT_FLAG,
@@ -51,6 +54,13 @@ pub const REGISTRY: &[FlagDef] = &[
     FlagDef {
         name: AUTO_RESUME_ON_RESTART_FLAG,
         summary: "重启自动续跑：app-server 意外关闭并重启时，自动恢复并续跑关闭前仍在运行的普通、组长与看板会话（不含等待审批中的会话）",
+        owner: "yichen",
+        expires_on: "2027-06-30",
+        default: false,
+    },
+    FlagDef {
+        name: CHATGPT_SUBSCRIPTION_OAUTH_FLAG,
+        summary: "ChatGPT 订阅 OAuth：通过 Sign in with ChatGPT 登录并使用个人订阅模型",
         owner: "yichen",
         expires_on: "2027-06-30",
         default: false,
@@ -140,6 +150,10 @@ mod tests {
             ("remote_ssh", REMOTE_SSH_FLAG),
             ("persistent_mode", PERSISTENT_MODE_FLAG),
             ("auto_resume_on_restart", AUTO_RESUME_ON_RESTART_FLAG),
+            (
+                "chatgpt_subscription_oauth",
+                CHATGPT_SUBSCRIPTION_OAUTH_FLAG,
+            ),
         ];
         for (name, constant) in expected {
             let def = find(name).unwrap_or_else(|| panic!("`{name}` must be registered"));

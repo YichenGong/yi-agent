@@ -28,10 +28,25 @@ pub fn is_valid_api_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
 
+/// 该 provider 的凭证是否来自 OAuth 存储（而非 `api_key` 字段）。
+///
+/// ChatGPT 订阅条目的 `api_key` 本来就留空（凭证在 `<实例目录>/chatgpt-oauth.json`），
+/// 因此就绪判定与写入校验都不得把它当成「缺 api_key」——否则 CLI/TUI 会逼用户
+/// 去填一个它根本用不到的密钥。按键计费的 provider 一律不受此例外影响。
+fn uses_oauth_credentials(provider: &str) -> bool {
+    matches!(
+        crate::models::ModelProvider::parse(provider),
+        Some(crate::models::ModelProvider::OpenaiChatgpt)
+    )
+}
+
 /// 判定当前配置是否足以跑起一次对话。
 ///
 /// 唯一判据是清单的默认条目：能解析出条目、且 `api_key` 与 `model` 都非空 →
 /// `Ready`；否则 `Needed` 并逐个列出该条目缺哪几项。
+///
+/// `openai_chatgpt` 条目不要求 `api_key`（凭证来自 OAuth 存储，见
+/// [`uses_oauth_credentials`]）。
 ///
 /// `catalog: None` 表示调用方不读清单（CLI 的某些路径），等价于「空清单」。
 /// 原因列表与清单状态同源——过去 `.env` 兜底层会让「只缺 key」被报成「四项
@@ -47,7 +62,7 @@ pub fn assess(catalog: Option<&ModelCatalog>) -> Assessment {
             if entry.model.trim().is_empty() {
                 reasons.push(Missing::Model);
             }
-            if entry.api_key.trim().is_empty() {
+            if entry.api_key.trim().is_empty() && !uses_oauth_credentials(entry.provider.as_str()) {
                 reasons.push(Missing::ApiKey);
             }
             if !entry.api_url.trim().is_empty() && !is_valid_api_url(entry.api_url.trim()) {
@@ -85,7 +100,7 @@ pub fn assess_with_config(
         if cfg.model.trim().is_empty() {
             reasons.push(Missing::Model);
         }
-        if cfg.api_key.trim().is_empty() {
+        if cfg.api_key.trim().is_empty() && !uses_oauth_credentials(&cfg.provider) {
             reasons.push(Missing::ApiKey);
         }
         if !cfg.api_url.trim().is_empty() && !is_valid_api_url(cfg.api_url.trim()) {
@@ -121,6 +136,9 @@ impl ModelSettings {
         let default_url = match provider {
             Some(crate::models::ModelProvider::Openai) => "https://api.openai.com/v1",
             Some(crate::models::ModelProvider::Anthropic) => "https://api.anthropic.com",
+            Some(crate::models::ModelProvider::OpenaiChatgpt) => {
+                crate::models::OPENAI_CHATGPT_BASE_URL
+            }
             // provider 非法时留给 `validate_settings` 报错，这里不动。
             None => "",
         };
@@ -168,7 +186,7 @@ pub fn validate_settings(settings: &ModelSettings) -> Result<(), SettingsError> 
     if settings.model.trim().is_empty() {
         return Err(SettingsError::EmptyField("model"));
     }
-    if settings.api_key.trim().is_empty() {
+    if settings.api_key.trim().is_empty() && !uses_oauth_credentials(&settings.provider) {
         return Err(SettingsError::EmptyField("api_key"));
     }
     if !settings.api_url.trim().is_empty() && !is_valid_api_url(settings.api_url.trim()) {
@@ -357,10 +375,14 @@ mod tests {
     use crate::models::{ModelCatalog, ModelEntry, ModelProvider};
 
     fn catalog_with(api_key: &str, model: &str) -> ModelCatalog {
+        catalog_for_provider(ModelProvider::Openai, api_key, model)
+    }
+
+    fn catalog_for_provider(provider: ModelProvider, api_key: &str, model: &str) -> ModelCatalog {
         let mut catalog = ModelCatalog::default();
         catalog.models.push(ModelEntry {
             name: "entry".to_string(),
-            provider: ModelProvider::Openai,
+            provider,
             api_url: "https://api.openai.com/v1".to_string(),
             model: model.to_string(),
             api_key: api_key.to_string(),
@@ -391,6 +413,29 @@ mod tests {
             },
             "a catalog-only machine must report exactly what is missing, not all four"
         );
+    }
+
+    /// ChatGPT 订阅条目靠 OAuth 凭证，`api_key` 本来就是空的：不得因此报未就绪，
+    /// 否则 CLI/TUI 会逼用户去填一个它根本用不到的密钥。
+    #[test]
+    fn an_openai_chatgpt_entry_without_a_key_is_ready() {
+        let catalog = catalog_for_provider(ModelProvider::OpenaiChatgpt, "", "gpt-5.3-codex");
+        assert_eq!(assess(Some(&catalog)), Assessment::Ready);
+    }
+
+    /// 同一例外不能放宽到按键计费的 provider（回归）。
+    #[test]
+    fn a_keyed_entry_without_a_key_still_reports_the_missing_key() {
+        for provider in [ModelProvider::Anthropic, ModelProvider::Openai] {
+            let catalog = catalog_for_provider(provider, "", "m");
+            assert_eq!(
+                assess(Some(&catalog)),
+                Assessment::Needed {
+                    reasons: vec![Missing::ApiKey]
+                },
+                "{provider:?} must still require an api_key"
+            );
+        }
     }
 
     #[test]
@@ -627,5 +672,65 @@ mod tests {
                 reasons: vec![Missing::Provider, Missing::Model, Missing::ApiKey]
             }
         );
+    }
+
+    /// 整包注入的 `openai_chatgpt` 同样不需要 api_key（与 `assess` 同一条例外）。
+    #[test]
+    fn assess_with_config_accepts_an_injected_openai_chatgpt_without_a_key() {
+        let cfg = injected_cfg(
+            "openai_chatgpt",
+            crate::models::OPENAI_CHATGPT_BASE_URL,
+            "",
+            "gpt-5.3-codex",
+        );
+        assert_eq!(
+            assess_with_config(Some(&ModelCatalog::default()), Some(&cfg)),
+            Assessment::Ready
+        );
+    }
+
+    /// 回归：注入路径上按键计费的 provider 空 key 仍然报缺 ApiKey。
+    #[test]
+    fn assess_with_config_still_requires_a_key_for_injected_keyed_providers() {
+        for provider in ["anthropic", "openai"] {
+            let cfg = injected_cfg(provider, "http://127.0.0.1:8081/v1", "", "m");
+            assert_eq!(
+                assess_with_config(Some(&ModelCatalog::default()), Some(&cfg)),
+                Assessment::Needed {
+                    reasons: vec![Missing::ApiKey]
+                },
+                "{provider} must still require an api_key"
+            );
+        }
+    }
+
+    /// 向导写入前的校验同样给 `openai_chatgpt` 免掉 api_key 必填。
+    #[test]
+    fn validate_settings_accepts_an_openai_chatgpt_entry_without_a_key() {
+        let settings = ModelSettings {
+            provider: "openai_chatgpt".into(),
+            model: "gpt-5.3-codex".into(),
+            api_url: String::new(),
+            api_key: String::new(),
+        };
+        assert_eq!(validate_settings(&settings), Ok(()));
+    }
+
+    /// 回归：按键计费的 provider 空 key 仍被 `validate_settings` 拒绝。
+    #[test]
+    fn validate_settings_still_requires_a_key_for_keyed_providers() {
+        for provider in ["anthropic", "openai"] {
+            let settings = ModelSettings {
+                provider: provider.into(),
+                model: "m".into(),
+                api_url: String::new(),
+                api_key: String::new(),
+            };
+            assert_eq!(
+                validate_settings(&settings),
+                Err(SettingsError::EmptyField("api_key")),
+                "{provider} must still require an api_key"
+            );
+        }
     }
 }

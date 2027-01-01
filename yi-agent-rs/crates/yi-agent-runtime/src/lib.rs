@@ -2,6 +2,7 @@
 
 pub mod bootstrap;
 pub mod ces_demo_gate;
+pub mod chatgpt_oauth;
 pub mod config;
 pub mod live_settings;
 pub mod migrate;

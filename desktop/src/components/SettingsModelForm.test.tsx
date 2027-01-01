@@ -364,3 +364,114 @@ describe("SettingsModelForm", () => {
     );
   });
 });
+
+describe("SettingsModelForm ChatGPT subscription provider", () => {
+  const providerOptions = () =>
+    Array.from((screen.getByLabelText("API 格式") as HTMLSelectElement).options).map(
+      (o) => o.value,
+    );
+
+  function renderForm(
+    draft: ModelDraft,
+    extra: { chatgptOAuthEnabled?: boolean; advancedOpen?: boolean } = {},
+  ) {
+    return render(
+      <SettingsModelForm
+        draft={draft}
+        effortTiers={["low", "high"]}
+        advancedOpen={extra.advancedOpen ?? false}
+        busy={false}
+        testing={false}
+        disabled={false}
+        actionError={null}
+        testResult={null}
+        isMobile={false}
+        chatgptOAuthEnabled={extra.chatgptOAuthEnabled}
+        onPatch={vi.fn()}
+        onToggleAdvanced={vi.fn()}
+        onTest={vi.fn()}
+        onSave={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+  }
+
+  it("keeps openai_chatgpt out of the provider select unless the flag is enabled", () => {
+    renderForm(makeDraft({ original: null, name: "", provider: "anthropic" }));
+    expect(providerOptions()).toEqual(["anthropic", "openai"]);
+  });
+
+  it("offers openai_chatgpt when enabled and hides key, url and api channel for it", () => {
+    renderForm(makeDraft({ provider: "openai_chatgpt", api_url: "" }), {
+      chatgptOAuthEnabled: true,
+      advancedOpen: true,
+    });
+
+    expect(providerOptions()).toContain("openai_chatgpt");
+    expect(screen.queryByLabelText("API 密钥")).toBeNull();
+    expect(screen.queryByLabelText("API 地址")).toBeNull();
+    // 固定走 Responses：通道下拉连它的折叠开关一起不渲染。
+    expect(screen.queryByLabelText("API 通道")).toBeNull();
+    expect(screen.queryByRole("button", { name: /高级/ })).toBeNull();
+    // 自动鉴权提示顶替了被藏掉的连接控件。
+    expect(screen.getByText(/自动鉴权/)).toBeTruthy();
+    // 基础信息与推理/上下文配置照旧保留。
+    expect(screen.getByLabelText("名称")).toBeTruthy();
+    expect(screen.getByLabelText("模型标识")).toBeTruthy();
+    expect(screen.getByLabelText("推理档位")).toBeTruthy();
+    expect(screen.getByLabelText("最大上下文长度（tokens）")).toBeTruthy();
+  });
+
+  it("still shows openai_chatgpt when editing such an entry with the flag off", () => {
+    renderForm(
+      makeDraft({ provider: "openai_chatgpt", name: "chatgpt/gpt-5", model: "gpt-5" }),
+      { chatgptOAuthEnabled: false },
+    );
+
+    expect(providerOptions()).toContain("openai_chatgpt");
+    expect(screen.queryByLabelText("API 密钥")).toBeNull();
+  });
+
+  it("clears the api url, a typed api key and the api channel when switching to openai_chatgpt", () => {
+    const onPatch = vi.fn();
+    render(
+      <SettingsModelForm
+        draft={makeDraft({
+          original: null,
+          provider: "openai",
+          api_key: "sk-typed",
+          keyEdited: true,
+          api_style: "chat",
+        })}
+        effortTiers={["low", "high"]}
+        advancedOpen={false}
+        busy={false}
+        testing={false}
+        disabled={false}
+        actionError={null}
+        testResult={null}
+        isMobile={false}
+        chatgptOAuthEnabled
+        onPatch={onPatch}
+        onToggleAdvanced={vi.fn()}
+        onTest={vi.fn()}
+        onSave={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText("API 格式"), {
+      target: { value: "openai_chatgpt" },
+    });
+    // 旧 provider 的 base URL 也一并清掉：留着会被原样写盘，订阅条目就指向了别家地址。
+    expect(onPatch).toHaveBeenCalledWith({
+      provider: "openai_chatgpt",
+      api_url: "",
+      api_key: "",
+      keyEdited: false,
+      api_style: "",
+      // 复制源只对同 provider 有意义：留着保存时会带上 copy_key_from。
+      copiedFrom: null,
+    });
+  });
+});
