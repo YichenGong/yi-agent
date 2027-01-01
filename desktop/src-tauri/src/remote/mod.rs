@@ -7,6 +7,7 @@ pub mod arch;
 pub mod argv;
 pub mod cache;
 pub mod config;
+pub mod dev_build;
 pub mod fetch;
 pub mod install;
 pub mod probe;
