@@ -60,7 +60,9 @@ export interface RemoteServerDraft {
  * `state` 取自 status 事件的 `state`（小写：`disconnected`/`installing`/
  * `connecting`/`connected`）；`stage` 只在安装过程中有意义；`reason` 是给用户
  * 看的一句话（可能是 ssh 的 stderr 摘要）；`errorCode` 是**可判别**的机器码，
- * 界面据此给出针对性的补救入口（目前只有 `host_key_untrusted`）。
+ * 界面据此给出针对性的补救入口（`host_key_untrusted` / `remote_binary_missing`）；
+ * `runningVersion` 是宿主**实际拉起**的远端组件版本——它与配置里的目标版本
+ * 可以不同（改了配置但还没重连），所以两者分开显示。
  */
 export interface RemoteSlotState {
   status: string;
@@ -69,6 +71,13 @@ export interface RemoteSlotState {
   errorCode?: string | null;
   /** 安装期间的字节进度；非安装态或宿主没推进度时为 `null`。 */
   progress?: RemoteInstallProgress | null;
+  /** 宿主当前实际运行的远端组件版本；未连接或未知时为 `null`。 */
+  runningVersion?: string | null;
+}
+
+/** 归一化 IPC 里来的 `runningVersion`：非字符串或空白都当作「没有」。 */
+function parseRunningVersion(raw: unknown): string | null {
+  return typeof raw === "string" && raw.trim() !== "" ? raw.trim() : null;
 }
 
 /**
@@ -102,6 +111,7 @@ export type RemoteStatusListener = (
     reason?: unknown;
     errorCode?: unknown;
     progress?: unknown;
+    runningVersion?: unknown;
   }) => void,
 ) => Promise<() => void>;
 
@@ -114,6 +124,7 @@ export const defaultStatusListener: RemoteStatusListener = async (event, handler
       reason?: unknown;
       errorCode?: unknown;
       progress?: unknown;
+      runningVersion?: unknown;
     }>(event, (e) => handler(e.payload ?? {}));
     return off;
   } catch {
@@ -246,6 +257,10 @@ export function RemoteSettings({
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [servers, setServers] = useState<RemoteServerView[]>([]);
   const [slots, setSlots] = useState<Record<string, RemoteSlotState>>({});
+  // 本机桌面 App 强绑定的默认远端组件版本（`remote_list` 的 `defaultBinaryVersion`）：
+  // 服务器没显式配置 `binary_version` 时的目标版本。取不到就是未知，界面据此
+  // 退化成「不显示目标版本」，而不是瞎猜一个。
+  const [defaultBinaryVersion, setDefaultBinaryVersion] = useState<string | null>(null);
   const [draft, setDraft] = useState<RemoteServerDraft | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -257,10 +272,18 @@ export function RemoteSettings({
     const on = await invoke<boolean>("remote_enabled");
     setEnabled(on);
     if (!on) return;
-    const listed = await invoke<{ enabled: boolean; servers: RemoteServerView[] }>(
-      "remote_list",
-    );
+    const listed = await invoke<{
+      enabled: boolean;
+      defaultBinaryVersion?: string | null;
+      servers: RemoteServerView[];
+    }>("remote_list");
     setServers(listed.servers ?? []);
+    setDefaultBinaryVersion(
+      typeof listed.defaultBinaryVersion === "string" &&
+        listed.defaultBinaryVersion.trim() !== ""
+        ? listed.defaultBinaryVersion.trim()
+        : null,
+    );
     try {
       const state = await invoke<{
         slots: Record<
@@ -271,6 +294,7 @@ export function RemoteSettings({
             lastError?: string;
             errorCode?: string;
             progress?: unknown;
+            runningVersion?: unknown;
           }
         >;
       }>("remote_status");
@@ -284,6 +308,7 @@ export function RemoteSettings({
           reason: row.lastError ?? null,
           errorCode: row.errorCode ?? null,
           progress: parseProgress(row.progress),
+          runningVersion: parseRunningVersion(row.runningVersion),
         };
       }
       setSlots(next);
@@ -325,6 +350,7 @@ export function RemoteSettings({
               reason: typeof payload.reason === "string" ? payload.reason : null,
               errorCode: typeof payload.errorCode === "string" ? payload.errorCode : null,
               progress: parseProgress(payload.progress),
+              runningVersion: parseRunningVersion(payload.runningVersion),
             },
           }));
         });
@@ -413,6 +439,7 @@ export function RemoteSettings({
               key={server.id}
               server={server}
               slot={slots[server.id]}
+              defaultBinaryVersion={defaultBinaryVersion}
               busy={busy}
               fromPath={fromPaths[server.id] ?? null}
               onPickFrom={(path) => setFromPath(server.id, path)}
@@ -446,6 +473,18 @@ export function RemoteSettings({
               onDisconnect={() =>
                 act(t("settings.remoteServer.action.disconnect"), async () => {
                   await invoke("remote_disconnect", { serverId: server.id });
+                })
+              }
+              onReinstall={() =>
+                act(t("settings.remoteServer.action.reinstall"), async () => {
+                  // 强制重装：绕过「远端已有目标版本」的短路，从 sidecar / 缓存 /
+                  // release 重新装一遍。远端组件被环境污染或版本不符时，普通
+                  // 「连接」不会产生任何动作，用户会以为按钮坏了。
+                  await invoke("remote_connect", {
+                    serverId: server.id,
+                    fromPath: null,
+                    forceReinstall: true,
+                  });
                 })
               }
               onTrustAndRetry={() =>
@@ -490,6 +529,7 @@ export function RemoteSettings({
 function ServerRow({
   server,
   slot,
+  defaultBinaryVersion,
   busy,
   fromPath,
   onPickFrom,
@@ -497,6 +537,7 @@ function ServerRow({
   onRemove,
   onConnect,
   onDisconnect,
+  onReinstall,
   onTrustAndRetry,
   onAddFolder,
   onConfigureModels,
@@ -504,6 +545,8 @@ function ServerRow({
 }: {
   server: RemoteServerView;
   slot: RemoteSlotState | undefined;
+  /** 本机 App 强绑定的默认版本：服务器没配 `binary_version` 时的目标版本。 */
+  defaultBinaryVersion: string | null;
   busy: boolean;
   fromPath: string | null;
   onPickFrom: (path: string | null) => void;
@@ -511,6 +554,7 @@ function ServerRow({
   onRemove: () => void;
   onConnect: () => void;
   onDisconnect: () => void;
+  onReinstall: () => void;
   onTrustAndRetry: () => void;
   onAddFolder: () => void;
   onConfigureModels: () => void;
@@ -521,8 +565,34 @@ function ServerRow({
   const reason = slot?.reason ?? null;
   const stage = slot?.stage ?? null;
   const untrustedHostKey = slot?.errorCode === "host_key_untrusted";
+  const binaryMissing = slot?.errorCode === "remote_binary_missing";
+  const runningVersion = slot?.runningVersion ?? null;
   const target = server.port == null ? server.host : `${server.host}:${server.port}`;
+  // 「配置的目标版本」与「实际跑着的版本」是两件事：改了配置但还没重连时，
+  // 界面必须把差异说出来，否则用户会以为新版本已经生效。
+  const targetVersion = server.binary_version?.trim() || defaultBinaryVersion;
+  const versionSwitchPending =
+    status === "connected" &&
+    runningVersion !== null &&
+    targetVersion !== null &&
+    runningVersion !== targetVersion;
+  const pendingHint =
+    versionSwitchPending && runningVersion !== null && targetVersion !== null
+      ? t("settings.remoteServer.versionPendingHint", {
+          running: runningVersion,
+          target: targetVersion,
+        })
+      : null;
+  // 副标题：已连接时先说**实际运行**的版本；其余情况沿用配置里的版本（如果有）。
+  const versionSuffix =
+    status === "connected" && runningVersion !== null
+      ? t("settings.remoteServer.runningVersion", { version: runningVersion })
+      : server.binary_version
+        ? t("settings.remoteServer.version", { version: server.binary_version })
+        : "";
   const connectPrimary = status === "disconnected" || status === "error";
+  // 安装中或已有动作在跑时，重装按钮没有意义（会跟当前安装抢同一份远端文件）。
+  const reinstallDisabled = busy || status === "installing";
   return (
     <li className="p-4">
       <div className="flex items-center gap-2.5">
@@ -536,9 +606,7 @@ function ServerRow({
           </div>
           <p className="mt-0.5 truncate text-xs font-mono text-fg-subtle">
             {target}
-            {server.binary_version
-              ? t("settings.remoteServer.version", { version: server.binary_version })
-              : ""}
+            {versionSuffix}
           </p>
         </div>
       </div>
@@ -551,27 +619,44 @@ function ServerRow({
       ) : null}
 
       {/*
+       * 监督循环自愈（自动重装一次）也失败后宿主给出 `remote_binary_missing`：
+       * 此时普通「连接」仍然装不回来，必须给一次强制重装的入口。
+       */}
+      {binaryMissing ? (
+        <RowWarningBanner
+          message={t("settings.remoteServer.binaryMissingHint")}
+          actionLabel={t("settings.remoteServer.reinstallAndConnect")}
+          disabled={busy}
+          onAction={onReinstall}
+        />
+      ) : null}
+
+      {/*
+       * 配置的目标版本与实际运行的版本不一致：把话说明白并给一键切换。
+       * 只提示、不自动重连——用户可能正在这个槽位上跑长任务。
+       */}
+      {pendingHint !== null ? (
+        <RowWarningBanner
+          message={pendingHint}
+          actionLabel={t("settings.remoteServer.reconnectToSwitch")}
+          disabled={busy}
+          onAction={onConnect}
+        />
+      ) : null}
+
+      {/*
        * 主机指纹第一次见到时 ssh 会直接失败（`StrictHostKeyChecking=yes`）。
        * 这不是「连接坏了」，而是一次需要用户确认的信任决定：把指纹记进
        * known_hosts 之后同一台机器不会再问。所以这里不让他手敲
        * `ssh-keyscan`，而是给一个明确的「信任并重试」。
        */}
       {untrustedHostKey ? (
-        <SettingsBanner tone="warning" className="mt-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="min-w-0 flex-1">
-              {t("settings.remoteServer.trustHint")}
-            </p>
-            <button
-              type="button"
-              className={SETTINGS_BTN_SECONDARY}
-              disabled={busy}
-              onClick={onTrustAndRetry}
-            >
-              {t("settings.remoteServer.trustAndRetry")}
-            </button>
-          </div>
-        </SettingsBanner>
+        <RowWarningBanner
+          message={t("settings.remoteServer.trustHint")}
+          actionLabel={t("settings.remoteServer.trustAndRetry")}
+          disabled={busy}
+          onAction={onTrustAndRetry}
+        />
       ) : null}
 
       {/* 路径 3（spec §2.4.2）的入口。只在已经失败过时出现：能自动装成的
@@ -694,6 +779,14 @@ function ServerRow({
           <button
             type="button"
             className={SETTINGS_BTN_GHOST}
+            disabled={reinstallDisabled}
+            onClick={onReinstall}
+          >
+            {t("settings.remoteServer.reinstall")}
+          </button>
+          <button
+            type="button"
+            className={SETTINGS_BTN_GHOST}
             disabled={busy}
             onClick={onEdit}
           >
@@ -710,6 +803,40 @@ function ServerRow({
         </div>
       </div>
     </li>
+  );
+}
+
+/**
+ * 行内告警横幅：一句解释 + 一个明确动作。
+ *
+ * 「主机指纹未信任」「远端组件缺失」「版本待切换」共用同一套排版——横幅只该
+ * 有一种长相，否则三种提示会各歪各的。
+ */
+function RowWarningBanner({
+  message,
+  actionLabel,
+  disabled,
+  onAction,
+}: {
+  message: string;
+  actionLabel: string;
+  disabled: boolean;
+  onAction: () => void;
+}) {
+  return (
+    <SettingsBanner tone="warning" className="mt-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="min-w-0 flex-1">{message}</p>
+        <button
+          type="button"
+          className={SETTINGS_BTN_SECONDARY}
+          disabled={disabled}
+          onClick={onAction}
+        >
+          {actionLabel}
+        </button>
+      </div>
+    </SettingsBanner>
   );
 }
 
