@@ -315,7 +315,7 @@ function AddMcpHelp({ path }: { path: string }) {
         {t("settings.mcp.addIntroSuffix")}
       </p>
       {path !== "" && <p className="mt-1 break-all font-mono text-xs text-fg-subtle">{path}</p>}
-      <pre className="mt-3 overflow-x-auto rounded-lg border border-line bg-surface p-2 font-mono text-xs text-fg-muted">
+      <pre className="mt-3 overflow-x-auto rounded-lg bg-panel/55 p-3 font-mono text-xs text-fg-muted">
         {`{
   "mcpServers": {
     "fs": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path"] },
