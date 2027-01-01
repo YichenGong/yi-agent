@@ -1247,7 +1247,7 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
         use std::sync::Arc;
         use std::sync::Mutex as StdMutex;
         use std::sync::atomic::AtomicU64;
-        use tokio::sync::{Mutex, oneshot};
+        use tokio::sync::Mutex;
 
         let hub = Arc::new(crate::broadcast::Broadcaster::new());
         let client = crate::broadcast::ClientId::local();
@@ -1274,8 +1274,7 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
         let mut trace_watches: HashMap<String, TraceWatch> = HashMap::new();
         let mut children_watches: HashMap<String, ChildrenWatch> = HashMap::new();
         let mut process_watches: HashMap<String, ProcessWatch> = HashMap::new();
-        let pending: Arc<Mutex<HashMap<String, oneshot::Sender<Decision>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending: crate::server::PendingApprovals = Arc::new(Mutex::new(HashMap::new()));
         let perm_seq = Arc::new(AtomicU64::new(0));
         let (turn_tx, mut turn_rx) = mpsc::channel(1);
         let mut side_tasks = tokio::task::JoinSet::new();
@@ -1367,6 +1366,8 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
                 pending: &pending,
                 perm_seq: &perm_seq,
                 permission_timeout: PERMISSION_TIMEOUT,
+                approval_policy:
+                    crate::server::ApprovalDisconnectPolicy::AbortOnDisconnectWithTimeout,
                 turn_rx: &mut turn_rx,
                 turn_tx: &turn_tx,
                 build_agent: &build_agent,

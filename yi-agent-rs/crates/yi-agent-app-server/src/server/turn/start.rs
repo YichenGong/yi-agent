@@ -18,8 +18,7 @@ use crate::server::{
 };
 use crate::session::{InterjectionRequest, SessionCommand, ThreadSession, TurnPrompt};
 use crate::workspace_index::WorkspaceIndex;
-use tokio::sync::{Mutex, mpsc, oneshot};
-use yi_agent_core::permission::Decision;
+use tokio::sync::mpsc;
 use yi_agent_runtime::config::RuntimeConfig;
 use yi_agent_subagent::thread_root::ThreadRoot;
 
@@ -55,8 +54,9 @@ pub(crate) async fn start_thread_core(
     hub: &Arc<crate::broadcast::Broadcaster>,
     client: &crate::broadcast::ClientId,
     turn_tx: &mpsc::Sender<TurnEvent>,
-    pending: &Arc<Mutex<HashMap<String, oneshot::Sender<Decision>>>>,
+    pending: &crate::server::PendingApprovals,
     permission_timeout: Duration,
+    approval_policy: crate::server::ApprovalDisconnectPolicy,
     perm_seq: &Arc<AtomicU64>,
     theme: &crate::theme_tool::ThemeHandle,
     workspaces: &Arc<WorkspaceIndex>,
@@ -412,6 +412,7 @@ pub(crate) async fn start_thread_core(
             client: driver_client,
             pending: Arc::clone(pending),
             permission_timeout,
+            approval_policy,
             perm_seq: Arc::clone(perm_seq),
             catalog,
             store: Arc::clone(&thread_store),

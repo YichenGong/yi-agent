@@ -368,6 +368,7 @@ where
                 client: driver_client,
                 pending: Arc::clone(self.pending),
                 permission_timeout: self.permission_timeout,
+                approval_policy: self.approval_policy,
                 perm_seq: Arc::clone(self.perm_seq),
                 catalog,
                 store: Arc::clone(&store),

@@ -3432,6 +3432,7 @@ where
             client,
             pending: Arc::new(Mutex::new(HashMap::new())),
             permission_timeout: Duration::from_secs(60),
+            approval_policy: crate::server::ApprovalDisconnectPolicy::AbortOnDisconnectWithTimeout,
             perm_seq: Arc::new(AtomicU64::new(1)),
             catalog: None,
             store,

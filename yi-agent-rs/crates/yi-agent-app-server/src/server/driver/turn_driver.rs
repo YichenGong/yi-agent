@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use yi_agent_core::permission::Decision;
 
 // 这些项仍由 `server.rs`（或其子模块经其 re-export）提供。
@@ -23,6 +23,43 @@ use crate::server::{
     finished_event, generate_title_for_first_input, persist_and_finish_turn, saturate_u32,
     update_status, write_notification, write_notification_await,
 };
+
+/// 客户端断连时对「正在等待审批」的回合怎么办（传输级配置，随 `serve()` 传入）。
+///
+/// - [`Self::AbortOnDisconnectWithTimeout`]：既有语义（`stdio` / `ws`）。发起回合
+///   的客户端断开即把本轮判为 `Interrupted`，且等待决定有 `PERMISSION_TIMEOUT`
+///   上限，超时按 `Deny` 处理。任何既有单测都落在这一支上。
+/// - [`Self::PersistUntilResolved`]：远端常驻 UDS 进程。0 客户端时不中断、不设
+///   超时——审批停在 `AwaitingApproval` 等有人连上来作答（见 spec §4.1）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ApprovalDisconnectPolicy {
+    /// 发起客户端断开即中止本轮，并保留 5 分钟自动拒绝。
+    #[default]
+    AbortOnDisconnectWithTimeout,
+    /// 不因断连中止、不自动超时，直到有客户端作答或本轮被显式中断。
+    // 生产代码里目前只有 `AbortOnDisconnectWithTimeout` 被构造：常驻 UDS 入口
+    // （`src/unix.rs` 的 `serve_unix`）是下一项任务，落地后本属性即可摘掉。
+    // 单测（`server/tests/turn.rs` 的 `persist_policy_*`）已经在构造它。
+    #[allow(dead_code)]
+    PersistUntilResolved,
+}
+
+/// 一条未决的审批请求：回传决定的 oneshot 端，以及重放它所需的两份材料。
+///
+/// `thread_id` 是重放过滤键（`thread/subscribe` 只重放订阅集合内的会话）；
+/// `frame` 是当初广播出去的 `item/toolCall/requestApproval` 反向请求原文，
+/// 重连的客户端要看到的是**同一帧**（同一个 `perm-<seq>` id、同一份工具入参），
+/// 否则它答回的 id 在 `pending` 里查不到。
+pub(crate) struct PendingApproval {
+    pub(crate) tx: oneshot::Sender<Decision>,
+    pub(crate) thread_id: String,
+    pub(crate) frame: serde_json::Value,
+}
+
+/// 进程级未决审批登记表：key 为 `perm-<seq>`，value 见 [`PendingApproval`]。
+///
+/// 与 `serve()` 同生命周期，跨 thread 共享（审批 id 必须跨 thread 全局唯一）。
+pub(crate) type PendingApprovals = Arc<tokio::sync::Mutex<HashMap<String, PendingApproval>>>;
 
 /// 单个 thread driver 的会话上下文：把原 25 个位置参数按「通道 / 协作服务 /
 /// 可变运行态」三层收敛成一个具名结构体。
@@ -59,8 +96,11 @@ pub(crate) struct DriverServices {
     /// 所有客户端(决策 5:谁先答谁生效),故这里不再需要它来寻址;保留它是为了
     /// 复刻「发起方断开即收尾本轮」的原判据(见下方 `is_connected` 守卫)。
     pub(crate) client: crate::broadcast::ClientId,
-    pub(crate) pending: Arc<Mutex<HashMap<String, oneshot::Sender<Decision>>>>,
+    pub(crate) pending: PendingApprovals,
     pub(crate) permission_timeout: Duration,
+    /// 断连与超时语义（见 [`ApprovalDisconnectPolicy`]）。`serve()` 传入，
+    /// 逐级透传到 driver；常驻 UDS 模式为 [`ApprovalDisconnectPolicy::PersistUntilResolved`]。
+    pub(crate) approval_policy: ApprovalDisconnectPolicy,
     pub(crate) perm_seq: Arc<AtomicU64>,
     pub(crate) catalog: Option<yi_agent_runtime::bootstrap::SkillsCatalogHandle>,
     pub(crate) store: Arc<crate::thread_store::ThreadStore>,
@@ -977,6 +1017,7 @@ impl ThreadDriver {
             client,
             pending,
             permission_timeout,
+            approval_policy,
             perm_seq,
             store,
             status,
@@ -1112,7 +1153,6 @@ impl ThreadDriver {
                         }) => {
                             let perm_id = format!("perm-{}", perm_seq.fetch_add(1, Ordering::SeqCst));
                             let (dtx, mut drx) = oneshot::channel::<Decision>();
-                            pending.lock().await.insert(perm_id.clone(), dtx);
 
                             let reverse = ReverseRequest {
                                 jsonrpc: JSONRPC_VERSION,
@@ -1132,7 +1172,6 @@ impl ThreadDriver {
                                 Ok(frame) => frame,
                                 Err(e) => {
                                     tracing::error!("failed to serialize reverse request: {e}");
-                                    pending.lock().await.remove(&perm_id);
                                     // 序列化失败即放弃本轮:无回复可回填。
                                     let _ = turn_tx.send(finished_event(thread_id, turn_id)).await;
                                     // 本轮就此结束：turn-start 写的 checkpoint 必须清掉，
@@ -1172,8 +1211,28 @@ impl ThreadDriver {
                             //
                             // 只推给"订阅了该 thread"的客户端 + 全收的客户端（桌面）：
                             // 没打开这个会话的手机不该被它的审批打断。
+                            //
+                            // 先登记、后广播：应答可能紧随其后（重连客户端看到重放
+                            // 就立刻作答），`pending` 里还没有这一条时，应答会被
+                            // `route_client_response` 当成过期回复丢掉。`thread_id`
+                            // 与原始 `frame` 一并存下，供重连重放（spec §4.2.2）。
+                            pending.lock().await.insert(
+                                perm_id.clone(),
+                                PendingApproval {
+                                    tx: dtx,
+                                    thread_id: thread_id.clone(),
+                                    frame: frame.clone(),
+                                },
+                            );
                             let _ = hub.broadcast_await(Some(thread_id), frame).await;
-                            if !hub.is_connected(client) {
+                            // 「发起客户端断开即中止」只属于既有传输（stdio / ws）。
+                            // 常驻 UDS 模式（`PersistUntilResolved`）刻意跳过这一支：
+                            // 0 客户端时回合必须停在 `AwaitingApproval` 等重连
+                            // （spec §4.1），由重放 + 用户作答继续。
+                            if *approval_policy
+                                == ApprovalDisconnectPolicy::AbortOnDisconnectWithTimeout
+                                && !hub.is_connected(client)
+                            {
                                 // 发起客户端已断开:与旧语义一致(写失败即收尾)。
                                 pending.lock().await.remove(&perm_id);
                                 // 断连不等于本轮可以静默消失：仍在线的其它订阅者
@@ -1249,12 +1308,20 @@ impl ThreadDriver {
 
                             // 等客户端决定;超时或中断按 Deny 处理。只接受针对当前 turn 的中断,
                             // 其它 turn 的残留信号忽略后继续等待(deadline 不重置)。
+                            //
+                            // 常驻 UDS 模式（`PersistUntilResolved`）不设超时：5 分钟
+                            // 自动拒绝会把「用户关掉桌面、几小时后回来」的回合误杀
+                            // （spec §4.1）。该策略下超时分支被 select! 守卫关闭（等价
+                            // 于把它换成 `std::future::pending()`），只响应 `drx` 与
+                            // `interrupt_rx`；服务端关停由 driver 的取消路径收尾。
                             let timeout = tokio::time::sleep(*permission_timeout);
                             tokio::pin!(timeout);
                             let decision = loop {
                                 tokio::select! {
                                     d = &mut drx => break d.unwrap_or(Decision::Deny),
-                                    _ = &mut timeout => {
+                                    _ = &mut timeout,
+                                        if *approval_policy
+                                            == ApprovalDisconnectPolicy::AbortOnDisconnectWithTimeout => {
                                         pending.lock().await.remove(&perm_id);
                                         break Decision::Deny;
                                     }

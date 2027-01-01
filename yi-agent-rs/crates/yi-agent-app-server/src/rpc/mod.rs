@@ -41,9 +41,7 @@ use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot};
-
-use yi_agent_core::permission::Decision;
+use tokio::sync::mpsc;
 use yi_agent_runtime::config::RuntimeConfig;
 
 use crate::broadcast::{Broadcaster, ClientId};
@@ -385,13 +383,17 @@ pub(crate) struct AppState<'a> {
     pub(crate) children_watches: &'a mut HashMap<String, crate::server::ChildrenWatch>,
     /// 反向权限请求的等待登记表。`thread/start`/`thread/resume` 交给
     /// `start_thread_core`/`run_thread_driver`。搬移前臂里的 `pending`。
-    pub(crate) pending: &'a Arc<tokio::sync::Mutex<HashMap<String, oneshot::Sender<Decision>>>>,
+    pub(crate) pending: &'a crate::server::PendingApprovals,
     /// 审批 id 的全局序号(跨 thread 唯一)。与 [`AppState::pending`] 同路交出去。
     /// 搬移前臂里的 `perm_seq`。
     pub(crate) perm_seq: &'a Arc<std::sync::atomic::AtomicU64>,
     /// 权限审批默认超时。与 [`AppState::pending`] 同路交出去。搬移前臂里的
     /// `permission_timeout`;按值拷贝(`Duration` 是 `Copy`)。
     pub(crate) permission_timeout: Duration,
+    /// 审批断连 / 超时语义，与 [`AppState::pending`] 同路交出去（见
+    /// [`crate::server::ApprovalDisconnectPolicy`]）。由 `serve()` 的
+    /// `approval_policy` 参数给出。
+    pub(crate) approval_policy: crate::server::ApprovalDisconnectPolicy,
     /// 主循环的 turn 完成事件接收端。`thread/resume` 与 `thread/delete` 经
     /// `interrupt_and_wait_for_persist` 用它等待 driver 落盘。搬移前臂里的
     /// `turn_rx`,按 `&mut` 借用。

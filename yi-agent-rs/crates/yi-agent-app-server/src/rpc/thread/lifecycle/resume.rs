@@ -508,6 +508,7 @@ pub(crate) async fn handle(
                     client: driver_client,
                     pending: Arc::clone(state.pending),
                     permission_timeout: state.permission_timeout,
+                    approval_policy: state.approval_policy,
                     perm_seq: Arc::clone(state.perm_seq),
                     catalog,
                     store: Arc::clone(&thread_store),

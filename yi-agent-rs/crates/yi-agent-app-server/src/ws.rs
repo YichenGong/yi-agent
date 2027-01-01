@@ -272,6 +272,7 @@ async fn serve_ws_core(
             serve_hub,
             serve_cfg,
             PERMISSION_TIMEOUT,
+            crate::server::ApprovalDisconnectPolicy::AbortOnDisconnectWithTimeout,
             workspaces,
             serve_pairing,
             attachments,

@@ -11,8 +11,7 @@ use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::sync::{Mutex, mpsc, oneshot};
-use yi_agent_core::permission::Decision;
+use tokio::sync::mpsc;
 use yi_agent_runtime::config::RuntimeConfig;
 use yi_agent_subagent::thread_root::ThreadRoot;
 
@@ -469,8 +468,9 @@ pub(crate) async fn driver_tick<F>(
     cfg: &RuntimeConfig,
     hub: &Arc<crate::broadcast::Broadcaster>,
     turn_tx: &mpsc::Sender<TurnEvent>,
-    pending: &Arc<Mutex<HashMap<String, oneshot::Sender<Decision>>>>,
+    pending: &crate::server::PendingApprovals,
     permission_timeout: Duration,
+    approval_policy: crate::server::ApprovalDisconnectPolicy,
     perm_seq: &Arc<AtomicU64>,
     theme: &crate::theme_tool::ThemeHandle,
     workspaces: &Arc<WorkspaceIndex>,
@@ -536,6 +536,7 @@ pub(crate) async fn driver_tick<F>(
         turn_tx,
         pending,
         permission_timeout,
+        approval_policy,
         perm_seq,
         theme,
         workspaces,
@@ -581,8 +582,9 @@ pub(crate) async fn driver_tick_for_projects<F>(
     cfg: &RuntimeConfig,
     hub: &Arc<crate::broadcast::Broadcaster>,
     turn_tx: &mpsc::Sender<TurnEvent>,
-    pending: &Arc<Mutex<HashMap<String, oneshot::Sender<Decision>>>>,
+    pending: &crate::server::PendingApprovals,
     permission_timeout: Duration,
+    approval_policy: crate::server::ApprovalDisconnectPolicy,
     perm_seq: &Arc<AtomicU64>,
     theme: &crate::theme_tool::ThemeHandle,
     workspaces: &Arc<WorkspaceIndex>,
@@ -641,6 +643,7 @@ pub(crate) async fn driver_tick_for_projects<F>(
         turn_tx,
         pending,
         permission_timeout,
+        approval_policy,
         perm_seq,
         theme,
         workspaces,
@@ -684,8 +687,9 @@ pub(crate) async fn apply_driver_poll_results<F>(
     cfg: &RuntimeConfig,
     hub: &Arc<crate::broadcast::Broadcaster>,
     turn_tx: &mpsc::Sender<TurnEvent>,
-    pending: &Arc<Mutex<HashMap<String, oneshot::Sender<Decision>>>>,
+    pending: &crate::server::PendingApprovals,
     permission_timeout: Duration,
+    approval_policy: crate::server::ApprovalDisconnectPolicy,
     perm_seq: &Arc<AtomicU64>,
     theme: &crate::theme_tool::ThemeHandle,
     workspaces: &Arc<WorkspaceIndex>,
@@ -751,6 +755,7 @@ pub(crate) async fn apply_driver_poll_results<F>(
             turn_tx,
             pending,
             permission_timeout,
+            approval_policy,
             perm_seq,
             theme,
             workspaces,

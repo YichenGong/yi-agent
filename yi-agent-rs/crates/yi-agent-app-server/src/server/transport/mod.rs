@@ -23,7 +23,6 @@ use crate::session_driver::DriverState;
 use serde_json::json;
 // `power_clock.now()` 是 `Clock` trait 的方法，trait 必须在作用域里。
 use crate::workspace_index::WorkspaceIndex;
-use yi_agent_core::permission::Decision;
 use yi_agent_power::clock::Clock as _;
 use yi_agent_runtime::config::RuntimeConfig;
 use yi_agent_subagent::thread_root::ThreadRoot;
@@ -34,11 +33,12 @@ use crate::server::driver::tick::{
     prepare_driver_poll, try_begin_driver_tick,
 };
 use crate::server::{
-    BuiltAgent, ChildrenWatch, ClientInitialized, ClientScopes, DRIVER_TICK, EVICT_IDLE_AFTER,
-    LeadActionCtx, POWER_TICK, PeerActionCtx, ProcessWatch, RuntimeAttachments, ServeLauncher,
-    SyncAction, TraceWatch, TurnEvent, attached_runtimes, decision_label, err_response,
-    evict_idle_runtimes, ok_response, parse_resume_hints, plan_sync_lazy, resolve_lead_target,
-    route_client_response, store_lookup, write_notification, write_response,
+    ApprovalDisconnectPolicy, BuiltAgent, ChildrenWatch, ClientInitialized, ClientScopes,
+    DRIVER_TICK, EVICT_IDLE_AFTER, LeadActionCtx, POWER_TICK, PeerActionCtx, PendingApprovals,
+    ProcessWatch, RuntimeAttachments, ServeLauncher, SyncAction, TraceWatch, TurnEvent,
+    attached_runtimes, decision_label, err_response, evict_idle_runtimes, ok_response,
+    parse_resume_hints, plan_sync_lazy, resolve_lead_target, route_client_response, store_lookup,
+    write_notification, write_response,
 };
 use crate::thread_store::ThreadMeta;
 pub(crate) mod scoped;
@@ -137,6 +137,10 @@ pub(crate) async fn serve<F>(
     hub: Arc<crate::broadcast::Broadcaster>,
     cfg: RuntimeConfig,
     permission_timeout: Duration,
+    // 客户端断连 / 审批超时语义（见 `ApprovalDisconnectPolicy`）。`stdio` 与
+    // `ws` 传 `AbortOnDisconnectWithTimeout`（既有行为），远端常驻 UDS 传
+    // `PersistUntilResolved`。
+    approval_policy: ApprovalDisconnectPolicy,
     workspaces: Arc<WorkspaceIndex>,
     pairing: Arc<PairingState>,
     attachments: RuntimeAttachments,
@@ -326,9 +330,9 @@ where
     let (turn_tx, mut turn_rx) = mpsc::channel::<TurnEvent>(64);
 
     // 反向权限请求的等待登记表:key 为 `perm-<seq>`,value 为向 driver
-    // 回传决定的 oneshot 端。主循环在读到客户端响应时据此路由。
-    let pending: Arc<Mutex<HashMap<String, oneshot::Sender<Decision>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    // 回传决定的 oneshot 端 + 重放所需的会话与原始帧。主循环在读到客户端响应
+    // 时据此路由,重连的客户端在 `initialize` / `thread/subscribe` 后据此重放。
+    let pending: PendingApprovals = Arc::new(Mutex::new(HashMap::new()));
     // 审批 id 必须跨 thread 全局唯一:每个 thread 的 PermissionChecker 都从
     // request_id=1 开始,若用 request_id 直接做 key 会跨 thread 碰撞。
     let perm_seq = Arc::new(AtomicU64::new(1));
@@ -592,6 +596,7 @@ where
             turn_tx: &turn_tx,
             pending: &pending,
             permission_timeout,
+            approval_policy,
             perm_seq: &perm_seq,
             theme: &theme_handle,
             workspaces: &workspaces,
@@ -880,6 +885,7 @@ where
                             pending: &pending,
                             perm_seq: &perm_seq,
                             permission_timeout,
+                            approval_policy,
                             turn_rx: &mut turn_rx,
                             turn_tx: &turn_tx,
                             build_agent: &build_agent,
@@ -983,6 +989,7 @@ where
                                         turn_tx: &turn_tx,
                                         pending: &pending,
                                         permission_timeout,
+                                        approval_policy,
                                         perm_seq: &perm_seq,
                                         theme: &theme_handle,
                                         workspaces: &workspaces,
@@ -1238,6 +1245,17 @@ where
                                 crate::broadcast::OutboundCompression::Gzip,
                             );
                         }
+                        // 重连恢复（spec §4.2.2）：把仍然悬着的审批请求重放给这条
+                        // 刚握手的连接。常驻 UDS 模式下 0 客户端期间的审批不中断、
+                        // 不超时，用户重连后必须重新看到弹窗并作答，否则回合永久
+                        // 停在 `AwaitingApproval`。
+                        //
+                        // 只给 `Feed::All`（桌面 / UDS 默认全收）：已收窄订阅的
+                        // 客户端要等 `thread/subscribe` 命中对应会话才拿得到
+                        // （见 rpc/thread/content 的 subscribe 臂）。
+                        if hub.feed_is_all(&client) {
+                            hub.replay_pending_approvals(&client, &pending, None).await;
+                        }
                     }
                     // 前台切回的**轻量探活**：零磁盘 IO、零锁竞争、不碰
                     // `threads` / `workspaces`。手机端每次从后台切回都先发它，
@@ -1298,6 +1316,7 @@ where
                             turn_tx: &turn_tx,
                             pending: &pending,
                             permission_timeout,
+                            approval_policy,
                             perm_seq: &perm_seq,
                             theme: &theme,
                             workspaces: &workspaces,
@@ -1371,6 +1390,7 @@ where
                     turn_tx: &turn_tx,
                     pending: &pending,
                     permission_timeout,
+                    approval_policy,
                     perm_seq: &perm_seq,
                     theme: &theme_handle,
                     workspaces: &workspaces,
@@ -1482,6 +1502,7 @@ where
                     &turn_tx,
                     &pending,
                     permission_timeout,
+                    approval_policy,
                     &perm_seq,
                     &theme,
                     &workspaces,
@@ -1527,6 +1548,7 @@ where
                     turn_tx: &turn_tx,
                     pending: &pending,
                     permission_timeout,
+                    approval_policy,
                     perm_seq: &perm_seq,
                     theme: &theme_handle,
                     workspaces: &workspaces,
@@ -1591,6 +1613,7 @@ where
                     turn_tx: &turn_tx,
                     pending: &pending,
                     permission_timeout,
+                    approval_policy,
                     perm_seq: &perm_seq,
                     theme: &theme_handle,
                     lead_inbox: &lead_inbox,
@@ -1678,6 +1701,7 @@ where
                     turn_tx: &turn_tx,
                     pending: &pending,
                     permission_timeout,
+                    approval_policy,
                     perm_seq: &perm_seq,
                     theme: &theme,
                     workspaces: &workspaces,

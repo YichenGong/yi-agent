@@ -1855,7 +1855,7 @@ async fn busy_thread_lock_beyond_boot_backoff_retries_in_main_loop_and_resumes()
 async fn persistently_busy_thread_lock_does_not_delete_ledger_entry() {
     use std::collections::HashMap;
     use std::sync::atomic::AtomicU64;
-    use tokio::sync::{Mutex, mpsc, oneshot};
+    use tokio::sync::{Mutex, mpsc};
 
     const TID: &str = "thread-busy-forever";
 
@@ -1901,8 +1901,7 @@ async fn persistently_busy_thread_lock_does_not_delete_ledger_entry() {
     let cfg = auto_resume_cfg(&workdir);
     let hub = Arc::new(crate::broadcast::Broadcaster::new());
     let (turn_tx, _turn_rx) = mpsc::channel::<crate::server::TurnEvent>(8);
-    let pending: Arc<Mutex<HashMap<String, oneshot::Sender<yi_agent_core::permission::Decision>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let pending: crate::server::PendingApprovals = Arc::new(Mutex::new(HashMap::new()));
     let perm_seq = Arc::new(AtomicU64::new(0));
     let theme = crate::theme_tool::ThemeHandle::new(workdir.clone());
     let workspaces = Arc::new(crate::workspace_index::WorkspaceIndex::new(
@@ -1931,6 +1930,7 @@ async fn persistently_busy_thread_lock_does_not_delete_ledger_entry() {
         turn_tx: &turn_tx,
         pending: &pending,
         permission_timeout: Duration::from_secs(30),
+        approval_policy: crate::server::ApprovalDisconnectPolicy::AbortOnDisconnectWithTimeout,
         perm_seq: &perm_seq,
         theme: &theme,
         workspaces: &workspaces,
