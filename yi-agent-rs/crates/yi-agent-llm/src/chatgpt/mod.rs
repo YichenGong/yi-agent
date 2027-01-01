@@ -5,10 +5,12 @@
 //! 消费它们。
 
 pub mod oauth_http;
+pub mod request;
 pub mod token;
 
 pub use oauth_http::{
     ChatgptModelDescriptor, OAuthRefreshError, OAuthTokenResponse, exchange_authorization_code,
     fallback_chatgpt_models, fetch_chatgpt_models, refresh_oauth_token,
 };
+pub use request::{ChatgptResponsesRequest, chatgpt_responses_request_from, normalize_call_id};
 pub use token::{ChatgptAccessToken, TokenProvider};
