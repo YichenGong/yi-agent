@@ -84,15 +84,6 @@ pub struct RemoteServer {
     pub workspaces: Vec<String>,
 }
 
-/// 未配置或空白时对齐本机版本。
-pub fn resolve_binary_version(configured: Option<&str>) -> String {
-    configured
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| DEFAULT_BINARY_VERSION.to_string())
-}
-
 /// 远端二进制的通道与版本描述：严格区分 `release` 与 `dev`，防止 dev 桌面端
 /// 静默回退去下载不兼容的 GitHub Release。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +120,8 @@ impl RemoteChannel {
         }
     }
 
+    /// plan 要求的通道判据；仅在测试与文档里被消费。
+    #[allow(dead_code)]
     pub fn is_dev(&self) -> bool {
         matches!(self, RemoteChannel::Dev { .. })
     }
@@ -327,19 +320,6 @@ mod tests {
         let id = generate_server_id(&seed, &[]);
         assert!(id.len() <= 28, "{id}");
         assert!(validate_profile_id(&id).is_ok(), "{id}");
-    }
-
-    #[test]
-    fn resolve_binary_version_defaults_when_blank() {
-        assert_eq!(
-            resolve_binary_version(None),
-            DEFAULT_BINARY_VERSION.to_string()
-        );
-        assert_eq!(
-            resolve_binary_version(Some("  ")),
-            DEFAULT_BINARY_VERSION.to_string()
-        );
-        assert_eq!(resolve_binary_version(Some("0.2.0")), "0.2.0".to_string());
     }
 
     #[test]

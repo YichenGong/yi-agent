@@ -489,6 +489,10 @@ fn preflight_check(
     if let Some(rustup) = find_in_path("rustup", path_env) {
         let installed = Command::new(rustup)
             .args(["target", "list", "--installed"])
+            // 必须和真正的 cargo 构建跑在同一目录：`yi-agent-rs/rust-toolchain.toml`
+            // 把工具链钉在 `stable`，而在别处查询会命中开发者的 default 工具链，
+            // 于是装在 `stable` 里的 target 被误报缺失（提示又会装到错的工具链）。
+            .current_dir(repo_root.join("yi-agent-rs"))
             .env("PATH", path_env)
             .output()
             .ok()
@@ -565,6 +569,10 @@ fn run_cargo_build(
         ])
         .env("PATH", path_env)
         .env("CARGO_TERM_PROGRESS_WHEN", "never")
+        // 子进程必须自己推 dev 版本：`crates/yi-agent/build.rs` 读到非 `release` 的
+        // `YI_AGENT_BUILD_KIND` 会直接 panic，而 dev 桌面端（`scripts/rebuild.sh`）
+        // 的环境里这个变量就是 `dev`。
+        .env_remove("YI_AGENT_BUILD_KIND")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -577,7 +585,20 @@ fn run_cargo_build(
 
     let (tx, rx) = mpsc::channel::<String>();
     let reader = std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+        // 按字节读行再 `from_utf8_lossy`：`BufRead::lines()` 遇到第一行非法 UTF-8
+        // 就停止（`Result::ok` 把 `Err` 变 `None`），会截断 stderr 尾巴并提前关掉
+        // 管道。cargo 报错里混进非 UTF-8 字节（源码注释、路径）并不罕见。
+        let mut reader = BufReader::new(stderr);
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+            let raw = String::from_utf8_lossy(&buf);
+            let line = raw.trim_end_matches(['\r', '\n']).to_string();
             if tx.send(line).is_err() {
                 break;
             }

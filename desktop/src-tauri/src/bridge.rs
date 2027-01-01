@@ -2081,6 +2081,29 @@ fn self_heal_error_code(err: &EnsureInstallError) -> String {
     install_error_code(err).unwrap_or_else(|| "remote_binary_missing".to_string())
 }
 
+/// dev 通道装完之后复验远端 `--version`：整个通道都建立在 `--version` 精确相等上，
+/// 而 `install_for_server` 成功只说明产物传上去并跑通了安装脚本，不保证它报的是
+/// `expected_version`。不复验的话，陈旧的 sidecar（别的 commit 编的）、指错文件的
+/// `--from`、workspace 与桌面端版本漂移、HEAD 恰好落在 release tag 上
+/// （`crates/yi-agent/build.rs:72-76` 此时报裸 `0.1.31`，桌面端期待
+/// `0.1.31-dev+<sha>`）都会退化成「每次重连重传一遍」的死循环，而不是
+/// `remote_dev_binary_unavailable` 的整改横幅。
+fn verify_dev_install_probe_output(
+    output: &str,
+    expected_version: &str,
+) -> Result<(), EnsureInstallError> {
+    let probe = crate::remote::probe::parse_probe(output, expected_version)
+        .map_err(EnsureInstallError::Other)?;
+    if probe.version_installed {
+        return Ok(());
+    }
+    Err(EnsureInstallError::DevUnavailable(format!(
+        "remote yi-agent reports {} after install, expected {}",
+        probe.reported_version.as_deref().unwrap_or("<unknown>"),
+        expected_version
+    )))
+}
+
 /// dev 通道专用的「绝不允许下载」fetcher。
 ///
 /// 把「dev 桌面端永不下载 GitHub Release」做成结构性保证：任何一条误走下载的
@@ -2201,6 +2224,12 @@ fn ensure_installed_dev(
         Some(progress),
     )
     .map_err(EnsureInstallError::Other)?;
+
+    // 上传成功不等于装对了：必须再探一次远端真实的 `--version`，否则错配的产物
+    // 会变成每次重连都重传一遍，用户永远看不到整改横幅。
+    let output = run_probe_command(server, spec.dir_key, mux.as_deref())
+        .map_err(EnsureInstallError::Other)?;
+    verify_dev_install_probe_output(&output, expected_version)?;
     Ok(Some(target.to_string()))
 }
 
@@ -4880,6 +4909,92 @@ mod tests {
         assert_eq!(
             install_error_code(&EnsureInstallError::Other("network timeout".to_string())),
             None
+        );
+    }
+
+    /// dev 通道装完后的复验：远端 `--version` 必须与期望精确相等。不等时必须
+    /// 变成 `remote_dev_binary_unavailable`（用户看得到整改横幅），而不是被当成
+    /// 成功——那会让下一次重连再上传一遍，陷入死循环。
+    #[test]
+    fn verify_dev_install_probe_output_accepts_exact_and_rejects_skewed_versions() {
+        let expected = "0.1.31-dev+abc1234";
+        let matching = format!(
+            "YI_UNAME=Linux x86_64\nYI_BIN_VERSION=yi-agent {expected}\nYI_TOOLS=zstd\nYI_PREV_VER=\n"
+        );
+        assert_eq!(verify_dev_install_probe_output(&matching, expected), Ok(()));
+
+        for reported in ["0.1.31-dev+def5678", "0.1.31"] {
+            let output = format!(
+                "YI_UNAME=Linux x86_64\nYI_BIN_VERSION=yi-agent {reported}\nYI_TOOLS=zstd\nYI_PREV_VER=\n"
+            );
+            let err = verify_dev_install_probe_output(&output, expected).unwrap_err();
+            assert!(
+                matches!(err, EnsureInstallError::DevUnavailable(_)),
+                "{err:?}"
+            );
+            assert_eq!(
+                install_error_code(&err),
+                Some("remote_dev_binary_unavailable".to_string())
+            );
+            let message = err.message().to_string();
+            assert!(message.contains(reported), "{message}");
+            assert!(message.contains(expected), "{message}");
+        }
+    }
+
+    /// 探针输出里没有版本（空标记或根本没有标记）：绝不能当成功放过去。
+    #[test]
+    fn verify_dev_install_probe_output_rejects_missing_version() {
+        let expected = "0.1.31-dev+abc1234";
+        let empty = "YI_UNAME=Linux x86_64\nYI_BIN_VERSION=\nYI_TOOLS=zstd\nYI_PREV_VER=\n";
+        let err = verify_dev_install_probe_output(empty, expected).unwrap_err();
+        assert!(
+            matches!(err, EnsureInstallError::DevUnavailable(_)),
+            "{err:?}"
+        );
+        let message = err.message().to_string();
+        assert!(message.contains("<unknown>"), "{message}");
+        assert!(message.contains(expected), "{message}");
+
+        let legacy = "YI_UNAME=Linux x86_64\nYI_TOOLS=zstd\nYI_PREV_VER=\n";
+        let err = verify_dev_install_probe_output(legacy, expected).unwrap_err();
+        assert!(
+            matches!(err, EnsureInstallError::DevUnavailable(_)),
+            "{err:?}"
+        );
+        assert_eq!(
+            install_error_code(&err),
+            Some("remote_dev_binary_unavailable".to_string())
+        );
+    }
+
+    /// 探针输出本身不可解析（缺 `YI_UNAME=`）：归到 `Other`，与函数开头那次探测一致。
+    #[test]
+    fn verify_dev_install_probe_output_maps_unparseable_output_to_other() {
+        let err = verify_dev_install_probe_output("garbage output\n", "0.1.31").unwrap_err();
+        assert!(matches!(err, EnsureInstallError::Other(_)), "{err:?}");
+        assert_eq!(install_error_code(&err), None);
+    }
+
+    /// dev 通道的「绝不下载」必须是结构性保证：`get` 与 `download_to_file` 都失败，
+    /// 且磁盘上不留半成品 `.part`。
+    #[test]
+    fn noop_dev_fetcher_refuses_every_download_and_writes_nothing() {
+        use crate::remote::fetch::Fetcher;
+
+        let err = NoopDevFetcher.get("https://example.invalid/x").unwrap_err();
+        assert!(err.contains("must never download"), "{err}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("yi-agent.part");
+        let err = NoopDevFetcher
+            .download_to_file("https://example.invalid/x", &part, None)
+            .unwrap_err();
+        assert!(err.contains("must never download"), "{err}");
+        assert!(
+            !part.exists(),
+            "noop fetcher must not create {}",
+            part.display()
         );
     }
 

@@ -597,9 +597,9 @@ build-remote-dev target="x86_64-unknown-linux-gnu":
     dir_key="${cargo_ver}-dev-${sha}"
     echo "Building remote dev binary: dir_key=${dir_key} target={{ target }}"
     if echo "{{ target }}" | grep -q "linux" && [ "$(uname -s)" != "Linux" ]; then
-        cargo zigbuild --release --target "{{ target }}" -p yi-agent --bin yi-agent
+        env -u YI_AGENT_BUILD_KIND cargo zigbuild --release --target "{{ target }}" -p yi-agent --bin yi-agent
     else
-        cargo build --release --target "{{ target }}" -p yi-agent --bin yi-agent
+        env -u YI_AGENT_BUILD_KIND cargo build --release --target "{{ target }}" -p yi-agent --bin yi-agent
     fi
     src="${CARGO_TARGET_DIR:-target}/{{ target }}/release/yi-agent"
     # 实例主目录规则镜像桌面端 `instance_home_from_env`
