@@ -21,6 +21,7 @@ const mocks = vi.hoisted(() => {
         stage?: string;
         lastError?: string;
         errorCode?: string;
+        runningVersion?: string | null;
         progress?: {
           transferredBytes: number;
           totalBytes?: number;
@@ -107,6 +108,7 @@ describe("useRemoteEnvironments statuses", () => {
       stage: "probing",
       lastError: "bad host key",
       errorCode: "host_key_untrusted",
+      runningVersion: null,
       progress: null,
     });
   });
@@ -126,6 +128,7 @@ describe("useRemoteEnvironments statuses", () => {
       stage: "downloading",
       lastError: null,
       errorCode: null,
+      runningVersion: null,
       progress: null,
     });
     act(() => {
@@ -142,6 +145,7 @@ describe("useRemoteEnvironments statuses", () => {
       stage: null,
       lastError: "auth failed",
       errorCode: "auth_failed",
+      runningVersion: null,
       progress: null,
     });
   });
@@ -191,6 +195,7 @@ describe("useRemoteEnvironments statuses", () => {
       stage: "uploading",
       lastError: null,
       errorCode: null,
+      runningVersion: null,
       progress: {
         transferredBytes: 1024,
         totalBytes: 2048,
@@ -250,6 +255,34 @@ describe("useRemoteEnvironments statuses", () => {
     });
     expect(result.current.statuses).not.toBe(statusesRef);
     expect(result.current.statuses.gpu.progress?.transferredBytes).toBe(2048);
+  });
+
+  it("passes runningVersion through from remote_status snapshots and status events", async () => {
+    mocks.state.slots = {
+      gpu: { status: "connected", runningVersion: "0.1.30" },
+    };
+    const { result } = renderHook(() => useRemoteEnvironments());
+    await waitFor(() => expect(result.current.statuses.gpu).toBeTruthy());
+    expect(result.current.statuses.gpu.runningVersion).toBe("0.1.30");
+
+    await waitFor(() =>
+      expect(mocks.listeners.has("app-server://status/gpu")).toBe(true),
+    );
+    act(() => {
+      mocks.listeners.get("app-server://status/gpu")!({
+        payload: { state: "connected", runningVersion: " 0.1.31 " },
+      });
+    });
+    expect(result.current.statuses.gpu.runningVersion).toBe("0.1.31");
+
+    // A status event without runningVersion (e.g. the disconnect the host emits)
+    // clears the value instead of keeping the stale version around.
+    act(() => {
+      mocks.listeners.get("app-server://status/gpu")!({
+        payload: { state: "disconnected" },
+      });
+    });
+    expect(result.current.statuses.gpu.runningVersion).toBeNull();
   });
 
   it("keeps server and status references stable when content is unchanged", async () => {
