@@ -110,6 +110,7 @@ export function RuntimeFieldRow({
     return (
       <div
         data-layout="full-width"
+        data-setting-key={field.key}
         className="flex flex-col gap-2.5 px-4 py-3.5 transition-colors hover:bg-raised/25"
       >
         {headerAndMeta}
@@ -121,6 +122,7 @@ export function RuntimeFieldRow({
   return (
     <div
       data-layout="split"
+      data-setting-key={field.key}
       className="flex flex-col gap-2.5 px-4 py-3.5 transition-colors hover:bg-raised/25 @lg:flex-row @lg:items-center @lg:justify-between @lg:gap-6"
     >
       {headerAndMeta}

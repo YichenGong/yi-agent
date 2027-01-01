@@ -38,7 +38,7 @@ function callWith(fields: unknown[]) {
 
 describe("SettingsRuntimeTab", () => {
   it("shows the default and offers no restore button when the value is unset", async () => {
-    render(<SettingsRuntimeTab call={callWith([field()])} />);
+    render(<SettingsRuntimeTab call={callWith([field()])} initialGroup="agent" />);
     // 未设置：只显示「默认 200」，不出现「已设为」。
     expect(await screen.findByText("默认 200")).toBeTruthy();
     expect(screen.queryByText(/已设为/)).toBeNull();
@@ -47,7 +47,7 @@ describe("SettingsRuntimeTab", () => {
   });
 
   it("marks a customised value and offers restore when a value exists", async () => {
-    render(<SettingsRuntimeTab call={callWith([field({ value: 500 })])} />);
+    render(<SettingsRuntimeTab call={callWith([field({ value: 500 })])} initialGroup="agent" />);
     expect(await screen.findByText("已设为 500")).toBeTruthy();
     expect(screen.queryByText("默认 200")).toBeNull();
     const restore = screen.getByRole("button", { name: /恢复默认/ }) as HTMLButtonElement;
@@ -57,7 +57,7 @@ describe("SettingsRuntimeTab", () => {
 
   it("sends null to restore the default", async () => {
     const call = callWith([field({ value: 500 })]);
-    render(<SettingsRuntimeTab call={call} />);
+    render(<SettingsRuntimeTab call={call} initialGroup="agent" />);
     fireEvent.click(await screen.findByRole("button", { name: /恢复默认/ }));
     await waitFor(() => {
       expect(call).toHaveBeenCalledWith("settings/write", {
@@ -71,7 +71,7 @@ describe("SettingsRuntimeTab", () => {
       if (method === "settings/read") return { fields: [field({ value: 500 })] };
       throw new Error("invalid setting agent.max_turns: must be at least 1");
     });
-    render(<SettingsRuntimeTab call={call} />);
+    render(<SettingsRuntimeTab call={call} initialGroup="agent" />);
     const input = await screen.findByLabelText("最大轮次");
     fireEvent.change(input, { target: { value: "0" } });
     fireEvent.click(screen.getByRole("button", { name: /保存/ }));
@@ -86,7 +86,7 @@ describe("SettingsRuntimeTab", () => {
       if (method === "settings/read") return { fields: [field({ value: 500 })] };
       throw { code: -32602, message: "invalid setting agent.max_turns: must be at least 1" };
     });
-    render(<SettingsRuntimeTab call={call} />);
+    render(<SettingsRuntimeTab call={call} initialGroup="agent" />);
     const input = await screen.findByLabelText("最大轮次");
     fireEvent.change(input, { target: { value: "0" } });
     fireEvent.click(screen.getByRole("button", { name: /保存/ }));
@@ -95,7 +95,7 @@ describe("SettingsRuntimeTab", () => {
   });
 
   it("disables save until something changes, and undo restores the baseline", async () => {
-    render(<SettingsRuntimeTab call={callWith([field({ value: 500 })])} />);
+    render(<SettingsRuntimeTab call={callWith([field({ value: 500 })])} initialGroup="agent" />);
     const input = (await screen.findByLabelText("最大轮次")) as HTMLInputElement;
     const saveBtn = screen.getByRole("button", { name: /保存/ }) as HTMLButtonElement;
     const undoBtn = screen.getByRole("button", { name: /撤销改动/ }) as HTMLButtonElement;
@@ -147,7 +147,7 @@ describe("SettingsRuntimeTab", () => {
       min: null,
     });
     const call = callWith([sandbox]);
-    render(<SettingsRuntimeTab call={call} />);
+    render(<SettingsRuntimeTab call={call} initialGroup="startup" />);
 
     // 默认值本身也要中文化，否则下拉里是中文、旁边写着英文。
     expect(await screen.findByText("默认 工作区可写")).toBeTruthy();
@@ -178,11 +178,75 @@ describe("SettingsRuntimeTab", () => {
       description: "覆盖默认系统提示词；留空表示用默认",
       min: null,
     });
-    render(<SettingsRuntimeTab call={callWith([prompt])} />);
+    render(<SettingsRuntimeTab call={callWith([prompt])} initialGroup="agent" />);
     const box = (await screen.findByLabelText("系统提示词")) as HTMLElement;
     expect(box.tagName).toBe("TEXTAREA");
     // 空默认值显示成破折号，不是空白。
     expect(screen.getByText("默认 —")).toBeTruthy();
+  });
+
+  describe("two-level navigation", () => {
+    it("renders a clean Level-1 group directory by default without field inputs", async () => {
+      const call = callWith([
+        field({ key: "agent.max_turns", group: "agent", value: 500 }),
+        field({ key: "compact.ratio", group: "compact", label: "压缩比例", value: null, default: "0.8" }),
+      ]);
+      render(<SettingsRuntimeTab call={call} />);
+      expect(await screen.findByRole("button", { name: /Agent/ })).toBeTruthy();
+      expect(screen.getByRole("button", { name: /上下文压缩/ })).toBeTruthy();
+      expect(screen.getByText("已自定义 1 项")).toBeTruthy();
+      // Level-1 should not render detail field inputs
+      expect(screen.queryByLabelText("最大轮次")).toBeNull();
+    });
+
+    it("opens Level-2 detail on group click, returns to Level-1, and preserves unsaved drafts", async () => {
+      const call = callWith([
+        field({ key: "agent.max_turns", group: "agent", value: 500 }),
+        field({ key: "compact.ratio", group: "compact", label: "压缩比例", value: null, default: "0.8" }),
+      ]);
+      render(<SettingsRuntimeTab call={call} />);
+      fireEvent.click(await screen.findByRole("button", { name: /Agent/ }));
+      const input = (await screen.findByLabelText("最大轮次")) as HTMLInputElement;
+      fireEvent.change(input, { target: { value: "600" } });
+      // Navigate back to Level-1
+      fireEvent.click(screen.getByRole("button", { name: /运行参数/ }));
+      expect(screen.queryByLabelText("最大轮次")).toBeNull();
+      // Unsaved draft indicator visible on Level-1 and Save stays enabled
+      expect(screen.getByText("未保存")).toBeTruthy();
+      // /^保存$/：一级目录那一行的可访问名里带「未保存」，宽松匹配会命中两个按钮。
+      const saveBtn = screen.getByRole("button", { name: /^保存$/ }) as HTMLButtonElement;
+      expect(saveBtn.disabled).toBe(false);
+      // Re-enter Agent group: edited value is preserved
+      fireEvent.click(screen.getByRole("button", { name: /Agent/ }));
+      expect((screen.getByLabelText("最大轮次") as HTMLInputElement).value).toBe("600");
+    });
+
+    it("honours initialGroup for deep links and tags every field row with its setting key", async () => {
+      const call = callWith([field({ key: "agent.max_turns", group: "agent", value: 500 })]);
+      render(<SettingsRuntimeTab call={call} initialGroup="agent" />);
+      expect(await screen.findByLabelText("最大轮次")).toBeTruthy();
+      // 搜索高亮由宿主按这些锚点定位，缺一个就有一项搜不到。
+      expect(document.querySelector('[data-setting-key="agent.max_turns"]')).toBeTruthy();
+      // 字段行只属于二级卡片：回到目录后锚点跟着消失，不会指到看不见的行上。
+      fireEvent.click(screen.getByRole("button", { name: /运行参数/ }));
+      expect(document.querySelector('[data-setting-key="agent.max_turns"]')).toBeNull();
+    });
+
+    it("leaves navigation to the host when activeGroup is controlled", async () => {
+      const call = callWith([field({ key: "agent.max_turns", group: "agent", value: 500 })]);
+      const onActiveGroupChange = vi.fn();
+      render(
+        <SettingsRuntimeTab
+          call={call}
+          activeGroup={null}
+          onActiveGroupChange={onActiveGroupChange}
+        />,
+      );
+      fireEvent.click(await screen.findByRole("button", { name: /Agent/ }));
+      // 受控：宿主没改 activeGroup，界面就停在目录，但回调已把「进入哪一组」报出去。
+      expect(onActiveGroupChange).toHaveBeenCalledWith("agent");
+      expect(screen.queryByLabelText("最大轮次")).toBeNull();
+    });
   });
 
 describe("runtime settings labels", () => {
@@ -246,14 +310,17 @@ describe("SettingsRuntimeTab platform scoping", () => {
 
   it("hides the desktop-only tui group on the phone", async () => {
     render(<SettingsRuntimeTab call={callWith(tuiFields)} isMobile />);
-    expect(await screen.findByText("最大轮次")).toBeTruthy();
-    // 组名与字段名都叫「终端通知」，故用组标题的 role 定位，避免歧义。
-    expect(screen.queryByRole("heading", { name: "终端通知" })).toBeNull();
+    expect(await screen.findByRole("button", { name: /Agent/ })).toBeTruthy();
+    // 目录里根本不该有 tui 那一行——手机端看不到 TUI 的任何提示。
+    expect(document.querySelector('[data-runtime-group="tui"]')).toBeNull();
+    expect(screen.queryByRole("button", { name: /终端通知/ })).toBeNull();
     expect(screen.queryByText("通知方式")).toBeNull();
   });
 
   it("keeps the tui group on the desktop", async () => {
     render(<SettingsRuntimeTab call={callWith(tuiFields)} />);
+    // 桌面端目录里有这一组，点进去才渲染它的字段卡片。
+    fireEvent.click(await screen.findByRole("button", { name: /终端通知/ }));
     expect(
       await screen.findByRole("heading", { name: "终端通知" }),
     ).toBeTruthy();
@@ -264,7 +331,7 @@ describe("SettingsRuntimeTab platform scoping", () => {
     // 一次就会把桌面端的 tui 值当成「未改动」而从 patch 里漏掉——那不会写坏
     // 数据（patch 只含有改动项），但会让下方「改了 N 项」的计数与撤销失真。
     const call = callWith(tuiFields);
-    render(<SettingsRuntimeTab call={call} isMobile />);
+    render(<SettingsRuntimeTab call={call} isMobile initialGroup="agent" />);
     // 输入框的值来自草稿（未设置时为空串），故按 `<label for>` 定位。
     const input = (await screen.findByLabelText("最大轮次")) as HTMLInputElement;
     fireEvent.change(input, { target: { value: "100" } });
@@ -296,7 +363,7 @@ describe("SettingsRuntimeTab concurrency", () => {
       }
       return pendingSave.promise;
     });
-    render(<SettingsRuntimeTab call={call} />);
+    render(<SettingsRuntimeTab call={call} initialGroup="agent" />);
     const input = (await screen.findByLabelText("最大轮次")) as HTMLInputElement;
     fireEvent.change(input, { target: { value: "201" } });
     fireEvent.click(screen.getByRole("button", { name: /^保存$/ }));
@@ -339,7 +406,9 @@ describe("SettingsRuntimeTab concurrency", () => {
     };
     // 两个字段：用户改 A，远端改 B。这样才能区分「原地刷新」与「整块重建」，
     // 也不会因为同字段冲突（那是另一条测试的语义）而看不出刷新结果。
-    const remote: Record<string, number> = { "agent.max_turns": 200, "compact.ratio": 80 };
+    // 两级布局下一次只渲染一组：两个字段必须同组，才能同时看到「用户改的 A」
+    // 与「远端改的 B」。
+    const remote: Record<string, number> = { "agent.max_turns": 200, "agent.max_direct_children": 20 };
     const call = vi.fn(async (method: string) => {
       if (method === "settings/read") {
         // 给刷新加一点延迟，否则「闪一下」可能被批处理吃掉，测试就抓不到。
@@ -349,11 +418,10 @@ describe("SettingsRuntimeTab concurrency", () => {
           fields: [
             field({ key: "agent.max_turns", label: "最大轮次", value: remote["agent.max_turns"] }),
             field({
-              key: "compact.ratio",
-              group: "compact",
-              label: "压缩比例",
-              value: remote["compact.ratio"],
-              default: "80",
+              key: "agent.max_direct_children",
+              label: "直接子 agent 上限",
+              value: remote["agent.max_direct_children"],
+              default: "20",
             }),
           ],
           path: "/x/settings.json",
@@ -361,12 +429,12 @@ describe("SettingsRuntimeTab concurrency", () => {
       }
       return { ok: true, live_apply_version: 1 };
     });
-    render(<SettingsRuntimeTab call={call} subscribe={subscribe} />);
+    render(<SettingsRuntimeTab call={call} subscribe={subscribe} initialGroup="agent" />);
     const input = (await screen.findByLabelText("最大轮次")) as HTMLInputElement;
     input.focus();
     fireEvent.change(input, { target: { value: "640" } });
 
-    remote["compact.ratio"] = 50;
+    remote["agent.max_direct_children"] = 50;
     invalidate!();
 
     // 刷新过程中表单必须还在（不能出现「读取中…」整块替换）。
@@ -398,7 +466,7 @@ describe("SettingsRuntimeTab concurrency", () => {
       subscribes += 1;
       return () => {};
     };
-    render(<SettingsRuntimeTab call={call} subscribe={subscribe} />);
+    render(<SettingsRuntimeTab call={call} subscribe={subscribe} initialGroup="agent" />);
     await screen.findByLabelText("最大轮次");
     expect(subscribes).toBe(1);
 
@@ -429,7 +497,7 @@ describe("SettingsRuntimeTab concurrency", () => {
       saved = true;
       return { ok: true, live_apply_version: 1, changed_keys: ["agent.max_turns"] };
     });
-    render(<SettingsRuntimeTab call={call} />);
+    render(<SettingsRuntimeTab call={call} initialGroup="agent" />);
     const input = (await screen.findByLabelText("最大轮次")) as HTMLInputElement;
     fireEvent.change(input, { target: { value: "201" } });
     fireEvent.click(screen.getByRole("button", { name: /^保存$/ }));
@@ -459,7 +527,7 @@ describe("SettingsRuntimeTab concurrency", () => {
       }
       return { ok: true, live_apply_version: 1 };
     });
-    render(<SettingsRuntimeTab call={call} subscribe={subscribe} />);
+    render(<SettingsRuntimeTab call={call} subscribe={subscribe} initialGroup="agent" />);
     expect(await screen.findByText("已设为 200")).toBeTruthy();
 
     // Another window saved 250; the host says "settings changed".
@@ -486,7 +554,7 @@ describe("SettingsRuntimeTab concurrency", () => {
       }
       return { ok: true, live_apply_version: 1 };
     });
-    render(<SettingsRuntimeTab call={call} subscribe={subscribe} />);
+    render(<SettingsRuntimeTab call={call} subscribe={subscribe} initialGroup="agent" />);
     const input = (await screen.findByLabelText("最大轮次")) as HTMLInputElement;
     fireEvent.change(input, { target: { value: "300" } });
 
@@ -515,7 +583,7 @@ describe("SettingsRuntimeTab concurrency", () => {
       if (readCount === 1) return first.promise;
       return { live_apply_version: 1, fields: [field({ value: 900 })], path: "/x/settings.json" };
     });
-    render(<SettingsRuntimeTab call={call} subscribe={subscribe} />);
+    render(<SettingsRuntimeTab call={call} subscribe={subscribe} initialGroup="agent" />);
     // The first read is still pending; a notification triggers the second.
     invalidate!();
     await waitFor(() => expect(screen.getByText("已设为 900")).toBeTruthy());
@@ -534,7 +602,7 @@ describe("SettingsRuntimeTab concurrency", () => {
       if (method === "settings/read") return { fields: [field({ value: 200 })], path: "/x/settings.json" };
       return { ok: true };
     });
-    render(<SettingsRuntimeTab call={call} />);
+    render(<SettingsRuntimeTab call={call} initialGroup="agent" />);
     const input = (await screen.findByLabelText("最大轮次")) as HTMLInputElement;
     fireEvent.change(input, { target: { value: "210" } });
     fireEvent.click(screen.getByRole("button", { name: /^保存$/ }));
@@ -550,7 +618,7 @@ describe("SettingsRuntimeTab concurrency", () => {
       }
       return { ok: true, live_apply_version: 1, changed_keys: ["agent.max_turns"] };
     });
-    render(<SettingsRuntimeTab call={call} />);
+    render(<SettingsRuntimeTab call={call} initialGroup="agent" />);
     const input = (await screen.findByLabelText("最大轮次")) as HTMLInputElement;
     fireEvent.change(input, { target: { value: "210" } });
     fireEvent.click(screen.getByRole("button", { name: /^保存$/ }));
@@ -573,7 +641,7 @@ describe("SettingsRuntimeTab concurrency", () => {
       }
       return { ok: true, live_apply_version: 1, changed_keys: ["startup.sandbox"] };
     });
-    render(<SettingsRuntimeTab call={call} />);
+    render(<SettingsRuntimeTab call={call} initialGroup="startup" />);
     // 两项枚举现在是三段式分段控件（默认 / 只读 / 工作区可写），不再是原生
     // <select>，故按 radio 交互；提交的仍是原始后端值。
     fireEvent.click(await screen.findByRole("radio", { name: "工作区可写" }));
@@ -594,7 +662,7 @@ describe("SettingsRuntimeTab concurrency", () => {
       saved = true;
       return { ok: true, live_apply_version: 1, changed_keys: ["agent.max_turns"] };
     });
-    render(<SettingsRuntimeTab call={call} />);
+    render(<SettingsRuntimeTab call={call} initialGroup="agent" />);
     const input = (await screen.findByLabelText("最大轮次")) as HTMLInputElement;
     fireEvent.change(input, { target: { value: "201" } });
     fireEvent.click(screen.getByRole("button", { name: /^保存$/ }));
@@ -622,7 +690,7 @@ describe("SettingsRuntimeTab concurrency", () => {
         invalidate = null;
       };
     };
-    render(<SettingsRuntimeTab call={call} subscribe={subscribe} />);
+    render(<SettingsRuntimeTab call={call} subscribe={subscribe} initialGroup="agent" />);
     const input = (await screen.findByLabelText("最大轮次")) as HTMLInputElement;
     fireEvent.change(input, { target: { value: "777" } });
 
@@ -658,7 +726,7 @@ describe("SettingsRuntimeTab visual polish", () => {
       min: null,
     });
     const call = callWith([power]);
-    render(<SettingsRuntimeTab call={call} />);
+    render(<SettingsRuntimeTab call={call} initialGroup="power" />);
 
     const offBtn = await screen.findByRole("radio", { name: "关" });
     fireEvent.click(offBtn);
@@ -686,7 +754,7 @@ describe("SettingsRuntimeTab visual polish", () => {
       min: null,
     });
     const call = callWith([power]);
-    render(<SettingsRuntimeTab call={call} />);
+    render(<SettingsRuntimeTab call={call} initialGroup="power" />);
 
     const defaultBtn = await screen.findByRole("radio", { name: "默认（开）" });
     fireEvent.click(defaultBtn);
@@ -789,7 +857,7 @@ describe("SettingsRuntimeTab vision group", () => {
     // 且 `cleanup` 不会还原它。靠默认值断言就是在依赖测试执行顺序。
     render(
       <I18nProvider language="zh-CN">
-        <SettingsRuntimeTab call={callWith(visionFields())} />
+        <SettingsRuntimeTab call={callWith(visionFields())} initialGroup="vision" />
       </I18nProvider>,
     );
 
@@ -843,10 +911,13 @@ describe("SettingsRuntimeTab vision group", () => {
         <SettingsRuntimeTab call={callWith(fields)} />
       </I18nProvider>,
     );
-    await screen.findByRole("heading", { name: "视觉图片" });
+    await screen.findByRole("button", { name: /视觉图片/ });
 
-    const headings = screen.getAllByRole("heading", { level: 3 }).map((h) => h.textContent);
-    expect(headings).toEqual(["Agent", "上下文压缩", "视觉图片", "终端通知"]);
+    // 两级布局下一次只渲染一组，顺序只能在一级目录的行序上验。
+    const renderedOrder = Array.from(document.querySelectorAll("[data-runtime-group]")).map(
+      (node) => (node as HTMLElement).dataset.runtimeGroup,
+    );
+    expect(renderedOrder).toEqual(["agent", "compact", "vision", "tui"]);
     // 顺序表本身也要登记 vision，否则上面的渲染顺序只是巧合。
     expect(GROUP_ORDER.indexOf("vision")).toBe(GROUP_ORDER.indexOf("compact") + 1);
   });
@@ -855,7 +926,7 @@ describe("SettingsRuntimeTab vision group", () => {
     const call = callWith(visionFields());
     render(
       <I18nProvider language="zh-CN">
-        <SettingsRuntimeTab call={call} />
+        <SettingsRuntimeTab call={call} initialGroup="vision" />
       </I18nProvider>,
     );
 
@@ -882,7 +953,7 @@ describe("SettingsRuntimeTab vision group", () => {
   it("renders the vision group in English inside a provider", async () => {
     render(
       <I18nProvider language="en">
-        <SettingsRuntimeTab call={callWith(visionFields())} />
+        <SettingsRuntimeTab call={callWith(visionFields())} initialGroup="vision" />
       </I18nProvider>,
     );
 
@@ -964,7 +1035,7 @@ describe("SettingsRuntimeTab compact.max_context_length", () => {
   it("renders the localized label and description in the compact group", async () => {
     render(
       <I18nProvider language="zh-CN">
-        <SettingsRuntimeTab call={callWith([contextField()])} />
+        <SettingsRuntimeTab call={callWith([contextField()])} initialGroup="compact" />
       </I18nProvider>,
     );
 
@@ -987,7 +1058,7 @@ describe("SettingsRuntimeTab compact.max_context_length", () => {
   it("renders in English inside a provider", async () => {
     render(
       <I18nProvider language="en">
-        <SettingsRuntimeTab call={callWith([contextField()])} />
+        <SettingsRuntimeTab call={callWith([contextField()])} initialGroup="compact" />
       </I18nProvider>,
     );
 
@@ -1003,7 +1074,7 @@ describe("SettingsRuntimeTab compact.max_context_length", () => {
     const unsetCall = callWith([contextField()]);
     const first = render(
       <I18nProvider language="zh-CN">
-        <SettingsRuntimeTab call={unsetCall} />
+        <SettingsRuntimeTab call={unsetCall} initialGroup="compact" />
       </I18nProvider>,
     );
     // 未设置：显示「默认 —」（默认值为空串），不出现「已设为」与恢复按钮。
@@ -1015,7 +1086,7 @@ describe("SettingsRuntimeTab compact.max_context_length", () => {
     const setCall = callWith([contextField({ value: 128000 })]);
     render(
       <I18nProvider language="zh-CN">
-        <SettingsRuntimeTab call={setCall} />
+        <SettingsRuntimeTab call={setCall} initialGroup="compact" />
       </I18nProvider>,
     );
     // 已设置：显示「已设为」，恢复按钮可点，并把 null 写回宿主。
@@ -1034,7 +1105,7 @@ describe("SettingsRuntimeTab compact.max_context_length", () => {
     const call = callWith([contextField()]);
     render(
       <I18nProvider language="zh-CN">
-        <SettingsRuntimeTab call={call} />
+        <SettingsRuntimeTab call={call} initialGroup="compact" />
       </I18nProvider>,
     );
 
