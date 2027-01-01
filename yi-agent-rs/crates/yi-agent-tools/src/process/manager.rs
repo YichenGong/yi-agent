@@ -28,6 +28,9 @@ use crate::shell::blocklist;
 
 pub const DEFAULT_STREAM_CAP_BYTES: usize = 256 * 1024;
 
+/// Ceiling for `process_read`'s blocking `wait_sec` argument.
+pub const MAX_READ_WAIT_SEC: u64 = 300;
+
 /// Hard cap on records in the process table. `BashTool` hands its still-running
 /// commands to the same table, so this covers adopted processes too.
 pub(crate) const MAX_MANAGED_PROCESSES: usize = 32;
@@ -1127,6 +1130,88 @@ impl ProcessManager {
         }
     }
 
+    /// Read with an optional blocking wait.
+    ///
+    /// `wait` of zero (or a cursor-less snapshot request) behaves exactly like
+    /// [`Self::read`]. Otherwise this subscribes to the manager's event stream
+    /// *before* the first table check, then waits until new output lands after
+    /// `cursor`, the process reaches a terminal state, or `wait` expires
+    /// (whichever comes first). Timing out is not an error: the caller gets the
+    /// current snapshot of its cursor window and can decide to keep waiting or
+    /// kill the process.
+    pub async fn read_wait(
+        &self,
+        selector: ProcessSelector,
+        cursor: Option<u64>,
+        max_bytes: usize,
+        wait: Duration,
+    ) -> Result<ProcessReadResult, String> {
+        if wait.is_zero() || cursor.is_none() {
+            return self.read(selector, cursor, max_bytes).await;
+        }
+        if max_bytes == 0 {
+            return Err("max_bytes must be greater than 0".into());
+        }
+        let process_id = self.selector_to_id(&selector)?;
+        // Subscribe BEFORE reading so we cannot miss an Output/Exited/Killed
+        // broadcast that lands between the initial check and entering recv().
+        let mut events = self.subscribe();
+        let initial = self
+            .read(ProcessSelector::Id(process_id.clone()), cursor, max_bytes)
+            .await?;
+        if has_readable_progress(&initial) {
+            return Ok(initial);
+        }
+
+        let clamped = wait.min(Duration::from_secs(MAX_READ_WAIT_SEC));
+        let deadline = time::Instant::now()
+            .checked_add(clamped)
+            .unwrap_or_else(|| time::Instant::now() + Duration::from_secs(MAX_READ_WAIT_SEC));
+
+        loop {
+            let remaining = deadline.saturating_duration_since(time::Instant::now());
+            if remaining.is_zero() {
+                return self
+                    .read(ProcessSelector::Id(process_id), cursor, max_bytes)
+                    .await;
+            }
+            match time::timeout(remaining, events.recv()).await {
+                Ok(Ok(event)) => {
+                    let matches_id = match &event {
+                        ProcessEvent::Output { process_id: id }
+                        | ProcessEvent::Exited { process_id: id, .. }
+                        | ProcessEvent::Killed { process_id: id } => id == &process_id,
+                        ProcessEvent::Started { .. } | ProcessEvent::Ready { .. } => false,
+                    };
+                    if !matches_id {
+                        continue;
+                    }
+                    let next = self
+                        .read(ProcessSelector::Id(process_id.clone()), cursor, max_bytes)
+                        .await?;
+                    if has_readable_progress(&next) {
+                        return Ok(next);
+                    }
+                }
+                // Dropped events mean the buffer may already hold what we are
+                // waiting for, so re-read instead of continuing to wait.
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
+                    let next = self
+                        .read(ProcessSelector::Id(process_id.clone()), cursor, max_bytes)
+                        .await?;
+                    if has_readable_progress(&next) {
+                        return Ok(next);
+                    }
+                }
+                Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => {
+                    return self
+                        .read(ProcessSelector::Id(process_id), cursor, max_bytes)
+                        .await;
+                }
+            }
+        }
+    }
+
     pub async fn kill(&self, selector: ProcessSelector) -> Result<(), String> {
         let process_id = self.selector_to_id(&selector)?;
         let (pid, child, job, child_was_running) = {
@@ -1666,6 +1751,13 @@ fn is_terminal(status: &ProcessStatus) -> bool {
         status,
         ProcessStatus::Exited { .. } | ProcessStatus::Killed | ProcessStatus::FailedToStart { .. }
     )
+}
+
+/// Whether a read result is worth returning immediately from `read_wait`:
+/// it carries bytes past the requested cursor, or the process can produce no
+/// more output.
+fn has_readable_progress(result: &ProcessReadResult) -> bool {
+    !result.stdout.is_empty() || !result.stderr.is_empty() || is_terminal(&result.status)
 }
 
 /// Whether this record holds a Windows Job Object that may still own a live
@@ -3083,6 +3175,173 @@ mod tests {
         );
 
         terminate_rejected_adoption(err).await;
+    }
+
+    /// Boot token, then a short pause, then `late` — used to prove `read_wait`
+    /// wakes on output that had not arrived yet when the call started.
+    fn boot_then_late() -> String {
+        if cfg!(windows) {
+            "[Console]::Out.Write('boot'); Start-Sleep -Milliseconds 250; \
+             [Console]::Out.Write('late-token'); Start-Sleep -Seconds 30"
+                .to_string()
+        } else {
+            "printf boot; sleep 0.25; printf late-token; sleep 30".to_string()
+        }
+    }
+
+    #[tokio::test]
+    async fn read_wait_returns_immediately_when_output_already_available() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = ProcessManager::new(temp.path().to_path_buf());
+        let command = format!("{}; {}", write_stdout("hello-token"), sleep_30());
+        let started = manager
+            .start(start_options(&command, "buffered"))
+            .await
+            .unwrap();
+        let process_id = started.process_id;
+        wait_until(Duration::from_secs(5), || {
+            manager.output_contains(&process_id, "hello-token")
+        })
+        .await;
+
+        let before = Instant::now();
+        let result = manager
+            .read_wait(
+                ProcessSelector::Id(process_id.clone()),
+                Some(0),
+                4096,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let elapsed = before.elapsed();
+
+        assert_eq!(result.stdout, "hello-token");
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "buffered output must return without waiting, took {elapsed:?}"
+        );
+
+        manager.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_wait_blocks_until_new_output_arrives() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = ProcessManager::new(temp.path().to_path_buf());
+        let command = boot_then_late();
+        let started = manager
+            .start(start_options(&command, "late"))
+            .await
+            .unwrap();
+        let process_id = started.process_id;
+        wait_until(Duration::from_secs(5), || {
+            manager.output_contains(&process_id, "boot")
+        })
+        .await;
+        let cursor = manager
+            .next_output_cursor(&process_id)
+            .expect("started process has a cursor");
+
+        let before = Instant::now();
+        let result = manager
+            .read_wait(
+                ProcessSelector::Id(process_id.clone()),
+                Some(cursor),
+                4096,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let elapsed = before.elapsed();
+
+        assert!(
+            result.stdout.contains("late-token"),
+            "expected the late chunk, got {:?}",
+            result.stdout
+        );
+        assert!(
+            !result.stdout.contains("boot"),
+            "read_wait must resume at the cursor, got {:?}",
+            result.stdout
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "read_wait must wake on new output, took {elapsed:?}"
+        );
+
+        manager.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_wait_blocks_until_process_exits_without_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = ProcessManager::new(temp.path().to_path_buf());
+        let command = if cfg!(windows) {
+            "Start-Sleep -Milliseconds 250".to_string()
+        } else {
+            "sleep 0.25".to_string()
+        };
+        let started = manager
+            .start(start_options(&command, "silent-exit"))
+            .await
+            .unwrap();
+        let process_id = started.process_id;
+
+        let before = Instant::now();
+        let result = manager
+            .read_wait(
+                ProcessSelector::Id(process_id.clone()),
+                Some(0),
+                4096,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let elapsed = before.elapsed();
+
+        assert_eq!(result.status, ProcessStatus::Exited { code: Some(0) });
+        assert!(result.stdout.is_empty() && result.stderr.is_empty());
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "read_wait must wake on process exit, took {elapsed:?}"
+        );
+
+        manager.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_wait_returns_empty_result_on_timeout() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = ProcessManager::new(temp.path().to_path_buf());
+        let command = sleep_30();
+        let started = manager
+            .start(start_options(&command, "quiet"))
+            .await
+            .unwrap();
+        let process_id = started.process_id;
+
+        let before = Instant::now();
+        let result = manager
+            .read_wait(
+                ProcessSelector::Id(process_id.clone()),
+                Some(0),
+                4096,
+                Duration::from_millis(200),
+            )
+            .await
+            .unwrap();
+        let elapsed = before.elapsed();
+
+        assert_eq!(result.status, ProcessStatus::Running);
+        assert!(result.stdout.is_empty(), "got {:?}", result.stdout);
+        assert!(result.stderr.is_empty(), "got {:?}", result.stderr);
+        assert!(
+            elapsed >= Duration::from_millis(150) && elapsed < Duration::from_secs(3),
+            "read_wait must wait for its own timeout, took {elapsed:?}"
+        );
+
+        manager.shutdown().await.unwrap();
     }
 }
 

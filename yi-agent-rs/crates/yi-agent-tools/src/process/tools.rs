@@ -1,13 +1,16 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::Value;
 use yi_agent_core::{Tool, ToolMetadata, ToolResult, ToolSource};
 
-use crate::process::manager::{OnExitPolicy, ProcessManager, ProcessSelector, ProcessStartOptions};
+use crate::process::manager::{
+    MAX_READ_WAIT_SEC, OnExitPolicy, ProcessManager, ProcessSelector, ProcessStartOptions,
+};
 
 const DEFAULT_READ_MAX_BYTES: usize = 64 * 1024;
 
@@ -193,6 +196,8 @@ struct ProcessReadArgs {
     name: Option<String>,
     cursor: Option<u64>,
     max_bytes: Option<usize>,
+    #[serde(default)]
+    wait_sec: Option<u64>,
 }
 
 #[async_trait]
@@ -202,7 +207,7 @@ impl Tool for ProcessReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read buffered stdout and stderr from a managed background process. Provide exactly one nonblank process_id or name. Omit the other field; empty strings and whitespace-only values are treated as omitted."
+        "Read buffered stdout and stderr from a managed background process. Provide exactly one nonblank process_id or name. Omit the other field; empty strings and whitespace-only values are treated as omitted. Set wait_sec to block until new output appears, the process exits, or wait_sec elapses."
     }
 
     fn schema(&self) -> Value {
@@ -217,6 +222,13 @@ impl Tool for ProcessReadTool {
                 "minimum": 1,
                 "default": DEFAULT_READ_MAX_BYTES,
                 "description": "Maximum bytes to return from each stream. Defaults to 64 KiB."
+            },
+            "wait_sec": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": MAX_READ_WAIT_SEC,
+                "default": 0,
+                "description": "Optional blocking wait in seconds (0-300, default 0). With 0 the call returns immediately. With a positive value the call blocks until new output arrives after cursor, the process exits, or wait_sec expires, and then returns the same result shape as a non-blocking read."
             }
         }))
     }
@@ -235,7 +247,17 @@ impl Tool for ProcessReadTool {
             return ToolResult::error("max_bytes must be greater than 0");
         }
 
-        match self.manager.read(selector, args.cursor, max_bytes).await {
+        let wait_sec = args.wait_sec.unwrap_or(0).min(MAX_READ_WAIT_SEC);
+        match self
+            .manager
+            .read_wait(
+                selector,
+                args.cursor,
+                max_bytes,
+                Duration::from_secs(wait_sec),
+            )
+            .await
+        {
             Ok(result) => json_result(&result),
             Err(err) => ToolResult::error(err),
         }
@@ -764,6 +786,107 @@ mod tests {
         assert_eq!(description, super::command_description(cfg!(windows)));
         assert!(super::command_description(true).starts_with("PowerShell command"));
         assert!(super::command_description(false).starts_with("Shell command"));
+    }
+
+    #[tokio::test]
+    async fn process_read_tool_schema_exposes_wait_sec_and_clamps_high_values() {
+        use std::time::Duration;
+
+        use crate::process::manager::{MAX_READ_WAIT_SEC, ProcessSelector};
+
+        let temp = TempDir::new().unwrap();
+        let manager = ProcessManager::new(temp.path().to_path_buf());
+        let start = ProcessStartTool::new(manager.clone());
+        let read = ProcessReadTool::new(manager.clone());
+
+        let schema = read.schema();
+        let wait = &schema["properties"]["wait_sec"];
+        assert_eq!(wait["type"], "integer", "schema: {schema}");
+        assert_eq!(wait["minimum"], 0, "schema: {schema}");
+        assert_eq!(wait["maximum"], MAX_READ_WAIT_SEC, "schema: {schema}");
+        assert_eq!(wait["default"], 0, "schema: {schema}");
+        assert!(
+            wait["description"]
+                .as_str()
+                .is_some_and(|text| text.contains("wait_sec") || text.contains("wait")),
+            "schema description must explain the blocking wait: {schema}"
+        );
+        assert!(
+            !schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|value| value == "wait_sec"),
+            "wait_sec must stay optional: {schema}"
+        );
+        assert!(
+            read.description().contains("wait_sec"),
+            "description must mention wait_sec: {}",
+            read.description()
+        );
+
+        let start_result = start
+            .call(serde_json::json!({
+                "command": ready_then_sleep("ready-token", 30),
+                "name": "ready"
+            }))
+            .await;
+        assert!(
+            !start_result.is_error,
+            "start failed: {}",
+            text(&start_result)
+        );
+        let process_id = manager
+            .list()
+            .first()
+            .expect("started process is registered")
+            .process_id
+            .clone();
+        let mut waited = Duration::ZERO;
+        loop {
+            let snapshot = manager
+                .read(ProcessSelector::Id(process_id.clone()), Some(0), 4096)
+                .await
+                .unwrap();
+            if snapshot.stdout.contains("ready-token") {
+                break;
+            }
+            assert!(waited < Duration::from_secs(5), "no output appeared");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            waited += Duration::from_millis(20);
+        }
+
+        let omitted = read
+            .call(serde_json::json!({ "process_id": process_id, "cursor": 0 }))
+            .await;
+        let zero = read
+            .call(serde_json::json!({
+                "process_id": process_id,
+                "cursor": 0,
+                "wait_sec": 0
+            }))
+            .await;
+        assert!(!omitted.is_error, "{}", text(&omitted));
+        assert!(!zero.is_error, "{}", text(&zero));
+        assert_eq!(
+            text(&zero),
+            text(&omitted),
+            "wait_sec: 0 must behave exactly like an omitted wait_sec"
+        );
+
+        // A far out-of-range value must be clamped instead of overflowing or
+        // sleeping; with output already buffered the call still returns at once.
+        let huge = read
+            .call(serde_json::json!({
+                "process_id": process_id,
+                "cursor": 0,
+                "wait_sec": u64::MAX
+            }))
+            .await;
+        assert!(!huge.is_error, "{}", text(&huge));
+        assert_eq!(text(&huge), text(&omitted));
+
+        manager.shutdown().await.unwrap();
     }
 }
 
