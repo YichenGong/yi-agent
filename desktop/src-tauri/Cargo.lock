@@ -750,7 +750,7 @@ dependencies = [
 
 [[package]]
 name = "desktop"
-version = "0.1.31"
+version = "0.1.32"
 dependencies = [
  "block2",
  "dirs 6.0.0",
@@ -5294,7 +5294,7 @@ dependencies = [
 
 [[package]]
 name = "yi-agent-flags"
-version = "0.1.31"
+version = "0.1.32"
 dependencies = [
  "serde_json",
  "yi-agent-paths",
@@ -5302,7 +5302,7 @@ dependencies = [
 
 [[package]]
 name = "yi-agent-paths"
-version = "0.1.31"
+version = "0.1.32"
 
 [[package]]
 name = "yoke"
