@@ -61,7 +61,6 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// 一个按 `session` 配对电脑端与手机端的极薄转发器。
 ///
 /// 无状态设计:注册表全在内存,进程重启即从空表重建(spec §11.4)。
-#[derive(Default)]
 pub struct Relay {
     /// `session_id → 该 session 的唯一电脑连接`。
     agents: Mutex<HashMap<String, Slot>>,
@@ -69,11 +68,33 @@ pub struct Relay {
     apps: Mutex<HashMap<String, Vec<Slot>>>,
     /// 端点登记号计数器。
     next_token: AtomicU64,
+    /// 单次投递等待上限。生产恒为 [`APP_SEND_TIMEOUT`]，测试可注入更短的值。
+    app_send_timeout: Duration,
+}
+
+impl Default for Relay {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Relay {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            agents: Mutex::new(HashMap::new()),
+            apps: Mutex::new(HashMap::new()),
+            next_token: AtomicU64::new(0),
+            app_send_timeout: APP_SEND_TIMEOUT,
+        }
+    }
+
+    /// 测试注入:用比生产更短的投递期限构造中继，免得用例等满 [`APP_SEND_TIMEOUT`]。
+    #[cfg(test)]
+    fn with_app_send_timeout(timeout: Duration) -> Self {
+        Self {
+            app_send_timeout: timeout,
+            ..Self::new()
+        }
     }
 
     fn take_token(&self) -> u64 {
@@ -195,11 +216,12 @@ impl Relay {
             .get(session)
             .map(|list| list.iter().map(|s| (s.token, s.sink.clone())).collect())
             .unwrap_or_default();
+        let app_send_timeout = self.app_send_timeout;
         let results = futures::future::join_all(targets.into_iter().map(|(token, sink)| {
             let frame = frame.clone();
             async move {
                 let delivered = matches!(
-                    tokio::time::timeout(APP_SEND_TIMEOUT, sink.send(frame)).await,
+                    tokio::time::timeout(app_send_timeout, sink.send(frame)).await,
                     Ok(Ok(()))
                 );
                 (token, delivered)
@@ -588,7 +610,9 @@ mod tests {
     /// 持续不读的手机在有界等待后断开，不留下仍可发送的僵尸连接。
     #[tokio::test]
     async fn a_slow_app_is_disconnected_after_the_delivery_deadline() {
-        let relay = Arc::new(Relay::new());
+        // 注入的期限只影响下面这个用例的等待时长，生产默认值必须是 10s。
+        assert_eq!(APP_SEND_TIMEOUT, Duration::from_secs(10));
+        let relay = Arc::new(Relay::with_app_send_timeout(Duration::from_millis(50)));
         let (_agent_out, agent_in, _agent_task) = attach_agent(&relay, "s1");
         // 慢 App:注册后从不 recv,队列很快写满。
         let (_slow_out, slow_in, slow_task) = attach_app(&relay, "s1");
@@ -603,8 +627,11 @@ mod tests {
                 .send(Message::Text(format!("f{i}").into()))
                 .await
                 .unwrap();
-            // 给扇出任务一点时间推进,并排空快消费者。
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            // 让扇出任务推进,并排空快消费者。
+            //
+            // 用 `yield_now` 而不是睡 1ms:单线程运行时里一次让出就够扇出任务把
+            // 这一帧投完,264 次 1ms 睡眠曾让本用例空耗 ~0.5s。
+            tokio::task::yield_now().await;
             let _ = fast_out.try_recv();
         }
         // 一时满队列还保持注册；永久停滞必须让 attach_app 退出，桥接据此关 socket。

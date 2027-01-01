@@ -1061,7 +1061,16 @@ fn import_file_name(source: &Path) -> Result<String, FsRpcError> {
 ///
 /// 目录递归时**跳过嵌套符号链接**：既防环路，也防拖进一棵指向任意位置的树。
 /// 非普通文件（socket/FIFO/设备）直接拒绝。超过上限立即失败。
-fn count_import_tree(path: &Path, entries: &mut usize, bytes: &mut u64) -> Result<(), FsRpcError> {
+///
+/// 上限由调用方传入：生产传 [`MAX_IMPORT_BYTES`] / [`MAX_IMPORT_ENTRIES`]，
+/// 测试传小值，免得为了触顶在磁盘上铺一万个文件。
+fn count_import_tree(
+    path: &Path,
+    entries: &mut usize,
+    bytes: &mut u64,
+    max_bytes: u64,
+    max_entries: usize,
+) -> Result<(), FsRpcError> {
     let meta = std::fs::symlink_metadata(path)
         .map_err(|e| FsRpcError::invalid(format!("cannot access source: {e}")))?;
     let file_type = meta.file_type();
@@ -1071,9 +1080,9 @@ fn count_import_tree(path: &Path, entries: &mut usize, bytes: &mut u64) -> Resul
         return Ok(());
     }
     *entries += 1;
-    if *entries > MAX_IMPORT_ENTRIES {
+    if *entries > max_entries {
         return Err(FsRpcError::invalid(format!(
-            "too many entries to import (limit {MAX_IMPORT_ENTRIES})"
+            "too many entries to import (limit {max_entries})"
         )));
     }
     if meta.is_dir() {
@@ -1082,7 +1091,7 @@ fn count_import_tree(path: &Path, entries: &mut usize, bytes: &mut u64) -> Resul
         for entry in rd {
             let entry = entry
                 .map_err(|e| FsRpcError::invalid(format!("cannot read source directory: {e}")))?;
-            count_import_tree(&entry.path(), entries, bytes)?;
+            count_import_tree(&entry.path(), entries, bytes, max_bytes, max_entries)?;
         }
         return Ok(());
     }
@@ -1092,9 +1101,9 @@ fn count_import_tree(path: &Path, entries: &mut usize, bytes: &mut u64) -> Resul
         ));
     }
     *bytes = bytes.saturating_add(meta.len());
-    if *bytes > MAX_IMPORT_BYTES {
+    if *bytes > max_bytes {
         return Err(FsRpcError::invalid(format!(
-            "import exceeds size limit of {MAX_IMPORT_BYTES} bytes"
+            "import exceeds size limit of {max_bytes} bytes"
         )));
     }
     Ok(())
@@ -1203,6 +1212,28 @@ pub(crate) fn import_external_inner(
     target_dir_rel: &str,
     overwrite: bool,
 ) -> Result<ThreadFsImportResult, FsRpcError> {
+    import_external_inner_with_limits(
+        root,
+        source_paths,
+        target_dir_rel,
+        overwrite,
+        MAX_IMPORT_BYTES,
+        MAX_IMPORT_ENTRIES,
+    )
+}
+
+/// [`import_external_inner`] 的限额可注入版本。
+///
+/// 生产上限是 [`MAX_IMPORT_BYTES`] / [`MAX_IMPORT_ENTRIES`]；测试用小上限触顶，
+/// 免得为了越过条目上限在临时目录里铺一万个文件。
+pub(crate) fn import_external_inner_with_limits(
+    root: &Path,
+    source_paths: &[String],
+    target_dir_rel: &str,
+    overwrite: bool,
+    max_bytes: u64,
+    max_entries: usize,
+) -> Result<ThreadFsImportResult, FsRpcError> {
     let (canonical_root, canonical_target_dir, norm_target_dir) =
         resolve_confined_path(root, target_dir_rel, true)?;
     if !canonical_target_dir.is_dir() {
@@ -1299,7 +1330,13 @@ pub(crate) fn import_external_inner(
             conflicts.push(to_path.clone());
         }
 
-        count_import_tree(&canonical_src, &mut entries, &mut bytes)?;
+        count_import_tree(
+            &canonical_src,
+            &mut entries,
+            &mut bytes,
+            max_bytes,
+            max_entries,
+        )?;
         planned.push(Planned {
             canonical_src,
             dest_abs,
@@ -2966,6 +3003,9 @@ mod tests {
 
     #[test]
     fn import_external_overwrite_replaces_existing_dir_and_enforces_limits() {
+        // 字节与条目上限都由生产常量给出，注入的小上限只用于下面触顶，故这里钉住默认值。
+        assert_eq!(MAX_IMPORT_ENTRIES, 10_000);
+        assert_eq!(MAX_IMPORT_BYTES, 512 * 1024 * 1024);
         let ws = TempDir::new().unwrap();
         let ext = TempDir::new().unwrap();
         fs::create_dir_all(ws.path().join("dst/bundle/old")).unwrap();
@@ -2996,20 +3036,23 @@ mod tests {
         assert!(huge_err.message.contains("limit"), "{}", huge_err.message);
         assert!(!ws.path().join("dst/huge.bin").exists());
 
-        // Entry limit: 101 dirs × 100 files + 101 dirs + root = 10202 > MAX_IMPORT_ENTRIES.
+        // Entry limit: 3 dirs × 8 files + 3 dirs + root = 28 > injected limit 20.
+        // 注入上限而不是铺 10202 个条目：命中同一条计数与拒绝路径，磁盘上只建 28 个。
         let many = ext.path().join("many");
-        for d in 0..101 {
+        for d in 0..3 {
             let dir = many.join(format!("d{d}"));
             fs::create_dir_all(&dir).unwrap();
-            for f in 0..100 {
+            for f in 0..8 {
                 fs::write(dir.join(format!("f{f}")), "x").unwrap();
             }
         }
-        let many_err = import_external_inner(
+        let many_err = import_external_inner_with_limits(
             ws.path(),
             &[many.to_string_lossy().into_owned()],
             "dst",
             false,
+            MAX_IMPORT_BYTES,
+            20,
         )
         .unwrap_err();
         assert!(many_err.code_str().is_none());

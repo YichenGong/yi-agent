@@ -1328,8 +1328,9 @@ fn a_socket_that_appears_just_after_the_probe_is_waited_for() {
 /// 重试必须有界: 对端拿了锁却永远不 bind 时, `ensure_owned_runtime` 必须
 /// 在预算耗尽后**失败**, 而不是挂住桌面进程或无限重试。
 ///
-/// 上限取 `PEER_START_TIMEOUT`(10s)加一点余量: 断言的是「它确实会停下来」,
-/// 不是「它停得多快」——后者由实现细节决定,钉住只会让用例变脆。
+/// 预算注入为 250ms(生产取 `PEER_START_TIMEOUT` = 10s, 由
+/// `peer_start_timeout_production_default_is_ten_seconds` 钉住): 断言的是
+/// 「它确实会停下来」, 不是「它停得多快」——后者由实现细节决定,钉住只会让用例变脆。
 #[test]
 fn a_peer_that_never_binds_fails_instead_of_retrying_forever() {
     let repo = tempfile::TempDir::new().unwrap();
@@ -1342,10 +1343,12 @@ fn a_peer_that_never_binds_fails_instead_of_retrying_forever() {
     let _lock = hold_instance_lock(&runtime.path().join("runtime.lock"));
 
     let started = std::time::Instant::now();
-    let failure = match yi_agent_subagent::attach::ensure_owned_runtime(
+    let failure = match yi_agent_subagent::attach::ensure_owned_runtime_with_peer_timeout(
         &cfg,
         runtime.path().to_path_buf(),
         &models,
+        None,
+        Duration::from_millis(250),
     ) {
         Ok(_) => panic!("a peer that never binds must not be attached"),
         Err(failure) => failure,
@@ -1358,11 +1361,11 @@ fn a_peer_that_never_binds_fails_instead_of_retrying_forever() {
         "the failure is still about timing, so callers must not cache it: {failure}"
     );
     assert!(
-        waited >= Duration::from_secs(10),
+        waited >= Duration::from_millis(250),
         "the retry budget must be spent before giving up, waited {waited:?}"
     );
     assert!(
-        waited < Duration::from_secs(30),
+        waited < Duration::from_secs(5),
         "giving up must be bounded, waited {waited:?}"
     );
 }

@@ -701,6 +701,27 @@ pub fn ensure_owned_runtime_with_binding(
     models_path: &Path,
     binding: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
 ) -> Result<AttachedProjectRuntime, AttachFailure> {
+    ensure_owned_runtime_with_peer_timeout(
+        cfg,
+        runtime_dir,
+        models_path,
+        binding,
+        PEER_START_TIMEOUT,
+    )
+}
+
+/// [`ensure_owned_runtime_with_binding`] 的可注入等待预算版本。
+///
+/// 生产预算恒为 [`PEER_START_TIMEOUT`]；注入只服务测试——「对端永不 bind 时
+/// 必须失败而不是无限重试」这条断言不该为此等满十秒。
+#[doc(hidden)]
+pub fn ensure_owned_runtime_with_peer_timeout(
+    cfg: &RuntimeConfig,
+    runtime_dir: PathBuf,
+    models_path: &Path,
+    binding: Option<yi_agent_runtime::live_settings::binding::RuntimeSettingsBinding>,
+    peer_start_timeout: Duration,
+) -> Result<AttachedProjectRuntime, AttachFailure> {
     let socket_path = yi_agent_store::ipc::socket_path_for(&runtime_dir)
         .map_err(|error| AttachFailure::new("runtime directory", error))?;
     match probe_runtime(&socket_path) {
@@ -731,7 +752,7 @@ pub fn ensure_owned_runtime_with_binding(
     // follows fails with ENOENT/ECONNREFUSED. Retry within a bounded budget --
     // the peer will either finish binding or never show up, and only then is
     // the failure real.
-    let deadline = Instant::now() + PEER_START_TIMEOUT;
+    let deadline = Instant::now() + peer_start_timeout;
     loop {
         match attach_project_runtime_with_binding(
             cfg,
@@ -782,6 +803,15 @@ pub fn retire_if_wedged(socket_path: &std::path::Path) -> bool {
 mod tests {
     use super::{RuntimeProbe, probe_runtime, project_runtime_directory, worker_factory};
     use yi_agent_store::ipc::Daemon;
+
+    /// 注入的等待预算只服务测试；生产预算必须仍是 10s。
+    #[test]
+    fn peer_start_timeout_production_default_is_ten_seconds() {
+        assert_eq!(
+            super::PEER_START_TIMEOUT,
+            std::time::Duration::from_secs(10)
+        );
+    }
 
     /// A fully-populated config for the factory tests. Every field the resolved
     /// catalog entry could clobber is set to a recognizable "base" value so a

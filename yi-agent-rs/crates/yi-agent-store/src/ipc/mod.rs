@@ -55,9 +55,9 @@ pub(crate) use transport::wait_for;
 pub(crate) use transport::{LocalListener, LocalStream};
 
 pub use client::{
-    MAX_SOCKET_PATH_BYTES, into_result, reply_budget, send_request, send_request_with_version,
-    send_request_with_version_timeout, send_status_until, socket_path_for, socket_path_with_home,
-    subscribe, subscribe_with_filters,
+    MAX_SOCKET_PATH_BYTES, into_result, reply_budget, reply_budget_with, send_request,
+    send_request_with_budget_policy, send_request_with_version, send_request_with_version_timeout,
+    send_status_until, socket_path_for, socket_path_with_home, subscribe, subscribe_with_filters,
 };
 pub use daemon::Daemon;
 pub use error::IpcError;
