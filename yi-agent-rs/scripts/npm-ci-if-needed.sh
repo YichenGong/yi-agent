@@ -26,7 +26,7 @@ compute_sha256() {
 STAMP="$DIR/node_modules/.package-lock.sha256"
 WANT_SHA=""
 if WANT_SHA="$(compute_sha256 "$LOCK")"; then
-    if [ "${YI_FORCE_NPM_CI:-0}" = "0" ] || [ -z "${YI_FORCE_NPM_CI:-}" ]; then
+    if [ "${YI_FORCE_NPM_CI:-0}" = "0" ]; then
         if [ -d "$DIR/node_modules" ] \
             && [ -d "$DIR/node_modules/.bin" ] \
             && [ -f "$STAMP" ] \

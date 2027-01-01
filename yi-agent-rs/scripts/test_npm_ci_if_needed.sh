@@ -29,7 +29,7 @@ chmod +x "$FAKE_BIN/npm"
 run_case() {
     local dir="$1"
     shift
-    env PATH="$FAKE_BIN:$PATH" FAKE_NPM_LOG="$CALL_LOG" "$@" bash "$TARGET" "$dir"
+    env PATH="$FAKE_BIN:$PATH" FAKE_NPM_LOG="$CALL_LOG" YI_FORCE_NPM_CI="" "$@" bash "$TARGET" "$dir"
 }
 
 # 1. Cold install runs npm ci and writes stamp
