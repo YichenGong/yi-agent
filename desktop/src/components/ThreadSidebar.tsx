@@ -17,6 +17,7 @@ import type {
   WorkspaceGroup,
 } from "../lib/protocol";
 import { layoutWorkspace } from "../lib/sessionGroups";
+import { orderSidebarWorkspaces } from "../lib/sidebarWorkspaceOrder";
 
 import { basename, groupCount, nestLinkedGroups } from "../lib/workspaceGroups";
 import { useSpinPhase } from "../lib/useSpinPhase";
@@ -2539,6 +2540,12 @@ export const ThreadSidebar = memo(function ThreadSidebar({
     [remoteEnabled, unifiedWorkspaces],
   );
 
+  /** 本地与已连接远程工作区按最近会话输入时间统一混排（纯函数，见 `sidebarWorkspaceOrder`）。 */
+  const orderedWorkspaces = useMemo(
+    () => orderSidebarWorkspaces(nested.top, remoteNodes, groupsBySlot),
+    [nested.top, remoteNodes, groupsBySlot],
+  );
+
   // 乐观「已请求」标记只服务于「点了连接、状态事件还没回来」这一瞬间：
   // 真实状态一旦离开 disconnected（连上 / 连接中 / 出错）就把它丢掉，
   // 否则之后用户断开服务器会永远停在「正在连接」。
@@ -3436,17 +3443,16 @@ export const ThreadSidebar = memo(function ThreadSidebar({
               兄弟的**下边框**上，线会落在上一个分组的末尾、离文件夹头还有 8px（实测
               上边框宽度 0px），不是"文件夹上方那条线"。颜色用语义 token `border-line`，
               跟随主题。 */}
-          <div className="space-y-2 [&>*+*]:border-t [&>*+*]:border-line">
-            {nested.top.map(({ group: g, children }) => renderGroupNode(g, children, 0))}
+          <div
+            data-workspace-list=""
+            className="space-y-2 [&>*+*]:border-t [&>*+*]:border-line"
+          >
+            {orderedWorkspaces.map((item) =>
+              item.kind === "local"
+                ? renderGroupNode(item.node.group, item.node.children, 0)
+                : renderRemoteWorkspaceNode(item.workspace),
+            )}
           </div>
-          {remoteNodes.length > 0 && (
-            <div
-              data-remote-workspaces=""
-              className="mt-2 space-y-2 [&>*+*]:border-t [&>*+*]:border-line"
-            >
-              {remoteNodes.map((ws) => renderRemoteWorkspaceNode(ws))}
-            </div>
-          )}
         </div>
       </div>
       {selectionBar}
