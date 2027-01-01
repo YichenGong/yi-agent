@@ -99,12 +99,16 @@ pub(crate) fn format_language_directive(lang: ReplyLanguage) -> &'static str {
 ///
 /// Returns `None` when the input is bilingual, empty, or too ambiguous to
 /// lock a single language.
+///
+/// Production code only needs [`detect_reply_language_outcome`] (it must tell
+/// a bilingual opt-out apart from "no signal"); the `Option`-shaped view is
+/// kept for the unit tests.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn detect_reply_language(input: &str) -> Option<ReplyLanguage> {
-    let windows = scan_windows(input);
-    if windows.iter().any(wants_bilingual) {
-        return None;
+    match detect_reply_language_outcome(input) {
+        DetectOutcome::Detected(lang) => Some(lang),
+        DetectOutcome::Bilingual | DetectOutcome::Unknown => None,
     }
-    detect_explicit_language(&windows).or_else(|| detect_by_script(&windows))
 }
 
 /// Outcome of one detection pass (Spec v2 §2.4).
@@ -119,14 +123,15 @@ enum DetectOutcome {
     Unknown,
 }
 
+/// Single-pass detection: one `scan_windows` call feeds both the bilingual
+/// opt-out check and the language rules, so the caller never scans twice.
 fn detect_reply_language_outcome(input: &str) -> DetectOutcome {
-    match detect_reply_language(input) {
+    let windows = scan_windows(input);
+    if windows.iter().any(wants_bilingual) {
+        return DetectOutcome::Bilingual;
+    }
+    match detect_explicit_language(&windows).or_else(|| detect_by_script(&windows)) {
         Some(lang) => DetectOutcome::Detected(lang),
-        // `detect_reply_language` collapses "bilingual opt-out" and "no signal"
-        // to `None`; only this branch needs to tell them apart, and the extra
-        // probe is an O(1)-bounded window scan that runs only when detection
-        // found nothing.
-        None if scan_windows(input).iter().any(wants_bilingual) => DetectOutcome::Bilingual,
         None => DetectOutcome::Unknown,
     }
 }
@@ -238,15 +243,86 @@ struct ScanWindow {
 /// bilingual exclusion and script counting.
 fn scan_windows(input: &str) -> Vec<ScanWindow> {
     let input = truncate_attachment_manifest(input);
-    if input.len() <= FULL_SCAN_MAX_BYTES {
-        return vec![scan_window(input, true)];
-    }
-    let head_end = floor_char_boundary(input, WINDOW_BYTES);
+    let regions: Vec<(&str, bool)> = if input.len() <= FULL_SCAN_MAX_BYTES {
+        vec![(input, true)]
+    } else {
+        let head_end = floor_char_boundary(input, WINDOW_BYTES);
+        let tail_start = tail_window_start(input);
+        vec![(&input[..head_end], false), (&input[tail_start..], true)]
+    };
+    // Denoise happens in two passes per window, but the quote-scrub fallback
+    // is decided across the *whole* prompt: a tail window that is nothing but
+    // `> ` lines scrubs to zero characters on its own, and reverting it just
+    // for that would restore the quoted text while the head window already
+    // proved the prompt has real body text (Spec v2 §2.1).
+    let bases: Vec<String> = regions
+        .iter()
+        .map(|(raw, _)| strip_base_noise(raw))
+        .collect();
+    let scrubbed: Vec<Option<String>> = bases
+        .iter()
+        .map(|base| strip_quoted_material(base))
+        .collect();
+    let keep_scrub = scrubbed.iter().any(Option::is_some)
+        && scrubbed
+            .iter()
+            .zip(&bases)
+            .map(|(scrubbed, base)| body_char_count(scrubbed.as_deref().unwrap_or(base)))
+            .sum::<usize>()
+            >= QUOTE_STRIP_MIN_BODY_CHARS;
+    regions
+        .into_iter()
+        .zip(bases)
+        .zip(scrubbed)
+        .map(|(((_, at_text_end), base), scrubbed)| {
+            let text = if keep_scrub {
+                scrubbed.unwrap_or(base)
+            } else {
+                base
+            };
+            ScanWindow {
+                lower: text.to_ascii_lowercase(),
+                text,
+                at_text_end,
+            }
+        })
+        .collect()
+}
+
+/// Start of the tail window: the last [`WINDOW_BYTES`] bytes, moved forward to
+/// the next line start when it would otherwise slice a `> ` quote line in two.
+///
+/// A half quote line no longer starts with `>`, so the denoiser would keep its
+/// text; an English prompt followed by a long Chinese blockquote would then
+/// still see Chinese in the tail window.
+fn tail_window_start(input: &str) -> usize {
     let tail_start = ceil_char_boundary(input, input.len() - WINDOW_BYTES);
-    vec![
-        scan_window(&input[..head_end], false),
-        scan_window(&input[tail_start..], true),
-    ]
+    if !quote_line_continues_at(input, tail_start) {
+        return tail_start;
+    }
+    match input[tail_start..].find('\n') {
+        Some(offset) => tail_start + offset + 1,
+        None => input.len(),
+    }
+}
+
+/// Whether the line holding `start` began before `start` with a `>` quote
+/// marker. Lookback is capped at [`WINDOW_BYTES`] so an enormous single line
+/// stays O(1); longer lines are not guessed at.
+fn quote_line_continues_at(input: &str, start: usize) -> bool {
+    if start == 0 || input.as_bytes()[start - 1] == b'\n' {
+        return false;
+    }
+    let bytes = input.as_bytes();
+    let floor = start.saturating_sub(WINDOW_BYTES);
+    let mut line_start = start;
+    while line_start > floor && bytes[line_start - 1] != b'\n' {
+        line_start -= 1;
+    }
+    if line_start == floor && floor > 0 && bytes[floor - 1] != b'\n' {
+        return false;
+    }
+    input[line_start..start].trim_start().starts_with('>')
 }
 
 /// Cuts the input at the earliest `ATTACHED_FILES_MARKER` found inside the
@@ -271,16 +347,6 @@ fn truncate_attachment_manifest(input: &str) -> &str {
         }
     }
     input
-}
-
-fn scan_window(raw: &str, at_text_end: bool) -> ScanWindow {
-    let text = strip_noise(raw);
-    let lower = text.to_ascii_lowercase();
-    ScanWindow {
-        text,
-        lower,
-        at_text_end,
-    }
 }
 
 /// Unicode-lowercased copy of `text` whose byte offsets match `text` exactly.
@@ -349,21 +415,13 @@ fn ceil_char_boundary(text: &str, mut idx: usize) -> usize {
     idx
 }
 
-/// Step 0: drop code/URL/path noise and quoted material (Spec v1 §5.1, v2
-/// §2.1). Skipped regions collapse to a single space so tokens on either side
+/// Step 0 first pass: drop fenced/inline code, URL and path tokens (Spec v1
+/// §5.1). Skipped regions collapse to a single space so tokens on either side
 /// never merge.
 ///
 /// The attachment manifest is already cut by [`truncate_attachment_manifest`]
-/// before windowing, so it never reaches this function.
-fn strip_noise(text: &str) -> String {
-    let base = strip_base_noise(text);
-    if !has_quoted_material(&base) {
-        return base;
-    }
-    strip_quoted_material(base)
-}
-
-/// Base cleaner: fenced/inline code, URL and path tokens (Spec v1 §5.1).
+/// before windowing, so it never reaches this function. The quote scrub is the
+/// second pass, run by [`scan_windows`] so its fallback stays whole-prompt.
 fn strip_base_noise(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -426,12 +484,17 @@ const QUOTE_STRIP_MIN_INNER_CHARS: usize = 12;
 const QUOTE_STRIP_MIN_BODY_CHARS: usize = 2;
 
 /// Second denoise pass: drop Markdown quote lines and long quoted spans
-/// (Spec v2 §2.1).
+/// (Spec v2 §2.1). Returns `None` when `base` holds no quoted material at all,
+/// so the caller keeps the base-cleaned text untouched.
 ///
-/// A prompt whose every meaningful character sits inside a quote or a quote
-/// block would scrub down to nothing, so the scrub is reverted in that case
-/// and the caller keeps the base-cleaned text.
-fn strip_quoted_material(base: String) -> String {
+/// Whether the scrub is kept or reverted is decided by [`scan_windows`] over
+/// the whole prompt: a prompt whose every meaningful character sits inside a
+/// quote or a quote block would scrub down to nothing, and only then is the
+/// scrub dropped.
+fn strip_quoted_material(base: &str) -> Option<String> {
+    if !has_quoted_material(base) {
+        return None;
+    }
     let mut out = String::with_capacity(base.len());
     for line in base.split_inclusive('\n') {
         if line.trim_start().starts_with('>') {
@@ -441,15 +504,16 @@ fn strip_quoted_material(base: String) -> String {
         }
         strip_long_quotes(line, &mut out);
     }
-    let body_chars = out
-        .chars()
+    Some(out)
+}
+
+/// Non-whitespace characters in `text`, capped at [`QUOTE_STRIP_MIN_BODY_CHARS`]
+/// so a multi-KB window is never walked to its end.
+fn body_char_count(text: &str) -> usize {
+    text.chars()
         .filter(|ch| !ch.is_whitespace())
         .take(QUOTE_STRIP_MIN_BODY_CHARS)
-        .count();
-    if body_chars < QUOTE_STRIP_MIN_BODY_CHARS {
-        return base;
-    }
-    out
+        .count()
 }
 
 /// Byte pre-scan for [`strip_quoted_material`]'s inputs: a Markdown quote line
@@ -791,7 +855,9 @@ fn detect_english_explicit(window: &ScanWindow, words: &[Word<'_>], best: &mut B
                 let switches_language =
                     prev == Some("to") && idx >= 2 && words[idx - 2].text == "switch";
                 if switches_language {
-                    anchor = idx - 1;
+                    // Anchor on `switch`, not on `to`, so the 3-token negation
+                    // window covers `never ever ever switch to Chinese`.
+                    anchor = idx - 2;
                     arm_decided = true;
                 } else if let Some(verb_idx) = translate_verb_before(window, words, idx - 1) {
                     anchor = verb_idx;
@@ -823,7 +889,7 @@ fn detect_english_explicit(window: &ScanWindow, words: &[Word<'_>], best: &mut B
 }
 
 /// `action verb + up to 4 fillers + in/using` before `sep_idx`, never crossing
-/// a sentence break (Spec v1 §5.2 A rule 1, v2 §2.2 B). Returns the byte index
+/// a sentence break (Spec v1 §5.2 A rule 1, v2 §2.2 B). Returns the word index
 /// of the action verb so the negation guard can inspect what precedes it.
 fn action_verb_before_in(window: &ScanWindow, words: &[Word<'_>], sep_idx: usize) -> Option<usize> {
     for back in 1..=MAX_FILLERS + 1 {
@@ -846,7 +912,7 @@ fn action_verb_before_in(window: &ScanWindow, words: &[Word<'_>], sep_idx: usize
 }
 
 /// `translate` / `convert` within 6 tokens before `sep_idx`, never crossing a
-/// sentence break (Spec §5.2 A rule 2). Returns the verb's byte index so the
+/// sentence break (Spec §5.2 A rule 2). Returns the verb's word index so the
 /// negation guard can inspect what precedes it.
 fn translate_verb_before(window: &ScanWindow, words: &[Word<'_>], sep_idx: usize) -> Option<usize> {
     for back in 1..=7 {
@@ -1062,14 +1128,20 @@ const ZH_WEAK_REPLY_VERBS: &[&str] = &[
 /// Every entry's first character must be one of the trigger characters in
 /// [`detect_chinese_explicit`]'s `match` arm.
 const ZH_COMPACT: &[(&str, ReplyLanguage)] = &[
+    // Longest-first within a prefix family: the lookup breaks on the first
+    // `starts_with` match, so `全中文输出` must precede `全中文`.
+    ("全中文输出", ReplyLanguage::Chinese),
+    ("全中文", ReplyLanguage::Chinese),
+    ("纯中文输出", ReplyLanguage::Chinese),
+    ("纯中文", ReplyLanguage::Chinese),
+    ("全英文输出", ReplyLanguage::English),
+    ("全英文", ReplyLanguage::English),
+    ("纯英文输出", ReplyLanguage::English),
+    ("纯英文", ReplyLanguage::English),
     ("说中文", ReplyLanguage::Chinese),
     ("回中文", ReplyLanguage::Chinese),
-    ("全中文", ReplyLanguage::Chinese),
-    ("纯中文", ReplyLanguage::Chinese),
     ("说英文", ReplyLanguage::English),
     ("回英文", ReplyLanguage::English),
-    ("全英文", ReplyLanguage::English),
-    ("纯英文", ReplyLanguage::English),
     ("说英语", ReplyLanguage::English),
     ("回英语", ReplyLanguage::English),
     ("说日语", ReplyLanguage::Japanese),
@@ -1086,7 +1158,11 @@ const ZH_COMPACT: &[(&str, ReplyLanguage)] = &[
     ("简中回复", ReplyLanguage::Chinese),
     ("简体中文回复", ReplyLanguage::Chinese),
     ("繁体中文回复", ReplyLanguage::TraditionalChinese),
+    // Traditional-script spellings of the same directive: a user typing in
+    // Traditional Chinese must not fall through to the 中文回复 -> Chinese entry.
+    ("繁體中文回复", ReplyLanguage::TraditionalChinese),
     ("繁中回复", ReplyLanguage::TraditionalChinese),
+    ("簡體中文回复", ReplyLanguage::Chinese),
     ("英文回复", ReplyLanguage::English),
     ("英文回答", ReplyLanguage::English),
     ("英文输出", ReplyLanguage::English),
@@ -1095,10 +1171,6 @@ const ZH_COMPACT: &[(&str, ReplyLanguage)] = &[
     ("英文写", ReplyLanguage::English),
     ("英语回复", ReplyLanguage::English),
     ("英语回答", ReplyLanguage::English),
-    ("全中文输出", ReplyLanguage::Chinese),
-    ("纯中文输出", ReplyLanguage::Chinese),
-    ("全英文输出", ReplyLanguage::English),
-    ("纯英文输出", ReplyLanguage::English),
     ("日语回复", ReplyLanguage::Japanese),
     ("日文回复", ReplyLanguage::Japanese),
     ("韩语回复", ReplyLanguage::Korean),
@@ -1184,7 +1256,8 @@ fn detect_chinese_explicit(window: &ScanWindow, best: &mut BestMatch) {
                 }
             }
             // Every phrase in [`ZH_COMPACT`] starts with one of these.
-            '说' | '回' | '全' | '纯' | '中' | '简' | '繁' | '英' | '日' | '韩' => {
+            '说' | '回' | '全' | '纯' | '中' | '简' | '簡' | '繁' | '英' | '日' | '韩' =>
+            {
                 let rest = &text[idx..];
                 for (phrase, lang) in ZH_COMPACT {
                     if rest.starts_with(phrase) {
@@ -1612,6 +1685,9 @@ fn detect_by_script(windows: &[ScanWindow]) -> Option<ReplyLanguage> {
         };
         let en_hits = hits(EN_STOPWORDS);
         let mut best: Option<(usize, ReplyLanguage)> = None;
+        // Spec v2 §2.3 B: a tie between European languages defaults to English
+        // instead of keeping whichever language happens to come first.
+        let mut tied = false;
         for (diacritic, list, lang) in [
             (counts.fr_diacritic, FR_STOPWORDS, ReplyLanguage::French),
             (counts.de_diacritic, DE_STOPWORDS, ReplyLanguage::German),
@@ -1622,11 +1698,22 @@ fn detect_by_script(windows: &[ScanWindow]) -> Option<ReplyLanguage> {
             // that dropped accents but demands a clear lead over English.
             let path_a = diacritic && lang_hits >= 2;
             let path_b = lang_hits >= 3 && lang_hits >= en_hits + 2;
-            if (path_a || path_b) && best.is_none_or(|(best_hits, _)| lang_hits > best_hits) {
-                best = Some((lang_hits, lang));
+            if !(path_a || path_b) {
+                continue;
+            }
+            match best {
+                Some((best_hits, _)) if lang_hits > best_hits => {
+                    best = Some((lang_hits, lang));
+                    tied = false;
+                }
+                Some((best_hits, _)) if lang_hits == best_hits => tied = true,
+                None => best = Some((lang_hits, lang)),
+                Some(_) => {}
             }
         }
-        if let Some((_, lang)) = best {
+        if let Some((_, lang)) = best
+            && !tied
+        {
             return Some(lang);
         }
         return Some(ReplyLanguage::English);
@@ -2108,10 +2195,19 @@ mod tests {
 
     #[test]
     fn detection_performance_stays_sub_100us_on_50kb_input() {
+        // Spec §3.1 #8: the fixture carries mixed noise — a URL, a fenced code
+        // block, a Markdown quote line and a long quoted span outside the code
+        // fence — so `strip_quoted_material` is actually exercised.
         let chunk = "帮我看下 AgentConfig 里的 ces_demo_mode_gate 为什么没生效。\
                      Please reply in English. \
+                     > 这是引用的一行日志，不应参与语言判定。\n\
+                     \"这一段是被引号包裹的很长很长的引用文本，用来触发长引用段的去噪分支\
+                     并验证五十千字节输入下的耗时上限。\" \
                      https://example.com/docs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
                      \n```rust\nfn main() { println!(\"hello\"); }\n```\n";
+        // The fixture really carries quoted material: without it the quote
+        // scrub pass would be skipped and the benchmark would not cover it.
+        assert!(has_quoted_material(&strip_base_noise(chunk)));
         let mut big = String::new();
         while big.len() < 50 * 1024 {
             big.push_str(chunk);
@@ -2568,6 +2664,65 @@ mod tests {
             Message::user("4"),
         ];
         assert_eq!(inject_reply_language_reminder(&mut msgs), None);
+    }
+
+    /// Final whole-branch review regressions: global quote fallback, European
+    /// stopword tie-break, `switch to <Lang>` negation anchor, Traditional
+    /// compact directives.
+    #[test]
+    fn reply_language_v2_final_review_regressions() {
+        use ReplyLanguage::*;
+
+        // 1. The whole-prompt quote fallback is global, not per window: an
+        //    English prompt followed by a > 1024-byte Chinese blockquote must
+        //    not flip to Chinese just because the tail window is nothing but
+        //    `> ` lines and scrubs to zero on its own.
+        let mut quoted = String::from("Explain this log:\n");
+        while quoted.len() < 3 * FULL_SCAN_MAX_BYTES {
+            quoted.push_str("> 这是一段被引用的中文日志内容，请忽略它并只看我前面的英文指令。\n");
+        }
+        assert!(quoted.len() > 2 * FULL_SCAN_MAX_BYTES);
+        assert_eq!(detect_reply_language(&quoted), Some(English));
+
+        // 2. A European stopword tie defaults to English (Spec v2 §2.3 B):
+        //    `la` and `que` are shared by French and Spanish, so three hits
+        //    each must not silently pick the first language in iteration order.
+        assert_eq!(detect_reply_language("la pregunta que la"), Some(English));
+        // Positive controls: a clear lead still wins on Path B.
+        assert_eq!(
+            detect_reply_language("bonjour le la les des une est"),
+            Some(French)
+        );
+        assert_eq!(
+            detect_reply_language("hola el la los las una que gracias"),
+            Some(Spanish)
+        );
+
+        // 3. `switch to <Lang>` anchors its negation guard on `switch`, so a
+        //    3-token gap between the negation and the verb still negates.
+        assert_eq!(
+            detect_reply_language("Do not ever ever switch to Chinese"),
+            Some(English)
+        );
+        assert_eq!(
+            detect_reply_language("Never ever ever switch to Chinese"),
+            Some(English)
+        );
+        // Positive control: the same shape without a negation still triggers.
+        assert_eq!(
+            detect_reply_language("Please switch to Chinese"),
+            Some(Chinese)
+        );
+
+        // 4. Traditional-script spelling of the compact directive.
+        assert_eq!(
+            detect_reply_language("Summarize this doc, 繁體中文回复"),
+            Some(TraditionalChinese)
+        );
+        assert_eq!(
+            detect_reply_language("Summarize this doc, 簡體中文回复"),
+            Some(Chinese)
+        );
     }
 
     #[test]
