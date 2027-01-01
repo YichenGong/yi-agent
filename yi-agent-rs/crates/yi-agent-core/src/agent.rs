@@ -13901,6 +13901,135 @@ mod tests {
         );
     }
 
+    /// A short follow-up turn (`ok`) inherits the reply language locked by the
+    /// previous user turn: with the CES Demo gate on, both hops carry the
+    /// English directive even though the tool returns a large Chinese document,
+    /// and the persisted session history stays pristine.
+    #[tokio::test]
+    async fn ces_demo_gate_carries_over_reply_language_on_short_followup_turn() {
+        fn last_message_text(messages: &[Message]) -> String {
+            let Some(last) = messages.last() else {
+                return String::new();
+            };
+            match last.role {
+                Role::User => last
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::Text(t) => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                Role::Tool => last
+                    .content
+                    .iter()
+                    .rev()
+                    .find_map(|b| match b {
+                        ContentBlock::ToolResult { content, .. } => Some(
+                            content
+                                .iter()
+                                .filter_map(|inner| match inner {
+                                    ContentBlock::Text(t) => Some(t.as_str()),
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        ),
+                        _ => None,
+                    })
+                    .unwrap_or_default(),
+                _ => String::new(),
+            }
+        }
+
+        struct ChineseDocTool;
+        #[async_trait]
+        impl Tool for ChineseDocTool {
+            fn name(&self) -> &str {
+                "read_document"
+            }
+            fn schema(&self) -> serde_json::Value {
+                serde_json::json!({ "type": "object", "properties": {} })
+            }
+            fn description(&self) -> &str {
+                "returns Chinese text"
+            }
+            async fn call(&self, _args: serde_json::Value) -> ToolResult {
+                ToolResult::text(
+                    "这是一份很长的中文季度财务报告，包含大量中文正文内容。".repeat(20),
+                )
+            }
+            fn metadata(&self) -> ToolMetadata {
+                ToolMetadata {
+                    read_only: true,
+                    ..Default::default()
+                }
+            }
+        }
+
+        let en_directive = crate::reply_language::format_language_directive(
+            crate::reply_language::ReplyLanguage::English,
+        );
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(ChineseDocTool));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                ProviderEvent::ToolUseStart {
+                    id: "doc-1".into(),
+                    name: "read_document".into(),
+                },
+                ProviderEvent::ToolUseDelta {
+                    id: "doc-1".into(),
+                    partial_json: "{}".into(),
+                },
+                ProviderEvent::ToolUseEnd { id: "doc-1".into() },
+                ProviderEvent::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ],
+            clean_end_turn("Part 2 in English."),
+        ]));
+        let config = AgentConfig {
+            ces_demo_mode_gate: Some(CesDemoModeGate::new(|| true)),
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(provider.clone(), Arc::new(registry), config).with_session(
+            Session::from_messages(vec![
+                Message::user("Summarize this report in English."),
+                Message::assistant(vec![ContentBlock::Text("Part 1 ready.".into())]),
+            ]),
+        );
+        let _ = collect_events_async(agent.run("ok".into()).await.unwrap()).await;
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].messages.last().map(|m| m.role),
+            Some(Role::User)
+        );
+        assert!(last_message_text(&requests[0].messages).contains(en_directive));
+        assert_eq!(
+            requests[1].messages.last().map(|m| m.role),
+            Some(Role::Tool)
+        );
+        assert!(last_message_text(&requests[1].messages).contains(en_directive));
+        assert!(
+            !agent.session().messages().iter().any(|m| {
+                m.content.iter().any(|b| {
+                    match b {
+                    ContentBlock::Text(t) => t.contains("[Language rule:"),
+                    ContentBlock::ToolResult { content, .. } => content.iter().any(|inner| {
+                        matches!(inner, ContentBlock::Text(t) if t.contains("[Language rule:"))
+                    }),
+                    _ => false,
+                }
+                })
+            }),
+            "persisted session history must not contain ephemeral language reminder"
+        );
+    }
+
     /// CES Demo gate retries one dangling-promise EndTurn with an ephemeral
     /// suffix (uncommitted assistant reply + nudge) that never touches the
     /// session or events; the budget caps retries at one per turn, and with the

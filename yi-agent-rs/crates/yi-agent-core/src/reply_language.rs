@@ -2355,4 +2355,224 @@ mod tests {
         }
         assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
     }
+
+    #[test]
+    fn v2_negation_and_contrast_matrix() {
+        let cases: &[(&str, Option<ReplyLanguage>)] = &[
+            ("Don't reply in Chinese.", Some(ReplyLanguage::English)),
+            (
+                "Do not answer in Chinese, use English.",
+                Some(ReplyLanguage::English),
+            ),
+            (
+                "Never respond in English, reply in Chinese.",
+                Some(ReplyLanguage::Chinese),
+            ),
+            (
+                "Please avoid Chinese and write in English.",
+                Some(ReplyLanguage::English),
+            ),
+            ("不要用英文，用中文回答。", Some(ReplyLanguage::Chinese)),
+            ("别用中文回答，请用英文。", Some(ReplyLanguage::English)),
+            (
+                "请勿使用英语回复，直接用中文。",
+                Some(ReplyLanguage::Chinese),
+            ),
+            ("不要用中文回复", Some(ReplyLanguage::Chinese)), // No positive target -> falls back to input language (not inverted to English)
+        ];
+        for (input, expected) in cases {
+            assert_eq!(detect_reply_language(input), *expected, "input: {input:?}");
+        }
+    }
+
+    #[test]
+    fn v2_compact_phrases_and_parenthetical_tags_matrix() {
+        let cases: &[(&str, Option<ReplyLanguage>)] = &[
+            (
+                "Summarize this report, 中文回复",
+                Some(ReplyLanguage::Chinese),
+            ),
+            ("Summarize this report (中文)", Some(ReplyLanguage::Chinese)),
+            (
+                "Summarize this report （繁体中文）",
+                Some(ReplyLanguage::TraditionalChinese),
+            ),
+            ("帮我分析这个日志 [English]", Some(ReplyLanguage::English)),
+            ("帮我总结这份报告，英文回答。", Some(ReplyLanguage::English)),
+            ("帮我整理要点，中文写。", Some(ReplyLanguage::Chinese)),
+            (
+                "Respond using Chinese please.",
+                Some(ReplyLanguage::Chinese),
+            ),
+            (
+                "Give me the answer in Japanese.",
+                Some(ReplyLanguage::Japanese),
+            ),
+            ("Explain it in French.", Some(ReplyLanguage::French)),
+            (
+                "请用繁中回复这个架构问题。",
+                Some(ReplyLanguage::TraditionalChinese),
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(detect_reply_language(input), *expected, "input: {input:?}");
+        }
+    }
+
+    #[test]
+    fn v2_quote_and_blockquote_denoising_matrix() {
+        let cases: &[(&str, Option<ReplyLanguage>)] = &[
+            (
+                "What does \"这是一大段被双引号包起来的中文合同条款原文内容，用来测试去噪\" mean?",
+                Some(ReplyLanguage::English),
+            ),
+            (
+                "Explain this paragraph:\n> 这是一段很长的中文引用文本。\n> 第二行依然是中文引用日志。",
+                Some(ReplyLanguage::English),
+            ),
+            (
+                "帮我解释这段报错是什么意思：\n> Error: connection refused while connecting to upstream gateway timeout\n> Retrying request in 5 seconds",
+                Some(ReplyLanguage::Chinese),
+            ),
+            (
+                "\"这是一整句都被引号包起来的中文提问，不应该被去噪清空\"",
+                Some(ReplyLanguage::Chinese),
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(detect_reply_language(input), *expected, "input: {input:?}");
+        }
+    }
+
+    #[test]
+    fn v2_simplified_vs_traditional_chinese_matrix() {
+        let cases: &[(&str, Option<ReplyLanguage>)] = &[
+            (
+                "請幫我整理這份報告的重點與問題。",
+                Some(ReplyLanguage::TraditionalChinese),
+            ),
+            (
+                "這個架構設計對我們來說開關邏輯很清楚。",
+                Some(ReplyLanguage::TraditionalChinese),
+            ),
+            (
+                "请帮我整理这份报告的重点与问题。",
+                Some(ReplyLanguage::Chinese),
+            ),
+            (
+                "这个架构设计对我们来说开关逻辑很清楚。",
+                Some(ReplyLanguage::Chinese),
+            ),
+            (
+                "請幫我整理這份報告，用简体中文回答。",
+                Some(ReplyLanguage::Chinese),
+            ),
+            (
+                "请帮我整理这份报告，用繁体中文回答。",
+                Some(ReplyLanguage::TraditionalChinese),
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(detect_reply_language(input), *expected, "input: {input:?}");
+        }
+    }
+
+    #[test]
+    fn v2_accent_free_european_and_english_guard_matrix() {
+        let cases: &[(&str, Option<ReplyLanguage>)] = &[
+            (
+                "Bonjour, peux tu resumer ce document pour moi merci",
+                Some(ReplyLanguage::French),
+            ),
+            (
+                "Hallo, kannst du das Dokument bitte mit dem Team prufen und nicht loschen",
+                Some(ReplyLanguage::German),
+            ),
+            (
+                "Hola, puedes resumir este documento para el equipo por favor gracias",
+                Some(ReplyLanguage::Spanish),
+            ),
+            (
+                "Summarize the cafe resume for me please and check this file.",
+                Some(ReplyLanguage::English),
+            ),
+            (
+                "Please check the naive implementation for this module.",
+                Some(ReplyLanguage::English),
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(detect_reply_language(input), *expected, "input: {input:?}");
+        }
+    }
+
+    /// `Message::assistant` takes content blocks; the plan's cases spell the
+    /// assistant turns as plain strings, so this keeps them verbatim.
+    fn assistant_text(text: &str) -> Message {
+        Message::assistant(vec![ContentBlock::Text(text.to_string())])
+    }
+
+    #[test]
+    fn v2_multi_turn_carryover_and_bilingual_opt_out() {
+        // 1. Short follow-up inherits prior English turn.
+        let mut msgs = vec![
+            Message::user("Summarize this Chinese PDF report."),
+            assistant_text("Here is part 1."),
+            Message::user("ok"),
+        ];
+        assert_eq!(
+            inject_reply_language_reminder(&mut msgs),
+            Some(ReplyLanguage::English)
+        );
+
+        // 2. Pure attachment manifest (empty user text) inherits prior English turn.
+        let mut msgs = vec![
+            Message::user("Analyze the quarterly numbers."),
+            assistant_text("Sure."),
+            Message::user(
+                "\n\nAttached files (stored in the workspace):\n- \"财报.pdf\" -> .yi-agent/a.pdf",
+            ),
+        ];
+        assert_eq!(
+            inject_reply_language_reminder(&mut msgs),
+            Some(ReplyLanguage::English)
+        );
+
+        // 3. Explicit bilingual request stops carryover instead of falling back to English.
+        let mut msgs = vec![
+            Message::user("Analyze the quarterly numbers."),
+            assistant_text("Sure."),
+            Message::user("请用中英双语回复"),
+        ];
+        assert_eq!(inject_reply_language_reminder(&mut msgs), None);
+
+        // 4. Language switch on turn 2 is inherited by short follow-up on turn 3.
+        let mut msgs = vec![
+            Message::user("Analyze the quarterly numbers."),
+            assistant_text("Done."),
+            Message::user("请帮我分析一下第二季度的营收变化"),
+            assistant_text("好的。"),
+            Message::user("1"),
+        ];
+        assert_eq!(
+            inject_reply_language_reminder(&mut msgs),
+            Some(ReplyLanguage::Chinese)
+        );
+
+        // 5. Lookback stops after MAX_USER_LOOKBACK (4) user messages.
+        let mut msgs = vec![
+            Message::user("Analyze the quarterly numbers."),
+            Message::user("1"),
+            Message::user("2"),
+            Message::user("3"),
+            Message::user("4"),
+        ];
+        assert_eq!(inject_reply_language_reminder(&mut msgs), None);
+    }
+
+    #[test]
+    fn v2_directive_preserves_code_and_identifiers() {
+        let directive = format_language_directive(ReplyLanguage::Chinese);
+        assert!(directive.contains("keep code, identifiers, and file paths verbatim"));
+    }
 }
