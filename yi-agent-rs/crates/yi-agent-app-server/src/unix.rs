@@ -161,7 +161,14 @@ async fn serve_unix_core(
     // 同目录,故 `attach` / `stop` 用同一个 `instance_home` 推出的路径必然一致。
     let instance_home = instance_home_for_socket(&socket_path);
 
-    // 1. 独占实例锁:拿不到说明已有活着的常驻实例。**先**拿锁再碰 socket/meta,
+    // 1. 私有实例目录（0700）。**必须**在拿锁之前: `flock::try_lock` 内部的
+    //    `open_lock_file` 会 `create_dir_all(parent)`,先拿锁就会按 umask(通常
+    //    0755)建出目录,使 `ensure_private_instance_dir` 里「只收紧自己新建的目录」
+    //    的判断失效,`0700` 永远不会落地。反过来对活着的实例是安全的:目录已存在,
+    //    本函数是纯粹的 no-op。
+    ensure_private_instance_dir(&instance_home)?;
+
+    // 2. 独占实例锁:拿不到说明已有活着的常驻实例。**先**拿锁再碰 socket/meta,
     //    被拒绝的第二个实例因此不会破坏活着的那个（它的 socket 仍然可连）。
     let lock_path = remote_server_lock_path(&instance_home);
     let _lock = match yi_agent_paths::flock::try_lock(&lock_path)
@@ -173,8 +180,7 @@ async fn serve_unix_core(
         }
     };
 
-    // 2. 私有实例目录（0700）+ 干净的 socket 路径 + 绑定 + `0600`。
-    ensure_private_instance_dir(&instance_home)?;
+    // 3. 干净的 socket 路径 + 绑定 + `0600`。
     // 残留的旧 socket 会挡住 `bind`（EADDRINUSE）。此刻我们持有实例锁,原来的
     // 持有者要么已退出、要么被 `kill -9`,所以删它是安全的。
     if socket_path.exists() {
@@ -194,7 +200,7 @@ async fn serve_unix_core(
     std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| anyhow::anyhow!("failed to chmod socket {}: {e}", socket_path.display()))?;
 
-    // 3. 元数据原子落盘（`attach` / `stop` / 旧版本清理脚本读它）。
+    // 4. 元数据原子落盘（`attach` / `stop` / 旧版本清理脚本读它）。
     let meta_path = remote_server_meta_path(&instance_home);
     let meta = RemoteServerMeta {
         pid: std::process::id(),
@@ -211,7 +217,7 @@ async fn serve_unix_core(
         meta_path,
     };
 
-    // 4. 共享状态,与 ws 同型:同一个扇出中心、同一条入站 channel、同一对状态表。
+    // 5. 共享状态,与 ws 同型:同一个扇出中心、同一条入站 channel、同一对状态表。
     let hub = Arc::new(Broadcaster::new());
     let (inbound_tx, inbound_rx) = mpsc::channel::<(ClientId, anyhow::Result<String>)>(64);
     // 每连接一次的 scope 登记:UDS 准入即 Admin（见 `spawn_unix_connection`）。
@@ -224,7 +230,7 @@ async fn serve_unix_core(
         crate::device_store::default_path(),
     )));
 
-    // 5. 主循环。`stdio_eof = None` 且 hub 里没有 `ClientId::local()`,故
+    // 6. 主循环。`stdio_eof = None` 且 hub 里没有 `ClientId::local()`,故
     //    `local_required == false`:0 客户端时本循环、定时 tick 与在途 turn 全都
     //    继续运行（spec §3.1「无客户端存活」）。审批策略为 `PersistUntilResolved`:
     //    断连不中止审批、不自动拒绝,重连后经 `initialize` 重放（§4）。
@@ -255,7 +261,7 @@ async fn serve_unix_core(
     // 这个共享主循环会在后台空转,继续持有实例锁。
     let _serve_abort = AbortOnDrop(serve_task.abort_handle());
 
-    // 6. accept 循环。`inbound_tx` 由本任务长期持有:0 客户端时入站 channel 仍然是
+    // 7. accept 循环。`inbound_tx` 由本任务长期持有:0 客户端时入站 channel 仍然是
     //    开的,主循环的 `recv()` 不会返回 `None`,常驻进程因此不会因「客户端全断开」
     //    而退出。
     let accept_hub = Arc::clone(&hub);
@@ -349,6 +355,10 @@ fn instance_home_for_socket(socket_path: &Path) -> PathBuf {
 }
 
 /// 确保实例目录存在且为 `0700`。
+///
+/// **调用顺序是契约的一部分**:必须在 `flock::try_lock` **之前**调用。`try_lock`
+/// 内部的 `open_lock_file` 会替调用方 `create_dir_all(parent)`(按进程 umask,通常
+/// `0755`),先拿锁就会让本函数的 `existed` 判断恒为真、`0700` 永不落地（spec §2.1）。
 ///
 /// **只**在目录是本函数新建的时候收紧权限:已存在的目录（`/tmp` 这类共享目录,或
 /// 用户已经建好的 `~/.yi-agent`）不归本进程管,去 chmod 它会把一个共享目录改成
@@ -577,15 +587,25 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn unix_socket_has_0600_permissions_and_writes_meta_and_lock() {
         let dir = tempfile::TempDir::new().unwrap();
-        let home = dir.path();
-        let (socket_path, handle) = spawn_unix_body(home);
+        // 用**尚不存在**的子目录当实例根:目录得由 `ensure_private_instance_dir`
+        // 自己建出来,`0700` 才会落地（若拿锁在前,`flock` 会先按 umask 建出 0755 的
+        // 目录,这里的断言就会失败——见该函数的调用顺序契约）。
+        let home = dir.path().join("instance");
+        assert!(!home.exists(), "the instance home must start out absent");
+        let (socket_path, handle) = spawn_unix_body(&home);
 
-        let meta_path = remote_server_meta_path(home);
+        let meta_path = remote_server_meta_path(&home);
         wait_until(
             || socket_path.exists() && meta_path.exists(),
             "the socket and meta file to appear",
         )
         .await;
+
+        let home_mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            home_mode, 0o700,
+            "a freshly created instance home must be owner-only (0700), got {home_mode:o}"
+        );
 
         let mode = std::fs::metadata(&socket_path)
             .unwrap()
@@ -609,7 +629,7 @@ mod tests {
         assert!(meta.started_at > 0, "started_at must be a real epoch stamp");
 
         // 独占锁:同一实例根的第二个常驻实例必须立刻失败。
-        let lock_path = remote_server_lock_path(home);
+        let lock_path = remote_server_lock_path(&home);
         assert!(
             yi_agent_paths::flock::is_exclusive_held(&lock_path).unwrap(),
             "the remote app-server lock must be exclusively held"
