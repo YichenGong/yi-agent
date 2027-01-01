@@ -222,6 +222,8 @@ export const zhSettings = {
   "settings.remoteServer.reconnectToSwitch": "重连并切换",
   "settings.remoteServer.binaryMissingHint":
     "远端 yi-agent 组件缺失，自动重装未能恢复。你可以手动重新安装并连接。",
+  "settings.remoteServer.protocolIncompatibleHint":
+    "远端 yi-agent 版本不支持常驻 app-server attach 协议，请重新安装或从本地选择匹配版本。",
   "settings.remoteServer.reinstallAndConnect": "重新安装并连接",
   "settings.remoteServer.trustHint":
     "这台主机的主机密钥尚未被信任。信任后会把它的指纹写入 known_hosts，之后的连接不再询问。",

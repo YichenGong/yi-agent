@@ -746,10 +746,44 @@ fn append_tail(buffer: &mut String, chunk: &str) {
 enum ExitVerdict {
     /// 主机指纹未信任：立即停手，等用户点「信任此主机」。
     HostKeyUntrusted,
+    /// 远端 `yi-agent` 不支持 `app-server attach`（旧版本或同号旧包）：确定性不兼容，立即停手。
+    ProtocolIncompatible,
     /// 远端 `yi-agent` 二进制不见了（退出码 127 / 找不到文件）：可以自愈一次。
     BinaryMissing,
     /// 其它失败：照常退避重试，直到 5 次用尽。
     Retry,
+}
+
+/// 文本是否在说「远端那份二进制压根没有 `app-server attach`」。
+///
+/// 两种来源都要认：
+/// - 我们自己拼的探针拒绝文案（[`ensure_installed`] 里的
+///   `does not support \`app-server attach\``），走 `classify_connect_error`；
+/// - clap 的用法报错（`unexpected argument 'attach'` / `unrecognized subcommand
+///   'attach'`），走运行期退出码分类。
+fn is_protocol_incompatible_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("does not support `app-server attach`")
+        || lower.contains("does not support app-server attach")
+    {
+        return true;
+    }
+    lower.contains("attach")
+        && (lower.contains("unexpected argument") || lower.contains("unrecognized subcommand"))
+}
+
+/// 把连接/安装失败的错误文本映射成前端认的机器可读 `errorCode`。
+///
+/// 每个失败都必须有码：前端的 `toneOfStatusRow` 只有在 `errorCode` 非空时才把
+/// 状态行画成「错误」，否则一次确定的失败看起来只是「离线」。
+fn classify_connect_error(error: &str) -> &'static str {
+    if is_host_key_error(error) {
+        "host_key_untrusted"
+    } else if is_protocol_incompatible_error(error) {
+        "remote_protocol_incompatible"
+    } else {
+        "connect_failed"
+    }
 }
 
 /// stderr 是否在说「远端二进制不见了」。
@@ -766,12 +800,15 @@ fn is_binary_missing_error(stderr_tail: &str) -> bool {
 
 /// 结合子进程退出码判定「这次退出该怎么办」。
 ///
-/// 优先级：主机指纹未信任 > 二进制缺失 > 重试。指纹问题必须原样报给用户，
-/// 不能被自愈吞掉；退出码 127（shell 的 command not found）单独足够定案，
-/// 因为远端命令本身就是一条 `exec yi-agent`，127 只可能来自找不到它。
+/// 优先级：主机指纹未信任 > 协议不兼容 > 二进制缺失 > 重试。指纹问题必须原样报给
+/// 用户，不能被自愈吞掉；`attach` 子命令被 clap 拒掉是确定性不兼容，重试 5 次
+/// 只会让「正在连接」多挂半分钟；退出码 127（shell 的 command not found）单独
+/// 足够定案，因为远端命令本身就是一条 `exec yi-agent`，127 只可能来自找不到它。
 fn classify_exit_with_code(exit_code: Option<i32>, stderr_tail: &str) -> ExitVerdict {
     if is_host_key_error(stderr_tail) {
         ExitVerdict::HostKeyUntrusted
+    } else if is_protocol_incompatible_error(stderr_tail) {
+        ExitVerdict::ProtocolIncompatible
     } else if exit_code == Some(127) || is_binary_missing_error(stderr_tail) {
         ExitVerdict::BinaryMissing
     } else {
@@ -824,6 +861,10 @@ pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
             let mut last_exit_code: Option<i32> = None;
             match spawn_once(&app, &key) {
                 Ok(mut rx) => {
+                    // 本轮尝试的起点：远端握手期限从这里起算。放在这里而不是
+                    // `spawn_once` 之前——`Ok(rx)` 只说明 ssh 起来了，之前的时间
+                    // 不算握手。
+                    let attempt_started_at = tokio::time::Instant::now();
                     // `Ok(rx)` only means `ssh` was spawned; it says nothing about
                     // reaching the host. A dead host still spawns successfully and
                     // then exits, so resetting here would make the 5-attempt cap
@@ -851,9 +892,20 @@ pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
                             };
                         // 定时分支只在有缓冲时才会就绪；空闲时 `await_batch_deadline(None)`
                         // 是 `pending()`，不创建任何定时器。
+                        //
+                        // 握手期限**每轮重算**：一旦收到首帧合法 JSON-RPC
+                        // （`reached_connected` 翻真）期限就变成 `None`，否则一条
+                        // 正常的远端连接会在 30 秒后被自己的握手定时器掐死。
+                        let handshake_deadline = remote_handshake_deadline(
+                            &key,
+                            reached_connected,
+                            attempt_started_at,
+                            REMOTE_HANDSHAKE_TIMEOUT,
+                        );
                         let next = tokio::select! {
                             event = rx.recv() => Next::Event(event),
                             _ = await_batch_deadline(deadline) => Next::WindowElapsed,
+                            _ = await_batch_deadline(handshake_deadline) => Next::HandshakeTimeout,
                         };
                         // 被新一轮 `spawn` 接管的旧监督循环，任何事件（包括旧子进程
                         // 的 `Terminated` / 尾巴 stdout）都不能再处理，否则会给新
@@ -865,6 +917,23 @@ pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
                             Next::WindowElapsed => {
                                 flush_buffered(&app, &key, &mut batcher);
                                 continue;
+                            }
+                            Next::HandshakeTimeout => {
+                                // 远端既不吐帧也不退出（跳板机黑洞、远端 daemon 挂死）：
+                                // 杀子进程并跳出内层循环，交给下面的重试/放弃机制处理，
+                                // 否则槽位会永远停在 `Connecting`。
+                                flush_buffered(&app, &key, &mut batcher);
+                                append_tail(
+                                    &mut stderr_buf,
+                                    "remote handshake timed out waiting for app-server response",
+                                );
+                                eprintln!(
+                                    "[{}] remote handshake timed out after {}s; killing ssh",
+                                    key.as_str(),
+                                    REMOTE_HANDSHAKE_TIMEOUT.as_secs()
+                                );
+                                kill_sidecar(&app, &key);
+                                break;
                             }
                             Next::Event(Some(CommandEvent::Stdout(bytes))) => {
                                 if forward_stdout(&app, &key, &bytes, &mut batcher) {
@@ -945,6 +1014,31 @@ pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
                                 state.unmark_desired(&key);
                                 eprintln!(
                                     "[{}] host key not trusted; stopping retries",
+                                    key.as_str()
+                                );
+                                return;
+                            }
+                            ExitVerdict::ProtocolIncompatible => {
+                                // 远端那份二进制没有 `app-server attach`（版本太老或
+                                // 同号旧包）：确定性不兼容，退避重试只是让「正在连接」
+                                // 多挂半分钟。立刻停手并给出可操作的码。
+                                let reason = if tail.is_empty() {
+                                    "remote yi-agent binary does not support `app-server attach`"
+                                        .to_string()
+                                } else {
+                                    tail
+                                };
+                                let state = app.state::<Sidecar>();
+                                state.set_state(
+                                    &app,
+                                    &key,
+                                    SlotState::Disconnected,
+                                    Some(reason),
+                                    Some("remote_protocol_incompatible".to_string()),
+                                );
+                                state.unmark_desired(&key);
+                                eprintln!(
+                                    "[{}] remote binary does not support app-server attach; stopping retries",
                                     key.as_str()
                                 );
                                 return;
@@ -1112,7 +1206,9 @@ pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
                     &key,
                     SlotState::Disconnected,
                     Some(reason.clone()),
-                    None,
+                    // 放弃时也要给码：没有码，前端的 `toneOfStatusRow` 只会把这次
+                    // 确定的失败画成一个普通的「离线」灰点。
+                    Some("connect_retries_exhausted".to_string()),
                 );
                 eprintln!(
                     "[{}] giving up after {REMOTE_MAX_RETRIES} attempts",
@@ -1130,6 +1226,29 @@ pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
 
 /// 远端连续失败这么多次后停止自动重试，转「断线」让人手动重连（spec §4.3）。
 const REMOTE_MAX_RETRIES: u32 = 5;
+
+/// 远端槽位拉起 ssh 后等待首帧合法 JSON-RPC 的上限。
+///
+/// 防止跳板机黑洞或远端 daemon 挂死时子进程既不退出也不吐帧，导致槽位永久卡在
+/// `Connecting`。覆盖 ProxyJump + 远端冷启动常驻进程所需时间。
+const REMOTE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 这一轮尝试的握手期限：只有「还没连上过的远端槽位」才有。
+///
+/// 抽成纯函数是因为这条判据错了后果很不对称：漏给远端期限 → 又回到永久卡在
+/// `Connecting`；给本机或已连上的槽位期限 → 把一条正常的连接在 30 秒后掐死。
+fn remote_handshake_deadline(
+    slot: &ProfileKey,
+    reached_connected: bool,
+    started_at: tokio::time::Instant,
+    timeout: Duration,
+) -> Option<tokio::time::Instant> {
+    if matches!(slot, ProfileKey::Remote(_)) && !reached_connected {
+        Some(started_at + timeout)
+    } else {
+        None
+    }
+}
 
 fn should_retry(slot: &ProfileKey, consecutive_failures: u32) -> bool {
     match slot {
@@ -1901,11 +2020,9 @@ async fn connect_remote(
         Err(error) => {
             let state = app.state::<Sidecar>();
             state.note_error(&key, error.clone());
-            let code = if is_host_key_error(&error) {
-                Some("host_key_untrusted".to_string())
-            } else {
-                None
-            };
+            // 失败一定要带码：前端的 `toneOfStatusRow` 只在 `errorCode` 非空时才把
+            // 状态行画成「错误」，空码会让一次确定的失败显示成普通的「离线」。
+            let code = Some(classify_connect_error(&error).to_string());
             state.set_state(
                 &app,
                 &key,
@@ -2011,6 +2128,24 @@ fn prep_download_lock(version: &str, target: &str) -> Arc<Mutex<()>> {
         .clone()
 }
 
+/// 远端已装目标版本、但那份二进制不认 `app-server attach` 时该不该拒连。
+///
+/// 普通「连接」既不能把它当成就绪（会把用户丢进一个一拉起就退出的循环），也不该
+/// 盲目重下一份同样的发布包（同样的二进制，同样的结局）。只放行两种刻意的覆盖动作：
+/// - `from`：用户自己选了本地文件，本来就为了顶掉远端坏掉的那份；
+/// - `force_reinstall`：设置页「重新安装并连接」按钮走的路径。同架构同版本时
+///   它会直接复用本机 sidecar（这个仓库构建的二进制带 attach），装完就修好了。
+fn rejects_incompatible_installed_binary(
+    probe: &crate::remote::probe::RemoteProbe,
+    from: Option<&Path>,
+    force_reinstall: bool,
+) -> bool {
+    probe.version_installed
+        && probe.supports_attach == Some(false)
+        && from.is_none()
+        && !force_reinstall
+}
+
 /// 远端已经有匹配版本的二进制就跳过，否则按两条路径之一装一次。
 ///
 /// 返回 `Some(target)` 表示这次探测过架构（调用方据此回写 `remote_arch`）；
@@ -2109,6 +2244,14 @@ fn ensure_installed(
     };
 
     let probe = parse_probe(&output, version)?;
+    // 远端已经装着「目标版本号」并不等于它认 `app-server attach`：同号旧包（发布
+    // 版 0.1.31 没有常驻 attach）版本号会精确命中，装完一拉起就退出。
+    if rejects_incompatible_installed_binary(&probe, from, force_reinstall) {
+        let reported = probe.reported_version.as_deref().unwrap_or(version);
+        return Err(format!(
+            "remote yi-agent ({reported}) does not support `app-server attach`; upgrade the remote binary or reinstall from a compatible local build"
+        ));
+    }
     let target = probe.target;
 
     // `remote_arch` 只是乐观缓存，与探测结果不符时按真实 target 重来，不硬拒：
@@ -3297,13 +3440,17 @@ fn flush_buffered<R: tauri::Runtime>(
     }
 }
 
-/// 监督循环 `select!` 的一步：要么收到事件（`None` = 事件流关闭），要么 16ms 窗口到期。
+/// 监督循环 `select!` 的一步：要么收到事件（`None` = 事件流关闭），要么 16ms 窗口到期，
+/// 要么远端的握手期限到了。
 enum Next {
     Event(Option<CommandEvent>),
     WindowElapsed,
+    HandshakeTimeout,
 }
 
 /// 等待合批 deadline；`None` 时永远挂起（空闲时不创建定时器，零定时唤醒）。
+///
+/// 远端的握手期限也走这条：语义一样是「到点做一件事，`None` 就什么都不等」。
 async fn await_batch_deadline(deadline: Option<tokio::time::Instant>) {
     match deadline {
         Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -4460,6 +4607,25 @@ mod tests {
         assert!(should_retry(&ProfileKey::Local, 1_000));
     }
 
+    /// 远端握手超时只对「还没连上的远端槽位」生效：本机槽位与已经连上的远端
+    /// 都不该被 30s 的握手期限掐断。
+    #[test]
+    fn remote_handshake_deadline_only_applies_to_unconnected_remote_slots() {
+        let now = tokio::time::Instant::now();
+        let timeout = Duration::from_secs(30);
+        let remote = ProfileKey::Remote("gpu".to_string());
+
+        assert_eq!(
+            remote_handshake_deadline(&remote, false, now, timeout),
+            Some(now + timeout)
+        );
+        assert_eq!(remote_handshake_deadline(&remote, true, now, timeout), None);
+        assert_eq!(
+            remote_handshake_deadline(&ProfileKey::Local, false, now, timeout),
+            None
+        );
+    }
+
     /// `SlotState` → 事件载荷：状态串必须与 CONTRACTS.md 逐字一致。
     #[test]
     fn slot_states_map_to_the_contract_strings() {
@@ -4979,6 +5145,104 @@ mod tests {
             ),
             ExitVerdict::Retry
         );
+    }
+
+    #[test]
+    fn classify_exit_with_code_detects_attach_protocol_incompatibility() {
+        assert_eq!(
+            classify_exit_with_code(
+                Some(2),
+                "error: unexpected argument 'attach' found\n\nUsage: yi-agent app-server [OPTIONS]"
+            ),
+            ExitVerdict::ProtocolIncompatible
+        );
+        assert_eq!(
+            classify_exit_with_code(Some(2), "error: unrecognized subcommand 'attach'\n"),
+            ExitVerdict::ProtocolIncompatible
+        );
+        // 主机指纹未信任仍然最高优先。
+        assert_eq!(
+            classify_exit_with_code(
+                Some(2),
+                "Host key verification failed.\nerror: unexpected argument 'attach' found"
+            ),
+            ExitVerdict::HostKeyUntrusted
+        );
+        // 无关的退出码 2（stderr 里没有 attach 被拒的痕迹）照常重试。
+        assert_eq!(
+            classify_exit_with_code(Some(2), "ssh: connection closed by remote host"),
+            ExitVerdict::Retry
+        );
+    }
+
+    #[test]
+    fn classify_connect_error_maps_machine_readable_codes() {
+        assert_eq!(
+            classify_connect_error("Host key verification failed."),
+            "host_key_untrusted"
+        );
+        assert_eq!(
+            classify_connect_error("remote yi-agent (0.1.31) does not support `app-server attach`"),
+            "remote_protocol_incompatible"
+        );
+        assert_eq!(
+            classify_connect_error("ssh: connect to host example.com port 22: Operation timed out"),
+            "connect_failed"
+        );
+    }
+
+    fn probe_fixture(
+        version_installed: bool,
+        supports_attach: Option<bool>,
+    ) -> crate::remote::probe::RemoteProbe {
+        crate::remote::probe::RemoteProbe {
+            target: "x86_64-unknown-linux-gnu",
+            version_installed,
+            reported_version: Some("0.1.31".to_string()),
+            supports_attach,
+            tools: crate::remote::probe::RemoteTools::default(),
+            prev_version: None,
+        }
+    }
+
+    /// 远端已装目标版本、但那份二进制不认 `app-server attach`：普通「连接」必须
+    /// 判死（不短路成「就绪」，也不白重下一份同样的发布包）。用户显式带文件或
+    /// 显式要求重装是刻意的覆盖动作，放行。
+    #[test]
+    fn rejects_incompatible_installed_binary_only_for_plain_connect() {
+        let incompatible = probe_fixture(true, Some(false));
+        assert!(rejects_incompatible_installed_binary(
+            &incompatible,
+            None,
+            false
+        ));
+        assert!(!rejects_incompatible_installed_binary(
+            &incompatible,
+            Some(Path::new("/tmp/yi-agent")),
+            false
+        ));
+        assert!(!rejects_incompatible_installed_binary(
+            &incompatible,
+            None,
+            true
+        ));
+        assert!(!rejects_incompatible_installed_binary(
+            &probe_fixture(true, Some(true)),
+            None,
+            false
+        ));
+        // 旧探针输出（能力未知）不能当成不兼容。
+        assert!(!rejects_incompatible_installed_binary(
+            &probe_fixture(true, None),
+            None,
+            false
+        ));
+        // 压根没装：走正常安装，不是「不兼容」。
+        assert!(!rejects_incompatible_installed_binary(
+            &probe_fixture(false, Some(false)),
+            None,
+            false
+        ));
     }
 
     /// stderr 缓冲只保留尾部：真正的原因总在最后几行。

@@ -31,6 +31,12 @@ pub struct RemoteProbe {
     pub version_installed: bool,
     /// 远端 `--version` 第一行里报出的版本号；远端没有可执行文件或输出不可解析时为 `None`。
     pub reported_version: Option<String>,
+    /// 远端那份二进制是否支持 `app-server attach`。
+    ///
+    /// `None` 表示「不知道」：远端没有可执行文件（`YI_ATTACH_OK=` 为空），或者
+    /// 读到的是不含这条标记的旧探针输出（向后兼容）。只有 `Some(false)` 才是
+    /// 「确定不兼容」，可以据此直接判死，不必等到拉起进程后才在退出码上发现。
+    pub supports_attach: Option<bool>,
     pub tools: RemoteTools,
     pub prev_version: Option<String>,
 }
@@ -43,14 +49,19 @@ pub struct RemoteProbe {
 pub fn probe_command(version: &str) -> String {
     let bin = remote_binary_expr(version);
     let quoted_ver = sh_quote(version);
+    // `app-server attach --help` 的退出码当成「这份二进制到底认不认 attach 子命令」
+    // 的判据：同号旧包（装着 0.1.31 发布版但没有常驻 attach）版本号会命中，能力却
+    // 缺一块。搭在同一趟 ssh 里问，省掉一次往返。
     format!(
         "echo YI_UNAME=$(uname -sm); \
          if [ -x \"{bin}\" ]; then \
            V=$(\"{bin}\" --version 2>/dev/null | head -n 1); \
+           if \"{bin}\" app-server attach --help >/dev/null 2>&1; then A=1; else A=0; fi; \
          else \
-           V=''; \
+           V=''; A=''; \
          fi; \
          echo \"YI_BIN_VERSION=$V\"; \
+         echo \"YI_ATTACH_OK=$A\"; \
          T=''; \
          for c in zstd xz rsync sha256sum shasum; do \
            command -v \"$c\" >/dev/null 2>&1 && T=\"${{T:+$T,}}$c\"; \
@@ -104,6 +115,11 @@ pub fn parse_probe(output: &str, expected_version: &str) -> Result<RemoteProbe, 
         ),
         None => (tagged(output, "YI_VERSION_OK=") == Some("1"), None),
     };
+    let supports_attach = match tagged(output, "YI_ATTACH_OK=") {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    };
     let tools_raw = tagged(output, "YI_TOOLS=").unwrap_or("");
     let mut tools = RemoteTools::default();
     for item in tools_raw
@@ -127,6 +143,7 @@ pub fn parse_probe(output: &str, expected_version: &str) -> Result<RemoteProbe, 
         target,
         version_installed,
         reported_version,
+        supports_attach,
         tools,
         prev_version,
     })
@@ -288,5 +305,43 @@ YI_PREV_VER=0.1.29
         assert!(!probed.version_installed);
         assert_eq!(probed.reported_version, None);
         assert!(probed.tools.zstd, "other probe fields still parse");
+    }
+
+    #[test]
+    fn probe_command_checks_app_server_attach_support() {
+        let cmd = probe_command("0.1.31");
+        assert!(cmd.contains("app-server attach --help"));
+        assert!(cmd.contains("YI_ATTACH_OK="));
+    }
+
+    #[test]
+    fn parse_probe_reads_attach_capability_and_keeps_legacy_default() {
+        let ok = parse_probe(
+            "YI_UNAME=Linux x86_64\nYI_BIN_VERSION=yi-agent 0.1.31\nYI_ATTACH_OK=1\nYI_TOOLS=\nYI_PREV_VER=\n",
+            "0.1.31",
+        )
+        .unwrap();
+        assert_eq!(ok.supports_attach, Some(true));
+
+        let unsupported = parse_probe(
+            "YI_UNAME=Linux x86_64\nYI_BIN_VERSION=yi-agent 0.1.31\nYI_ATTACH_OK=0\nYI_TOOLS=\nYI_PREV_VER=\n",
+            "0.1.31",
+        )
+        .unwrap();
+        assert_eq!(unsupported.supports_attach, Some(false));
+
+        let absent = parse_probe(
+            "YI_UNAME=Linux x86_64\nYI_BIN_VERSION=\nYI_ATTACH_OK=\nYI_TOOLS=\nYI_PREV_VER=\n",
+            "0.1.31",
+        )
+        .unwrap();
+        assert_eq!(absent.supports_attach, None);
+
+        let legacy = parse_probe(
+            "YI_UNAME=Linux x86_64\nYI_BIN_VERSION=yi-agent 0.1.31\nYI_TOOLS=\nYI_PREV_VER=\n",
+            "0.1.31",
+        )
+        .unwrap();
+        assert_eq!(legacy.supports_attach, None);
     }
 }

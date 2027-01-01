@@ -592,6 +592,7 @@ function ServerRow({
   const stage = slot?.stage ?? null;
   const untrustedHostKey = slot?.errorCode === "host_key_untrusted";
   const binaryMissing = slot?.errorCode === "remote_binary_missing";
+  const protocolIncompatible = slot?.errorCode === "remote_protocol_incompatible";
   const runningVersion = slot?.runningVersion ?? null;
   const target = server.port == null ? server.host : `${server.host}:${server.port}`;
   // 「配置的目标版本」与「实际跑着的版本」是两件事：改了配置但还没重连时，
@@ -651,6 +652,20 @@ function ServerRow({
       {binaryMissing ? (
         <RowWarningBanner
           message={t("settings.remoteServer.binaryMissingHint")}
+          actionLabel={t("settings.remoteServer.reinstallAndConnect")}
+          disabled={busy}
+          onAction={onReinstall}
+        />
+      ) : null}
+
+      {/*
+       * 远端那份二进制「版本号对上但 CLI 没长出 `app-server attach`」（同号旧包，
+       * 或用户把 `binary_version` 钉在了更老的版本）：再点「连接」会立刻撞同一面
+       * 墙，必须给一次强制重装进一个真正支持该协议的构建。
+       */}
+      {protocolIncompatible ? (
+        <RowWarningBanner
+          message={t("settings.remoteServer.protocolIncompatibleHint")}
           actionLabel={t("settings.remoteServer.reinstallAndConnect")}
           disabled={busy}
           onAction={onReinstall}

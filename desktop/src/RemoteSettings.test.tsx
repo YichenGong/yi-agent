@@ -755,6 +755,45 @@ describe("RemoteSettings", () => {
   });
 
   /**
+   * 远端二进制版本不支持 `app-server attach` 协议时宿主给
+   * `remote_protocol_incompatible`：普通「连接」会立刻再撞同一面墙，
+   * 必须把原因说出来并给一次强制重装的补救入口。
+   */
+  it("offers reinstall-and-connect when the remote binary is protocol-incompatible", async () => {
+    const { invoke, calls } = fakeInvoke({
+      remote_enabled: true,
+      remote_list: {
+        enabled: true,
+        defaultBinaryVersion: "0.1.31",
+        servers: [FOO],
+      },
+      remote_status: {
+        slots: {
+          "build-box": {
+            status: "disconnected",
+            errorCode: "remote_protocol_incompatible",
+            lastError:
+              "remote yi-agent (0.1.31) does not support `app-server attach`",
+          },
+        },
+      },
+    });
+    render(<RemoteSettings invoke={invoke} />);
+    expect(
+      await screen.findByText(/远端 yi-agent 版本不支持常驻 app-server attach 协议/),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "重新安装并连接" }));
+    await waitFor(() =>
+      expect(calls.some((call) => call.command === "remote_connect")).toBe(true),
+    );
+    expect(calls.find((call) => call.command === "remote_connect")?.args).toEqual({
+      serverId: "build-box",
+      fromPath: null,
+      forceReinstall: true,
+    });
+  });
+
+  /**
    * 状态色一律走语义 token（`trace-success`/`trace-warning`/`trace-danger`），
    * 不许出现 Tailwind 字面色阶：亮/暗主题共用同一套语义变量，字面色阶在暗色下
    * 对比度会失控。
