@@ -111,8 +111,9 @@ async fn test_bash_stream_timeout_without_manager_terminates_and_emits_timeout_e
     assert!(got_timeout, "expected Timeout event");
 }
 
-/// Streaming output steadily for longer than the wait budget still completes
-/// when the command finishes inside it.
+/// Steadily streaming output for ~0.8s still completes normally when the
+/// command exits inside its foreground wait budget (no idle watchdog, no
+/// background handoff).
 #[tokio::test]
 async fn test_bash_stream_long_output_within_budget_completes() {
     let tool = make_tool();

@@ -2326,7 +2326,7 @@ mod tests {
         let tool = make_tool(&tmp).with_process_manager(manager.clone());
 
         let command = if cfg!(windows) {
-            "[Console]::Out.Write('part1`n'); Start-Sleep -Seconds 2; [Console]::Out.Write('part2`n')"
+            "[Console]::Out.Write(\"part1`n\"); Start-Sleep -Seconds 2; [Console]::Out.Write(\"part2`n\")"
         } else {
             "printf 'part1\\n'; sleep 2; printf 'part2\\n'"
         };
@@ -2505,7 +2505,7 @@ mod tests {
         while let Ok(event) = rx.try_recv() {
             match event {
                 ToolEvent::Timeout => saw_timeout = true,
-                ToolEvent::Exit { .. } => saw_exit = true,
+                ToolEvent::Exit { code: None } => saw_exit = true,
                 _ => {}
             }
         }
