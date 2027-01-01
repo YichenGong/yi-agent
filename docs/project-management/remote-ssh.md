@@ -245,3 +245,24 @@ cd desktop && npx vitest run src/hooks/notificationRouter.test.ts src/RemoteSett
 # 全量门禁
 cd yi-agent-rs && just ci
 ```
+
+## 远端 `app-server attach` 兼容性探测与连接态防护（spec 2027-01-01-remote-attach-compatibility-and-connecting-guard-design）
+
+- [x] **单次往返探测 `app-server attach` 能力** — `desktop/src-tauri/src/remote/probe.rs:49` 的 `probe_command(version)` 在同一条 ssh 命令里顺带 `"{bin}" app-server attach --help`，把结果打成 `YI_ATTACH_OK=1|0`（二进制不可执行时为空标记）；`RemoteProbe.supports_attach: Option<bool>`（`:39`）由 `parse_probe`（`:118`）按 `1`/`0`/缺失-or-空 解析为 `Some(true)`/`Some(false)`/`None`，不带该标记的旧探针输出仍解析成 `None`（向后兼容）。判据：`bash desktop/scripts/test-tauri-rust.sh --lib remote::probe`（`probe_command_checks_app_server_attach_support`、`parse_probe_reads_attach_capability_and_keeps_legacy_default`）
+- [x] **探测期拒绝不兼容的已装二进制** — `desktop/src-tauri/src/bridge.rs:2138` 的 `rejects_incompatible_installed_binary(probe, from, force_reinstall)`：`version_installed && supports_attach == Some(false)` 且既没带本地文件（`from: None`）也不是显式重装（`!force_reinstall`）时 `ensure_installed`（`:2160`）直接返回 `remote yi-agent (<ver>) does not support \`app-server attach\`; ...`，不再把同号旧包当成就绪、也不白重下一份同样的发布包；用户自带文件或点「重新安装并连接」时照常安装。判据：`bash desktop/scripts/test-tauri-rust.sh --lib bridge::`（`rejects_incompatible_installed_binary_only_for_plain_connect`）
+- [x] **运行期协议不兼容快速失败与机器可读 `errorCode`** — `desktop/src-tauri/src/bridge.rs:764` 新增 `is_protocol_incompatible_error`（认 `does not support \`app-server attach\`` 与 clap 的 `unexpected argument`/`unrecognized subcommand` + `attach`）、`classify_connect_error`（→ `host_key_untrusted` / `remote_protocol_incompatible` / `connect_failed`）、`ExitVerdict::ProtocolIncompatible`（优先级 主机指纹 > 协议不兼容 > 二进制缺失 > 重试）；监督循环（`:1021`）命中即置 `Disconnected` + `errorCode = "remote_protocol_incompatible"` + `unmark_desired` 并 `return`（零退避重试）；`connect_remote` 的 `Err` 分支（`:2025`）一律落码（不再只有 `host_key_untrusted` 才有码）。判据：`bash desktop/scripts/test-tauri-rust.sh --lib bridge::`（`classify_exit_with_code_detects_attach_protocol_incompatibility`、`classify_connect_error_maps_machine_readable_codes`）
+- [x] **远端握手 30s 超时与重试用尽的 `connect_retries_exhausted`** — `desktop/src-tauri/src/bridge.rs:1234` 的 `REMOTE_HANDSHAKE_TIMEOUT = 30s` 与纯函数 `remote_handshake_deadline`（`:1240`，只给「还没连上过的远端槽位」）；监督循环每轮重算该期限（`:899`）并加 `await_batch_deadline(handshake_deadline) => Next::HandshakeTimeout` 选择分支（`:908`），命中时排空缓冲、追加 `remote handshake timed out waiting for app-server response` 到 stderr 尾部、`kill_sidecar` 并 `break` 交给重试/放弃机制；`should_retry` 用尽（`:1211`）时改为带 `errorCode = "connect_retries_exhausted"`。判据：`bash desktop/scripts/test-tauri-rust.sh --lib bridge::`（`remote_handshake_deadline_only_applies_to_unconnected_remote_slots`）
+- [x] **设置页不兼容横幅与侧栏乐观「正在连接」态清理** — `desktop/src/RemoteSettings.tsx:595` 识别 `errorCode === "remote_protocol_incompatible"`，`:666` 渲染 `RowWarningBanner`（「重新安装并连接」复用 `onReinstall`）；中英双语文案 `settings.remoteServer.protocolIncompatibleHint`（`desktop/src/lib/i18n/messages/{zh,en}/settings.ts:225`）；`desktop/src/components/ThreadSidebar.tsx:606` 把 `onConnectRemoteWorkspace` 放宽为 `void | Promise<unknown>`，`requestRemoteConnect`（`:2606`）盯住返回的 Promise：`null` 或 reject 都清掉 `connectRequested`（`clearConnectRequestedKey` `:2586`）；`desktop/src/components/MainLayout.tsx:1357` 因此不再 `void` 丢弃 `ensureSlotConnected` 的返回值。判据：`cd desktop && npx vitest run src/RemoteSettings.test.tsx src/components/ThreadSidebar.remote.test.tsx`（`offers reinstall-and-connect when the remote binary is protocol-incompatible`、`clears optimistic connecting state when onConnectRemoteWorkspace resolves to null`、`... rejects`）
+
+### 验证命令（本次兼容性探测与连接态防护）
+
+```bash
+# Tauri 壳（探针能力、退出分类、连接错误码、握手期限）
+cd yi-agent-rs && just desktop-rust-check
+
+# 前端（设置页横幅、侧栏乐观态清理）
+cd desktop && npx vitest run src/RemoteSettings.test.tsx src/components/ThreadSidebar.remote.test.tsx
+
+# 全量门禁
+cd yi-agent-rs && just desktop-check && just desktop-rust-check
+```
