@@ -222,6 +222,8 @@ export const enSettings: Record<keyof typeof zhSettings, string> = {
   "settings.remoteServer.reconnectToSwitch": "Reconnect & switch",
   "settings.remoteServer.binaryMissingHint":
     "The remote yi-agent binary is missing and automatic recovery failed. Reinstall to reconnect.",
+  "settings.remoteServer.protocolIncompatibleHint":
+    "The remote yi-agent binary does not support the persistent app-server attach protocol. Reinstall or upload a compatible build.",
   "settings.remoteServer.reinstallAndConnect": "Reinstall & connect",
   "settings.remoteServer.trustHint":
     "This host's key is not trusted yet. Trusting it writes its fingerprint to known_hosts so later connections no longer ask.",

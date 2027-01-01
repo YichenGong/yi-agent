@@ -1354,9 +1354,12 @@ export function MainLayout({ model }: { model: MainLayoutModel }) {
                   environmentStatuses={environmentStatuses}
                   groupsBySlot={groupsBySlot}
                   activeSlot={model.environments.activeSlot}
-                  onConnectRemoteWorkspace={(serverId) => {
-                    void ensureSlotConnected(serverId);
-                  }}
+                  onConnectRemoteWorkspace={(serverId) =>
+                    // 把建连结果交回侧栏：早失败（远端二进制不兼容等）不会让
+                    // `connectionState` 离开 `disconnected`，只有靠 Promise 的
+                    // 结果才能清掉乐观的「正在连接」态。
+                    ensureSlotConnected(serverId)
+                  }
                   onRetryRemoteConnect={retryRemoteConnect}
                   onTrustRemoteHost={onTrustRemoteHost}
                   onOpenRemoteSettings={onOpenRemoteSettings}

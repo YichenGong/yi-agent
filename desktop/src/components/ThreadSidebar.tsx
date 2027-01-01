@@ -598,8 +598,12 @@ export const ThreadSidebar = memo(function ThreadSidebar({
   activeSlot?: Slot;
   /** 按槽位的待审批队列：后台槽位有请求时在对应工作区/会话行显示红点（spec §5.2）。 */
   pendingApprovalsBySlot?: Record<string, ApprovalRequest[]>;
-  /** 展开未连接的远程工作区时按需建连（`ensureSlotConnected`）。 */
-  onConnectRemoteWorkspace?: (serverId: Slot) => void;
+  /** 展开未连接的远程工作区时按需建连（`ensureSlotConnected`）。
+   *
+   * 返回 Promise 时按「建连结果」清掉乐观的「正在连接」态：早失败（例如远端二进制
+   * 不兼容，`remote_connect` 直接失败）不会让 `connectionState` 离开 `disconnected`，
+   * 光靠状态事件永远等不到清除。 */
+  onConnectRemoteWorkspace?: (serverId: Slot) => void | Promise<unknown>;
   /** 远程连接失败时的「重试」（`ensureSlotConnected`）。 */
   onRetryRemoteConnect?: (serverId: Slot) => void;
   /** 「信任主机指纹」（仅 `errorCode === "host_key_untrusted"` 时显示）。 */
@@ -2578,12 +2582,26 @@ export const ThreadSidebar = memo(function ThreadSidebar({
     });
   };
 
+  /** 丢掉某个工作区的乐观「已请求」标记（建连早失败时调用）。 */
+  const clearConnectRequestedKey = (key: string) => {
+    setConnectRequested((prev) => {
+      if (!prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
+  };
+
   /**
    * 请求连接某台远程服务器并记下「已请求」（按 `ws.key`）。
    *
    * 真实连接状态由 App 的 `remote_status` 事件随后带来；在这之前状态行先按
    * 「正在连接」显示，点击立即有反馈。展开态被持久化的工作区重启后服务器是
    * 断开的，此时不能假装正在连接——只在用户真的点了连接之后才算。
+   *
+   * 建连请求返回 Promise 时还要盯住它的结果：远端不兼容之类的早失败根本不会
+   * 让 `connectionState` 离开 `disconnected`，上面那个 `useEffect` 永远等不到
+   * 清除，乐观态就会一直挂在「正在连接」。
    */
   const requestRemoteConnect = (ws: Extract<UnifiedWorkspace, { kind: "remote" }>) => {
     setConnectRequested((prev) => {
@@ -2592,7 +2610,15 @@ export const ThreadSidebar = memo(function ThreadSidebar({
       next.add(ws.key);
       return next;
     });
-    onConnectRemoteWorkspace?.(ws.serverId);
+    const result = onConnectRemoteWorkspace?.(ws.serverId);
+    if (result && typeof (result as Promise<unknown>).then === "function") {
+      void (result as Promise<unknown>).then(
+        (client) => {
+          if (client == null) clearConnectRequestedKey(ws.key);
+        },
+        () => clearConnectRequestedKey(ws.key),
+      );
+    }
   };
 
   /**

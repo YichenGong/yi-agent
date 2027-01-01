@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { render, fireEvent, cleanup, screen } from "@testing-library/react";
+import { render, fireEvent, cleanup, screen, waitFor } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { ThreadSidebar } from "./ThreadSidebar";
 import { DEFAULT_TAG_NAMES } from "../lib/threadTags";
@@ -204,6 +204,63 @@ describe("ThreadSidebar remote workspaces", () => {
     expect(container.querySelector('[data-remote-status-row="disconnected"]')).not.toBeNull();
     expect(container.querySelector("[data-remote-connect]")).not.toBeNull();
     expect(container.textContent).not.toContain("正在连接 构建机");
+  });
+
+  it("clears optimistic connecting state when onConnectRemoteWorkspace resolves to null", async () => {
+    let resolveConnect!: (value: unknown) => void;
+    const onConnectRemoteWorkspace = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveConnect = resolve;
+        }),
+    );
+    const { container } = renderSidebar(
+      {
+        remoteEnabled: true,
+        unifiedWorkspaces: [remoteWorkspace({ connectionState: "disconnected" })],
+        environmentServers: [SERVER],
+        onConnectRemoteWorkspace,
+      },
+      // 只有展开态才渲染离线行与「连接」按钮（与上面的持久化展开用例同形）。
+      true,
+    );
+
+    const connectBtn = container.querySelector("[data-remote-connect]");
+    expect(connectBtn).not.toBeNull();
+    fireEvent.click(connectBtn!);
+    expect(container.querySelector('[data-remote-status-row="connecting"]')).not.toBeNull();
+
+    resolveConnect(null);
+    await waitFor(() => {
+      expect(container.querySelector('[data-remote-status-row="connecting"]')).toBeNull();
+    });
+  });
+
+  it("clears optimistic connecting state when onConnectRemoteWorkspace rejects", async () => {
+    let rejectConnect!: (reason?: unknown) => void;
+    const onConnectRemoteWorkspace = vi.fn(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectConnect = reject;
+        }),
+    );
+    const { container } = renderSidebar(
+      {
+        remoteEnabled: true,
+        unifiedWorkspaces: [remoteWorkspace({ connectionState: "disconnected" })],
+        environmentServers: [SERVER],
+        onConnectRemoteWorkspace,
+      },
+      true,
+    );
+
+    fireEvent.click(container.querySelector("[data-remote-connect]")!);
+    expect(container.querySelector('[data-remote-status-row="connecting"]')).not.toBeNull();
+
+    rejectConnect(new Error("boom"));
+    await waitFor(() => {
+      expect(container.querySelector('[data-remote-status-row="connecting"]')).toBeNull();
+    });
   });
 
   it("shows installing stage text from status row", () => {
