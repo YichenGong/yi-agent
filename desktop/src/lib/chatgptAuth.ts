@@ -38,26 +38,39 @@ const TOKEN_STATES: readonly ChatgptTokenState[] = [
   "logged_out",
 ];
 
+/** 只有错误丢了数字码时才退到文本：`-32601` 或 `method_not_found` / `method not found`。 */
+const METHOD_NOT_FOUND_MESSAGE = /-32601|method[ _]not[ _]found/i;
+
+/** 取错误上的 JSON-RPC 数字码（`code` 优先，其次 `rpcCode`）；没有就 `null`。 */
+function rpcCodeOf(error: unknown): number | null {
+  if (error === null || typeof error !== "object") return null;
+  const record = error as { code?: unknown; rpcCode?: unknown };
+  if (typeof record.code === "number") return record.code;
+  if (typeof record.rpcCode === "number") return record.rpcCode;
+  return null;
+}
+
+function messageOf(error: unknown): string {
+  if (error !== null && typeof error === "object") {
+    const message = (error as { message?: unknown }).message;
+    if (typeof message === "string") return message;
+    return "";
+  }
+  return typeof error === "string" ? error : "";
+}
+
 /**
  * 该错误是否为 JSON-RPC「方法不存在」`-32601`。
  *
- * 码优先（`code` / `rpcCode`，见 `RemoteDirPicker` 与 `workspaceFileStat` 的同族
- * 判定）；再退到 message 文本，免得某些封装只留下 `-32601 method not found` 的
- * 字符串，把「特性不存在」误报成一次可见的失败。
+ * **有数字码就以码为准**：`-32603` 之类的真失败即使文本里恰好带着
+ * `method not found`，也绝不能被当成「特性不存在」而整块吞掉。只有数字码
+ * 缺失（某些封装只留了字符串）才退到文本判定，顺序匹配 `-32601` 与
+ * `method_not_found` / `method not found` 两种写法。
  */
 export function isChatgptMethodNotFound(error: unknown): boolean {
-  if (error !== null && typeof error === "object") {
-    const record = error as { code?: unknown; rpcCode?: unknown; message?: unknown };
-    if (record.code === -32601 || record.rpcCode === -32601) return true;
-    if (
-      typeof record.message === "string" &&
-      (record.message.includes("-32601") || /method not found/i.test(record.message))
-    ) {
-      return true;
-    }
-  }
-  const message = error instanceof Error ? error.message : String(error ?? "");
-  return message.includes("-32601") || /method not found/i.test(message);
+  const code = rpcCodeOf(error);
+  if (code !== null) return code === -32601;
+  return METHOD_NOT_FOUND_MESSAGE.test(messageOf(error));
 }
 
 function normalizeTokenState(value: unknown, loggedIn: boolean): ChatgptTokenState {

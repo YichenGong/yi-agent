@@ -470,6 +470,8 @@ describe("SettingsModelForm ChatGPT subscription provider", () => {
       api_key: "",
       keyEdited: false,
       api_style: "",
+      // 复制源只对同 provider 有意义：留着保存时会带上 copy_key_from。
+      copiedFrom: null,
     });
   });
 });

@@ -15,7 +15,7 @@
  * 一旦宿主在任意一步回 `-32601`，卡片就静默卸载自己（`absent`）——不弹错、不停在
  * 半截界面上。真正的失败（网络、参数被拒）才用宿主原话显示 `role="alert"`。
  */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { openUrl as openUrlNative } from "@tauri-apps/plugin-opener";
 import { isRemoteClient, openExternalLink } from "../lib/platform";
 import { useI18n } from "../lib/i18n";
@@ -28,6 +28,7 @@ import {
   chatgptAuthSubmitCallback,
   chatgptModelUpsertInput,
   isChatgptMethodNotFound,
+  normalizeChatgptAuthStatus,
   type ChatgptAuthCall,
   type ChatgptTokenState,
 } from "../lib/chatgptAuth";
@@ -56,6 +57,9 @@ function openInBrowser(url: string): void {
     // 故意吞掉：Tauri 插件在 jsdom / 浏览器构建里可能根本没有 IPC。
   }
 }
+
+/** 一次进行中的登录会话（`loginStart` 的回包去掉 `auth_url`）。 */
+type LoginState = { sessionId: string; callbackListening: boolean };
 
 /** 宿主错误优先用它的原话（那里带着「哪一步、为什么」），没有才用兜底文案。 */
 function errorText(error: unknown, fallback: string): string {
@@ -94,10 +98,10 @@ export function ChatgptSubscriptionCard({
   const [status, setStatus] = useState<ChatgptAuthStatusResult | null>(null);
   const [loadingStatus, setLoadingStatus] = useState(true);
   const [signingIn, setSigningIn] = useState(false);
-  const [login, setLogin] = useState<{
-    sessionId: string;
-    callbackListening: boolean;
-  } | null>(null);
+  const [login, setLoginState] = useState<LoginState | null>(null);
+  // 进行中登录会话的同步镜像：异步回调（轮询 / 提交回调链接）回来时据此判断
+  // 「这次结果还属不属于当前会话」，避免取消或自动回调成功后被迟到的响应覆写。
+  const loginRef = useRef<LoginState | null>(null);
   const [manualOpen, setManualOpen] = useState(false);
   const [callbackInput, setCallbackInput] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -112,6 +116,21 @@ export function ChatgptSubscriptionCard({
   const rpc = useMemo(() => call as unknown as ModelRpc, [call]);
   const open = openUrl ?? openInBrowser;
 
+  /** 换登录会话：同步镜像与状态一起更新，两步不能分开做。 */
+  const updateLogin = (next: LoginState | null): void => {
+    loginRef.current = next;
+    setLoginState(next);
+  };
+
+  /** 统一收口一次 RPC 失败：`-32601` 让整块消失，其余把宿主原话落到 error 横幅。 */
+  const fail = (err: unknown, fallback: string): void => {
+    if (isChatgptMethodNotFound(err)) {
+      setAbsent(true);
+      return;
+    }
+    setError(errorText(err, fallback));
+  };
+
   // 首屏读一次登录态。`-32601` = 这个构建没有该特性 → 整块静默消失。
   useEffect(() => {
     let cancelled = false;
@@ -124,11 +143,7 @@ export function ChatgptSubscriptionCard({
         setError(null);
       } catch (err) {
         if (cancelled) return;
-        if (isChatgptMethodNotFound(err)) {
-          setAbsent(true);
-          return;
-        }
-        setError(errorText(err, t("settings.models.chatgpt.error.status")));
+        fail(err, t("settings.models.chatgpt.error.status"));
       } finally {
         if (!cancelled) setLoadingStatus(false);
       }
@@ -140,39 +155,51 @@ export function ChatgptSubscriptionCard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [call]);
 
-  // 登录等待中轮询状态。卸载 / 取消 / 登录成功 / 出错都会把它清掉（`login` 转 null
-  // 触发 effect 清理；卸载则直接 cleanup）。
+  // 登录等待中轮询状态。**一次只挂一个 `setTimeout`**：等上一次 `chatgptAuth/status`
+  // 落定后再排下一次，慢宿主不会攒出重叠的请求、也就不会乱序覆写状态。
+  // 卸载 / 取消 / 登录成功 / 出错 / `-32601` 都会停（`login` 转 null 触发清理）。
   const loginSessionId = login?.sessionId ?? null;
   useEffect(() => {
     if (loginSessionId === null) return;
     let cancelled = false;
-    const timer = setInterval(() => {
-      void (async () => {
-        try {
-          const next = await chatgptAuthStatus(call);
-          if (cancelled) return;
-          if (!next.logged_in) return;
-          setStatus(next);
-          setLogin(null);
-          setManualOpen(false);
-          setCallbackInput("");
-          setError(null);
-        } catch (err) {
-          if (cancelled) return;
-          // 任何失败都停止轮询：再问下去只会每 1.5s 重复同一个错误。
-          setLogin(null);
-          if (isChatgptMethodNotFound(err)) {
-            setAbsent(true);
-            return;
-          }
-          setError(errorText(err, t("settings.models.chatgpt.error.status")));
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const schedule = () => {
+      if (cancelled) return;
+      timer = setTimeout(() => {
+        timer = null;
+        void poll();
+      }, CHATGPT_AUTH_POLL_MS);
+    };
+
+    const poll = async () => {
+      try {
+        const next = await chatgptAuthStatus(call);
+        // 会话已经换了（取消 / 重新发起 / 手动提交已成功）：这次结果作废。
+        if (cancelled || loginRef.current?.sessionId !== loginSessionId) return;
+        if (!next.logged_in) {
+          schedule();
+          return;
         }
-      })();
-    }, CHATGPT_AUTH_POLL_MS);
+        setStatus(next);
+        updateLogin(null);
+        setManualOpen(false);
+        setCallbackInput("");
+        setError(null);
+      } catch (err) {
+        if (cancelled || loginRef.current?.sessionId !== loginSessionId) return;
+        // 任何失败都停止轮询：再问下去只会每 1.5s 重复同一个错误。
+        updateLogin(null);
+        fail(err, t("settings.models.chatgpt.error.status"));
+      }
+    };
+
+    schedule();
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      if (timer !== null) clearTimeout(timer);
     };
+    // 依赖只留会话 id 与 `call`：`t` 在无 Provider 的单测里每次渲染都是新闭包，放进去会无限重跑。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loginSessionId, call]);
 
@@ -185,7 +212,7 @@ export function ChatgptSubscriptionCard({
         setError(t("settings.models.chatgpt.error.loginStart"));
         return;
       }
-      setLogin({
+      updateLogin({
         sessionId: started.session_id,
         callbackListening: started.callback_listening,
       });
@@ -194,11 +221,7 @@ export function ChatgptSubscriptionCard({
       setCallbackInput("");
       if (started.auth_url !== "") open(started.auth_url);
     } catch (err) {
-      if (isChatgptMethodNotFound(err)) {
-        setAbsent(true);
-        return;
-      }
-      setError(errorText(err, t("settings.models.chatgpt.error.loginStart")));
+      fail(err, t("settings.models.chatgpt.error.loginStart"));
     } finally {
       setSigningIn(false);
     }
@@ -206,18 +229,15 @@ export function ChatgptSubscriptionCard({
 
   const cancelLogin = async () => {
     const sessionId = login?.sessionId ?? null;
-    // 先停界面上的等待态（轮询随 effect 清理一起停），再通知宿主收拾会话。
-    setLogin(null);
+    // 先停界面上的等待态（轮询随 effect 清理一起停，`loginRef` 一并失效，
+    // 迟到的轮询 / 提交结果都会被丢弃），再通知宿主收拾会话。
+    updateLogin(null);
     setManualOpen(false);
     setError(null);
     try {
       await chatgptAuthCancel(call, sessionId);
     } catch (err) {
-      if (isChatgptMethodNotFound(err)) {
-        setAbsent(true);
-        return;
-      }
-      setError(errorText(err, t("settings.models.chatgpt.error.cancel")));
+      fail(err, t("settings.models.chatgpt.error.cancel"));
     }
   };
 
@@ -233,21 +253,20 @@ export function ChatgptSubscriptionCard({
     setError(null);
     try {
       const next = await chatgptAuthSubmitCallback(call, sessionId, input);
+      // 期间被取消，或轮询已先一步确认登录成功：这次结果不再作数，
+      // 否则会把已登录界面盖回旧状态 / 在已登录视图上弹一条失败提示。
+      if (loginRef.current?.sessionId !== sessionId) return;
       setStatus(next);
       if (next.logged_in) {
-        setLogin(null);
+        updateLogin(null);
         setManualOpen(false);
         setCallbackInput("");
       } else {
         setError(t("settings.models.chatgpt.submitNotLoggedIn"));
       }
     } catch (err) {
-      if (isChatgptMethodNotFound(err)) {
-        setLogin(null);
-        setAbsent(true);
-        return;
-      }
-      setError(errorText(err, t("settings.models.chatgpt.error.submit")));
+      if (loginRef.current?.sessionId !== sessionId) return;
+      fail(err, t("settings.models.chatgpt.error.submit"));
     } finally {
       setSubmitting(false);
     }
@@ -263,30 +282,13 @@ export function ChatgptSubscriptionCard({
       let next: ChatgptAuthStatusResult | null = null;
       try {
         next = await chatgptAuthStatus(call);
-      } catch (err) {
-        if (isChatgptMethodNotFound(err)) {
-          setAbsent(true);
-          return;
-        }
+      } catch {
         // 读失败也照常落到「未登录」：退出已经成功，界面不该继续声称已登录。
+        // （`-32601` 在这里同样说明特性已不存在，交给下一次导航时整块消失即可。）
       }
-      setStatus(
-        next ?? {
-          logged_in: false,
-          email: null,
-          account_id_masked: null,
-          plan_type: null,
-          token_state: "logged_out",
-          reauth_reason: null,
-          login_pending: false,
-        },
-      );
+      setStatus(next ?? normalizeChatgptAuthStatus(null));
     } catch (err) {
-      if (isChatgptMethodNotFound(err)) {
-        setAbsent(true);
-        return;
-      }
-      setError(errorText(err, t("settings.models.chatgpt.error.logout")));
+      fail(err, t("settings.models.chatgpt.error.logout"));
     } finally {
       setLoggingOut(false);
     }
@@ -298,11 +300,7 @@ export function ChatgptSubscriptionCard({
     try {
       setModels(await chatgptAuthModels(call));
     } catch (err) {
-      if (isChatgptMethodNotFound(err)) {
-        setAbsent(true);
-        return;
-      }
-      setError(errorText(err, t("settings.models.chatgpt.error.models")));
+      fail(err, t("settings.models.chatgpt.error.models"));
     } finally {
       setLoadingModels(false);
     }
@@ -316,11 +314,7 @@ export function ChatgptSubscriptionCard({
       setAdded((prev) => new Set(prev).add(slug));
       onModelAdded?.();
     } catch (err) {
-      if (isChatgptMethodNotFound(err)) {
-        setAbsent(true);
-        return;
-      }
-      setError(errorText(err, t("settings.models.chatgpt.error.add")));
+      fail(err, t("settings.models.chatgpt.error.add"));
     } finally {
       setAdding(null);
     }
@@ -369,7 +363,6 @@ export function ChatgptSubscriptionCard({
             {!manualOpen && (
               <button
                 type="button"
-                aria-expanded={manualOpen}
                 onClick={() => setManualOpen(true)}
                 className={SECONDARY_BUTTON_CLASS}
               >

@@ -215,7 +215,8 @@ export function SettingsModelsTab({
    * `chatgpt_subscription_oauth` 实验开关。
    *
    * 只在「目标 = 本机槽位」时问一次 `flags/list`——远端跑的是它自己的二进制，
-   * 它的开关描述的是那台机器，而这张卡片读写的 `~/.codex/auth.json` 只有本机有。
+   * 它的开关描述的是那台机器，而这张卡片读写的 `$YI_AGENT_HOME/chatgpt-oauth.json`
+   * 只在本机。
    * `readChatgptOAuthFlag` 对 `-32601`（非 dev 构建 / 老宿主）、缺字段与任何异常
    * 都回 `false`：开关关着时整块区域静默不渲染，这是这个特性该有的表现。
    */
@@ -482,10 +483,15 @@ export function SettingsModelsTab({
     setBusy(true);
     setActionError(null);
     try {
+      // `openai_chatgpt` 走订阅账号凭证，条目自身不带密钥也不带地址：显式送空
+      // `api_key`（宿主侧语义是「清空」）与空 `api_url`（宿主补默认地址），
+      // 绝不沿用旧 key、也不从别的条目 `copy_key_from`——否则编辑/复制改 provider
+      // 会把别家的明文 key 留在订阅条目上。
+      const isChatgpt = draft.provider === "openai_chatgpt";
       const input: ModelUpsertInput = {
         name: draft.name,
         provider: draft.provider,
-        api_url: draft.api_url,
+        api_url: isChatgpt ? "" : draft.api_url,
         model: draft.model,
         // 三态里的「清空」：空串必须显式发 null，省略会被宿主当成「保留原值」。
         context_length: contextLength,
@@ -494,12 +500,14 @@ export function SettingsModelsTab({
       if (draft.original !== null && draft.original !== draft.name) {
         input.original_name = draft.original;
       }
-      if (draft.keyEdited) {
+      if (isChatgpt) {
+        input.api_key = "";
+      } else if (draft.keyEdited) {
         input.api_key = draft.api_key;
       } else if (draft.original === null && draft.copiedFrom !== null) {
         input.copy_key_from = draft.copiedFrom;
       }
-      if (draft.api_style !== UNSET) input.api_style = draft.api_style;
+      if (!isChatgpt && draft.api_style !== UNSET) input.api_style = draft.api_style;
       if (draft.reasoning_effort !== UNSET) input.reasoning_effort = draft.reasoning_effort;
       await upsertModel(rpc, input);
       setDraft(null);
@@ -517,17 +525,21 @@ export function SettingsModelsTab({
     setTestResult(null);
     setActionError(null);
     try {
+      const isChatgpt = draft.provider === "openai_chatgpt";
       const result = await testModel(rpc, {
         provider: draft.provider,
         model: draft.model,
-        api_url: draft.api_url,
-        ...(draft.keyEdited
-          ? { api_key: draft.api_key }
-          : draft.original !== null
-            ? { name: draft.original }
-            : draft.copiedFrom !== null
-              ? { name: draft.copiedFrom }
-              : { api_key: draft.api_key }),
+        api_url: isChatgpt ? "" : draft.api_url,
+        ...(isChatgpt
+          ? // 订阅 provider 不认条目级密钥：带空串即可，别把复制源的 `name` 送出去。
+            { api_key: "" }
+          : draft.keyEdited
+            ? { api_key: draft.api_key }
+            : draft.original !== null
+              ? { name: draft.original }
+              : draft.copiedFrom !== null
+                ? { name: draft.copiedFrom }
+                : { api_key: draft.api_key }),
       });
       setTestResult(result);
     } catch (error) {

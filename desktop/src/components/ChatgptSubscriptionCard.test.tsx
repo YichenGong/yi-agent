@@ -323,6 +323,67 @@ describe("ChatgptSubscriptionCard", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  it("ignores a late submit-callback result once the login was cancelled", async () => {
+    let resolveSubmit: ((value: ChatgptAuthStatusResult) => void) | null = null;
+    const call = vi.fn(async (method: string) => {
+      if (method === "chatgptAuth/status") return LOGGED_OUT;
+      if (method === "chatgptAuth/loginStart") return LOGIN_START_NO_PORTS;
+      if (method === "chatgptAuth/loginSubmitCallback") {
+        return await new Promise<ChatgptAuthStatusResult>((resolve) => {
+          resolveSubmit = resolve;
+        });
+      }
+      return {};
+    });
+
+    render(<ChatgptSubscriptionCard call={call} openUrl={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Sign in with ChatGPT" }));
+    fireEvent.change(await screen.findByLabelText("回调链接"), {
+      target: { value: "http://localhost:1455/auth/callback?code=abc&state=xyz" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "提交回调链接" }));
+    await waitFor(() => expect(resolveSubmit).not.toBeNull());
+
+    // 换码还挂在半空时用户取消了登录：迟到的成功回包不能让卡片「复活」成已登录态。
+    fireEvent.click(screen.getByRole("button", { name: "取消登录" }));
+    resolveSubmit!(LOGGED_IN);
+    await sleep(50);
+
+    expect(screen.queryByText("dev@example.com")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("button", { name: "Sign in with ChatGPT" })).toBeTruthy();
+  });
+
+  it("does not stack overlapping status polls while one is still in flight", async () => {
+    let statusCount = 0;
+    let releasePoll: ((value: ChatgptAuthStatusResult) => void) | null = null;
+    const call = vi.fn(async (method: string) => {
+      if (method === "chatgptAuth/status") {
+        statusCount += 1;
+        if (statusCount === 1) return LOGGED_OUT;
+        return await new Promise<ChatgptAuthStatusResult>((resolve) => {
+          releasePoll = resolve;
+        });
+      }
+      if (method === "chatgptAuth/loginStart") return LOGIN_START_LISTENING;
+      return {};
+    });
+
+    const { unmount } = render(<ChatgptSubscriptionCard call={call} openUrl={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Sign in with ChatGPT" }));
+    await screen.findByRole("button", { name: "取消登录" });
+    await waitFor(() => expect(releasePoll).not.toBeNull(), { timeout: 4000 });
+
+    // 第一次轮询还没回来：跨过整个 1.5s 周期也只能有这一次在飞，不排队第二次。
+    await sleep(1700);
+    expect(statusCalls(call)).toBe(2);
+
+    releasePoll!(LOGGED_IN);
+    expect(await screen.findByText("dev@example.com")).toBeTruthy();
+    expect(statusCalls(call)).toBe(2);
+    unmount();
+  }, 15000);
+
   it("surfaces the RPC error message when adding a model fails", async () => {
     const call = vi.fn(async (method: string) => {
       if (method === "chatgptAuth/status") return LOGGED_IN;

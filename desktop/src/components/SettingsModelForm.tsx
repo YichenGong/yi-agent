@@ -187,7 +187,15 @@ export function SettingsModelForm({
                 // 它们对 openai_chatgpt 无意义，留着会被当作「用户改过」一起写盘。
                 onPatch(
                   provider === "openai_chatgpt"
-                    ? { provider, api_url: "", api_key: "", keyEdited: false, api_style: UNSET }
+                    ? {
+                        provider,
+                        api_url: "",
+                        api_key: "",
+                        keyEdited: false,
+                        api_style: UNSET,
+                        // 复制源只对同 provider 有意义：留着会让保存时带上 `copy_key_from`。
+                        copiedFrom: null,
+                      }
                     : { provider },
                 );
               }}
