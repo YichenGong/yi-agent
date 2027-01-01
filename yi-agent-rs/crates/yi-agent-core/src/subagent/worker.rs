@@ -976,7 +976,7 @@ mod stop_confirmation_tests {
     }
 
     /// `WorkerWatchdogEvent` is an in-process hand-off, not a wire type: it has
-    /// no serde representation anywhere in the workspace (Task 3 ruling 1). The
+    /// no serde representation anywhere in the workspace. The
     /// contract that *does* exist is reporter → `take_watchdog_events`, and the
     /// retry payload must survive it intact so a later persistence step can
     /// read the root cause instead of a bare counter bump.

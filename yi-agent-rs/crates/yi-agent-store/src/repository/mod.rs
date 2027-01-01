@@ -1155,7 +1155,7 @@ mod tests {
     /// 老行的 `terminal_json` 里 `watchdog` 对象是终态证据的序列化，没有 `last_error`
     /// 这个键：`serde(default)` 必须让它照样能读，且未设置时不回写这个键。
     #[test]
-    fn legacy_watchdog_evidence_json_reads_without_last_error_or_last_provider_error() {
+    fn legacy_watchdog_evidence_json_reads_without_last_error() {
         let legacy = r#"{"last_meaningful_event_id":7,"last_meaningful_at":"2026-08-09T00:00:00Z","elapsed_secs":301,"current_wait":null}"#;
         let evidence: WatchdogEvidence = serde_json::from_str(legacy).unwrap();
         assert_eq!(evidence.last_meaningful_event_id, Some(7));

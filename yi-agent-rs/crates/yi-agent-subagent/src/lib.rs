@@ -54,7 +54,7 @@ use yi_agent_store::schedule::{RetryDecision, RetryFailure, evaluate_retry};
 
 /// How many times the outer launcher may resend one terminal provider failure.
 ///
-/// Since Task 3 ruling 3 the only condition that reaches it is
+/// The only condition that reaches it is
 /// `ProviderError::Stream` (everything else is retried to exhaustion inside the
 /// inner `Agent`), so this bounds stream breaks only.
 const DEFAULT_PROVIDER_RETRY_LIMIT: u16 = 3;
@@ -867,7 +867,7 @@ impl WorkerWorkspaceService for DaemonWorkspaceService {
 /// How the outer launcher classifies a *terminal* provider failure, or `None`
 /// when the outer launcher must not retry it at all.
 ///
-/// Task 3 ruling 3: the inner `Agent` already retries `Server`, `RateLimited`,
+/// The inner `Agent` already retries `Server`, `RateLimited`,
 /// `Network` and `Connection` to exhaustion (`agent.rs::retryable_provider_error_cause`)
 /// and owns a dedicated `worker_recovering` budget
 /// (`agent.rs::wait_for_worker_recovering`) whose failure is terminal once
@@ -879,13 +879,15 @@ impl WorkerWorkspaceService for DaemonWorkspaceService {
 /// `Stream` is the only condition the inner loop deliberately never retries, so
 /// it is the only one the outer launcher still owns.
 ///
-/// Residual gap (Task 3 ruling 4): the source says "on `worker_recovering`
-/// emit a progress heartbeat instead of a provider retry". The outer launcher
-/// only sees `AgentEvent::ProviderRetry { cause: ServerError }` from the inner
-/// `wait_for_worker_recovering`, which is indistinguishable from a 5xx backoff
-/// without a new `RetryCause` variant (out of scope). What *is* in scope — and
-/// what is implemented here — is that a `worker_recovering` failure never
-/// increments `provider_retries`.
+/// Residual gap: the outer loop no longer resends a terminal `WorkerRecovering`,
+/// `Server`, `RateLimited` or `Network` failure, but the inner backoff still
+/// announces `AgentEvent::ProviderRetry { cause: RetryCause::ServerError, .. }`
+/// while it waits out a `worker_recovering` restart, and the watchdog counts
+/// each of those as one `provider_retries` unit. The event carries no
+/// discriminator that could tell the two apart (`RetryCause` is a wire enum
+/// shared with the app-server and the desktop UI), so that accounting stays as
+/// it is; what this function guarantees is only that a *terminal*
+/// `worker_recovering` failure costs no further outer retry.
 fn provider_retry_failure(error: &AgentError) -> Option<RetryFailure> {
     match error {
         // The one condition the inner loop never retries: a stream-level break
@@ -1549,7 +1551,7 @@ mod worker_panic_isolation_tests {
 mod tests {
     use yi_agent_core::Tool as _;
 
-    /// Task 3 ruling 3: the inner `Agent` already retries `Server`,
+    /// The inner `Agent` already retries `Server`,
     /// `RateLimited`, `Network` and `Connection` to exhaustion and owns a
     /// dedicated `worker_recovering` budget (`agent.rs::wait_for_worker_recovering`).
     /// Re-classifying any of those at the outer launcher burned

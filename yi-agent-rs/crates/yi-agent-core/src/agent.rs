@@ -1547,12 +1547,13 @@ fn retry_backoff_delay(
     base: std::time::Duration,
     attempt: u16,
 ) -> std::time::Duration {
-    let shift = u32::from(attempt.saturating_sub(1)).min(5);
     match cause {
-        RetryCause::RateLimited => base
-            .max(RATE_LIMITED_BACKOFF_FLOOR)
-            .saturating_mul(1u32 << shift)
-            .min(RATE_LIMITED_BACKOFF_CAP),
+        RetryCause::RateLimited => {
+            let shift = u32::from(attempt.saturating_sub(1)).min(5);
+            base.max(RATE_LIMITED_BACKOFF_FLOOR)
+                .saturating_mul(1u32 << shift)
+                .min(RATE_LIMITED_BACKOFF_CAP)
+        }
         _ => stall_backoff_delay(base, attempt),
     }
 }
@@ -6860,7 +6861,7 @@ mod tests {
     /// A rate-limited rejection is resent and succeeds; the retry is announced
     /// with its own cause so the backoff is never a silent freeze.
     ///
-    /// Task 3 ruling 6: a 429 backs off off a 5s floor, so this test runs on the
+    /// A 429 backs off a 5s floor, so this test runs on the
     /// paused clock and asserts the *observed* wait instead of burning five real
     /// seconds — the floor is the requirement, the wall clock is not.
     #[tokio::test(start_paused = true)]
@@ -6983,7 +6984,7 @@ mod tests {
     /// A rate limit that never clears exhausts the budget and then reports the
     /// error, instead of looping forever.
     ///
-    /// Task 3 ruling 6: the three 429 retries now schedule 5s + 10s + 20s, so
+    /// The three 429 retries schedule 5s + 10s + 20s, so
     /// this runs on the paused clock and asserts the whole schedule rather than
     /// sleeping 35 real seconds.
     #[tokio::test(start_paused = true)]
@@ -7212,7 +7213,7 @@ mod tests {
     /// A rate limit delivered *inside* the stream (an SSE error frame) is just
     /// as transient as an HTTP 429 before the response.
     ///
-    /// Task 3 ruling 6: the 429 floor applies to the stream path too, so the
+    /// The 429 floor applies to the stream path too, so the
     /// test runs on the paused clock and asserts the observed 5s wait.
     #[tokio::test(start_paused = true)]
     async fn agent_retries_a_stream_rate_limit_and_completes() {
