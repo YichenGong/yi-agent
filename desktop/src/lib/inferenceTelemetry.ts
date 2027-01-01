@@ -700,8 +700,9 @@ export class InferenceTelemetryStore {
       phase: state.phase,
       model: state.model,
       prefillTokPerSec: state.prefillTokPerSec,
-      // 活跃解码显示节流后的实时速率；本轮已结算则显示本轮均速；都没有时
-      // 退回本会话上一次测出的值，让新回合等待期间不闪成空。
+      // 四级兜底：活跃解码显示节流后的实时速率 → 本调用最近一次实时读数
+      // （刷新的 1s 节流间隙里保持不闪空）→ 本轮已结算的均速 → 本会话上一次
+      // 测出的值（新回合等待期间也不闪成空）。
       decodeTokPerSec:
         liveTokPerSec ??
         state.callLastLiveTokPerSec ??

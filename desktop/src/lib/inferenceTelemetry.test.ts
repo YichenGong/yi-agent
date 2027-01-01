@@ -1101,7 +1101,7 @@ describe("InferenceTelemetryStore buffered burst settlement guard", () => {
     expect(afterBurst.samples.length).toBe(baselineSamples);
   });
 
-  it("skips tiny-denominator burst settlements (<50ms for >32 tokens)", () => {
+  it("skips sub-50ms decodeMs settlements regardless of token count", () => {
     const clock = { now: 0 };
     const { store } = makeStore(clock);
 
@@ -1204,11 +1204,11 @@ describe("InferenceTelemetryStore buffered burst settlement guard", () => {
     const baselineSamples = store.snapshot("t1").samples.length;
     expect(store.snapshot("t1").decodeTokPerSec).toBeCloseTo(300, 4);
 
-    // Short bash tool call: ~6.8 est streamed tokens, 40 outputTokens, 65ms decodeMs (5.9x mismatch).
+    // Short bash tool call: 6.75 est streamed tokens, 40 outputTokens, 65ms decodeMs (5.93x mismatch).
     clock.now = 2000;
     store.onCallStarted("t1", { model: "HORIZON-DeepSeek" });
     clock.now = 2500;
-    store.onDelta("t1", "decode", '{"command": "echo hello_1"}'); // 6.5 est tokens
+    store.onDelta("t1", "decode", '{"command": "echo hello_1"}'); // 6.75 est tokens
     clock.now = 2565;
     store.onCallCompleted("t1", {
       inputTokens: 400,
