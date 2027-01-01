@@ -57,12 +57,12 @@ for ed, files in sorted(buckets.items()):
         if not shard:
             continue
         shard_file = os.path.join(out_dir, f"shard-{ed}-{s_idx}.list")
-        with open(shard_file, "w", encoding="utf-8") as sf:
+        with open(shard_file, "w", encoding="utf-8", newline="\n") as sf:
             for p in shard:
                 sf.write(p + "\n")
         manifest_lines.append(f"{ed}\t{shard_file}\n")
 
-with open(os.path.join(out_dir, "shards.tsv"), "w", encoding="utf-8") as mf:
+with open(os.path.join(out_dir, "shards.tsv"), "w", encoding="utf-8", newline="\n") as mf:
     mf.writelines(manifest_lines)
 PY
 

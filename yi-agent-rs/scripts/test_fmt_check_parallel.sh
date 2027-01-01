@@ -63,12 +63,16 @@ cat >"$META" <<'EOF'
 EOF
 
 # 1. Mixed 2021 and 2024 editions invoke rustfmt with matching --edition flags
+#    (edition flag and file must appear on the same invocation line, so a
+#    cross-edition bucketing bug cannot slip through)
 : > "$CALL_LOG"
 if env PATH="$FAKE_BIN:$PATH" FAKE_METADATA_FILE="$META" FAKE_RUSTFMT_LOG="$CALL_LOG" FMT_CHECK_JOBS=2 bash "$TARGET" >/dev/null 2>&1 \
     && grep -q -- "--edition 2024 --check" "$CALL_LOG" \
     && grep -q -- "--edition 2021 --check" "$CALL_LOG" \
     && grep -q "/tmp/a/src/lib.rs" "$CALL_LOG" \
-    && grep -q "/tmp/b/src/main.rs" "$CALL_LOG"; then
+    && grep -q "/tmp/b/src/main.rs" "$CALL_LOG" \
+    && grep -q -- "--edition 2024 --check.*/tmp/a/src/lib\.rs" "$CALL_LOG" \
+    && grep -q -- "--edition 2021 --check.*/tmp/b/src/main\.rs" "$CALL_LOG"; then
     ok "groups targets by edition and invokes rustfmt --check"
 else
     no "should group targets by edition and invoke rustfmt --check"
