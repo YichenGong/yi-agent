@@ -89,6 +89,7 @@ export function SettingsGeneralTab({
         bodyClassName="divide-y divide-line"
       >
         <SettingsRow
+          dataSettingKey="general.theme"
           label={t("settings.general.theme")}
           description={t("settings.general.theme.hint")}
         >
@@ -101,6 +102,7 @@ export function SettingsGeneralTab({
         </SettingsRow>
         {showFontScale && (
           <SettingsRow
+            dataSettingKey="general.fontScale"
             label={t("settings.general.fontSize")}
             description={t("settings.general.fontSize.hint")}
           >
@@ -119,6 +121,7 @@ export function SettingsGeneralTab({
       {showLanguage && (
         <SettingsSection
           dataSection="language"
+          dataSettingKey="general.language"
           title={t("settings.general.language")}
           description={t("settings.general.language.hint")}
         >
@@ -138,6 +141,7 @@ export function SettingsGeneralTab({
       {formattedVersion !== null && (
         <SettingsSection
           dataSection="about"
+          dataSettingKey="general.version"
           title={t("settings.general.about")}
         >
           <SettingsRow label={t("settings.general.version")}>

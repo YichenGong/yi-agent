@@ -45,6 +45,7 @@ export function SettingsSection({
   className = "",
   bodyClassName = "",
   dataSection,
+  dataSettingKey,
   ariaBusy,
 }: {
   title: ReactNode;
@@ -54,11 +55,17 @@ export function SettingsSection({
   className?: string;
   bodyClassName?: string;
   dataSection?: string;
+  /**
+   * 设置搜索的跳转锚点（`settingsSearchIndex.ts` 里的 `settingKey`）。挂在整张
+   * 卡片上时，搜索结果激活后由 `SettingsDialog` 滚到这里并做一次高亮脉冲。
+   */
+  dataSettingKey?: string;
   ariaBusy?: boolean;
 }) {
   return (
     <section
       data-settings-section={dataSection}
+      data-setting-key={dataSettingKey}
       aria-busy={ariaBusy}
       className={`space-y-2.5 ${className}`.trim()}
     >
@@ -90,15 +97,18 @@ export function SettingsRow({
   description,
   children,
   className = "",
+  dataSettingKey,
 }: {
   label: ReactNode;
   htmlFor?: string;
   description?: ReactNode;
   children: ReactNode;
   className?: string;
+  /** 单行级别的搜索跳转锚点（同一张卡片里有多个可搜项时用它定位到那一行）。 */
+  dataSettingKey?: string;
 }) {
   return (
-    <div className={`@container ${className}`.trim()}>
+    <div className={`@container ${className}`.trim()} data-setting-key={dataSettingKey}>
       <div className="flex flex-col gap-2.5 px-4 py-3.5 @md:flex-row @md:items-center @md:justify-between @md:gap-6">
         <div className="min-w-0 flex-1">
           {htmlFor ? (

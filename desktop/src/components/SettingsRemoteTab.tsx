@@ -247,6 +247,7 @@ export function SettingsRemoteTab({
       <SettingsSection
         title={t("settings.remote.pairCodeLabel")}
         dataSection="remote-pairing"
+        dataSettingKey="remote.pairing"
       >
         {/* `@container` 必须挂在父层：容器查询只作用于**后代**，与 `@md:` 写在同一
             元素上时永远不生效（卡片宽度随弹窗变化，故按容器宽而非视口宽断行）。 */}
@@ -320,6 +321,7 @@ export function SettingsRemoteTab({
       <SettingsSection
         title={t("settings.remote.relayLabel")}
         dataSection="remote-relay"
+        dataSettingKey="remote.relay"
       >
         <div className="space-y-3 p-4">
           <div className="space-y-1.5">
@@ -376,6 +378,7 @@ export function SettingsRemoteTab({
       <SettingsSection
         title={t("settings.remote.devicesTitle")}
         dataSection="remote-devices"
+        dataSettingKey="remote.devices"
       >
         {deviceError !== null && (
           <div className="p-4">
