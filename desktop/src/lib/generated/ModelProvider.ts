@@ -3,7 +3,8 @@
 /**
  * 模型提供方（`model/list` 的 `provider` 字段）。
  *
- * 镜像 `yi_agent_runtime::models::ModelProvider`（serde lowercase）；TS 侧内联成
- * `"anthropic" | "openai"`。
+ * 镜像 `yi_agent_runtime::models::ModelProvider`（serde lowercase，ChatGPT 订阅
+ * 的 `openai_chatgpt` 带下划线、由变体级 `rename` 给出）；TS 侧内联成
+ * `"anthropic" | "openai" | "openai_chatgpt"`。
  */
-export type ModelProvider = "anthropic" | "openai";
+export type ModelProvider = "anthropic" | "openai" | "openai_chatgpt";

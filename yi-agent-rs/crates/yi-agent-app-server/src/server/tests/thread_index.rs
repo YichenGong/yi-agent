@@ -133,6 +133,13 @@ async fn unknown_method_returns_method_not_found() {
         ("agent/trace/read", Domain::Agent),
         ("agent/trace/unwatch", Domain::Agent),
         ("agent/trace/watch", Domain::Agent),
+        // ---- ChatgptAuth(ChatGPT 订阅 OAuth:登录/状态/模型目录;实验开关门控) ----
+        ("chatgptAuth/status", Domain::ChatgptAuth),
+        ("chatgptAuth/loginStart", Domain::ChatgptAuth),
+        ("chatgptAuth/loginSubmitCallback", Domain::ChatgptAuth),
+        ("chatgptAuth/loginCancel", Domain::ChatgptAuth),
+        ("chatgptAuth/logout", Domain::ChatgptAuth),
+        ("chatgptAuth/models", Domain::ChatgptAuth),
         // ---- Fs(只读文件系统枚举,供远端槽位浏览服务器目录) ----
         ("fs/listDir", Domain::Fs),
         // ---- Preview(实时预览台:时间轴 / 检出 / 跳过;实验开关门控) ----
@@ -292,6 +299,11 @@ async fn eof_exits_gracefully() {
         RuntimeAttachments {
             side_gate: Arc::new(|| true),
             kanban_gate: Arc::new(|| false),
+            // 这些用例不跑 ChatGPT 订阅：开关恒关，管理器只指向隔离目录。
+            chatgpt_subscription_oauth_gate: crate::feature_gates::constant(false),
+            chatgpt_token_manager: yi_agent_runtime::chatgpt_oauth::shared_token_manager(
+                index_dir.path(),
+            ),
             runtimes: Arc::new(StdMutex::new(HashMap::new())),
             thread_roots: Arc::new(StdMutex::new(HashMap::new())),
             models_path: PathBuf::new(),
@@ -381,6 +393,11 @@ async fn oversized_frame_returns_err() {
         RuntimeAttachments {
             side_gate: Arc::new(|| true),
             kanban_gate: Arc::new(|| false),
+            // 这些用例不跑 ChatGPT 订阅：开关恒关，管理器只指向隔离目录。
+            chatgpt_subscription_oauth_gate: crate::feature_gates::constant(false),
+            chatgpt_token_manager: yi_agent_runtime::chatgpt_oauth::shared_token_manager(
+                index_dir.path(),
+            ),
             runtimes: Arc::new(StdMutex::new(HashMap::new())),
             thread_roots: Arc::new(StdMutex::new(HashMap::new())),
             models_path: PathBuf::new(),

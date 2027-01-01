@@ -1322,6 +1322,11 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
         let lead_gate: crate::feature_gates::FeatureGate = crate::feature_gates::constant(false);
         // 本用例只走 `agent/trace/unwatch`：看板写操作不可达，恒关。
         let kanban_gate: crate::feature_gates::FeatureGate = Arc::new(|| false);
+        // 同理：ChatGPT 订阅恒关，管理器指向隔离目录。
+        let chatgpt_subscription_oauth_gate: crate::feature_gates::FeatureGate =
+            crate::feature_gates::constant(false);
+        let chatgpt_token_manager =
+            yi_agent_runtime::chatgpt_oauth::shared_token_manager(dir.path());
         let kanban_wakes = crate::kanban_wake::KanbanWakeRegistry::new();
         let mut lead_exchange_guard = crate::server::driver::lead::LeadExchangeGuard::default();
         let mut peer_exchange_guard = crate::peer_messaging::PeerExchangeGuard::default();
@@ -1384,6 +1389,8 @@ async fn trace_unwatch_rpc_preserves_children_watch() {
                 active_ledger: &active_ledger,
                 side_gate: &side_gate,
                 kanban_gate: &kanban_gate,
+                chatgpt_subscription_oauth_gate: &chatgpt_subscription_oauth_gate,
+                chatgpt_token_manager: &chatgpt_token_manager,
                 side_bridge: &side_bridge,
                 side_tasks: &mut side_tasks,
                 // 静态装配：这些用例不观察热更新。

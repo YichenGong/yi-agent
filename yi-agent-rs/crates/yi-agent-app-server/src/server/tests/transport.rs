@@ -89,6 +89,11 @@ async fn agent_factory_failure_returns_internal_error() {
         RuntimeAttachments {
             side_gate: Arc::new(|| true),
             kanban_gate: Arc::new(|| false),
+            // 本用例不跑 ChatGPT 订阅：开关恒关，管理器只指向隔离目录。
+            chatgpt_subscription_oauth_gate: crate::feature_gates::constant(false),
+            chatgpt_token_manager: yi_agent_runtime::chatgpt_oauth::shared_token_manager(
+                index_dir.path(),
+            ),
             runtimes: Arc::new(StdMutex::new(HashMap::new())),
             thread_roots: Arc::new(StdMutex::new(HashMap::new())),
             models_path: PathBuf::new(),
