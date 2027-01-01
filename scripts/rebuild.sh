@@ -635,8 +635,9 @@ build_desktop() {
 
   local dmg_src="$DESKTOP_DIR/src-tauri/target/release/bundle/dmg"
   mkdir -p "$dmg_src"
+  # ULMO（LZMA，macOS 10.15+ 原生支持）比 UDZO（zlib）压缩率高 15%~25%。
   hdiutil create -volname "yi-agent" -srcfolder "$app_src" \
-    -ov -format UDZO "$dmg_src/yi-agent_${VERSION}_aarch64.dmg" >/dev/null
+    -ov -format ULMO "$dmg_src/yi-agent_${VERSION}_aarch64.dmg" >/dev/null
   echo "App  -> $app_src"
   ls -1 "$dmg_src" 2>/dev/null | sed 's/^/dmg  -> /' || true
 
