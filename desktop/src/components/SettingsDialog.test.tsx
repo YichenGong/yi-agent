@@ -1485,4 +1485,110 @@ describe("pull-down search & runtime two-level breadcrumb", () => {
       Element.prototype.scrollIntoView = originalScrollIntoView;
     }
   });
+
+  it("ArrowDown in the empty open search box does not steal the tablist keys", async () => {
+    renderS(
+      <SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />,
+      { rpcCall: asRpc(runtimeCall) },
+    );
+    const input = await openSearchWith("");
+    // 空查询：结果集顶不掉 Tab 列表，nav 的 onKeyDown 此时仍然挂着。
+    expect(screen.queryByRole("listbox", { name: "设置搜索结果" })).toBeNull();
+    expect(
+      document.getElementById("settings-tab-general")?.getAttribute("aria-selected"),
+    ).toBe("true");
+
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+
+    // 键是给输入框的：选区不动，焦点也不被拽到 Tab 上。
+    expect(
+      document.getElementById("settings-tab-general")?.getAttribute("aria-selected"),
+    ).toBe("true");
+    expect(
+      document.getElementById("settings-tab-features")?.getAttribute("aria-selected"),
+    ).toBe("false");
+    expect(document.activeElement).toBe(input);
+  });
+
+  it("keyboard-switching tabs resets the runtime Level-2 group", async () => {
+    renderS(
+      <SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />,
+      { rpcCall: asRpc(runtimeCall) },
+    );
+    fireEvent.click(document.getElementById("settings-tab-runtime") as HTMLElement);
+    const compactRow = await waitFor(() => {
+      const row = document.querySelector('[data-runtime-group="compact"]');
+      expect(row).toBeTruthy();
+      return row as HTMLElement;
+    });
+    fireEvent.click(compactRow);
+    expect(await screen.findByRole("heading", { name: "上下文压缩" })).toBeTruthy();
+
+    // ↑ 键切到上一个 Tab（特色功能），再用 ↓ 键切回「运行参数」。
+    fireEvent.keyDown(document.getElementById("settings-tab-runtime") as HTMLElement, {
+      key: "ArrowUp",
+    });
+    expect(
+      document.getElementById("settings-tab-features")?.getAttribute("aria-selected"),
+    ).toBe("true");
+    fireEvent.keyDown(document.getElementById("settings-tab-features") as HTMLElement, {
+      key: "ArrowDown",
+    });
+
+    // 与点击切换同一口径：回来落在一级目录，而不是上次那个二级分组。
+    expect(
+      document.getElementById("settings-tab-runtime")?.getAttribute("aria-selected"),
+    ).toBe("true");
+    await waitFor(() => {
+      expect(document.querySelector('[data-runtime-group="compact"]')).toBeTruthy();
+    });
+    expect(screen.queryByRole("heading", { name: "上下文压缩" })).toBeNull();
+  });
+
+  it("收起搜索 clears the query, so reopening starts empty", async () => {
+    renderS(
+      <SettingsDialog open theme="dark" onThemeChange={() => {}} onClose={() => {}} />,
+      { rpcCall: asRpc(runtimeCall) },
+    );
+    await openSearchWith("压缩");
+    expect(screen.getByRole("listbox", { name: "设置搜索结果" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "收起搜索" }));
+    expect(screen.queryByRole("searchbox")).toBeNull();
+
+    // Cmd+F 再开：输入框是空的，上一轮的结果不会复活。
+    fireEvent.keyDown(document.body, { key: "f", metaKey: true });
+    const reopened = (await screen.findByRole("searchbox", {
+      name: "搜索设置",
+    })) as HTMLInputElement;
+    expect(reopened.value).toBe("");
+    expect(screen.queryByRole("listbox", { name: "设置搜索结果" })).toBeNull();
+    // 结果列表让位给 Tab 列表，说明旧查询已被清掉。
+    expect(document.getElementById("settings-tab-runtime")).toBeTruthy();
+  });
+
+  it("on the phone, Escape on a subpage closes the dialog instead of hitting the hidden search", async () => {
+    const onClose = vi.fn();
+    renderS(
+      <SettingsDialog open isMobile theme="dark" onThemeChange={() => {}} onClose={onClose} />,
+      { rpcCall: asRpc(runtimeCall) },
+    );
+    // 手机端搜索框只长在分类列表上：Cmd+F 先把人送回去再展开。
+    fireEvent.keyDown(document.body, { key: "f", metaKey: true });
+    const input = await screen.findByRole("searchbox", { name: "搜索设置" });
+    fireEvent.change(input, { target: { value: "压缩" } });
+    fireEvent.click(
+      within(screen.getByRole("listbox", { name: "设置搜索结果" })).getByRole("option", {
+        name: /^上下文压缩/,
+      }),
+    );
+    // 钻进子页：搜索条随分类列表一起卸载，但 `searchOpen` 仍为 true。
+    expect(await screen.findByRole("heading", { name: "上下文压缩" })).toBeTruthy();
+    expect(screen.queryByRole("searchbox")).toBeNull();
+
+    fireEvent.keyDown(document.body, { key: "Escape" });
+
+    // 隐藏的搜索不再吞键：Escape 落到 Modal 上关弹窗。
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });

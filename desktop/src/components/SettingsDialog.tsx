@@ -328,6 +328,12 @@ export function SettingsDialog({
   searchOpenRef.current = searchOpen;
   const searchQueryRef = useRef(searchQuery);
   searchQueryRef.current = searchQuery;
+  /**
+   * 手机端当前是否停在分类列表。keydown 监听挂在 `window` 的 capture 阶段，
+   * 每次按键都重订监听太浪费，故同样用 ref 读。
+   */
+  const phonePaneRef = useRef(phonePane);
+  phonePaneRef.current = phonePane;
 
   useEffect(() => {
     if (!open) {
@@ -423,6 +429,10 @@ export function SettingsDialog({
         return;
       }
       if (e.key !== "Escape" || !searchOpenRef.current) return;
+      // 手机端钻进子页后搜索条随分类列表一起卸载，`searchOpen` 却还是 true：
+      // 这时没有可见的查询可清、也没有可见的搜索框可收，吃掉 Escape 只会让
+      // 硬件键盘用户按了没反应。放行给 `Modal`，让它关掉整个设置页。
+      if (isMobile && phonePaneRef.current !== "list") return;
       e.preventDefault();
       e.stopPropagation();
       if (searchQueryRef.current !== "") {
@@ -481,6 +491,11 @@ export function SettingsDialog({
         if (typeof el.scrollIntoView === "function") {
           el.scrollIntoView({ block: "center", behavior: "smooth" });
         }
+        // 同一个 key 连点两次时，上一轮的清理已经把类摘掉、这一轮又立刻加回来：
+        // 同一帧里的「摘掉 → 加上」不会重启 CSS 动画。中间读一次布局强制回流，
+        // 让两次状态变化落成两帧。
+        el.classList.remove("settings-highlight-pulse");
+        void el.offsetWidth;
         el.classList.add("settings-highlight-pulse");
         removeTimer = window.setTimeout(() => {
           removeTimer = null;
@@ -531,6 +546,10 @@ export function SettingsDialog({
 
   const closeSearch = () => {
     setSearchOpen(false);
+    // 查询串一并清掉：否则下拉手势 / Cmd+F 再开时旧词与旧结果会原样复活，
+    // 用户以为「新开的搜索」其实还带着上一次的过滤。分层 Escape 的第一层
+    // 本来就会清它，两条路保持一致。
+    setSearchQuery("");
     setSearchCursor(0);
   };
 
@@ -638,6 +657,16 @@ export function SettingsDialog({
 
   /** 表内箭头/Home/End 导航：移动选区并同步把焦点带过去。 */
   const onTablistKeyDown = (e: KeyboardEvent) => {
+    // 搜索条渲染在同一个 nav 里，键从它里面的输入框 / 按钮冒上来时不能当成
+    // tablist 导航：空查询时结果集顶不掉 Tab 列表，`onKeyDown` 仍挂在这张 nav
+    // 上，此时按 ↓ 会既切走 Tab 又把焦点从搜索框拽到 Tab 上。
+    // 判据用搜索条自带的 `data-settings-search-bar` 标记，不依赖 ref 时序。
+    if (
+      e.target instanceof Element &&
+      e.target.closest("[data-settings-search-bar]") !== null
+    ) {
+      return;
+    }
     const i = visibleTabs.findIndex((t) => t.id === active);
     if (i < 0) return;
     // aria-orientation="vertical"，但左右键同样惯例可用。
@@ -652,6 +681,9 @@ export function SettingsDialog({
     e.preventDefault();
     const id = visibleTabs[next].id;
     setActive(id);
+    // 与点击 Tab 同一口径：切走就重新开始，别让二级分组状态跨 Tab 存活
+    // （否则键盘从「运行参数」二级页切走再切回来，会落在上次那个分组上）。
+    setRuntimeGroup(null);
     tabRefs.current[id]?.focus();
   };
 
