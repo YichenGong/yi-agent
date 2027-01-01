@@ -404,6 +404,12 @@ pub(crate) fn ensure_ssh_client_available_for(program: &str, windows: bool) -> R
 pub enum InstallEvent {
     Stage(&'static str),
     Progress(crate::remote::transfer::TransferProgress),
+    /// 本地交叉编译 dev 二进制的实时进度：`mode` 是 `zigbuild` / `cargo`，
+    /// `detail` 是直接展示给用户的一行文本（当前 crate、已编译 crate 数、耗时）。
+    BuildProgress {
+        mode: &'static str,
+        detail: String,
+    },
 }
 
 /// 执行安装，成功返回 `Ok(())`（远端路径由 `argv::remote_binary_expr` 唯一给出）。

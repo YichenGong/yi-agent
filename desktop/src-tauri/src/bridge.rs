@@ -11,7 +11,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_shell::process::{CommandEvent, TerminatedPayload};
 
 use crate::remote::profile::{
-    resolve_binary_version, validate_profile_id, ProfileKey, RemoteServer,
+    resolve_server_channel, validate_profile_id, ProfileKey, RemoteServer,
 };
 use crate::remote::{is_host_key_error, run_remote};
 
@@ -65,6 +65,10 @@ pub struct InstallProgress {
     pub resumed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    /// 本地编译阶段的实时说明（当前 crate、已编译 crate 数、耗时）。
+    /// 下载/上传阶段为 `None` 且不序列化，老前端不受影响。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// 进度节流：高频字节回调会以每块 64 KiB 的频率触发，逐条 `set_state` + emit
@@ -987,7 +991,7 @@ pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
                                             .ok_or_else(|| {
                                                 format!("unknown remote server `{server_id}`")
                                             })?;
-                                        let version = resolve_binary_version(
+                                        let channel = resolve_server_channel(
                                             server.binary_version.as_deref(),
                                         );
                                         let progress = install_progress_reporter(
@@ -996,7 +1000,7 @@ pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
                                             Some(my_gen),
                                         );
                                         let outcome = ensure_installed(
-                                            server, &home, &version, None, false, &progress,
+                                            server, &home, &channel, None, false, &progress,
                                         );
                                         if let Ok(Some(target)) = &outcome {
                                             if server.remote_arch.as_deref()
@@ -1009,7 +1013,7 @@ pub fn spawn(app: &AppHandle, key: ProfileKey) -> Result<(), String> {
                                                 );
                                             }
                                         }
-                                        outcome.map(|_| ())
+                                        outcome.map(|_| ()).map_err(|e| e.message().to_string())
                                     },
                                 )
                                 .await
@@ -1799,30 +1803,54 @@ fn install_progress_reporter(
                     bytes_per_sec: transfer.bytes_per_sec,
                     resumed: Some(transfer.resumed),
                     mode: Some(transfer.mode.to_string()),
+                    detail: None,
                 };
-                let stage = current_stage
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clone();
-                let emit = throttle
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .should_emit(&stage, Some(&progress));
-                // 持锁只做判定，`set_state`（emit 到前端）在锁外执行。
-                if emit {
-                    app.state::<Sidecar>().set_state(
-                        &app,
-                        &key,
-                        SlotState::Installing {
-                            stage,
-                            progress: Some(progress),
-                        },
-                        None,
-                        None,
-                    );
-                }
+                emit_progress(&app, &key, &current_stage, &throttle, &progress);
+            }
+            // 本地编译：`transferred_bytes` 恒为 0（没有字节口径），进度全在
+            // `detail` 里。前端据此画不确定进度条而不是显示「0 B」。
+            InstallEvent::BuildProgress { mode, detail } => {
+                let progress = InstallProgress {
+                    transferred_bytes: 0,
+                    total_bytes: None,
+                    bytes_per_sec: None,
+                    resumed: None,
+                    mode: Some(mode.to_string()),
+                    detail: Some(detail),
+                };
+                emit_progress(&app, &key, &current_stage, &throttle, &progress);
             }
         }
+    }
+}
+
+/// 按 150ms 节流窗口把一帧进度写进槽位状态（持锁只做判定，`set_state` 在锁外）。
+fn emit_progress(
+    app: &AppHandle,
+    key: &ProfileKey,
+    current_stage: &Mutex<String>,
+    throttle: &Mutex<ProgressThrottle>,
+    progress: &InstallProgress,
+) {
+    let stage = current_stage
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let emit = throttle
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .should_emit(&stage, Some(progress));
+    if emit {
+        app.state::<Sidecar>().set_state(
+            app,
+            key,
+            SlotState::Installing {
+                stage,
+                progress: Some(progress.clone()),
+            },
+            None,
+            None,
+        );
     }
 }
 
@@ -1844,7 +1872,7 @@ async fn connect_remote(
         .find(|server| server.id == server_id)
         .ok_or_else(|| format!("unknown remote server `{server_id}`"))?;
     let home = instance_home().ok_or_else(|| "home directory is unavailable".to_string())?;
-    let version = resolve_binary_version(server.binary_version.as_deref());
+    let channel = resolve_server_channel(server.binary_version.as_deref());
     let from_path = from_path.map(std::path::PathBuf::from);
     let force = force_reinstall.unwrap_or(false);
 
@@ -1869,7 +1897,7 @@ async fn connect_remote(
         let outcome = ensure_installed(
             &task_server,
             &home,
-            &version,
+            &channel,
             from_path.as_deref(),
             force,
             &progress,
@@ -1900,20 +1928,17 @@ async fn connect_remote(
         }
         Err(error) => {
             let state = app.state::<Sidecar>();
-            state.note_error(&key, error.clone());
-            let code = if is_host_key_error(&error) {
-                Some("host_key_untrusted".to_string())
-            } else {
-                None
-            };
+            let message = error.message().to_string();
+            let code = install_error_code(&error);
+            state.note_error(&key, message.clone());
             state.set_state(
                 &app,
                 &key,
                 SlotState::Disconnected,
-                Some(error.clone()),
+                Some(message.clone()),
                 code,
             );
-            Err(error)
+            Err(message)
         }
     }
 }
@@ -2011,6 +2036,158 @@ fn prep_download_lock(version: &str, target: &str) -> Arc<Mutex<()>> {
         .clone()
 }
 
+/// `ensure_installed` 的失败分类：`DevUnavailable` 是 dev 通道独有的「本地没有、
+/// 也编译不出匹配远端的 dev 二进制」，要映射成专门的错误码；其余一律 `Other`，
+/// 保持原有行为。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EnsureInstallError {
+    DevUnavailable(String),
+    Other(String),
+}
+
+impl EnsureInstallError {
+    fn message(&self) -> &str {
+        match self {
+            Self::DevUnavailable(m) | Self::Other(m) => m,
+        }
+    }
+}
+
+/// 状态 payload 的 `errorCode`。主机指纹未信任优先于一切：它是更靠前的阻塞，
+/// 用户要先处理它才轮得到 dev 二进制的可用性。
+fn install_error_code(err: &EnsureInstallError) -> Option<String> {
+    if is_host_key_error(err.message()) {
+        Some("host_key_untrusted".to_string())
+    } else if matches!(err, EnsureInstallError::DevUnavailable(_)) {
+        Some("remote_dev_binary_unavailable".to_string())
+    } else {
+        None
+    }
+}
+
+/// dev 通道专用的「绝不允许下载」fetcher。
+///
+/// 把「dev 桌面端永不下载 GitHub Release」做成结构性保证：任何一条误走下载的
+/// 代码路径都会立刻变成一条普通安装失败，而不是静默把 release 包装到远端。
+struct NoopDevFetcher;
+
+impl crate::remote::fetch::Fetcher for NoopDevFetcher {
+    fn get(&self, url: &str) -> Result<Vec<u8>, String> {
+        Err(format!(
+            "dev channel must never download remote binaries (attempted {url})"
+        ))
+    }
+}
+
+/// 按通道分派：`release` 走原来的 GitHub 探测 + 下载流水线，`dev` 走本地
+/// 解析/交叉编译 + 上传。两条路径互不回退。
+fn ensure_installed(
+    server: &RemoteServer,
+    home: &Path,
+    channel: &crate::remote::profile::RemoteChannel,
+    from: Option<&Path>,
+    force_reinstall: bool,
+    progress: &dyn Fn(crate::remote::install::InstallEvent),
+) -> Result<Option<String>, EnsureInstallError> {
+    use crate::remote::profile::RemoteChannel;
+    match channel {
+        RemoteChannel::Release { version } => {
+            ensure_installed_release(server, home, version, from, force_reinstall, progress)
+                .map_err(EnsureInstallError::Other)
+        }
+        RemoteChannel::Dev {
+            dir_key,
+            expected_version,
+            git_sha,
+            desktop_dirty,
+        } => {
+            let spec = crate::remote::dev_build::DevBuildSpec {
+                dir_key: dir_key.as_str(),
+                git_sha: git_sha.as_deref(),
+                desktop_dirty: *desktop_dirty,
+            };
+            ensure_installed_dev(
+                server,
+                home,
+                &spec,
+                expected_version,
+                from,
+                force_reinstall,
+                progress,
+            )
+        }
+    }
+}
+
+/// dev 通道：先探测远端，再本地解析（必要时交叉编译），最后走既有上传流水线。
+///
+/// 这里**没有**并行预下载线程：dev 通道不存在可下载的官方产物。
+fn ensure_installed_dev(
+    server: &RemoteServer,
+    home: &Path,
+    spec: &crate::remote::dev_build::DevBuildSpec<'_>,
+    expected_version: &str,
+    from: Option<&Path>,
+    force_reinstall: bool,
+    progress: &dyn Fn(crate::remote::install::InstallEvent),
+) -> Result<Option<String>, EnsureInstallError> {
+    use crate::remote::install::InstallEvent;
+    use crate::remote::probe::parse_probe;
+
+    let mux = crate::remote::install::mux_socket_path(home, server.host.as_str(), server.port);
+    progress(InstallEvent::Stage("probing"));
+
+    let output = run_probe_command(server, spec.dir_key, mux.as_deref())
+        .map_err(EnsureInstallError::Other)?;
+    let probe = parse_probe(&output, expected_version).map_err(EnsureInstallError::Other)?;
+    let target = probe.target;
+
+    if from.is_none() && !force_reinstall && probe.version_installed {
+        return Ok(Some(target.to_string()));
+    }
+
+    // 同架构 + 干净构建的 sidecar 可原样上传：免编译、免下载。脏构建一律不用，
+    // 否则会把 `-dirty` 二进制装进远端，与「只允许干净 commit」相悖。
+    let sidecar = if !spec.desktop_dirty && current_host_target() == Some(target) {
+        resolve_sidecar_path("yi-agent")
+            .ok()
+            .filter(|p| p.is_file())
+    } else {
+        None
+    };
+
+    let resolved_bin = crate::remote::dev_build::resolve_dev_binary(
+        home,
+        spec,
+        target,
+        from,
+        sidecar.as_deref(),
+        &|stage| progress(InstallEvent::Stage(stage)),
+        &|bp| {
+            progress(InstallEvent::BuildProgress {
+                mode: bp.mode,
+                detail: bp.detail,
+            })
+        },
+    )
+    .map_err(|e| EnsureInstallError::DevUnavailable(e.to_string()))?;
+
+    crate::remote::install::install_for_server(
+        &NoopDevFetcher,
+        home,
+        server,
+        spec.dir_key,
+        target,
+        None,
+        mux.as_deref(),
+        Some(&probe),
+        Some(&resolved_bin),
+        Some(progress),
+    )
+    .map_err(EnsureInstallError::Other)?;
+    Ok(Some(target.to_string()))
+}
+
 /// 远端已经有匹配版本的二进制就跳过，否则按两条路径之一装一次。
 ///
 /// 返回 `Some(target)` 表示这次探测过架构（调用方据此回写 `remote_arch`）；
@@ -2022,7 +2199,7 @@ fn prep_download_lock(version: &str, target: &str) -> Arc<Mutex<()>> {
 /// 串联，并行后总耗时约等于两者较大者。
 ///
 /// `force_reinstall` 时即使远端已装目标版本也照装，用于用户的显式重装。
-fn ensure_installed(
+fn ensure_installed_release(
     server: &RemoteServer,
     home: &Path,
     version: &str,
@@ -2205,7 +2382,9 @@ async fn stop_remote_server(
     // 下面那条 `stop` 把守护进程杀掉后，又用 `attach` 把它拉起来。
     remote_disconnect(app, server_id)?;
     let home = instance_home().ok_or_else(|| "home directory is unavailable".to_string())?;
-    let version = resolve_binary_version(server.binary_version.as_deref());
+    let version = resolve_server_channel(server.binary_version.as_deref())
+        .dir_key()
+        .to_string();
     let mux = crate::remote::install::mux_socket_path(&home, server.host.as_str(), server.port);
     tauri::async_runtime::spawn_blocking(move || {
         stop_remote_daemon(&server, &version, mux.as_deref())
@@ -2382,18 +2561,20 @@ pub fn remote_enabled() -> bool {
 /// 「这个功能不可用」才能不渲染入口，报错只会让它显示一条红色异常。
 #[tauri::command]
 pub fn remote_list() -> Result<serde_json::Value, String> {
+    // 目标版本与本机 App 的**通道**强绑定：dev 桌面端要的是 `0.1.31-dev+<sha>`，
+    // release 桌面端要的是 `0.1.31`。前端拿它当「没手工指定版本」时的期望版本。
+    let default_version = resolve_server_channel(None).expected_version().to_string();
     if !remote_enabled_now() {
         return Ok(serde_json::json!({
             "enabled": false,
-            "defaultBinaryVersion": crate::remote::profile::DEFAULT_BINARY_VERSION,
+            "defaultBinaryVersion": default_version,
             "servers": [],
         }));
     }
     let config = crate::remote::config::load(&remote_config_path());
     Ok(serde_json::json!({
         "enabled": true,
-        // 目标版本与本机 App 版本强绑定：前端拿它当「没手工指定版本」时的期望版本。
-        "defaultBinaryVersion": crate::remote::profile::DEFAULT_BINARY_VERSION,
+        "defaultBinaryVersion": default_version,
         "servers": config.servers,
     }))
 }
@@ -3091,7 +3272,7 @@ fn spawn_remote_once(
     key: &ProfileKey,
     server: &RemoteServer,
 ) -> Result<tauri::async_runtime::Receiver<CommandEvent>, String> {
-    let version = resolve_binary_version(server.binary_version.as_deref());
+    let channel = resolve_server_channel(server.binary_version.as_deref());
     // 与安装阶段共享同一条 ControlMaster 连接：安装刚起的 master 还在
     // ControlPersist 窗口内，app-server 这条 ssh 可以直接复用它，省一次握手。
     let mux = instance_home().and_then(|home| {
@@ -3099,9 +3280,13 @@ fn spawn_remote_once(
     });
     // 强制重装后的第一次 spawn 带 `--replace`（取走即清空，监督循环后续重连不再带）。
     let replace = app.state::<Sidecar>().take_pending_replace(key);
-    let argv =
-        crate::remote::argv::remote_argv_with_options(server, &version, mux.as_deref(), replace)
-            .map_err(|error| error.to_string())?;
+    let argv = crate::remote::argv::remote_argv_with_options(
+        server,
+        channel.dir_key(),
+        mux.as_deref(),
+        replace,
+    )
+    .map_err(|error| error.to_string())?;
 
     let mut cmd = std::process::Command::new("ssh");
     cmd.args(argv);
@@ -3114,7 +3299,7 @@ fn spawn_remote_once(
     // 据此知道「实际运行的是哪一版」。必须在 `set_state` 之前写，否则第一个
     // 状态帧里没有 `runningVersion`。
     app.state::<Sidecar>()
-        .set_running_version(key, version.clone());
+        .set_running_version(key, channel.expected_version().to_string());
     // 进程起来了但还没收到任何协议帧：只能是 `Connecting`，绝不是 `Connected`。
     app.state::<Sidecar>()
         .set_state(app, key, SlotState::Connecting, None, None);
@@ -3535,10 +3720,10 @@ mod tests {
         let listed = remote_list().expect("remote_list must not error when closed");
         assert_eq!(listed["enabled"], json!(false));
         assert_eq!(listed["servers"], json!([]));
-        // 目标版本与本机 App 版本强绑定：闸门关着也要报，前端不必猜默认值。
+        // 目标版本与本机 App 的通道强绑定：闸门关着也要报，前端不必猜默认值。
         assert_eq!(
             listed["defaultBinaryVersion"],
-            json!(crate::remote::profile::DEFAULT_BINARY_VERSION)
+            json!(resolve_server_channel(None).expected_version())
         );
     }
 
@@ -4570,6 +4755,7 @@ mod tests {
             bytes_per_sec: Some(1024),
             resumed: Some(true),
             mode: Some("delta-zstd".to_string()),
+            detail: None,
         };
         let with = status_payload(
             &SlotState::Installing {
@@ -4602,9 +4788,83 @@ mod tests {
             bytes_per_sec: None,
             resumed: None,
             mode: None,
+            detail: None,
         };
         let value = serde_json::to_value(&minimal).unwrap();
         assert_eq!(value, serde_json::json!({ "transferredBytes": 0 }));
+    }
+
+    #[test]
+    fn install_progress_serializes_detail_only_when_present() {
+        let with_detail = InstallProgress {
+            transferred_bytes: 0,
+            total_bytes: None,
+            bytes_per_sec: None,
+            resumed: None,
+            mode: Some("zigbuild".to_string()),
+            detail: Some("yi-agent-app-server (18, 12s)".to_string()),
+        };
+        let v = serde_json::to_value(&with_detail).unwrap();
+        assert_eq!(v["detail"], "yi-agent-app-server (18, 12s)");
+        assert_eq!(v["mode"], "zigbuild");
+
+        let without_detail = InstallProgress {
+            transferred_bytes: 100,
+            total_bytes: Some(200),
+            bytes_per_sec: None,
+            resumed: None,
+            mode: None,
+            detail: None,
+        };
+        let v2 = serde_json::to_value(&without_detail).unwrap();
+        assert!(v2.get("detail").is_none(), "{v2}");
+    }
+
+    #[test]
+    fn progress_throttle_emits_building_detail_after_interval() {
+        let mut throttle = ProgressThrottle::starting_at("probing");
+        let t0 = Instant::now();
+        assert!(throttle.should_emit_at(t0, "building", None));
+
+        let p1 = InstallProgress {
+            transferred_bytes: 0,
+            total_bytes: None,
+            bytes_per_sec: None,
+            resumed: None,
+            mode: Some("zigbuild".to_string()),
+            detail: Some("serde (1, 1s)".to_string()),
+        };
+        // First progress frame of stage always emits.
+        assert!(throttle.should_emit_at(t0 + Duration::from_millis(10), "building", Some(&p1)));
+
+        let p2 = InstallProgress {
+            detail: Some("tokio (2, 1s)".to_string()),
+            ..p1.clone()
+        };
+        // Within 150ms throttle window: suppressed.
+        assert!(!throttle.should_emit_at(t0 + Duration::from_millis(50), "building", Some(&p2)));
+        // After 150ms throttle window: emitted.
+        assert!(throttle.should_emit_at(t0 + Duration::from_millis(200), "building", Some(&p2)));
+    }
+
+    #[test]
+    fn ensure_installed_error_code_prioritizes_host_key_then_dev_unavailable() {
+        assert_eq!(
+            install_error_code(&EnsureInstallError::Other(
+                "Host key verification failed.".to_string()
+            )),
+            Some("host_key_untrusted".to_string())
+        );
+        assert_eq!(
+            install_error_code(&EnsureInstallError::DevUnavailable(
+                "dirty working tree".to_string()
+            )),
+            Some("remote_dev_binary_unavailable".to_string())
+        );
+        assert_eq!(
+            install_error_code(&EnsureInstallError::Other("network timeout".to_string())),
+            None
+        );
     }
 
     fn throttle_progress(transferred: u64, total: Option<u64>) -> InstallProgress {
@@ -4614,6 +4874,7 @@ mod tests {
             bytes_per_sec: None,
             resumed: Some(false),
             mode: Some("zstd".to_string()),
+            detail: None,
         }
     }
 
