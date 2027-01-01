@@ -1646,8 +1646,8 @@ async fn eof_teardown_does_not_advance_last_completed_at() {
     let store = crate::thread_store::ThreadStore::new(&workdir);
     let meta = store
         .read_meta(&tid)
-        .expect("thread meta must exist on disk after teardown")
-        .expect("thread meta must be readable after teardown");
+        .expect("thread meta must be readable after teardown")
+        .expect("thread meta must exist on disk after teardown");
     assert_eq!(
         meta.last_completed_at, 0,
         "teardown cancellation must not advance last_completed_at: {meta:?}"
@@ -1738,6 +1738,23 @@ async fn explicit_turn_interrupt_still_removes_ledger_entry() {
         !ledger_entries(&resident).iter().any(|e| e.thread_id == tid),
         "an explicit turn/interrupt must remove the ledger entry: {:?}",
         ledger_entries(&resident)
+    );
+
+    // 反向契约：正常运行时显式 `turn/interrupt` 仍须推进 `last_completed_at`
+    // （`is_frozen` 只在进程关停收尾为真，不得影响用户主动取消）。
+    let meta = crate::thread_store::ThreadStore::new(&workdir)
+        .read_meta(&tid)
+        .expect("thread meta must be readable after explicit interrupt")
+        .expect("thread meta must exist after explicit interrupt");
+    assert!(
+        meta.last_completed_at > 0,
+        "an explicit turn/interrupt must still advance last_completed_at: {meta:?}"
+    );
+    // `is_unread()` 派生自 `last_completed_at > last_read_at`，而本测试从未发过
+    // `thread/markRead`（已读水位恒为 0），故用户主动取消后会话照常算「有新内容」。
+    assert!(
+        meta.is_unread(),
+        "an explicit turn/interrupt must still leave the session unread: {meta:?}"
     );
 
     // 随后的 EOF 收尾也不得让已移除的条目复活（账本条目已不存在，与冻结无关）。
