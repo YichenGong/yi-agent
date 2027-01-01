@@ -108,37 +108,37 @@ struct ProcessGroupGuard {
 /// is withheld until it resolves. On Unix this is a pass-through so streaming
 /// behavior is unchanged.
 #[cfg(windows)]
-struct StdoutStreamFilter(crate::shell::windows::CwdSentinelFilter);
+pub(crate) struct StdoutStreamFilter(crate::shell::windows::CwdSentinelFilter);
 
 #[cfg(windows)]
 impl StdoutStreamFilter {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(crate::shell::windows::CwdSentinelFilter::new())
     }
 
-    fn push(&mut self, data: &[u8]) -> Vec<u8> {
+    pub(crate) fn push(&mut self, data: &[u8]) -> Vec<u8> {
         self.0.push(data)
     }
 
-    fn finish(&mut self) -> Vec<u8> {
+    pub(crate) fn finish(&mut self) -> Vec<u8> {
         self.0.finish()
     }
 }
 
 #[cfg(not(windows))]
-struct StdoutStreamFilter;
+pub(crate) struct StdoutStreamFilter;
 
 #[cfg(not(windows))]
 impl StdoutStreamFilter {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self
     }
 
-    fn push(&mut self, data: &[u8]) -> Vec<u8> {
+    pub(crate) fn push(&mut self, data: &[u8]) -> Vec<u8> {
         data.to_vec()
     }
 
-    fn finish(&mut self) -> Vec<u8> {
+    pub(crate) fn finish(&mut self) -> Vec<u8> {
         Vec::new()
     }
 }
