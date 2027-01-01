@@ -254,4 +254,86 @@ else
 fi
 n=$((n + 1))
 
+# --- Phase 2: Concurrency coordination tests ---
+# 角色/配额的判据写错不会报错，只会让合并与开发互相抢 CPU，或反过来在远端 CI
+# 里把并行度压成 1（假红 → 训练人绕过门禁）。这里用真实 git 仓库 + worktree 钉住
+# CLI 契约，核数与进程存活用测试钩子注入，结果不随宿主机器与当前进程表变化。
+assert_eq() {
+    local label="$1" expected="$2" actual="$3"
+    if [ "$expected" = "$actual" ]; then
+        n=$((n + 1))
+        pass "$label"
+    else
+        printf '  expected: %s\n  actual:   %s\n' "$expected" "$actual" >&2
+        fail "$label"
+    fi
+}
+
+COORD_TMP="$(mktemp -d)"
+# 追加而不是覆盖已有的 EXIT trap：前面还留着 fakebin 与 UGIT 两个临时目录要清，
+# 直接 trap ... EXIT 会把它们泄漏在 /tmp 里。
+trap 'rm -rf "$COORD_TMP" "$fakebin" "$UGIT"' EXIT
+
+SCRIPT_DIR="$HERE"
+MAIN_REPO="$COORD_TMP/main"
+mkdir -p "$MAIN_REPO"
+git -C "$MAIN_REPO" init -q
+git -C "$MAIN_REPO" config user.email "test@example.com"
+git -C "$MAIN_REPO" config user.name "Test"
+# 与上面 UGIT 场景同理：宿主机开了 commit.gpgsign 时这里会失败，
+# 后面的 worktree add 随之炸掉，7 条断言全变成无意义的红。
+git -C "$MAIN_REPO" config commit.gpgsign false
+touch "$MAIN_REPO/README.md"
+git -C "$MAIN_REPO" add README.md
+git -C "$MAIN_REPO" commit -q -m "init"
+WT_DIR="$COORD_TMP/wt"
+git -C "$MAIN_REPO" worktree add -q "$WT_DIR" -b feat/wt
+mkdir -p "$MAIN_REPO/.yi-agent/superpowers-kanban"
+
+run_tt() {
+    local cwd="$1"; shift
+    (cd "$cwd" && env -u CI -u YI_TEST_ROLE -u NEXTEST_TEST_THREADS -u YI_VITEST_MAX_WORKERS -u YI_TEST_NPROC "$@" bash "$SCRIPT_DIR/test-tiers.sh" "${TT_CMD}")
+}
+
+# 1. CI=true bypasses local throttling even with live merge.lock.holder
+printf '{"card_id":"c1","pid":%d,"since":"2027-01-01T00:00:00Z"}\n' "$$" > "$MAIN_REPO/.yi-agent/superpowers-kanban/merge.lock.holder"
+r_ci="$(cd "$WT_DIR" && env CI=true YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" role)"
+nt_ci="$(cd "$WT_DIR" && env CI=true YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" nextest-threads)"
+vw_ci="$(cd "$WT_DIR" && env CI=true YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" vitest-workers)"
+assert_eq "ci_bypasses_local_throttling" "ci||" "${r_ci}|${nt_ci}|${vw_ci}"
+
+# 2. Explicit YI_TEST_ROLE=merge on 18 cores -> nextest=14, vitest=6
+nt_m="$(cd "$WT_DIR" && env -u CI YI_TEST_ROLE=merge YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" nextest-threads)"
+vw_m="$(cd "$WT_DIR" && env -u CI YI_TEST_ROLE=merge YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" vitest-workers)"
+assert_eq "merge_role_via_env_on_18_cores" "14|6" "${nt_m}|${vw_m}"
+
+# 3. Main repo with live holder auto-detects merge
+r_main="$(cd "$MAIN_REPO" && env -u CI YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" role)"
+nt_main="$(cd "$MAIN_REPO" && env -u CI YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" nextest-threads)"
+vw_main="$(cd "$MAIN_REPO" && env -u CI YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" vitest-workers)"
+assert_eq "merge_role_auto_detected_in_main_repo_with_live_holder" "merge|14|6" "${r_main}|${nt_main}|${vw_main}"
+
+# 4. Worktree with live holder auto-detects dev-yield -> nextest=3, vitest=2
+r_wt="$(cd "$WT_DIR" && env -u CI YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" role)"
+nt_wt="$(cd "$WT_DIR" && env -u CI YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" nextest-threads)"
+vw_wt="$(cd "$WT_DIR" && env -u CI YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" vitest-workers)"
+assert_eq "dev_yield_auto_detected_in_worktree_with_live_holder" "dev-yield|3|2" "${r_wt}|${nt_wt}|${vw_wt}"
+
+# 5. Stale PID in holder does not throttle dev -> dev-idle, nextest=6, vitest=3
+printf '{"card_id":"c1","pid":999999,"since":"2027-01-01T00:00:00Z"}\n' > "$MAIN_REPO/.yi-agent/superpowers-kanban/merge.lock.holder"
+r_stale="$(cd "$WT_DIR" && env -u CI YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" role)"
+nt_stale="$(cd "$WT_DIR" && env -u CI YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" nextest-threads)"
+vw_stale="$(cd "$WT_DIR" && env -u CI YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" vitest-workers)"
+assert_eq "stale_pid_in_holder_does_not_throttle_dev" "dev-idle|6|3" "${r_stale}|${nt_stale}|${vw_stale}"
+
+# 6. Explicit overrides win even during dev-yield
+printf '{"card_id":"c1","pid":%d,"since":"2027-01-01T00:00:00Z"}\n' "$$" > "$MAIN_REPO/.yi-agent/superpowers-kanban/merge.lock.holder"
+nt_ov="$(cd "$WT_DIR" && env -u CI NEXTEST_TEST_THREADS=9 YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" nextest-threads)"
+vw_ov="$(cd "$WT_DIR" && env -u CI YI_VITEST_MAX_WORKERS=5 YI_TEST_NPROC=18 bash "$SCRIPT_DIR/test-tiers.sh" vitest-workers)"
+assert_eq "explicit_env_overrides_win_over_role" "9|5" "${nt_ov}|${vw_ov}"
+
+# 7. Small-core machine clamps safely (never <= 0)
+nt_sm="$(cd "$MAIN_REPO" && env -u CI YI_TEST_ROLE=merge YI_TEST_NPROC=4 bash "$SCRIPT_DIR/test-tiers.sh" nextest-threads)"
+assert_eq "small_core_machine_clamps_safely" "2" "${nt_sm}"
+
 printf '\n%d passed\n' "$n"
