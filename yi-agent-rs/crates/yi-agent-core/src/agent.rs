@@ -758,6 +758,11 @@ const CONTINUE_AFTER_TRUNCATION: &str =
 /// never enter the session or be emitted as a user-message event.
 const CORRECTIVE_NUDGE_TEXT: &str = "[System recovery notice] Your previous response was aborted because it generated an excessively long/repetitive stream or a malformed tool call. Keep your reasoning brief and emit a valid, concise tool call. If you are writing a large file, write a minimal working skeleton first or split the work into smaller incremental edits instead of outputting the entire file in one call.";
 
+/// Ephemeral notice for a *pure-reasoning* guard trip (the reasoning-only event
+/// cap or a repetition loop on the reasoning channel). Same contract as
+/// [`CORRECTIVE_NUDGE_TEXT`]: request copy only, never persisted or emitted.
+const REASONING_RECOVERY_NUDGE_TEXT: &str = "[System recovery notice] Your previous response was aborted because its internal reasoning exceeded the budget or entered a repetition loop. Stop over-analyzing immediately, keep reasoning ultra-brief, and emit the next concrete tool call or final delivery summary now.";
+
 /// Wrapper placed around user text that arrives mid-turn, so the model reads it
 /// as a revision of the current task rather than a brand-new request.
 const INTERJECTION_PREFIX: &str = "The user added the following requirement while you were working on this task. \
@@ -2251,6 +2256,11 @@ struct TurnState {
     /// per-invocation counter would restart at 1 and two calls in one user turn
     /// would collide on the same `call_seq`.
     call_seq: u32,
+    /// CES Demo soft budget: how many turns have inspected a screenshot
+    /// (`view_image`) so far in this run. Parallel `view_image` calls inside
+    /// one turn count as a single round. Cumulative for the whole task, so it
+    /// is never reset by a turn boundary.
+    visual_qa_rounds: u32,
 }
 
 /// A failure that may be worth another attempt, in the two shapes THINK
@@ -2976,6 +2986,109 @@ impl EphemeralSuffix {
     }
 }
 
+/// Per-attempt overrides applied to a clone of the frozen operation snapshot.
+///
+/// Every field is request-copy-only: `state.messages`, `ctx.session` and the
+/// emitted events are never touched. When no override is active
+/// ([`Self::is_noop`]) the caller reuses the frozen snapshot directly and no
+/// clone is made at all.
+struct AttemptOverrides<'a> {
+    ephemeral_suffix: Option<&'a EphemeralSuffix>,
+    soft_budget_reminder: Option<&'a str>,
+    lower_reasoning_effort: bool,
+    loadshed_level: u8,
+}
+
+impl AttemptOverrides<'_> {
+    /// True when this attempt is byte-identical to the frozen snapshot.
+    fn is_noop(&self) -> bool {
+        self.ephemeral_suffix.is_none()
+            && self.soft_budget_reminder.is_none()
+            && !self.lower_reasoning_effort
+            && self.loadshed_level == 0
+    }
+
+    /// Clone `req` and apply every override, in the one order that composes:
+    /// shed context first (the tail reminder must anchor on the final message
+    /// list), then the parameter step-down, then the trailing reminder merge.
+    fn apply_to(&self, req: &ProviderRequest) -> ProviderRequest {
+        let mut cloned = req.clone();
+        if self.loadshed_level > 0 {
+            cloned.messages = crate::ces_demo_loadshed::shed_messages_for_inference_retry(
+                &cloned.messages,
+                self.loadshed_level,
+            )
+            .0;
+        }
+        if self.lower_reasoning_effort
+            && let Some(effort) = cloned.params.reasoning_effort.as_mut()
+            && !effort.eq_ignore_ascii_case("low")
+        {
+            *effort = "low".to_string();
+        }
+        if let Some(suffix) = self.ephemeral_suffix {
+            cloned = suffix.apply_to(&cloned);
+        }
+        if let Some(reminder) = self.soft_budget_reminder {
+            append_ephemeral_tail_text(&mut cloned.messages, reminder);
+        }
+        cloned
+    }
+}
+
+/// Merge ephemeral `text` into the tail of a request copy without ever
+/// producing two consecutive `Role::User` messages: a `Role::User` tail (the
+/// prompt itself, or a nudge the suffix just appended) absorbs the text into
+/// its last text block, any other tail gets its own trailing `Message::user`.
+fn append_ephemeral_tail_text(messages: &mut Vec<Message>, text: &str) {
+    match messages.last_mut() {
+        Some(tail) if tail.role == Role::User => {
+            match tail.content.iter_mut().rev().find_map(|block| match block {
+                ContentBlock::Text(existing) => Some(existing),
+                _ => None,
+            }) {
+                Some(existing) => {
+                    existing.push_str("\n\n");
+                    existing.push_str(text);
+                }
+                None => tail.content.push(ContentBlock::Text(text.to_string())),
+            }
+        }
+        _ => messages.push(Message::user(text)),
+    }
+}
+
+/// CES Demo only: after a retry has been granted for a server-side
+/// `oellm runtime failed: inference_failed` error, raise the load-shedding
+/// level so the next attempt sends a progressively lighter copy of the frozen
+/// operation. Logs the statistics the shedder produces for the current
+/// transcript. Env-gated by `ces_demo_gate_on`; a no-op otherwise.
+fn escalate_inference_loadshed(
+    ces_demo_gate_on: bool,
+    messages: &[Message],
+    inference_loadshed_level: &mut u8,
+    turn: u32,
+    error: &ProviderError,
+) {
+    if !ces_demo_gate_on || !crate::ces_demo_loadshed::is_oellm_inference_failed(error) {
+        return;
+    }
+    *inference_loadshed_level = inference_loadshed_level.saturating_add(1);
+    let (_, stats) = crate::ces_demo_loadshed::shed_messages_for_inference_retry(
+        messages,
+        *inference_loadshed_level,
+    );
+    tracing::warn!(
+        level = stats.level,
+        messages_before = stats.messages_before,
+        messages_after = stats.messages_after,
+        bytes_before = stats.bytes_before,
+        bytes_after = stats.bytes_after,
+        turn,
+        "oellm inference_failed rejected the request; retrying with a load-shed context"
+    );
+}
+
 /// 1. THINK
 ///
 /// The attempt loop. Three invariants hold here and are pinned by
@@ -3011,6 +3124,12 @@ async fn think_phase(
     let mut dangling_promise_retries: u32 = 0;
     // Appended to the *request copy* only; never enters `state` / `session`.
     let mut ephemeral_suffix: Option<EphemeralSuffix> = None;
+    // A pure-reasoning guard trip steps `reasoning_effort` down to "low" for
+    // every following attempt of this operation (request copy only).
+    let mut lower_reasoning_effort = false;
+    // CES Demo progressive load-shedding: 0 = send the frozen snapshot as is,
+    // 1..=3 = shed old tool payloads / prune history / minimal tail.
+    let mut inference_loadshed_level: u8 = 0;
 
     let attempt = loop {
         // One admission per attempt. Attempt 1 therefore takes exactly one lease
@@ -3032,12 +3151,30 @@ async fn think_phase(
             .as_ref()
             .expect("operation snapshot is built after the first admission");
 
-        // The ephemeral suffix is applied to a clone of the frozen operation
-        // for this attempt only: `state` and `session` are never modified and
-        // no user-message event is ever emitted for it. With no suffix the
-        // original snapshot is used directly (no clone).
-        let suffixed = ephemeral_suffix.as_ref().map(|suffix| suffix.apply_to(req));
-        let request_for_attempt = suffixed.as_ref().unwrap_or(req);
+        // The ephemeral suffix, the CES Demo soft-budget reminder, the effort
+        // step-down and the load-shed context are applied to a clone of the
+        // frozen operation for this attempt only: `state` and `session` are
+        // never modified and no user-message event is ever emitted for them.
+        // With no override active the original snapshot is used directly (no
+        // clone).
+        let ces_demo_gate_on = ctx
+            .effective_config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_ces_demo_mode_active();
+        let soft_budget_reminder = if ces_demo_gate_on {
+            crate::ces_demo_budget::build_soft_budget_reminder(turn, state.visual_qa_rounds)
+        } else {
+            None
+        };
+        let overrides = AttemptOverrides {
+            ephemeral_suffix: ephemeral_suffix.as_ref(),
+            soft_budget_reminder: soft_budget_reminder.as_deref(),
+            lower_reasoning_effort,
+            loadshed_level: inference_loadshed_level,
+        };
+        let built_attempt = (!overrides.is_noop()).then(|| overrides.apply_to(req));
+        let request_for_attempt = built_attempt.as_ref().unwrap_or(req);
 
         state.call_seq = state.call_seq.saturating_add(1);
         let call_seq = state.call_seq;
@@ -3134,9 +3271,30 @@ async fn think_phase(
                     //    invalid-tool-output stream, or a second short one.
                     if corrective_retries < resilience.max_corrective_retries {
                         corrective_retries += 1;
-                        ephemeral_suffix = Some(EphemeralSuffix::UserNudge(
-                            CORRECTIVE_NUDGE_TEXT.to_string(),
-                        ));
+                        // A pure-reasoning trip (the reasoning-only event cap
+                        // or a reasoning repetition loop) gets the shorter,
+                        // reasoning-specific nudge plus a one-shot effort
+                        // step-down; every other guard trip keeps the generic
+                        // corrective nudge.
+                        let reasoning_trip = matches!(
+                            &attempt.end,
+                            StreamEnd::GuardTripped(
+                                crate::stream_guard::StreamGuardTrip::MaxReasoningEventsExceeded { .. }
+                                    | crate::stream_guard::StreamGuardTrip::RepetitionLoop {
+                                        channel: crate::stream_guard::StreamGuardChannel::Reasoning,
+                                        ..
+                                    }
+                            )
+                        );
+                        if reasoning_trip {
+                            lower_reasoning_effort = true;
+                        }
+                        let nudge = if reasoning_trip {
+                            REASONING_RECOVERY_NUDGE_TEXT
+                        } else {
+                            CORRECTIVE_NUDGE_TEXT
+                        };
+                        ephemeral_suffix = Some(EphemeralSuffix::UserNudge(nudge.to_string()));
                         match wait_for_corrective_retry(
                             ctx,
                             turn,
@@ -3195,7 +3353,18 @@ async fn think_phase(
                 )
                 .await
                 {
-                    RetryDecision::Retry => continue,
+                    RetryDecision::Retry => {
+                        if let StreamEnd::Failed(error) = &attempt.end {
+                            escalate_inference_loadshed(
+                                ces_demo_gate_on,
+                                &state.messages,
+                                &mut inference_loadshed_level,
+                                turn,
+                                error,
+                            );
+                        }
+                        continue;
+                    }
                     // Cancelled during the backoff: the terminal event is out.
                     RetryDecision::Stopped => return ThinkOutcome::Stopped,
                     RetryDecision::GiveUp => attempt,
@@ -3247,7 +3416,16 @@ async fn think_phase(
                 )
                 .await
                 {
-                    RetryDecision::Retry => continue,
+                    RetryDecision::Retry => {
+                        escalate_inference_loadshed(
+                            ces_demo_gate_on,
+                            &state.messages,
+                            &mut inference_loadshed_level,
+                            turn,
+                            &error,
+                        );
+                        continue;
+                    }
                     // Cancelled (or receiver gone) during the backoff: the
                     // terminal event is already out, so reporting the rejection
                     // too would contradict it.
@@ -3821,6 +3999,7 @@ async fn run_loop(
         turn: 0,
         payload_leases: Vec::new(),
         call_seq: 0,
+        visual_qa_rounds: 0,
     };
     // Cursor for incremental request logging: only log messages[last_logged..] each turn.
     let mut last_logged = 0usize;
@@ -4107,6 +4286,14 @@ async fn run_loop(
                 return; // Receiver dropped, stop the loop
             }
             return;
+        }
+
+        // CES Demo soft budget: one visual-verification round per turn that
+        // inspects a screenshot, no matter how many `view_image` calls ran in
+        // parallel inside it. Counted before ACT so the next turn's think
+        // phase already sees this round.
+        if tool_uses.iter().any(|(_, name, _)| name == "view_image") {
+            state.visual_qa_rounds = state.visual_qa_rounds.saturating_add(1);
         }
 
         // 3. ACT - permission check + parallel execution
@@ -14398,5 +14585,378 @@ mod tests {
                 reason: DoneReason::EndTurn
             })
         ));
+    }
+
+    /// A pure-reasoning guard trip switches the corrective nudge to the
+    /// short-reasoning variant and steps `reasoning_effort` down to "low" for
+    /// the retry only: the frozen first request keeps its configured effort and
+    /// the ephemeral nudge never reaches the session.
+    #[tokio::test(start_paused = true)]
+    async fn reasoning_guard_trip_uses_short_reasoning_nudge_and_steps_down_effort() {
+        fn reasoning_event(text: &str) -> ProviderEvent {
+            ProviderEvent::ReasoningDelta {
+                text: text.to_string(),
+                kind: crate::provider::ReasoningKind::Content,
+            }
+        }
+
+        // Distinct texts so the byte-level repetition detector cannot fire
+        // before the reasoning-only event cap does.
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                reasoning_event("first pass over the scene graph"),
+                reasoning_event("second pass over the lighting model"),
+                reasoning_event("third pass over the camera rig"),
+                reasoning_event("fourth pass over the render loop"),
+                ProviderEvent::Stop {
+                    reason: StopReason::EndTurn,
+                },
+            ],
+            clean_end_turn("fresh"),
+        ]));
+        let config = AgentConfig {
+            gen_params: GenParams {
+                reasoning_effort: Some("high".into()),
+                ..Default::default()
+            },
+            stream_resilience: crate::stream_guard::StreamResilienceConfig {
+                max_reasoning_events_per_turn: 3,
+                ..crate::stream_guard::StreamResilienceConfig::ces_demo_default()
+            },
+            ces_demo_mode_gate: Some(CesDemoModeGate::new(|| true)),
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(provider.clone(), Arc::new(ToolRegistry::new()), config);
+
+        let events = collect_events_async(agent.run("hi".into()).await.unwrap()).await;
+
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 2, "one tripped attempt + one recovery");
+        assert_eq!(
+            requests[0].params.reasoning_effort,
+            Some("high".to_string()),
+            "the frozen first request keeps its configured effort"
+        );
+        assert!(
+            !format!("{:?}", requests[0].messages).contains(super::REASONING_RECOVERY_NUDGE_TEXT),
+            "the first request must not carry a nudge"
+        );
+        assert_eq!(
+            requests[1].params.reasoning_effort,
+            Some("low".to_string()),
+            "the reasoning recovery attempt steps reasoning_effort down to low"
+        );
+        assert_eq!(
+            requests[1].messages.last(),
+            Some(&Message::user(super::REASONING_RECOVERY_NUDGE_TEXT)),
+            "the recovery request must end with the short-reasoning nudge"
+        );
+        assert!(
+            !format!("{:?}", requests[1].messages).contains(super::CORRECTIVE_NUDGE_TEXT),
+            "a pure-reasoning trip must not fall back to the generic corrective nudge"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                AgentEvent::ProviderRetry {
+                    attempt: 1,
+                    max: 2,
+                    cause: RetryCause::ServerError,
+                    ..
+                }
+            )),
+            "the corrective retry must be announced: {events:?}"
+        );
+        assert!(
+            !format!("{:?}", agent.session().messages())
+                .contains(super::REASONING_RECOVERY_NUDGE_TEXT),
+            "the ephemeral nudge must never enter the session"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::Done {
+                reason: DoneReason::EndTurn
+            })
+        ));
+    }
+
+    /// CES Demo soft budget: a turn that calls `view_image` burns one visual QA
+    /// round (parallel calls inside one turn count once), and once three rounds
+    /// are used the next attempt carries the ephemeral 3/4 reminder on the
+    /// request copy only. With the gate off nothing is injected.
+    #[tokio::test(start_paused = true)]
+    async fn ces_demo_soft_budget_injects_ephemeral_reminder_without_polluting_session() {
+        struct ViewImageStubTool;
+
+        #[async_trait]
+        impl Tool for ViewImageStubTool {
+            fn name(&self) -> &str {
+                "view_image"
+            }
+            fn schema(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object", "properties": {}})
+            }
+            fn description(&self) -> &str {
+                "Stub screenshot inspector"
+            }
+            async fn call(&self, _args: serde_json::Value) -> ToolResult {
+                ToolResult::text("viewed")
+            }
+            fn metadata(&self) -> ToolMetadata {
+                // Read-only on purpose: a mutating tool would trigger the
+                // post-mutation audit gate and add an unplanned request.
+                ToolMetadata {
+                    read_only: true,
+                    ..Default::default()
+                }
+            }
+        }
+
+        fn view_image_stream(ids: &[&str]) -> Vec<ProviderEvent> {
+            let mut events = Vec::new();
+            for id in ids {
+                events.push(ProviderEvent::ToolUseStart {
+                    id: (*id).to_string(),
+                    name: "view_image".into(),
+                });
+                events.push(ProviderEvent::ToolUseDelta {
+                    id: (*id).to_string(),
+                    partial_json: "{}".into(),
+                });
+                events.push(ProviderEvent::ToolUseEnd {
+                    id: (*id).to_string(),
+                });
+            }
+            events.push(ProviderEvent::Stop {
+                reason: StopReason::EndTurn,
+            });
+            events
+        }
+
+        let scripts = vec![
+            view_image_stream(&["v1"]),
+            view_image_stream(&["v2"]),
+            // Two parallel view_image calls in one turn still count as 1 round.
+            view_image_stream(&["v3a", "v3b"]),
+            clean_end_turn("done"),
+        ];
+
+        // Gate on: the 4th attempt (after 3 visual QA rounds) carries 3/4.
+        let provider = Arc::new(ScriptedProvider::new(scripts.clone()));
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(ViewImageStubTool));
+        let config = AgentConfig {
+            ces_demo_mode_gate: Some(CesDemoModeGate::new(|| true)),
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(provider.clone(), Arc::new(tools), config);
+
+        let _ = collect_events_async(agent.run("polish the scene".into()).await.unwrap()).await;
+
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 4, "three view_image turns + final reply");
+        for (index, request) in requests.iter().take(3).enumerate() {
+            assert!(
+                !format!("{:?}", request.messages).contains("[System budget notice]"),
+                "request {index} precedes the visual QA warning: {request:?}"
+            );
+        }
+        let fourth = format!("{:?}", requests[3].messages);
+        assert!(
+            fourth.contains("Visual verification budget: 3/4"),
+            "the 4th attempt must carry the 3/4 visual QA reminder: {fourth}"
+        );
+        assert!(
+            fourth.contains("1 round remaining"),
+            "the 3/4 reminder must state the remaining round: {fourth}"
+        );
+        assert!(
+            requests[3]
+                .messages
+                .windows(2)
+                .all(|pair| !(pair[0].role == Role::User && pair[1].role == Role::User)),
+            "the ephemeral reminder must never create two consecutive user messages"
+        );
+        assert!(
+            !format!("{:?}", agent.session().messages()).contains("[System budget notice]"),
+            "the reminder must never enter the session"
+        );
+
+        // Gate off: no reminder is ever injected.
+        let provider = Arc::new(ScriptedProvider::new(scripts));
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(ViewImageStubTool));
+        let mut agent = Agent::new(provider.clone(), Arc::new(tools), fast_stall_config());
+
+        let _ = collect_events_async(agent.run("polish the scene".into()).await.unwrap()).await;
+
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 4);
+        for (index, request) in requests.iter().enumerate() {
+            assert!(
+                !format!("{:?}", request.messages).contains("[System budget notice]"),
+                "request {index} must carry no budget reminder with the gate off"
+            );
+        }
+    }
+
+    /// CES Demo load-shedding: an `oellm runtime failed: inference_failed`
+    /// server error retries with a progressively lighter copy of the frozen
+    /// operation (level 1 sheds old tool payloads, level 2 prunes history)
+    /// while the session keeps the untouched original history. With the gate
+    /// off the identical frozen request is resent.
+    #[tokio::test(start_paused = true)]
+    async fn ces_demo_oellm_inference_failed_triggers_progressive_loadshed_retry() {
+        const OELLM_ERROR: &str = "500: oellm runtime failed: inference_failed (-4)";
+
+        fn large_payload(tag: &str) -> String {
+            format!("{tag}:{}", "x".repeat(4_000))
+        }
+
+        // 14 paired messages: 1 user prompt + 6 (assistant tool_use, tool
+        // result) pairs + 1 closing user message. Every tool payload is large
+        // enough for level-1 shedding to bite.
+        fn heavy_history() -> Vec<Message> {
+            let mut messages = vec![Message::user("build a 3D game")];
+            for index in 0..6 {
+                messages.push(Message::assistant(vec![ContentBlock::ToolUse {
+                    id: format!("call_{index}"),
+                    name: "write".into(),
+                    input: serde_json::json!({
+                        "path": format!("src/part_{index}.js"),
+                        "content": large_payload(&format!("input{index}")),
+                    }),
+                }]));
+                messages.push(Message {
+                    role: Role::Tool,
+                    content: vec![ContentBlock::ToolResult {
+                        tool_use_id: format!("call_{index}"),
+                        content: vec![ContentBlock::Text(large_payload(&format!("result{index}")))],
+                        is_error: false,
+                    }],
+                });
+            }
+            messages.push(Message::user("keep going"));
+            messages
+        }
+
+        fn request_bytes(request: &ProviderRequest) -> usize {
+            request
+                .messages
+                .iter()
+                .map(|message| {
+                    serde_json::to_string(message)
+                        .map(|rendered| rendered.len())
+                        .unwrap_or(0)
+                })
+                .sum()
+        }
+
+        let history = heavy_history();
+        assert_eq!(history.len(), 14, "fixture must match the brief's size");
+
+        // Gate on: retry 1 sheds old tool payloads, retry 2 prunes history.
+        let provider = Arc::new(ScriptedResultProvider::new(vec![
+            Err(ProviderError::Server(OELLM_ERROR.into())),
+            Err(ProviderError::Server(OELLM_ERROR.into())),
+            Ok(clean_end_turn("done")),
+        ]));
+        let config = AgentConfig {
+            ces_demo_mode_gate: Some(CesDemoModeGate::new(|| true)),
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(provider.clone(), Arc::new(ToolRegistry::new()), config)
+            .with_session(Session::from_messages(history.clone()));
+
+        let _ = collect_events_async(agent.run("continue".into()).await.unwrap()).await;
+
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 3, "two rejections + one success");
+        assert!(
+            request_bytes(&requests[1]) < request_bytes(&requests[0]),
+            "the first retry must send a strictly lighter context: {} -> {}",
+            request_bytes(&requests[0]),
+            request_bytes(&requests[1])
+        );
+        assert!(
+            requests[2].messages.len() < requests[1].messages.len(),
+            "the second retry must prune history: {} -> {} messages",
+            requests[1].messages.len(),
+            requests[2].messages.len()
+        );
+        assert!(
+            requests[2]
+                .messages
+                .iter()
+                .any(|message| format!("{message:?}")
+                    .contains("[System recovery notice] Earlier intermediate turns were omitted")),
+            "the pruned retry must carry the bridge note"
+        );
+        for (index, request) in requests.iter().enumerate() {
+            assert_eq!(
+                request.messages.first(),
+                Some(&Message::user("build a 3D game")),
+                "request {index} must keep the original user prompt first"
+            );
+        }
+        let session = agent.session();
+        assert_eq!(
+            &session.messages()[..14],
+            history.as_slice(),
+            "the session must keep the original history untouched"
+        );
+
+        // Drained-branch coverage: a mid-stream `StreamError` carrying the same
+        // server failure also escalates the shedding level.
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                ProviderEvent::TextDelta("partial".into()),
+                ProviderEvent::StreamError(ProviderError::Server(OELLM_ERROR.into())),
+            ],
+            clean_end_turn("done"),
+        ]));
+        let config = AgentConfig {
+            ces_demo_mode_gate: Some(CesDemoModeGate::new(|| true)),
+            ..fast_stall_config()
+        };
+        let mut agent = Agent::new(provider.clone(), Arc::new(ToolRegistry::new()), config)
+            .with_session(Session::from_messages(heavy_history()));
+
+        let _ = collect_events_async(agent.run("continue".into()).await.unwrap()).await;
+
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 2, "one failed stream + one shed retry");
+        assert!(
+            request_bytes(&requests[1]) < request_bytes(&requests[0]),
+            "a mid-stream inference_failed must shed the retry context too: {} -> {}",
+            request_bytes(&requests[0]),
+            request_bytes(&requests[1])
+        );
+
+        // Gate off: the frozen request is resent unchanged.
+        let provider = Arc::new(ScriptedResultProvider::new(vec![
+            Err(ProviderError::Server(OELLM_ERROR.into())),
+            Err(ProviderError::Server(OELLM_ERROR.into())),
+            Ok(clean_end_turn("done")),
+        ]));
+        let mut agent = Agent::new(
+            provider.clone(),
+            Arc::new(ToolRegistry::new()),
+            fast_stall_config(),
+        )
+        .with_session(Session::from_messages(heavy_history()));
+
+        let _ = collect_events_async(agent.run("continue".into()).await.unwrap()).await;
+
+        let requests = provider.recorded_requests();
+        assert_eq!(requests.len(), 3, "two rejections + one success");
+        assert_eq!(
+            requests[1].messages, requests[0].messages,
+            "gate off must resend the frozen request unchanged"
+        );
+        assert_eq!(
+            requests[2].messages, requests[0].messages,
+            "gate off must resend the frozen request unchanged on every retry"
+        );
     }
 }
