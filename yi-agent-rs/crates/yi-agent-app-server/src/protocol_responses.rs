@@ -656,6 +656,10 @@ impl From<yi_agent_runtime::models::ModelProvider> for ModelProviderWire {
         match provider {
             yi_agent_runtime::models::ModelProvider::Anthropic => Self::Anthropic,
             yi_agent_runtime::models::ModelProvider::Openai => Self::Openai,
+            // 线上枚举暂无 `openai_chatgpt`（`ModelEntryView.provider` 已是字符串，
+            // 不走这个枚举）。临时折叠到 `Openai` 只为保持穷尽匹配；真正的 wire
+            // 枚举扩展与 TS 绑定刷新由 ChatGPT 订阅的 app-server 任务负责。
+            yi_agent_runtime::models::ModelProvider::OpenaiChatgpt => Self::Openai,
         }
     }
 }

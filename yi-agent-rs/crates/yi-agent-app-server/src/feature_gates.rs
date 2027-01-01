@@ -90,6 +90,10 @@ pub const SESSION_MESSAGING_FLAG: &str = "session_messaging";
 /// 持久模式总开关的名字。与注册表同源。
 pub const PERSISTENT_MODE_FLAG: &str = yi_agent_flags::registry::PERSISTENT_MODE_FLAG;
 
+/// ChatGPT 订阅 OAuth 开关的名字。与注册表同源。
+pub const CHATGPT_SUBSCRIPTION_OAUTH_FLAG: &str =
+    yi_agent_flags::registry::CHATGPT_SUBSCRIPTION_OAUTH_FLAG;
+
 /// 看板开关的名字。与 `rpc::kanban::ops` 的 `SWITCH_KEY`、看板清单的
 /// `switch_key` 同源，由 `kanban_is_no_longer_an_experimental_flag` 钉住（用于
 /// 兼容旧清单）。看板已转正，不在实验注册表内。

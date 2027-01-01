@@ -22,6 +22,11 @@ use crate::config::RuntimeConfig;
 const LEGACY_OPENAI_BASE_URL: &str = "https://api.openai.com";
 /// 新版 openai 默认值：含版本段的 API 根（对齐 OpenAI 官方 SDK 约定）。
 const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+/// ChatGPT 订阅（`openai_chatgpt`）的默认 Base URL：Codex 后端的 Responses 根。
+///
+/// 条目里 `api_url` 留空时补它（见 [`normalize_chatgpt_api_url`]），与
+/// `onboarding::ModelSettings::with_default_url` 的默认地址同源。
+pub const OPENAI_CHATGPT_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 
 /// 加载期精确迁移：把「恰为旧默认值的 openai 条目」改写为含 `/v1` 的新默认值。
 ///
@@ -35,11 +40,25 @@ fn migrate_openai_api_url(entry: &mut ModelEntry) {
     }
 }
 
+/// ChatGPT 订阅条目留空 `api_url` 时补默认地址。
+///
+/// 该 provider 走 OAuth（没有 API Key），用户只需选一个模型名；空 `api_url`
+/// 若按 openai/anthropic 的口径丢弃整条，就会重现「设置页保存了却读不回来」。
+/// 非空的自定义地址一律不动。
+fn normalize_chatgpt_api_url(entry: &mut ModelEntry) {
+    if entry.provider == ModelProvider::OpenaiChatgpt && entry.api_url.trim().is_empty() {
+        entry.api_url = OPENAI_CHATGPT_BASE_URL.to_string();
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelProvider {
     Anthropic,
     Openai,
+    /// ChatGPT 订阅（OAuth 登录，非 API Key）。`models.json` 里是 `openai_chatgpt`。
+    #[serde(rename = "openai_chatgpt")]
+    OpenaiChatgpt,
 }
 
 impl ModelProvider {
@@ -47,6 +66,7 @@ impl ModelProvider {
         match self {
             ModelProvider::Anthropic => "anthropic",
             ModelProvider::Openai => "openai",
+            ModelProvider::OpenaiChatgpt => "openai_chatgpt",
         }
     }
 
@@ -54,6 +74,7 @@ impl ModelProvider {
         match s.trim().to_ascii_lowercase().as_str() {
             "anthropic" => Some(ModelProvider::Anthropic),
             "openai" => Some(ModelProvider::Openai),
+            "openai_chatgpt" => Some(ModelProvider::OpenaiChatgpt),
             _ => None,
         }
     }
@@ -187,6 +208,9 @@ pub struct ModelLimits {
 pub fn effective_channel(entry: &ModelEntry) -> &'static str {
     match entry.provider {
         ModelProvider::Anthropic => "anthropic",
+        // ChatGPT 订阅只走 Responses 通道（没有 chat 通道），能力与探测都记在
+        // `responses` 槽位上。
+        ModelProvider::OpenaiChatgpt => "responses",
         ModelProvider::Openai => match entry.api_style.as_deref() {
             Some("chat") => "chat",
             Some("responses") => "responses",
@@ -727,17 +751,20 @@ fn parse_catalog(text: &str, path: &Path) -> Result<ModelCatalog, serde_json::Er
         let mut skipped = 0usize;
         for raw in models {
             match serde_json::from_value::<ModelEntry>(raw.clone()) {
-                Ok(mut entry)
-                    if !entry.name.trim().is_empty()
-                        && !entry.api_url.trim().is_empty()
-                        && !entry.model.trim().is_empty() =>
-                {
+                Ok(mut entry) => {
+                    // 先补默认地址再判完整性：`openai_chatgpt` 条目的 `api_url`
+                    // 允许留空（见 `normalize_chatgpt_api_url`）。
+                    normalize_chatgpt_api_url(&mut entry);
+                    if entry.name.trim().is_empty()
+                        || entry.api_url.trim().is_empty()
+                        || entry.model.trim().is_empty()
+                    {
+                        skipped += 1;
+                        tracing::warn!(path = %path.display(), "skipping incomplete model entry");
+                        continue;
+                    }
                     migrate_openai_api_url(&mut entry);
                     catalog.models.push(entry);
-                }
-                Ok(_) => {
-                    skipped += 1;
-                    tracing::warn!(path = %path.display(), "skipping incomplete model entry")
                 }
                 Err(error) => {
                     skipped += 1;
@@ -1302,6 +1329,46 @@ mod tests {
             max_tokens: None,
             limits: None,
         }
+    }
+
+    /// `openai_chatgpt` 必须能原样穿过 parse / as_str / serde 三道来回：
+    /// 它是 `models.json` 的 `provider` 键值、也是 RPC 与 TUI 上报的字符串，
+    /// 三处一旦分叉就会让用户配好的条目读不回来。
+    #[test]
+    fn openai_chatgpt_provider_roundtrip_and_default_url() {
+        assert_eq!(
+            ModelProvider::parse("openai_chatgpt"),
+            Some(ModelProvider::OpenaiChatgpt)
+        );
+        assert_eq!(ModelProvider::OpenaiChatgpt.as_str(), "openai_chatgpt");
+        let json = serde_json::to_string(&ModelProvider::OpenaiChatgpt).unwrap();
+        assert_eq!(json, "\"openai_chatgpt\"");
+        let decoded: ModelProvider = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, ModelProvider::OpenaiChatgpt);
+        assert_eq!(
+            OPENAI_CHATGPT_BASE_URL,
+            "https://chatgpt.com/backend-api/codex"
+        );
+    }
+
+    /// ChatGPT 订阅条目没有 API Key（走 OAuth），`api_url` 留空时补默认地址：
+    /// 这两条是它和 openai/anthropic 条目唯一的校验差异，缺一条就会让
+    /// 「设置页保存了却读不回来」重现。
+    #[test]
+    fn openai_chatgpt_entries_default_the_base_url_and_allow_an_empty_api_key() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("models.json");
+        let text = r#"{"models":[{"name":"C","provider":"openai_chatgpt","api_url":"","model":"gpt-5.3-codex","api_key":""}]}"#;
+        std::fs::write(&path, text).unwrap();
+        let catalog = load_catalog_from(&path);
+        assert_eq!(
+            catalog.models.len(),
+            1,
+            "an openai_chatgpt entry with an empty api_url/api_key must survive loading"
+        );
+        assert_eq!(catalog.models[0].api_url, OPENAI_CHATGPT_BASE_URL);
+        assert_eq!(catalog.models[0].api_key, "");
+        assert_eq!(catalog.models[0].provider, ModelProvider::OpenaiChatgpt);
     }
 
     #[test]

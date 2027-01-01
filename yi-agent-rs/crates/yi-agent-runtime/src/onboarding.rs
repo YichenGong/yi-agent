@@ -121,6 +121,9 @@ impl ModelSettings {
         let default_url = match provider {
             Some(crate::models::ModelProvider::Openai) => "https://api.openai.com/v1",
             Some(crate::models::ModelProvider::Anthropic) => "https://api.anthropic.com",
+            Some(crate::models::ModelProvider::OpenaiChatgpt) => {
+                crate::models::OPENAI_CHATGPT_BASE_URL
+            }
             // provider 非法时留给 `validate_settings` 报错，这里不动。
             None => "",
         };
